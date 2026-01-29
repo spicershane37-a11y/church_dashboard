@@ -1,0 +1,33 @@
+# --- Python junk ---
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# --- Virtualenvs ---
+.venv/
+venv/
+env/
+
+# --- PyInstaller output (DO NOT COMMIT) ---
+build/
+dist/
+
+# --- Inno Setup output (often ends up here) ---
+Output/
+output/
+installer/output/
+*.exe
+
+# --- Your private church seed data (DO NOT COMMIT) ---
+installer/seed/
+
+# --- Editor/OS junk ---
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# --- Logs ---
+*.log
+
