@@ -12,12 +12,18 @@ env/
 # --- PyInstaller output (DO NOT COMMIT) ---
 build/
 dist/
+*.spec
 
 # --- Inno Setup output (often ends up here) ---
 Output/
 output/
+installer/Output/
 installer/output/
+installer/*.exe
+installer/*.msi
+installer/*.zip
 *.exe
+*.msi
 
 # --- Your private church seed data (DO NOT COMMIT) ---
 installer/seed/
@@ -30,4 +36,3 @@ Thumbs.db
 
 # --- Logs ---
 *.log
-
