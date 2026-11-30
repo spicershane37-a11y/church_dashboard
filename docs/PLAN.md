@@ -54,6 +54,9 @@ Goal: know what problems the church actually has, in their words.
 - [ ] Find out whether the dashboard was ever used, and where attendance and offering numbers live today.
 - [ ] Get the current website's owner, host, domain registrar, and logins written down (in a password manager,
       not in this repo).
+- [ ] **Time-sensitive:** check how services are posted to Facebook. Facebook deletes Live videos after 30 days
+      (since February 2025). If services go up as Live, download what's still there and start a YouTube
+      channel as the permanent archive. (`docs/MOBILE-APP.md`)
 - [ ] Pick one or two volunteers who'd own day-to-day updates (announcements, events). Any app or site is only
       as good as whoever keeps it current.
 

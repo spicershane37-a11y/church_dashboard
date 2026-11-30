@@ -41,6 +41,11 @@ None yet. Nothing moves here without a name and a date from someone at the churc
 | Audio podcast of sermons | People want to listen while driving, walking, running | Ask if anyone has asked. Cheap to test: publish a feed and count listens. |
 | Attendance and giving trends for leadership | Leadership decisions without numbers | Ask whether leadership looks at these numbers today and how |
 
+Research on these ideas (vendors, fees, what older congregations actually use) is in `docs/MOBILE-APP.md`.
+Headline: a mobile-friendly website, a bought giving tool with recurring bank giving, YouTube plus a podcast
+feed, and email/text will likely reach more people than a custom app. Church app use runs low (estimates under
+5% active); only 7% of churchgoers give through an app (Lifeway 2022).
+
 ## Discovery questions for church leadership
 
 Bring these to the first meetings. Record the answers above.
