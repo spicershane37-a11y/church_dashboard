@@ -3,6 +3,13 @@
 Research date: 2026-11-30. Prices are approximate and change often; several are third-party estimates. Confirm
 before budgeting. Sources are linked inline.
 
+## Update 2026-12-01
+
+The church already runs on **Breeze ChMS** (giving, and possibly people, attendance and events) and streams
+sermons to **YouTube**. So: no new giving or management vendor is needed, the vendor comparison below is
+background only, and Breeze's own features (event registration, member access) are the first place to look
+before building anything. See `docs/WEBSITE-TODAY.md`.
+
 ## The short answer
 
 Probably not a custom native app, at least not first. For about 100 people with an older-skewing congregation,

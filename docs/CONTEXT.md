@@ -10,8 +10,13 @@ session that learns something new adds it here the same day, with the date and w
 - Every service is videoed and posted to Facebook.
 - The attendance tab assumes two Sunday services (1st Service, 2nd Service). Confirm this is still true.
 - **Online giving already exists.** The church's giving page offers one-time and recurring giving (Shane,
-  2026-12-01). Not yet known: which vendor runs it, what it costs, and how many people give through it.
-  Giving is not something to build. At most, make the Give button easy to find on the new site.
+  2026-12-01). It runs on **Breeze ChMS** (found 2026-12-01 from the website). Not yet known: the Breeze plan
+  and cost, which other Breeze features the church uses, and how many people give online. Giving is not
+  something to build.
+- Website is on **Webflow**. Sermons stream to **YouTube** Sundays at 10 AM. Church of the Nazarene.
+  Meets downtown at 101 West Main Street, Suite 150. Full survey: `docs/WEBSITE-TODAY.md`.
+- **NFC tags on the back of the chairs** (Shane, 2026-12-01). He thinks they don't go to the website. Where
+  they point, who set them up, and whether they can be rewritten is unknown. See `docs/PLAN.md`, "NFC chair tags".
 
 ## What the church is about
 

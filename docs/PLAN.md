@@ -54,9 +54,13 @@ Goal: know what problems the church actually has, in their words.
 - [ ] Find out whether the dashboard was ever used, and where attendance and offering numbers live today.
 - [ ] Get the current website's owner, host, domain registrar, and logins written down (in a password manager,
       not in this repo).
-- [ ] **Time-sensitive:** check how services are posted to Facebook. Facebook deletes Live videos after 30 days
-      (since February 2025). If services go up as Live, download what's still there and start a YouTube
-      channel as the permanent archive. (`docs/MOBILE-APP.md`)
+- [ ] Get access, or find out who has it: the Webflow site, the Breeze account (which features and plan), the
+      YouTube channel, the domain. (`docs/WEBSITE-TODAY.md`)
+- [ ] Ask whether attendance and offerings are already recorded in Breeze. If so, the desktop dashboard is a
+      duplicate, and any future dashboard reads from Breeze.
+- [ ] Read the NFC chair tags (see "NFC chair tags" below).
+- [x] ~~Facebook archive risk~~: sermons already stream to YouTube, so the 30-day Facebook Live deletion doesn't
+      threaten the archive (found 2026-12-01).
 - [ ] Pick one or two volunteers who'd own day-to-day updates (announcements, events). Any app or site is only
       as good as whoever keeps it current.
 
@@ -99,9 +103,9 @@ Goal: the church sees what's possible, using their own content, without anyone c
   - **Add To Calendar**: one tap puts it on the person's phone calendar with the time and address.
 
   All four work on the mobile website. None needs an app. The phone's share sheet is available to a web page
-  through the browser's share feature, so "mobile" here means the website on a phone. If the church already has
-  a tool with sign-ups (Planning Center Registrations, for example), use it and link to it instead of building
-  the form. Needs before building: which events need sign-ups, and who reads the list.
+  through the browser's share feature, so "mobile" here means the website on a phone. The church already uses
+  Breeze, which has event registration: use it, linked or embedded on the Webflow event page, before building
+  any form of our own. Needs before building: which events need sign-ups, and who reads the list.
 - **A clickable app demo.** Reuse the CRM's Dillman demo pattern (`whmclaw/whm`:
   `docs/DILLMAN_BUYER_DEMO_PATTERN_REFERENCE.md`, `frontend/src/features/marketing/DillmanAppPage.tsx`): a real
   interactive app inside a phone frame on a web page, with a guided step rail beside it (machine key, headline,
@@ -112,6 +116,35 @@ Goal: the church sees what's possible, using their own content, without anyone c
   and listen counts tell us whether people want on-demand content before anything bigger is built.
 
 Exit: leadership has reacted to something concrete, and we know which of the ideas they want.
+
+### NFC chair tags (Shane, 2026-12-01)
+
+The chairs have NFC tags on the back. Shane thinks they don't point to the website. This could be the best
+"in the room" link the church has: someone sits down, taps their phone on the chair, and something opens.
+
+**Step 1: find out what they do (no changes).** Read one tag with a free NFC reader app (for example NFC Tools on
+iPhone or Android). It shows the stored link and whether the tag is locked, without opening the link. Then ask who
+set them up and why.
+
+- If the link goes to a vendor's redirect (a short link from a tap or giving company), the vendor's dashboard
+  can usually change where it points. Find who holds that login.
+- If the tag is unlocked, it can be rewritten in a few seconds with the same app.
+- If it's locked and points somewhere dead, the tags get replaced. They cost under a dollar each.
+
+**Step 2: point every tag at a link the church owns.** Something like `lakelandfamilychurch.com/tap`, set up as
+a page or redirect in Webflow. After that, nobody touches a chair again: changing the destination is a website
+edit. Add `?from=chair` to the link so the site's analytics count taps. That tells us whether people use them,
+which answers the "will they use it" question with numbers.
+
+**Step 3: make the tap page the Sunday page.** One screen, large type, built for the person in the seat:
+This Week (announcements), Sign Up (this week's events), Give (Breeze), Prayer Request, I'm New (connect card),
+Notes (sermon outline or scripture). It's what a church app's home screen would be, with no download.
+
+Notes:
+- iPhones from about 2018 on read NFC tags without opening an app. Android needs NFC switched on. Put a small
+  QR code next to each tag for phones that don't tap, and a line in the bulletin or on the screen: "Tap your
+  phone on the back of the chair."
+- Never put anything personal on a tag. A tag only holds a link.
 
 ## Phase 3: Decide the platform (only when Phase 0 and 2 give a reason)
 
