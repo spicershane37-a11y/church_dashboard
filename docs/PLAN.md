@@ -1,6 +1,6 @@
 # Plan: Church Dashboard and Lakeland Family Church Technology
 
-Last updated: 2026-11-30.
+Last updated: 2026-12-01.
 
 ## The short version
 
@@ -58,7 +58,8 @@ Goal: know what problems the church actually has, in their words.
       YouTube channel, the domain. (`docs/WEBSITE-TODAY.md`)
 - [ ] Ask whether attendance and offerings are already recorded in Breeze. If so, the desktop dashboard is a
       duplicate, and any future dashboard reads from Breeze.
-- [ ] Read the NFC chair tags (see "NFC chair tags" below).
+- [ ] Read the NFC chair tags (see "NFC chair tags" below). Shane is getting the link the morning of 2026-12-02.
+- [ ] Answer the five Breeze questions at the end of `docs/BREEZE-INTEGRATION.md`.
 - [x] ~~Facebook archive risk~~: sermons already stream to YouTube, so the 30-day Facebook Live deletion doesn't
       threaten the archive (found 2026-12-01).
 - [ ] Pick one or two volunteers who'd own day-to-day updates (announcements, events). Any app or site is only
@@ -161,18 +162,13 @@ The decision is per feature, not "app yes or no". `docs/MOBILE-APP.md` has the a
   - a new app or site needs the same data (events, attendance, giving totals);
   - the church relies on it and its history lives on one PC.
 
-If a trigger fires, follow the CRM's path in this order, each step proven before the next:
+If a trigger fires, the dashboard becomes a reader of Breeze, not a new database (ADR 0002, Shane
+2026-12-01: "everything runs through breeze"). The order is in `docs/BREEZE-INTEGRATION.md`: no-code links and
+embeds first, then a small read-only bridge (FastAPI on Render, the WHM stack), then careful writes, then
+leadership numbers. `ch_analytics.py` keeps its value as the math; only the data source changes.
 
-1. Mirror today's CSV shapes into Postgres exactly (`attendance`, `offering`, `offering_budgets`, `baptisms`).
-   Numbered migrations from the first table.
-2. FastAPI backend, lifting `ch_analytics.py` and the tolerant parsing in `ch_store.py` across mostly as-is.
-   Login for the few people who need it.
-3. React (Vite, TypeScript) web screens that look familiar to the desktop tabs.
-4. If an app is still wanted, Expo (React Native) like the WHM Field and Driver apps, talking to the same backend.
-5. Render for hosting, as WHM does.
-
-One backend then feeds the website (events), the app (announcements, sermons), and the leadership dashboard
-(attendance, giving totals). Built once.
+If an app is ever wanted, it's Expo (React Native) like the WHM Field and Driver apps, talking to the same bridge.
+Built once, on top of Breeze.
 
 ## What we will not do
 

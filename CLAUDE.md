@@ -42,6 +42,14 @@ Names, giving amounts, attendance by person, baptisms, prayer requests and conta
 in a screenshot, in a demo, or in a prompt to an outside service. `installer/seed/` is gitignored for this
 reason. Demo data is invented. This repo is public on GitHub today (see `docs/PLAN.md`, Phase 1, item 1).
 
+## HARD RULE: Breeze is the system of record (2026-12-01)
+
+Shane, December 1: "everything runs through breeze so we need to easily integrate with that." People, giving,
+events and attendance live in Breeze ChMS. Build on Breeze (its forms, links and API) before building anything of
+our own, and never keep a second copy of church data. The Breeze API key is admin-level: it lives only in a
+server's secrets, never in a browser, a Webflow embed, git, a log or a chat. Never test a write against the live
+Breeze account. `docs/BREEZE-INTEGRATION.md`, ADR 0002.
+
 ## Writing for the congregation
 
 The congregation skews older. Words people read are plain, short, and large on screen. Labels are one to three

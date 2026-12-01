@@ -44,6 +44,7 @@ None yet. Nothing moves here without a name and a date from someone at the churc
 | Need | Who said it | Date | Notes |
 |---|---|---|---|
 | Website refresh | Church leadership | 2026-11 | First ask. Scope not yet defined. |
+| Integrate with Breeze; everything runs through it | Shane | 2026-12-01 | "everything runs through breeze so we need to easily integrate with that." `docs/BREEZE-INTEGRATION.md` |
 
 ## Needs: hypotheses (Shane's ideas, not yet confirmed by the church)
 
@@ -91,6 +92,7 @@ Bring these to the first meetings. Record the answers above.
 | Date | Decision | Who | Record |
 |---|---|---|---|
 | 2026-11-30 | Do not rebuild the dashboard yet. Plan, discover, add basic hygiene. | Shane | `docs/adr/0001-plan-before-rebuild.md` |
+| 2026-12-01 | Breeze is the system of record. We read and write Breeze; no second copy of church data. | Shane | `docs/adr/0002-breeze-is-the-system-of-record.md` |
 
 ## Meeting log
 
