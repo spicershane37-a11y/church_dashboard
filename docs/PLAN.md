@@ -88,6 +88,20 @@ Goal: the church sees what's possible, using their own content, without anyone c
 - **The website refresh they asked for.** Do it well. It's the trust builder. Mobile-friendly first: for this
   congregation the website on a phone may beat an app (see `docs/MOBILE-APP.md`). Every word is approved by
   Shane and leadership before it goes live.
+- **Events built for connection (Shane, 2026-12-01).** The church is about community, connection and engagement,
+  so the events page is where the new site does more than the old one. Each event gets its own page with:
+  - **Sign Up**: a short form (name, how many coming, optional "what I'm bringing" or a volunteer slot). The
+    organizer sees the list. Covers potlucks, meal trains, rides, workdays, serve teams.
+  - **Share**: the phone's own share button (the square with the up arrow on iPhone), so a member can text the
+    event to a friend in two taps. On a computer it falls back to Copy Link.
+  - **A link that previews well**: when the link lands in a text or on Facebook it shows the event flyer image,
+    title and date, not a bare URL.
+  - **Add To Calendar**: one tap puts it on the person's phone calendar with the time and address.
+
+  All four work on the mobile website. None needs an app. The phone's share sheet is available to a web page
+  through the browser's share feature, so "mobile" here means the website on a phone. If the church already has
+  a tool with sign-ups (Planning Center Registrations, for example), use it and link to it instead of building
+  the form. Needs before building: which events need sign-ups, and who reads the list.
 - **A clickable app demo.** Reuse the CRM's Dillman demo pattern (`whmclaw/whm`:
   `docs/DILLMAN_BUYER_DEMO_PATTERN_REFERENCE.md`, `frontend/src/features/marketing/DillmanAppPage.tsx`): a real
   interactive app inside a phone frame on a web page, with a guided step rail beside it (machine key, headline,

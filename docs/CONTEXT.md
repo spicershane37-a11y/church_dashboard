@@ -9,6 +9,15 @@ session that learns something new adds it here the same day, with the date and w
 - Median age skews older. Nearly everyone has a smartphone; not everyone uses many apps.
 - Every service is videoed and posted to Facebook.
 - The attendance tab assumes two Sunday services (1st Service, 2nd Service). Confirm this is still true.
+- **Online giving already exists.** The church's giving page offers one-time and recurring giving (Shane,
+  2026-12-01). Not yet known: which vendor runs it, what it costs, and how many people give through it.
+  Giving is not something to build. At most, make the Give button easy to find on the new site.
+
+## What the church is about
+
+Shane, 2026-12-01: "our church is about community and connection and engagement." That is the test for every
+idea: does it help people connect with each other and take part? Ideas that only push information out rank
+below ideas that bring people in.
 
 ## Shane's role
 
@@ -36,7 +45,9 @@ None yet. Nothing moves here without a name and a date from someone at the churc
 | Idea | Problem it would solve | How to test it |
 |---|---|---|
 | Announcements, updates, events in one place | People miss what's happening | Ask how people hear about events today and what gets missed |
-| Online and recurring giving | Giving dips when people travel or miss a Sunday; cash and checks take volunteer time to count | Ask what giving tool exists today and what share gives online |
+| ~~Online and recurring giving~~ | Already exists (see above). Not a build. | Ask which vendor and what it costs |
+| Event sign-ups on the events page | People say "I'll be there" but nobody knows the count; potlucks, meals, rides and volunteer slots get organized by word of mouth | Ask how sign-ups happen today (paper sheet in the lobby? Facebook?) and which events need them |
+| Shareable events (Shane, 2026-12-01) | Inviting a friend means describing the event from memory. A share button lets a member send the event straight to a friend by text. | Ask whether members invite friends to events, and which events are meant for outsiders |
 | Sermon archive that's easy to find | Facebook videos are hard to search and require a Facebook account | Ask who watches online and whether anyone has asked for past sermons |
 | Audio podcast of sermons | People want to listen while driving, walking, running | Ask if anyone has asked. Cheap to test: publish a feed and count listens. |
 | Attendance and giving trends for leadership | Leadership decisions without numbers | Ask whether leadership looks at these numbers today and how |

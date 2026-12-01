@@ -43,7 +43,7 @@ different (for example, the church already pays for a vendor app nobody has set 
 | Idea | Best fit for Lakeland | Build or buy | Cost |
 |---|---|---|---|
 | **Updates, announcements, events** | Website events page, weekly email, texts for urgent items (snow, cancellations). An app push only reaches app users. | Website: build. Email: free tier. Text: buy (Clearstream about $29/mo, Text In Church about $31 to $37/mo). | $0 to $40/mo |
-| **Giving, and automating it** | A vendor's giving page linked from the website, with recurring ACH turned on and "cover the fee" offered. "Automation" means a monthly ACH gift the family sets once. The real lever is a person at a table after service helping 10 to 15 core families set it up. | **Buy.** Never build. | $0/mo plus fees (below) |
+| **Giving, and automating it** (update 2026-12-01: the church's giving page already has one-time and recurring giving, so this is done; only the vendor and cost are unknown) | A vendor's giving page linked from the website, with recurring ACH turned on and "cover the fee" offered. "Automation" means a monthly ACH gift the family sets once. The real lever is a person at a table after service helping 10 to 15 core families set it up. | **Buy.** Never build. | $0/mo plus fees (below) |
 | **Past messages, easier to find** | YouTube channel with playlists, embedded on the website. **Facebook deletes live videos after 30 days** (since Feb 2025, [Meta](https://about.fb.com/news/2025/02/updating-our-facebook-live-video-storage-policy/)). If services go up as Facebook Live, Facebook is not an archive and old sermons may already be gone. | Free | $0 |
 | **Audio podcast for running and biking** | Pull the audio from the service video, trim to the sermon, upload to a podcast host, submit the feed once to Apple Podcasts and Spotify. Spotify for Creators hosts free. | Free host; the pipeline can be automated (a good small project) | $0 to $18/mo |
 
@@ -115,6 +115,21 @@ These are things vendors do poorly or charge for, are low-risk, and show what a 
    can react to something real before anyone pays for anything.
 5. **Leadership numbers.** If the church uses Planning Center, attendance and giving totals can be read from its
    API into a simple dashboard, which is where this repo could end up.
+
+## Connection features (added 2026-12-01)
+
+The church is about community, connection and engagement (Shane). Ideas ranked by that test:
+
+| Feature | Why it connects people | Where it lives |
+|---|---|---|
+| Event sign-ups | Turns "maybe" into "I'm coming" and lets organizers plan | Event page on the website |
+| Share an event | Members invite friends with the phone's own share button | Event page on the website |
+| Add to calendar | People who sign up actually show up | Event page on the website |
+| Meal train | Members bring meals after a birth, surgery or loss | A sign-up with date slots |
+| Serve sign-ups | Greeters, nursery, setup; spreads the load past the same few people | A sign-up with role slots |
+| Visitor connect card | A first-time guest gets a follow-up from a real person | A short form on the website |
+
+Every row works on the mobile website. Details in `docs/PLAN.md`, Phase 2.
 
 ## Features vendors offer that we haven't discussed
 
