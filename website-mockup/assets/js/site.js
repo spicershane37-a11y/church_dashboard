@@ -1,0 +1,97 @@
+/* Lakeland Family Church mock-up — shared behaviour */
+(function () {
+  document.documentElement.classList.remove('no-js');
+  const reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+  /* Buttons: duplicate label for the slide-up hover effect */
+  document.querySelectorAll('.btn').forEach(function (b) {
+    if (b.querySelector('.btn__label')) return;
+    const t = b.textContent.trim();
+    b.innerHTML = '<span class="btn__label" data-label="' + t.replace(/"/g, '&quot;') + '">' + t + '</span>';
+  });
+
+  /* Nav: solid after scroll, mobile toggle */
+  const nav = document.querySelector('.nav');
+  if (nav) {
+    const onScroll = function () { nav.classList.toggle('is-scrolled', window.scrollY > 40); };
+    onScroll();
+    window.addEventListener('scroll', onScroll, { passive: true });
+    const toggle = nav.querySelector('.nav__toggle');
+    if (toggle) toggle.addEventListener('click', function () {
+      const open = !document.body.classList.contains('menu-open');
+      document.body.classList.toggle('menu-open', open);
+      nav.classList.toggle('is-open', open);
+      toggle.setAttribute('aria-expanded', String(open));
+    });
+  }
+
+  /* Hero slideshow: crossfade + slow zoom */
+  document.querySelectorAll('[data-slideshow]').forEach(function (hero) {
+    const slides = Array.from(hero.querySelectorAll('.hero__slides img'));
+    if (slides.length < 2) { slides[0] && slides[0].classList.add('is-active'); return; }
+    const dotsWrap = hero.querySelector('.hero__dots');
+    let i = 0, timer;
+    const dots = slides.map(function (_, n) {
+      if (!dotsWrap) return null;
+      const d = document.createElement('button');
+      d.type = 'button'; d.setAttribute('aria-label', 'Show photo ' + (n + 1));
+      d.addEventListener('click', function () { go(n); restart(); });
+      dotsWrap.appendChild(d); return d;
+    });
+    function go(n) {
+      slides[i].classList.remove('is-active'); dots[i] && dots[i].classList.remove('is-active');
+      i = (n + slides.length) % slides.length;
+      slides[i].classList.add('is-active'); dots[i] && dots[i].classList.add('is-active');
+    }
+    function restart() { clearInterval(timer); if (!reduce) timer = setInterval(function () { go(i + 1); }, 5500); }
+    slides[0].classList.add('is-active'); dots[0] && dots[0].classList.add('is-active');
+    restart();
+  });
+
+  /* Reveal on scroll */
+  const io = 'IntersectionObserver' in window ? new IntersectionObserver(function (entries) {
+    entries.forEach(function (e) { if (e.isIntersecting) { e.target.classList.add('is-in'); io.unobserve(e.target); } });
+  }, { rootMargin: '0px 0px -8% 0px', threshold: 0.08 }) : null;
+  document.querySelectorAll('.reveal').forEach(function (el) { io ? io.observe(el) : el.classList.add('is-in'); });
+
+  /* Gallery: gentle parallax on photos */
+  const gal = document.querySelector('.gallery');
+  if (gal && !reduce) {
+    const imgs = Array.from(gal.querySelectorAll('.gallery__row img'));
+    const tick = function () {
+      const vh = window.innerHeight;
+      imgs.forEach(function (img, n) {
+        const r = img.getBoundingClientRect();
+        const p = (r.top + r.height / 2 - vh / 2) / vh; // -1..1 around center
+        img.style.setProperty('--py', (p * (n % 2 ? -28 : 28)).toFixed(1) + 'px');
+      });
+    };
+    window.addEventListener('scroll', function () { requestAnimationFrame(tick); }, { passive: true });
+    tick();
+  }
+
+  /* Marquee: duplicate track content for seamless loop */
+  document.querySelectorAll('.marquee__track').forEach(function (t) { t.innerHTML += t.innerHTML; });
+
+  /* Click-to-load YouTube (keeps page light) */
+  document.querySelectorAll('[data-youtube]').forEach(function (box) {
+    const btn = box.querySelector('.video__play');
+    if (!btn) return;
+    btn.addEventListener('click', function () {
+      const src = box.getAttribute('data-youtube');
+      box.innerHTML = '<iframe src="' + src + (src.indexOf('?') > -1 ? '&' : '?') + 'autoplay=1" title="YouTube video" allow="autoplay; encrypted-media; picture-in-picture" allowfullscreen></iframe>';
+    });
+  });
+
+  /* Mock-up forms: don't submit anywhere */
+  document.querySelectorAll('form[data-mock]').forEach(function (f) {
+    f.addEventListener('submit', function (e) {
+      e.preventDefault();
+      const b = f.querySelector('[type=submit]');
+      if (b) { b.textContent = 'Thanks! (mock-up — not sent)'; b.disabled = true; }
+    });
+  });
+
+  /* Footer year */
+  document.querySelectorAll('[data-year]').forEach(function (el) { el.textContent = new Date().getFullYear(); });
+})();
