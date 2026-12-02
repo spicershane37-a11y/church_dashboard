@@ -393,7 +393,8 @@ body.menu-open { overflow: hidden; }
   body { font-size: 16px; }
   .section { padding: 72px 0; }
   .tiles, .tiles--2, .event-grid, .event-grid--3, .cards, .form { grid-template-columns: 1fr; }
-  .tile { aspect-ratio: 4 / 3.6; }
+  .tile { aspect-ratio: 4 / 4.6; }
+  .tile::after { background: linear-gradient(180deg, rgba(0,0,0,0) 25%, rgba(0,0,0,.85)) !important; }
   .tile__text { max-height: none; opacity: 1; margin-top: 6px; }
   .intro__stack { font-size: 26px; }
   .band { padding: 130px 0; }
