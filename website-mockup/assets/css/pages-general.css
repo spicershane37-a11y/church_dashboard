@@ -189,11 +189,11 @@
   .people--team { grid-template-columns: 1fr 1fr; gap: 12px; }
   .people--team .person { aspect-ratio: auto; background: transparent; color: var(--ink); overflow: visible; }
   .people--team .person::after { display: none; }
-  .people--team .person img { aspect-ratio: 1 / 1.1; border-radius: var(--radius); }
+  .people--team .person img { height: auto; aspect-ratio: 1 / 1.1; border-radius: var(--radius); }
   .people--team .person__info { position: static; padding: 10px 2px 0; }
   .people--team .person__name { color: var(--ink); font-size: 16px; line-height: 1.25; }
   .people--team .person__role { color: var(--text); }
-  .people--team .person__mail { display: block; margin-top: 4px; padding: 0; background: none; backdrop-filter: none; color: var(--accent); font-size: 12px; white-space: normal; word-break: break-all; line-height: 1.35; }
+  .people--team .person__mail { display: block; margin-top: 4px; padding: 0; background: none; backdrop-filter: none; color: var(--accent); font-size: 12px; white-space: normal; overflow-wrap: anywhere; line-height: 1.35; }
   .belief-list li { font-size: 17px; }
   .marquee--give .marquee__track img { height: 240px; }
   .bt-hero-img { aspect-ratio: 16 / 9; }
