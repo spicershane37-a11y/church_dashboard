@@ -1,0 +1,64 @@
+/* ==========================================================================
+   Events pages (events.html + events-*.html)
+   Template: One-Church "Events" list + "Event detail" patterns (see DESIGN.md)
+   Shared pieces (.page-hero, .back-pill, .detail, .dl, .event-grid--3) live in site.css.
+   ========================================================================== */
+
+/* ---------- Hero ---------- */
+.ev-hero { padding-bottom: 56px; }
+.ev-hero .back-pill { margin-bottom: 26px; }
+.ev-title { color: var(--accent); font-size: clamp(44px, 6.3vw, 92px); }
+.ev-line { display: block; white-space: nowrap; }
+/* LFC highlights the word "event" — echoed as a soft crimson marker stroke */
+.ev-hl { background: linear-gradient(180deg, transparent 62%, rgba(230, 65, 81, .16) 62%, rgba(230, 65, 81, .16) 90%, transparent 90%); padding: 0 .04em; }
+.ev-hero .page-hero__row { grid-template-columns: minmax(0, 1.75fr) minmax(0, 1fr); align-items: end; }
+.ev-intro { max-width: 440px; padding-bottom: 8px; }
+
+/* ---------- Card grid ---------- */
+.ev-list { padding-top: 0; padding-bottom: 40px; }
+/* Live cards show the red label as written ("Wednesday Nights (6:30pm-8pm)"); only the time is uppercased */
+.event-card__date { text-transform: none; letter-spacing: 0; font-size: 14px; }
+.ev-time { text-transform: uppercase; }
+.event-card__title { margin-top: 6px; }
+.event-card__date + .event-card__title { margin-top: 4px; }
+.event-card__media + .event-card__title { margin-top: 16px; }
+
+/* ---------- Detail ---------- */
+.ev-hero--detail { padding-bottom: 44px; }
+.ev-detail-title { color: var(--accent); font-size: clamp(40px, 5vw, 72px); line-height: .98; text-wrap: balance; }
+.ev-detail { padding-top: 0; padding-bottom: 40px; }
+.ev-detail .detail { grid-template-columns: 1.4fr auto 1fr; gap: 0 48px; }
+.ev-detail .detail__media { aspect-ratio: 16 / 9; background: #eee; }
+.ev-detail .detail__media img { width: 100%; height: 100%; object-fit: cover; }
+.ev-about { color: var(--ink); font-size: 24px; font-weight: 500; letter-spacing: -0.03em; }
+.detail__body p, .detail__body li { font-size: 17px; }
+.detail__body strong { color: var(--ink); font-weight: 600; }
+.detail__body a strong { color: inherit; }
+.detail__body ul { margin-bottom: 0; padding-left: 22px; }
+.detail__body li + li { margin-top: 8px; }
+.detail__body ul ul { margin-top: 8px; }
+.detail__body ul ul li { font-size: 16px; }
+.detail__body h4 { margin-top: 26px; font-size: 19px; font-weight: 500; letter-spacing: -0.02em; }
+.detail__body .ev-cta { margin-top: 28px; }
+.detail__body .ev-cta .btn { margin-top: 0; }
+.ev-break { overflow-wrap: anywhere; }
+.ev-detail .detail__aside { align-self: start; position: sticky; top: 96px; }
+.ev-when .ev-sub { display: block; margin-top: 8px; font-family: var(--font-ui); font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: .06em; color: var(--ink); }
+.ev-when .ev-sub:first-child { margin-top: 6px; }
+.ev-when .ev-val { display: block; margin-top: 2px; }
+
+/* ---------- See more ---------- */
+.ev-more { padding-top: 80px; padding-bottom: 40px; }
+.ev-more__title { margin-bottom: 40px; }
+
+@media (max-width: 960px) {
+  .ev-hero .page-hero__row, .ev-detail .detail { grid-template-columns: 1fr; }
+  .ev-detail .detail__aside { position: static; }
+}
+@media (max-width: 640px) {
+  .ev-hero { padding-top: 40px; padding-bottom: 40px; }
+  .ev-title { font-size: clamp(38px, 11.6vw, 52px); }
+  .ev-detail-title { font-size: 40px; }
+  .ev-more { padding-top: 56px; }
+  .ev-more__title { margin-bottom: 28px; }
+}
