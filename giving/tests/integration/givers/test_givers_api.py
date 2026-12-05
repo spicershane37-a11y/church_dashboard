@@ -532,6 +532,27 @@ def test_a_method_moves_only_as_the_table_allows(
                 API.set_payment_method_status(conn, method.id, target, at=clock.now())
 
 
+def test_a_blocked_or_removed_method_never_becomes_usable_again(
+    app_pool: Pool, clock: FakeClock
+) -> None:
+    """Written out, not read from ``METHOD_TRANSITIONS``: a method blocked after a failure
+    the processor says is permanent is never charged again; the giver adds a new one."""
+    tenant = _church(app_pool, clock)
+    giver_id, _, _ = _giver(app_pool, tenant, clock)
+    usable = (PaymentMethodStatus.ACTIVE, PaymentMethodStatus.PENDING_VERIFICATION)
+    with tenant_tx(app_pool, tenant) as conn:
+        method = API.save_payment_method(conn, giver_id, card_state(), vault=VAULT, at=clock.now())
+        API.set_payment_method_status(conn, method.id, PaymentMethodStatus.BLOCKED, at=clock.now())
+        for status in usable:
+            with pytest.raises(Conflict):
+                API.set_payment_method_status(conn, method.id, status, at=clock.now())
+        API.set_payment_method_status(conn, method.id, PaymentMethodStatus.REMOVED, at=clock.now())
+        for status in (*usable, PaymentMethodStatus.BLOCKED):
+            with pytest.raises(Conflict):
+                API.set_payment_method_status(conn, method.id, status, at=clock.now())
+        assert API.get_payment_method(conn, method.id).status is PaymentMethodStatus.REMOVED
+
+
 def test_removed_is_final_even_for_a_direct_write(app_pool: Pool, clock: FakeClock) -> None:
     """The database agrees with ``METHOD_TRANSITIONS`` on the one rule it enforces itself."""
     tenant = _church(app_pool, clock)
