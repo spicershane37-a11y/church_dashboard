@@ -269,6 +269,12 @@ def test_an_unknown_or_archived_fund_is_refused(world: World) -> None:
         request = GiftRequest(fund_id=fund_id, amount_cents=Cents(5000), **person())
         with pytest.raises(InvalidInput):
             world.service.start(None, request, at=EPOCH)
+    # Checked by checkout itself too, even if a fund list ever included archived funds.
+    every_fund = list(world.ledger.funds.values())
+    world.ledger.list_funds = lambda conn, include_archived=False: every_fund  # type: ignore[method-assign]
+    request = GiftRequest(fund_id=archived, amount_cents=Cents(5000), **person())
+    with pytest.raises(InvalidInput):
+        world.service.start(None, request, at=EPOCH)
     assert world.nothing_written()
 
 
