@@ -1,52 +1,56 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """The single decision point for who may see what (P10; decision D17, S4, PLAN part 5).
 
-``decide``          the decision itself (``contracts.authz.DecideFunction``), pure
-``require``         decide, raise on a denial, write the audit entry it asks for
-``with_reason``     attach the reason a steward gives; ``look_up_giver`` is the steward's flow
-``protect_totals``  small-group hiding that subtraction cannot undo; ``view_totals`` guards it
-``Roles``           ``contracts.authz.RolesApi``: the only writer of ``user_roles``
-``view_audit_log``, ``export_audit_log``  the log screen and the church's download
+``decide``          the decision itself (``contracts.authz.DecideFunction``), pure; the only
+                    caller of ``mint_decision`` (decision 14)
+``Guard``           decide, log, act: ``require`` for changes (entry in the caller's
+                    transaction), and the reads that show something, whose entry is committed
+                    first (decision 15): ``look_up_giver``, ``view_audit_log``,
+                    ``export_audit_log``; every refusal is logged too
+``with_reason``     attach the reason a steward gives
+``Totals``          ``contracts.authz.TotalsApi``: published snapshots of one breakdown
+``Deposits``        ``contracts.authz.DepositsApi``: deposits by fund; lines for the steward
+``Roles``           ``contracts.authz.RolesApi``: roles through the database functions
+``check_policy_change``  a second officer for widening who sees names or grants roles
+
+Wiring (I1)::
+
+    guard = Guard(pool=pool, audit=audit, vault=vault, givers=givers)
+    totals = Totals(pool=pool, ledger=ledger, audit=audit, vault=vault)
+    deposits = Deposits(pool=pool, reconcile=reconciler, audit=audit, vault=vault)
+    roles = Roles(audit=audit, vault=vault, enqueue_email=enqueue_email)
 """
 
-# FIX-PHASE(authz-audit): build contracts.authz.TotalsApi (published snapshots, decision 12)
-#   and DepositsApi (decision 13); write look-up entries in their own committed transaction
-#   before returning a name (decision 15).
 from giving.authz.decide import (
+    IDENTITY_ACTIONS,
+    KINDS_BY_ACTION,
     REDACTED_FOR_OTHERS,
     SHOWN_BY_ACTION,
     decide,
     effective_roles,
     roles_holding,
 )
-from giving.authz.guard import (
-    export_audit_log,
-    look_up_giver,
-    raise_for,
-    require,
-    view_audit_log,
-    view_totals,
-    with_reason,
-)
+from giving.authz.deposits import Deposits
+from giving.authz.guard import Guard, raise_for, with_reason
+from giving.authz.policy import SENSITIVE_ACTIONS, PolicyChange, check_policy_change
 from giving.authz.roles import Roles
-from giving.authz.totals import Hidden, ProtectedTotals, TotalsNode, protect_totals
+from giving.authz.totals import Totals
 
 __all__ = [
+    "IDENTITY_ACTIONS",
+    "KINDS_BY_ACTION",
     "REDACTED_FOR_OTHERS",
+    "SENSITIVE_ACTIONS",
     "SHOWN_BY_ACTION",
-    "Hidden",
-    "ProtectedTotals",
+    "Deposits",
+    "Guard",
+    "PolicyChange",
     "Roles",
-    "TotalsNode",
+    "Totals",
+    "check_policy_change",
     "decide",
     "effective_roles",
-    "export_audit_log",
-    "look_up_giver",
-    "protect_totals",
     "raise_for",
-    "require",
     "roles_holding",
-    "view_audit_log",
-    "view_totals",
     "with_reason",
 ]
