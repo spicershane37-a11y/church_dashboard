@@ -27,12 +27,14 @@ from giving.notify import queue_monthly_summary
 from giving.notify import repository as repo
 from giving.notify.templates import REQUIRED_SENTENCE
 from tests.fixtures import factories as f
+from tests.fixtures.factories import append_audit_row
+from tests.fixtures.strict import allowed_decision
 from tests.integration.notify.conftest import Env, build_env
 from tests.integration.notify.fakes import VAULT, at_local
 
 pytestmark = pytest.mark.db
 
-ALLOW = Decision(Effect.ALLOW)
+ALLOW = allowed_decision()
 JAN_2027 = datetime(2027, 1, 10, 15, 0, tzinfo=UTC)
 
 
@@ -332,8 +334,8 @@ def test_a_kept_statement_opens_only_with_a_decision_that_shows_name_and_amounts
         )
         for decision in (
             Decision(Effect.DENY, deny_reason=DenyReason.NOT_OWNER),
-            Decision(Effect.ALLOW, redact=frozenset({Field.INDIVIDUAL_AMOUNT})),
-            Decision(Effect.ALLOW, redact=frozenset({Field.GIVER_NAME})),
+            allowed_decision(redact=frozenset({Field.INDIVIDUAL_AMOUNT})),
+            allowed_decision(redact=frozenset({Field.GIVER_NAME})),
         ):
             with pytest.raises(PermissionDenied):
                 env.statements.open_statement(conn, statement_id, decision=decision, vault=VAULT)
@@ -361,15 +363,11 @@ def test_another_church_cannot_see_or_open_a_statement(env: Env) -> None:
 
 def test_the_monthly_summary_carries_the_chain_head(env: Env) -> None:
     with env.tx() as conn:
-        env.user(conn, 1)
+        env.user(conn, 1)  # its officer role is logged (role_grant, migration 0002)
+        [(first,)] = conn.execute("select coalesce(max(seq), 0) from audit_log").fetchall()
         assert queue_monthly_summary(env.outbox, conn, "2026-10", vault=VAULT, at=env.clock.now())
         for n in range(3):
-            conn.execute(
-                "insert into audit_log (tenant_id, occurred_at, actor_kind, actor_id, action,"
-                " subject_kind, subject_id, data)"
-                " values (%s, %s, 'system', 'tests', 'test.entry', 'church', %s, '{}')",
-                (env.tid, env.clock.now(), f"n{n}"),
-            )
+            append_audit_row(conn, env.tid, env.clock, subject_id=f"n{n}")
         seq, head = conn.execute(
             "select seq, hash from audit_log order by seq desc limit 1"
         ).fetchone()  # type: ignore[misc]
@@ -381,8 +379,7 @@ def test_the_monthly_summary_carries_the_chain_head(env: Env) -> None:
     env.deliver()
     october = next(m for m in env.sender.sent if "October" in m.subject)
     november = next(m for m in env.sender.sent if "November" in m.subject)
-    assert "Latest entry number: 0." in october.text_body
-    assert "0" * 64 in october.text_body
+    assert f"Latest entry number: {first}." in october.text_body
     assert f"Latest entry number: {seq}." in november.text_body
     assert bytes(head).hex() in november.text_body
     assert env.statuses() == [OutboxStatus.SENT, OutboxStatus.SENT]

@@ -16,7 +16,9 @@ requires-python = ">=3.13"
 line-length = 100
 target-version = "py313"
 src = ["src", "."]
-extend-exclude = [".venv"]
+# Notes are records of what was written: their Python snippets are quoted, not formatted
+# (ruff 0.17 formats code blocks in Markdown).
+extend-exclude = [".venv", "docs/build-notes"]
 
 [tool.ruff.lint]
 select = [

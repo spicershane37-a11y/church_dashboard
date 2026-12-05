@@ -20,6 +20,7 @@ from giving.db.tx import service_tx
 from giving.notify import Outbox
 from giving.notify import repository as repo
 from tests.fixtures import factories as f
+from tests.fixtures.strict import allowed_decision
 from tests.integration.notify.conftest import Env, build_env
 from tests.integration.notify.fakes import VAULT, params_of
 
@@ -301,8 +302,8 @@ def test_an_erased_giver_is_sent_nothing(env: Env) -> None:
     "decision",
     [
         Decision(Effect.DENY, deny_reason=DenyReason.NOT_PERMITTED),
-        Decision(Effect.ALLOW, redact=frozenset({Field.GIVER_EMAIL})),
-        Decision(Effect.ALLOW, redact=frozenset({Field.INDIVIDUAL_AMOUNT})),
+        allowed_decision(redact=frozenset({Field.GIVER_EMAIL})),
+        allowed_decision(redact=frozenset({Field.INDIVIDUAL_AMOUNT})),
     ],
 )
 def test_an_address_is_opened_only_with_a_plain_allow(env: Env, decision: Decision) -> None:

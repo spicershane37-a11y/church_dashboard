@@ -87,6 +87,19 @@ class WebhookRejected(ProviderError):  # noqa: N818 - "raise WebhookRejected" re
     wrong secret, malformed body, or test/live mode not matching the account."""
 
 
+class ObjectGone(ProviderError):  # noqa: N818 - "raise ObjectGone" reads plainly
+    """The processor answered that the object does not exist, or answered with something we
+    can never read (a permanent failure: asking again gives the same). Webhooks record the
+    event ``failed`` and alert after ``EVENT_SET_ASIDE_AFTER_TRIES`` tries instead of retrying
+    for ever (review webhooks F2). Every other ``ProviderError`` may be transient."""
+
+
+class CursorExpired(ProviderError):  # noqa: N818
+    """``list_events_since`` was given a cursor the processor no longer keeps (Stripe keeps
+    events 30 days). The catch-up job resets its cursor to ``None``, reads what is kept, and
+    alerts (review providers P04-11)."""
+
+
 class OutcomeUnknown(ProviderError):  # noqa: N818
     """The call may or may not have happened (decision D19, ENGINEERING-STANDARDS M5).
 
@@ -131,13 +144,43 @@ def key_is_live(key: str) -> bool:
     return key[3:8] == "live_"
 
 
+class MoneyRoute(StrEnum):
+    """Every route by which a processor key could move money or change where it goes
+    (decision 29). The probe tries each in a way that cannot succeed harmfully."""
+
+    REFUND = "refund"  # POST /v1/refunds
+    CHARGE_REFUND = "charge_refund"  # POST /v1/charges/{id}/refunds (Charges: Write)
+    CHARGE_UPDATE = "charge_update"  # POST /v1/charges/{id}
+    PAYOUT = "payout"  # POST /v1/payouts and /v1/payouts/{id}/cancel
+    TRANSFER = "transfer"  # POST /v1/transfers
+    TOPUP = "topup"  # POST /v1/topups
+    BALANCE_TRANSFER = "balance_transfer"  # POST /v1/balance_transfers
+    BANK_ACCOUNT = "bank_account"  # external accounts
+    ACCOUNT_UPDATE = "account_update"  # POST /v1/accounts/{own}
+    APPLICATION_FEE_REFUND = "application_fee_refund"
+    ISSUING = "issuing"  # POST /v1/issuing/cards
+    TREASURY_OUTBOUND_PAYMENT = "treasury_outbound_payment"
+    TREASURY_OUTBOUND_TRANSFER = "treasury_outbound_transfer"
+
+
+ALL_MONEY_ROUTES: Final[frozenset[MoneyRoute]] = frozenset(MoneyRoute)
+
+
 @dataclass(frozen=True, slots=True)
 class Capabilities:
-    """What a key can do, as proved by ``probe_capabilities`` (decision D12).
+    """What a key can do, as proved by ``probe_capabilities`` (decision D12, decision 29).
+
+    ``refused_routes``: the money routes the probe tried and that the processor refused
+    **with an answer stating the permission is missing** (Stripe: a 403 whose message says the
+    key lacks the required permission). Any other answer (404 "no such object", 400, 5xx, a
+    timeout) proves nothing and leaves the route out. **A key is safe only when every route in
+    ``ALL_MONEY_ROUTES`` is refused** and the four summary flags are false; anything else
+    leaves the account ``pending``.
 
     Stored as JSON in ``provider_accounts.capabilities`` using ``to_json``. The database
     refuses to mark an account ``active`` unless all four ``can_*`` money-moving flags are
-    false and ``key_kind`` is ``restricted`` (a ``CHECK`` in migration 0001).
+    false, ``key_kind`` is ``restricted`` (migration 0001) and ``refused_routes`` holds every
+    route (migration 0002).
     """
 
     can_refund: bool
@@ -147,18 +190,22 @@ class Capabilities:
     can_create_payments: bool
     key_kind: KeyKind
     livemode: bool
+    refused_routes: frozenset[MoneyRoute] = frozenset()
 
     def is_safe(self) -> bool:
-        """A restricted key that cannot refund, pay out, transfer or edit a bank account."""
-        return self.key_kind is KeyKind.RESTRICTED and not (
-            self.can_refund or self.can_payout or self.can_transfer or self.can_edit_bank
+        """A restricted key that cannot refund, pay out, transfer or edit a bank account, and
+        that the processor refused on every money route (decision 29)."""
+        return (
+            self.key_kind is KeyKind.RESTRICTED
+            and not (self.can_refund or self.can_payout or self.can_transfer or self.can_edit_bank)
+            and self.refused_routes >= ALL_MONEY_ROUTES
         )
 
     def is_usable(self) -> bool:
         """Safe, and able to take gifts. Only such an account may become active."""
         return self.is_safe() and self.can_create_payments
 
-    def to_json(self) -> dict[str, bool | str]:
+    def to_json(self) -> dict[str, bool | str | list[str]]:
         """The exact JSON object stored in ``provider_accounts.capabilities``."""
         return {
             "can_refund": self.can_refund,
@@ -168,6 +215,7 @@ class Capabilities:
             "can_create_payments": self.can_create_payments,
             "key_kind": self.key_kind.value,
             "livemode": self.livemode,
+            "refused_routes": sorted(r.value for r in self.refused_routes),
         }
 
     @classmethod
@@ -183,7 +231,15 @@ class Capabilities:
         kind = data.get("key_kind")
         if not isinstance(kind, str) or kind not in {k.value for k in KeyKind}:
             raise InvalidInput("capabilities.key_kind is not a known key kind")
-        return cls(key_kind=KeyKind(kind), **values)
+        routes = data.get("refused_routes", [])  # absent in rows probed before 0002: none
+        known = {r.value for r in MoneyRoute}
+        if not isinstance(routes, list) or not all(r in known for r in routes):
+            raise InvalidInput("capabilities.refused_routes lists unknown routes")
+        return cls(
+            key_kind=KeyKind(kind),
+            refused_routes=frozenset(MoneyRoute(r) for r in routes),
+            **values,
+        )
 
 
 # --- Checkout ----------------------------------------------------------------------------
@@ -316,7 +372,9 @@ class CheckoutResult:
     still be ``processing``, as bank debits are for days); in set-up mode
     ``payment_method_ref`` is set and ``payment_ref`` is ``None``. ``customer_ref`` is always
     set when complete. ``method_kind`` is what the giver actually chose. ``mandate_ref`` is
-    the bank debit mandate, when one was made. Card brand and funding come from the payment
+    the bank debit mandate, when one was made (Stripe keeps it on the payment or SetupIntent,
+    not on the PaymentMethod: P05 saves a bank method with ``mandate_ref`` from here when the
+    method state has none, contract-gaps 10). Card brand and funding come from the payment
     (``fetch_payment``) or the saved method (``PaymentMethodState``), not from here.
     """
 
@@ -330,6 +388,12 @@ class CheckoutResult:
     customer_ref: str | None
     method_kind: MethodKind | None
     mandate_ref: str | None
+    method_ready: bool = True
+    """False when the method the giver chose is not usable yet: a bank account awaiting
+    micro-deposits, or a payment/SetupIntent not ``succeeded``/``processing``. This build uses
+    instant bank verification only (decision 33): P05 refuses such a completion with a plain
+    message and never activates a schedule on it (contract-gaps 11). The provider sets it;
+    StripeProvider asks Checkout for ``verification_method=instant``."""
 
 
 # --- Charging a saved method -------------------------------------------------------------
@@ -411,6 +475,11 @@ class ChargeResult:
     ``failure_code`` is set if and only if ``status`` is ``failed`` (``requires_action``
     carries ``AUTHENTICATION_REQUIRED``). ``processor_code`` is the processor's raw code
     (for example ``"card_declined/insufficient_funds"`` or ``"R01"``), for the record only.
+
+    It carries no time, amount or card details (contract-gaps 26): a caller that moves a gift
+    to ``succeeded`` reads the payment with ``fetch_payment`` for ``PaymentFacts`` and checks
+    the amount (decision 6). The provider itself checks that a 200 answer is for the amount
+    and the attempt asked, and raises ``OutcomeUnknown`` otherwise (review P04-12).
     """
 
     status: ChargeStatus
@@ -458,6 +527,13 @@ class PaymentState:
     (never read that zero as "free"). ``card_brand``, ``card_country`` (ISO 3166 two
     letters) and ``funding`` are ``None`` for bank payments. ``created_at`` is when the
     processor created the payment: the "initiated" time ``effective_date_for`` uses.
+    ``succeeded_at`` is when the processor took the money (its charge time; for a bank debit
+    the time it succeeded), set exactly when ``status`` is ``succeeded`` (decision 1).
+
+    **A bank debit that fails before it ever succeeded is ``failed``** with its failure code
+    (from the charge's ``failure_code``, review P04-9), never ``succeeded`` with
+    ``returned_after_success`` (review P04-1). ``returned_after_success`` is only for a debit
+    the processor reported ``succeeded`` and later took back.
     """
 
     payment_ref: str
@@ -472,6 +548,7 @@ class PaymentState:
     failure_code: FailureCode | None = None
     processor_code: str | None = None
     returned_after_success: bool = False
+    succeeded_at: datetime | None = None
     fee_cents: Cents | None = None
     fee_billed_separately: bool = False
     card_brand: CardBrand | None = None
@@ -503,6 +580,11 @@ class ProviderEvent:
     or ``"payment_intent.succeeded"``. ``object_ref`` is the id of the object the event is
     about; its current state is fetched with ``fetch_event_object`` rather than trusted from
     the message. ``account_ref`` is the processor account the event came from, if stated.
+
+    **An event whose object has no id** (Stripe ``balance.available`` and others) or of a type
+    we do not act on is ``object_kind = OTHER`` with ``object_ref = event_id``; it is
+    verified and returned like any other, never refused, and never makes a page of
+    ``list_events_since`` fail (decision 31, review P04-2). Webhooks record it ``skipped``.
     """
 
     event_id: str
@@ -538,9 +620,11 @@ class RefundState:
 
 
 class DisputeStatus(StrEnum):
-    OPEN = "open"  # includes "needs response" and "under review"
+    OPEN = "open"  # a chargeback: needs response, under review
     WON = "won"
     LOST = "lost"
+    INQUIRY = "inquiry"  # Stripe warning_*: an inquiry, no money taken (review P04-8)
+    PREVENTED = "prevented"  # closed before money moved (Stripe "prevented")
 
 
 @dataclass(frozen=True, slots=True)
@@ -552,6 +636,10 @@ class DisputeState:
     amount_cents: Cents
     status: DisputeStatus
     created_at: datetime
+    funds_withdrawn: bool = True
+    """Whether the processor took the money for this dispute. Webhooks record a ``dispute``
+    adjustment only when it is true, and a ``dispute_reversal`` only for a won dispute whose
+    funds were withdrawn (review P04-8, webhooks F10)."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -572,6 +660,10 @@ class PaymentMethodState:
     mandate_ref: str | None
     usable: bool  # false once detached, expired or blocked
     verified: bool = True
+    """False for a bank account still awaiting micro-deposits. **StripeProvider sets it from
+    the account's real state** (never a constant), and FakeProvider can produce it
+    (``FakeScenario.BANK_UNVERIFIED``). ``mandate_ref`` is ``None`` from Stripe, whose
+    PaymentMethod carries no mandate; the Fake must match (contract-gaps 10)."""
 
 
 class PayoutStatus(StrEnum):
@@ -597,14 +689,24 @@ class PayoutSummary:
 
 
 class PayoutLineCategory(StrEnum):
+    """What a payout line is (decision 8). A line the books cannot explain (``RESERVE``,
+    ``ADJUSTMENT``, ``PAYOUT_REVERSAL`` without a recorded failed payout, ``OTHER``) keeps its
+    payout ``mismatch`` until an officer acknowledges it (``ReconcileApi.acknowledge_line``)."""
+
     CHARGE = "charge"  # a gift
-    REFUND = "refund"
+    REFUND = "refund"  # a refund made in the processor's dashboard (negative)
+    REFUND_FAILURE = "refund_failure"  # a failed refund: the money comes back (positive);
+    #                                    source_ref is the refund's id (re_...), matched to the
+    #                                    refund_reversal adjustment
     DISPUTE = "dispute"  # money taken for a dispute
     DISPUTE_REVERSAL = "dispute_reversal"  # money returned when a dispute is won
     RETURN = "return"  # a bank debit that came back after it had succeeded
     FEE = "fee"  # a fee charged on its own line (dispute fee, failed-debit fee, billed fees)
-    ADJUSTMENT = "adjustment"  # anything else the processor adds or removes
-    PAYOUT = "payout"  # the payout itself (its own balance line)
+    ADJUSTMENT = "adjustment"  # the processor's own adjustment
+    RESERVE = "reserve"  # money held back or released by the processor (reserved funds)
+    PAYOUT = "payout"  # this payout itself (its own balance line, = -amount)
+    PAYOUT_REVERSAL = "payout_reversal"  # an earlier payout that failed, its money re-sent in
+    #                                     this one; source_ref is that payout's id
     OTHER = "other"
 
 
@@ -696,6 +798,12 @@ above ``MAX_REPLAY_WINDOW``."""
 
 MAX_REPLAY_WINDOW: Final = timedelta(hours=23)
 
+LOOKUP_SLACK: Final = timedelta(hours=48)
+"""How far either side of our clock a lookup by attempt reference reaches (decision 2; review
+scheduler B1): the caller passes ``created_after = started_at - LOOKUP_SLACK`` and the
+provider applies no tighter time bound. The match on our attempt id is exact, so a wide
+window costs nothing; a narrow one turns clock skew into a second charge."""
+
 NEEDS_PERSON_AFTER: Final = timedelta(days=3)
 """An attempt still unknown this long after it started is flagged ``needs_person`` and the
 officers are alerted (ENGINEERING-STANDARDS M5: "if it still cannot tell, a person
@@ -710,7 +818,9 @@ class ResolverAction(StrEnum):
 
 class Resolution(StrEnum):
     PAYMENT_FOUND = "payment_found"  # apply the payment's state to the attempt and gift
-    NOT_SENT = "not_sent"  # proved never received: attempt not_sent, gift failed
+    NEVER_CONFIRMED = "never_confirmed"  # not found after the window: attempt not_sent, gift
+    #                                      failed (outcome_never_confirmed), NEVER retried
+    #                                      automatically; giver and officers told (decision 2)
     STILL_UNKNOWN = "still_unknown"  # count the check, set next_check_at, try later
     NEEDS_PERSON = "needs_person"  # flag the attempt, alert the officers; never guess
 
@@ -761,13 +871,16 @@ def resolve_lookup(
     started_at: datetime,
     replay_window: timedelta = DEFAULT_REPLAY_WINDOW,
 ) -> Resolution:
-    """What a lookup by attempt reference proves (decision D32).
+    """What a lookup by attempt reference proves (decision D32 as revised by decision 2).
 
-    ``found``: the payment exists; apply its state. ``not_found`` proves "never sent" **only
-    after the replay window has passed** (so no replay or late request can still create
-    the payment, and search indexes have long caught up); then the attempt is ``not_sent``
-    and the gift may be retried with a new attempt and key. Anything else stays unknown;
-    after ``NEEDS_PERSON_AFTER`` a person decides. Never "not found, so charge again".
+    ``found``: the payment exists; apply its state. ``not_found`` **after the replay window**
+    (the lookup reached ``LOOKUP_SLACK`` either side of ``started_at``) is
+    ``NEVER_CONFIRMED``: the attempt is finished ``not_sent``, the gift moves to ``failed``
+    with ``GiftEventReason.OUTCOME_NEVER_CONFIRMED``, **no retry is ever scheduled for it**,
+    the giver and the officers are told, and the schedule carries on at its next due date.
+    A person may re-run it deliberately. There is no automatic "never sent, charge again"
+    path (R3: a double charge is worse than a missed gift). Anything else stays unknown;
+    after ``NEEDS_PERSON_AFTER`` a person decides.
     """
     _check_window(replay_window)
     _require_aware(now, "now")
@@ -776,7 +889,7 @@ def resolve_lookup(
     if lookup.result is LookupResult.FOUND:
         return Resolution.PAYMENT_FOUND
     if lookup.result is LookupResult.NOT_FOUND and age >= replay_window:
-        return Resolution.NOT_SENT
+        return Resolution.NEVER_CONFIRMED
     if age >= NEEDS_PERSON_AFTER:
         return Resolution.NEEDS_PERSON
     return Resolution.STILL_UNKNOWN
@@ -828,11 +941,18 @@ class PaymentProvider(Protocol):
         self, attempt_reference: str, *, customer_ref: str | None, created_after: datetime
     ) -> PaymentLookup:
         """Look for a payment carrying ``attempt_reference`` in its metadata, created at or
-        after ``created_after`` (the attempt's ``started_at`` minus a minute), for
-        ``customer_ref`` when known. ``not_found`` only when the processor searched
+        after ``created_after`` (the attempt's ``started_at`` minus ``LOOKUP_SLACK``; the
+        provider applies no tighter bound and may widen it), for ``customer_ref`` when known.
+        Any error, including a malformed reference, is ``cannot_tell`` (review P04-14).
+        ``not_found`` only when the processor searched
         completely; any doubt is ``cannot_tell``. Read ``resolve_lookup`` for what each
         answer proves. (Stripe: list or search PaymentIntents by metadata; search can lag
         new objects by about a minute; to be verified in test mode.)"""
+        ...
+
+    def fetch_payment_method(self, ref: str) -> PaymentMethodState:
+        """The current state of a saved payment method (contract-gaps 12): what checkout saves
+        and what payment-method events apply. ``ObjectGone`` if the processor has none."""
         ...
 
     def verify_webhook(self, raw_body: bytes, headers: Mapping[str, str]) -> ProviderEvent:
@@ -848,7 +968,9 @@ class PaymentProvider(Protocol):
     def list_events_since(self, cursor: str | None) -> Iterable[ProviderEvent]:
         """Events after the event id ``cursor`` (all retained events if ``None``), oldest
         first. Used by the catch-up job to fill in missed webhooks; the job keeps its place
-        in ``provider_accounts.events_cursor``."""
+        in ``provider_accounts.events_cursor``. Raises ``CursorExpired`` for a cursor the
+        processor no longer keeps. One event it cannot read never fails the page: it comes
+        back as ``OTHER`` (``ProviderEvent`` docstring)."""
         ...
 
     def list_payouts(self, since: date) -> Iterable[PayoutSummary]:
@@ -863,6 +985,15 @@ class PaymentProvider(Protocol):
         """Remove a saved payment method from the customer (the giver removed it). Moves no
         money. Repeating it for an already detached method is not an error."""
         ...
+
+
+class WebhookVerifier(Protocol):
+    """Checks one account's webhook signatures and nothing else (decision 32). Opening the
+    webhook secret to check a signature is **not** an audit event; only binding the account
+    to act (``ProviderFactory.provider_for_account``) is, and webhooks bind only after a
+    signature checked."""
+
+    def verify_webhook(self, raw_body: bytes, headers: Mapping[str, str]) -> ProviderEvent: ...
 
 
 def setup_idempotency_key_for(schedule_id: object) -> str:
@@ -890,8 +1021,16 @@ class ProviderFactory(Protocol):
     (``providers.factory``), constructed once at start-up with the ``KeyVault``, the
     ``Clock`` and (in tests) a ``FakeProvider`` registry; every other package receives it.
 
-    It is the only code that opens a church's sealed key and webhook secret (S7); each call
-    writes an audit entry ``provider.key_opened`` in the caller's transaction.
+    It is the only code that opens a church's sealed key and webhook secret (S7); each
+    ``provider_for``/``provider_for_account`` call writes an audit entry
+    ``provider.key_opened`` (data ``processor``, ``mode``, ``provider_account_id``,
+    ``key_version``, ``purpose``; ``contracts.audit.AUDIT_ACTIONS``) in the caller's
+    transaction. ``verifier_for_account`` writes none.
+
+    **Payout pulls and the self-check visit every non-pending account** of the church with
+    ``provider_for_account`` (contract-gaps 37), not only the active one: a replaced account's
+    last payouts must still be matched. The Stripe library's logger is set to WARNING or above
+    when the factory is built (decision 30).
     """
 
     def provider_for(self, tenant_id: TenantId, conn: Conn) -> BoundProvider:
@@ -909,6 +1048,18 @@ class ProviderFactory(Protocol):
         has no such account. Never used to start a new charge."""
         ...
 
+    def verifier_for_account(
+        self, tenant_id: TenantId, conn: Conn, account_id: ProviderAccountId
+    ) -> WebhookVerifier:
+        """Open only the named account's webhook secret, to check a signature. No API key is
+        opened and no audit entry is written (decision 32). ``NotFound`` if none."""
+        ...
+
+    def accounts_to_visit(self, conn: Conn) -> list[ProviderAccountId]:
+        """Every account of the church that is not ``pending`` (active and disabled), for
+        payout pulls, the self-check and catch-up (contract-gaps 37)."""
+        ...
+
 
 class ProviderAccountsApi(Protocol):
     """A church's processor accounts (P04, ``providers.accounts``): the only writer of
@@ -923,20 +1074,38 @@ class ProviderAccountsApi(Protocol):
         processor: ProcessorName,
         mode: ProviderMode,
         api_key: str,
-        webhook_secret: str,
+        webhook_secret: str | None = None,
         at: datetime,
     ) -> ProviderAccountId:
         """Seal and store a new ``pending`` account. Refuses (``InvalidInput``) any key that
         ``classify_key`` does not call restricted, and a key whose mode differs from
-        ``mode``. The key and secret are never logged or returned."""
+        ``mode``. The key and secret are never logged or returned. The webhook secret may
+        come later (``set_webhook_secret``): Stripe issues it only once the endpoint, whose
+        address holds this account's id, is registered (contract-gaps 14)."""
+        ...
+
+    def set_webhook_secret(
+        self, conn: Conn, account_id: ProviderAccountId, secret: str, *, at: datetime
+    ) -> None:
+        """Seal and store the webhook secret of a ``pending`` account, once. The database
+        refuses an ``active`` account without one (migration 0002)."""
+        ...
+
+    def reprobe(self, conn: Conn, account_id: ProviderAccountId, *, at: datetime) -> Capabilities:
+        """Probe an ``active`` account again (daily and at start-up; review P04-6). If it is
+        no longer safe the account is set ``pending``, the church ``pending`` too, and the
+        officers alerted (``AlertCode.PROVIDER_KEY_UNSAFE``). The probe runs with no
+        transaction open (R5)."""
         ...
 
     def probe_and_activate(
         self, conn: Conn, account_id: ProviderAccountId, *, at: datetime
     ) -> Capabilities:
-        """Run ``probe_capabilities``, store the result, and make the account ``active``
-        (disabling the previous active one in the same transaction) only if
-        ``Capabilities.is_usable``; the database checks the same."""
+        """Run ``probe_capabilities``, store the result (and the probed ``account_ref``), and
+        make the account ``active`` (disabling the previous active one in the same
+        transaction) only if ``Capabilities.is_usable``; the database checks the same.
+        ``credential_version`` stays 1: one restricted key per account (decision D36). The
+        probe's network calls run with no transaction open (R5, review P04-16)."""
         ...
 
     def disable_account(self, conn: Conn, account_id: ProviderAccountId, *, at: datetime) -> None:

@@ -174,10 +174,12 @@ def add_key_version(
     ).fetchone()
     (highest,) = row or (0,)  # an aggregate always returns one row
     version = int(highest) + 1
+    # Migration 0002's tenant_keys_guard refuses retiring the newest version of a kind, so the
+    # new key is added first and then the older ones retired.
+    _insert_key(conn, tenant_id, kind, version, vault=vault, at=at)
     conn.execute(
         "update tenant_keys set retired_at = %s"
-        " where tenant_id = %s and kind = %s and retired_at is null",
-        (at, tenant_id, kind.value),
+        " where tenant_id = %s and kind = %s and retired_at is null and version < %s",
+        (at, tenant_id, kind.value, version),
     )
-    _insert_key(conn, tenant_id, kind, version, vault=vault, at=at)
     return version

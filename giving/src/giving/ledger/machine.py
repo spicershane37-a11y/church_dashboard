@@ -116,6 +116,8 @@ REASON_TARGETS: Final[dict[GiftEventReason, frozenset[GiftStatus]]] = {
     _R.SWITCHED_OFF: _CANCEL_ONLY,
     _R.OVER_DAILY_CEILING: _CANCEL_ONLY,
     _R.PERSON_DECIDED: frozenset({_S, _F, _X}),
+    _R.OUTCOME_NEVER_CONFIRMED: frozenset({_F}),  # decision 2
+    _R.RETRY_EXPIRED: _CANCEL_ONLY,  # decision 4
 }
 """The statuses each reason may move a gift to."""
 
@@ -123,6 +125,8 @@ REASON_SOURCES: Final[dict[GiftEventReason, frozenset[GiftStatus]]] = {
     _R.RESOLVER_FOUND_PAYMENT: frozenset({_U}),
     _R.RESOLVER_NOT_SENT: frozenset({_U}),
     _R.PERSON_DECIDED: frozenset({_U}),
+    _R.OUTCOME_NEVER_CONFIRMED: frozenset({_U}),
+    _R.RETRY_EXPIRED: frozenset({_F}),
 }
 """Reasons that only explain a move out of a particular status: the resolver and a
 person settle ``unknown`` gifts and nothing else."""

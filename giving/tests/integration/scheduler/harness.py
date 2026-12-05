@@ -107,6 +107,7 @@ from tests.fixtures.factories import (
     insert_giver,
     insert_payment_method,
     make_church,
+    prepare_for_activation,
 )
 
 ZONE = "America/New_York"
@@ -362,7 +363,9 @@ class FakeLedger:
             )
         return self.get_gift(conn, gift_id)
 
-    def set_next_attempt(self, conn: Conn, gift_id: GiftId, on: date | None) -> None:
+    def set_next_attempt(
+        self, conn: Conn, gift_id: GiftId, on: date | None, *, at: object = None
+    ) -> None:
         conn.execute("update gifts set next_attempt_on = %s where id = %s", (on, gift_id))
 
     def start_attempt(
@@ -837,6 +840,7 @@ def make_world(pool: Pool, clock: FakeClock, *, ceiling_cents: int | None = None
     with tenant_tx(pool, tid) as conn:
         account = account_for(conn, tid, clock)
         fund = insert_fund(conn, tid, clock)
+        prepare_for_activation(conn, tid, clock)
         conn.execute("select set_tenant_status(%s, 'active', %s)", (tid, clock.now()))
         limits = Limits() if ceiling_cents is None else Limits(
             daily_run_ceiling_cents=Cents(ceiling_cents)

@@ -199,3 +199,76 @@ class AuditFunction(Protocol):
         occurred_at: datetime,
         vault: KeyVault,
     ) -> int: ...
+
+
+# --- The one registry of audit actions (decision 39) -------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class AuditActionSpec:
+    """One action the audit log accepts: the ``data`` keys it may carry and the package that
+    writes it (``writer``: a package name from ``docs/dev/package-contracts.md``, or ``db``
+    for entries a database function writes itself)."""
+
+    keys: frozenset[str]
+    writer: str
+
+
+def _spec(writer: str, *keys: str) -> AuditActionSpec:
+    return AuditActionSpec(keys=frozenset(keys), writer=writer)
+
+
+_PERIOD_KEYS: Final = ("period_start", "period_end", "year", "month")
+
+AUDIT_ACTIONS: Final[Mapping[str, AuditActionSpec]] = {
+    # Actions ``authz.decide`` audits (``contracts.authz.AUDITED``), written under the
+    # action's own value by ``authz.guard.require`` once ``decide`` allowed it.
+    "view_totals": _spec("authz", *_PERIOD_KEYS, "fund_id", "shown", "hidden", "snapshot_id"),
+    "view_deposits": _spec("authz", *_PERIOD_KEYS, "payout_id", "provider_account_id"),
+    "view_deposit_lines": _spec("authz", "payout_id", "shown_fields"),
+    "sign_off_month": _spec("web", "month", "signoff_id", "signoffs_so_far"),
+    "view_rate_state": _spec("authz"),
+    "record_rate_decision": _spec("web", "state", "expected_card_pct_bp", "on", "applied_on"),
+    "look_up_giver": _spec("authz", "shown_fields"),
+    "resend_statement": _spec("web", "statement_id", "year", "version", "delivery"),
+    "view_audit_log": _spec("authz", "after_seq", "limit"),
+    "export_audit_log": _spec("authz", "head_seq", "head_hash"),
+    "manage_settings": _spec("tenancy", "changed", "from_status", "to_status"),
+    "manage_funds": _spec("web", "fund_id", "change"),
+    "manage_users": _spec("web", "user_id", "change", "role", "grant_id"),
+    "manage_processor": _spec("tenancy", "provider_account_id", "change", "key_version", "usable"),
+    "operate_switches": _spec("tenancy", "switch", "is_off"),
+    "export_church_data": _spec("web", "year", "tables", "names_included"),
+    "settle_unknown": _spec("web", "gift_id", "attempt_id", "outcome"),
+    "acknowledge_deposit_line": _spec("reconcile", "payout_id", "line_id", "ack_code"),
+    # Events that are not a person asking ``decide`` for something.
+    "settings.update": _spec("tenancy", "changed"),
+    "switch.church": _spec("tenancy", "giving_enabled", "recurring_paused"),
+    "church.status": _spec("tenancy", "from_status", "to_status"),
+    "processor.connect": _spec("tenancy", "usable", "provider_account_id"),
+    "switch.global": _spec("ops", "switch", "is_off", "reason"),
+    "provider.key_opened": _spec(
+        "providers", "processor", "mode", "provider_account_id", "key_version", "purpose"
+    ),
+    "role.granted": _spec("db", "role", "effective_at"),
+    "role.removed": _spec("db", "role"),
+    "role.grant_cancelled": _spec("db", "role"),
+    "operator.access": _spec("ops", "command", "tables"),
+    "sign_in.code_refused": _spec("auth", "failures"),
+    "sign_in.locked": _spec("auth", "until", "failures"),
+    "sign_in.code_confirmed": _spec("auth"),
+    "user.authenticator_reset": _spec("auth", "by_operator"),
+    "schedule.changed": _spec("web", "schedule_id", "change"),
+    "payout.reopened": _spec("reconcile", "payout_id", "month", "from_status", "to_status"),
+    "audit.head_sent": _spec("notify", "head_seq"),
+}
+"""Every action any package writes to the audit log, and the ``data`` keys each may carry
+(decision 39). **This is the only list**: P10's writer refuses an action not named here or a
+key the action does not list, the strict test fake (``tests/fixtures/strict.py``) does the
+same, and ``tests/unit/test_audit_registry.py`` reads every ``audit(`` call in ``src/`` and
+fails on an unregistered action or key. A package that needs a new action or key adds it
+here in a shared change (it is a contract change), never in its own code.
+
+Every action in ``contracts.authz.AUDITED`` is listed under its own value (a test checks).
+``db`` entries are written by the database functions ``role_grant`` and ``role_remove``
+(migration 0002) in the same statement as the role change, never by Python."""

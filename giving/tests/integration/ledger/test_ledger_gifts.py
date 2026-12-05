@@ -251,6 +251,8 @@ def test_a_card_gift_succeeds_with_how_it_was_paid_dated_in_the_church_zone(
             payment_ref="pi_FAKE_card",
             method_kind=MethodKind.CARD,
             payment_created_at=world.clock.now() - timedelta(days=3),
+            succeeded_at=world.clock.now(),
+            amount_cents=Cents(5000),
             payment_method_id=pm,
             funding=Funding.CREDIT,
             card_brand=CardBrand.AMEX,
@@ -372,9 +374,13 @@ def test_the_method_of_a_charge_in_flight_never_changes(world: World) -> None:
             conn, world.tenant_id, world.giver_id, world.clock, kind="bank"
         )
         gift = world.new_gift(conn, payment_method_id=pm_a)
-        paid = PaymentFacts("pi_FAKE_m", MethodKind.BANK, world.clock.now(), pm_a)
+        paid = PaymentFacts(
+            "pi_FAKE_m", MethodKind.BANK, world.clock.now(), world.clock.now(), Cents(5000), pm_a
+        )
         world.move(conn, gift.id, S.PROCESSING, payment=paid)
-        other = PaymentFacts("pi_FAKE_m", MethodKind.BANK, world.clock.now(), pm_b)
+        other = PaymentFacts(
+            "pi_FAKE_m", MethodKind.BANK, world.clock.now(), world.clock.now(), Cents(5000), pm_b
+        )
         with pytest.raises(Conflict, match="in flight"):
             world.move(conn, gift.id, S.SUCCEEDED, payment=other)
         assert world.move(conn, gift.id, S.SUCCEEDED, payment=paid).payment_method_id == pm_a
@@ -385,7 +391,14 @@ def test_a_method_learned_while_in_flight_is_left_for_the_database_rule(world: W
         pm = insert_payment_method(conn, world.tenant_id, world.giver_id, world.clock)
         gift = world.new_gift(conn)
         world.move(conn, gift.id, S.UNKNOWN)
-        paid = PaymentFacts("pi_FAKE_n", MethodKind.CARD, world.clock.now(), PaymentMethodId(pm))
+        paid = PaymentFacts(
+            "pi_FAKE_n",
+            MethodKind.CARD,
+            world.clock.now(),
+            world.clock.now(),
+            Cents(5000),
+            PaymentMethodId(pm),
+        )
         done = world.ledger.move_gift(
             conn,
             gift.id,

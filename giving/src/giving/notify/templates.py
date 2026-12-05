@@ -313,6 +313,47 @@ ALERT_WORDS: Final[Mapping[AlertCode, tuple[str, str]]] = {
         "The church's processor key can do more than take gifts."
         " Giving is stopped until it is replaced.",
     ),
+    # Added after the Phase 1 reviews (DRAFT like every other wording).
+    AlertCode.EVENT_FAILED: (
+        "A message from the processor could not be recorded",
+        "A message about a payment could not be applied. A person must look at it.",
+    ),
+    AlertCode.ITEM_SET_ASIDE: (
+        "Something was set aside",
+        "A task failed several times and was set aside so the others could go on.",
+    ),
+    AlertCode.GIFT_FAILED_FINAL: (
+        "A gift will not be tried again",
+        "A gift did not go through and will not be tried again. The giver was told.",
+    ),
+    AlertCode.OUTCOME_NEVER_CONFIRMED: (
+        "A charge could not be confirmed",
+        "We could not confirm whether a repeating gift was charged. It will not be retried.",
+    ),
+    AlertCode.GIFT_SKIPPED: (
+        "A repeating gift was skipped",
+        "A repeating gift could not be taken in time and was skipped. The giver was told.",
+    ),
+    AlertCode.SIGN_IN_LOCKED: (
+        "A sign-in was locked",
+        "Five wrong codes were entered for one of the church's people. Sign-in is paused.",
+    ),
+    AlertCode.STEWARD_GRANTED: (
+        "Someone was made a steward",
+        "An officer made someone a steward. It takes effect in 24 hours unless cancelled.",
+    ),
+    AlertCode.AUTHENTICATOR_RESET: (
+        "An authenticator was reset",
+        "A church user's authenticator app was reset. They must set it up again.",
+    ),
+    AlertCode.PAYOUT_REOPENED: (
+        "A signed month needs another look",
+        "A deposit in a signed month changed at the processor. An officer must check it.",
+    ),
+    AlertCode.STATEMENT_UNSENT: (
+        "A statement was not sent",
+        "A giving statement email could not be sent after several tries.",
+    ),
 }
 """What each officer alert says (a test checks that none is missing)."""
 

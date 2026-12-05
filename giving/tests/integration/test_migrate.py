@@ -15,6 +15,9 @@ from giving.core.errors import MigrationError
 from giving.db.migrate import MIGRATIONS_DIR, discover, migrate
 from tests.conftest import EPOCH, TestDatabase
 
+NEXT = len(sorted(MIGRATIONS_DIR.glob("[0-9][0-9][0-9][0-9]_*.sql"))) + 1
+"""The number the next migration file would take."""
+
 SNAPSHOT = """
 select string_agg(item, E'\\n' order by item) from (
   select 'rel ' || c.relname || ' ' || c.relkind::text || ' ' || c.relrowsecurity::text
@@ -78,11 +81,12 @@ def test_a_database_ahead_of_the_files_stops_the_runner(
     empty_database: TestDatabase, tmp_path: Path
 ) -> None:
     directory = copy_migrations(tmp_path)
-    (directory / "0002_add_nothing.sql").write_text(
-        "-- SPDX-License-Identifier: AGPL-3.0-or-later\nselect 1;\n"
+    extra = directory / f"{NEXT:04d}_add_nothing.sql"
+    extra.write_text("-- SPDX-License-Identifier: AGPL-3.0-or-later\nselect 1;\n")
+    assert migrate(empty_database.owner_url, FakeClock(EPOCH), directory) == list(
+        range(1, NEXT + 1)
     )
-    assert migrate(empty_database.owner_url, FakeClock(EPOCH), directory) == [1, 2]
-    (directory / "0002_add_nothing.sql").unlink()
+    extra.unlink()
     with pytest.raises(MigrationError, match="the files do not"):
         migrate(empty_database.owner_url, FakeClock(EPOCH), directory)
 
@@ -91,14 +95,14 @@ def test_a_failing_migration_is_rolled_back_and_reported(
     empty_database: TestDatabase, tmp_path: Path
 ) -> None:
     directory = copy_migrations(tmp_path)
-    (directory / "0002_broken.sql").write_text(
+    (directory / f"{NEXT:04d}_broken.sql").write_text(
         "create table half_done (x int);\nselect * from no_such_table;\n"
     )
-    with pytest.raises(MigrationError, match="0002_broken failed and was rolled back"):
+    with pytest.raises(MigrationError, match=f"{NEXT:04d}_broken failed and was rolled back"):
         migrate(empty_database.owner_url, FakeClock(EPOCH), directory)
     with psycopg.Connection.connect(empty_database.owner_url) as conn:
         versions = [r[0] for r in conn.execute("select version from schema_migrations")]
-        assert versions == [1]
+        assert versions == list(range(1, NEXT))
         assert conn.execute("select to_regclass('half_done')").fetchone() == (None,)
 
 

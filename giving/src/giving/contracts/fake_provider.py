@@ -51,9 +51,44 @@ class Scenario(StrEnum):
     TIMEOUT_AFTER_CHARGE = "timeout_after_charge"  # OutcomeUnknown; the charge DID happen
     TIMEOUT_NO_CHARGE = "timeout_no_charge"  # OutcomeUnknown; it did NOT happen
     SLOW_ANSWER = "slow_answer"  # OutcomeUnknown now; the payment appears after ``delay``
+    # Added after the Phase 1 reviews, so the Fake shows the shapes Stripe really sends.
+    BANK_FAILS_BEFORE_SUCCESS = "bank_fails_before_success"  # bank: processing, then failed
+    #   with the processor's "failure balance transaction" present (Stripe's shape for an ACH
+    #   debit credited to pending then failed, review P04-1): must read FAILED, not returned
+    SERVER_ERROR = "server_error"  # 5xx: OutcomeUnknown for a charge; the key stores the 5xx
+    #   and a replay within the window gets the same 5xx (Stripe replays stored errors)
+    SUCCEEDS_THEN_INQUIRY = "succeeds_then_inquiry"  # an inquiry (no money taken), then closed
 
 
-NEEDS_FAILURE_CODE: Final = frozenset({Scenario.DECLINE, Scenario.BANK_FAILS})
+NEEDS_FAILURE_CODE: Final = frozenset(
+    {Scenario.DECLINE, Scenario.BANK_FAILS, Scenario.BANK_FAILS_BEFORE_SUCCESS}
+)
+
+
+class Fault(StrEnum):
+    """Failures of calls other than a charge, queued with ``FakeProviderControl.inject``
+    (contract-gaps 71). Each applies to the next ``times`` calls of the named kind."""
+
+    CHECKOUT_CREATE_FAILS = "checkout_create_fails"  # create_checkout: ProviderError
+    CHECKOUT_CREATE_UNAVAILABLE = "checkout_create_unavailable"  # ProviderUnavailable
+    LOOKUP_CANNOT_TELL = "lookup_cannot_tell"  # find_payment_for_attempt: partial results
+    FETCH_FAILS = "fetch_fails"  # fetch_*: ProviderError (transient)
+    FETCH_GONE = "fetch_gone"  # fetch_*: ObjectGone (the object does not exist)
+    KEY_REVOKED = "key_revoked"  # every call: ProviderError as for Stripe's 401
+    LIST_EVENTS_CURSOR_EXPIRED = "list_events_cursor_expired"  # CursorExpired
+    BANK_UNVERIFIED = "bank_unverified"  # the next bank method saved awaits micro-deposits:
+    #   PaymentMethodState.verified False, CheckoutResult.method_ready False
+
+
+FAKE_BEHAVES_LIKE_STRIPE: Final = (
+    "idempotency keys are kept per account across every endpoint for 24 hours; the same key"
+    " with other parameters raises OutcomeUnknown for a charge (the first request did run);"
+    " a key reused on another endpoint is refused; a stored 5xx is replayed; detaching an"
+    " unknown method raises ProviderError; a bank refund is pending before it succeeds; a"
+    " saved bank method's state carries no mandate (the checkout result does)"
+)
+"""What the FakeProvider must do the way Stripe does (review P04-7, P04-15, contract-gaps 10).
+``tests/unit/providers`` checks each clause; a difference found later is a Fake bug."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -134,6 +169,26 @@ class FakeProviderControl(Protocol):
     def add_payout(self, *, fees_billed_separately: bool = False) -> str:
         """Pay out the available balance as one payout with every line it holds (charges,
         refunds, disputes, returns, fees) and return its reference."""
+        ...
+
+    def inject(self, fault: Fault, *, times: int = 1) -> None:
+        """Make the next ``times`` calls of the kind ``fault`` names fail that way."""
+        ...
+
+    def emit_objectless_event(self, event_type: str = "balance.available") -> str:
+        """Produce a signed event whose object has no id (decision 31), returned by
+        ``take_events`` and ``list_events_since``; returns its event id."""
+        ...
+
+    def fail_payout(self, payout_ref: str) -> None:
+        """The bank refuses a payout already reported paid: its status becomes ``failed``
+        (decision 8: a signed month must reopen). The money is re-sent in the next
+        ``add_payout`` as a ``payout_reversal`` line naming it."""
+        ...
+
+    def add_reserve(self, amount_cents: int) -> None:
+        """The processor holds back (negative) or releases (positive) money: a ``reserve`` line
+        in the next payout, which the books cannot explain until an officer acknowledges it."""
         ...
 
     def set_capabilities(self, capabilities: Capabilities) -> None:

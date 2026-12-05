@@ -26,6 +26,9 @@ CHURCH_TABLES = {
     "adjustments", "provider_events", "payouts", "payout_lines", "month_signoffs", "users",
     "user_roles", "login_tokens", "sessions", "audit_log", "outbox_emails", "statements",
     "rate_check", "rate_buckets", "scheduler_runs", "unmatched_payments",
+    # migration 0002
+    "sign_in_requests", "payout_status_changes", "rate_check_payments", "stuck_items",
+    "totals_snapshots", "totals_snapshot_cells",
 }  # fmt: skip
 
 

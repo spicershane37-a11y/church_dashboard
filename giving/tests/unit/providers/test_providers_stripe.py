@@ -1272,3 +1272,11 @@ def test_an_error_of_a_kind_the_library_adds_later_is_other_and_quotes_nothing()
     assert "FAKE secret detail" not in str(failure)
     weird = failure_from(library.CardError("m", None, None, None, 402, {"error": "flat"}))
     assert (weird.kind, weird.code, weird.payment_intent) == (FailureKind.CARD, None, None)
+
+
+def test_a_payment_method_is_read_on_its_own(stripe: tuple[StripeProvider, StubHttp]) -> None:
+    """``PaymentProvider.fetch_payment_method`` (contract-gaps 12): no made-up event needed."""
+    provider, http = stripe
+    http.on("get /v1/payment_methods/pm_FAKE001", fx.card_payment_method())
+    state = provider.fetch_payment_method("pm_FAKE001")
+    assert (state.payment_method_ref, state.kind) == ("pm_FAKE001", MethodKind.CARD)

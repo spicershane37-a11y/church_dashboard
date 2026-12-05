@@ -6,18 +6,21 @@ from __future__ import annotations
 import secrets
 from dataclasses import dataclass
 
-from giving.contracts.authz import Decision, Effect, Field
+from giving.contracts.authz import Action, Field
 from giving.contracts.provider import CardBrand, Funding, MethodKind, PaymentMethodState
 from giving.contracts.vault import KeyVault, WrappedKey
 from giving.core.ids import TenantId
 from giving.vault.local import LocalKeyVault
 from tests.fixtures.factories import fake_ref
+from tests.fixtures.strict import allowed_decision
 
-ALLOW = Decision(effect=Effect.ALLOW)
-ALLOW_AUDITED = Decision(effect=Effect.ALLOW, must_audit=True)
-REDACT_NAME = Decision(effect=Effect.ALLOW, redact=frozenset({Field.GIVER_NAME}))
-REDACT_EMAIL = Decision(effect=Effect.ALLOW, redact=frozenset({Field.GIVER_EMAIL}))
-REDACT_AMOUNT = Decision(effect=Effect.ALLOW, redact=frozenset({Field.INDIVIDUAL_AMOUNT}))
+# FIX-PHASE(vault-givers): bind these to the church and giver each test opens, once
+# read_identity checks the binding (decision 14).
+ALLOW = allowed_decision()
+ALLOW_AUDITED = allowed_decision(Action.LOOK_UP_GIVER, must_audit=True)
+REDACT_NAME = allowed_decision(redact=frozenset({Field.GIVER_NAME}))
+REDACT_EMAIL = allowed_decision(redact=frozenset({Field.GIVER_EMAIL}))
+REDACT_AMOUNT = allowed_decision(redact=frozenset({Field.INDIVIDUAL_AMOUNT}))
 
 
 def new_vault() -> LocalKeyVault:

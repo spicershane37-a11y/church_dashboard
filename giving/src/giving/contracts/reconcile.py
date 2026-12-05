@@ -10,14 +10,38 @@ that; pulling payouts runs under ``LockName.PAYOUT_PULL``.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import date, datetime
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Final, Protocol
+
+from giving.contracts.provider import PayoutLineCategory
+from giving.core.ids import FundId, GiverId, PayoutId, PayoutLineId
+from giving.core.money import SignedCents
 
 if TYPE_CHECKING:
     from giving.contracts.provider import PaymentState
+    from giving.contracts.reasons import LineAcknowledgement
     from giving.contracts.settings import FeeRate, RateCheck
     from giving.core.ids import TenantId, UserId
     from giving.db.pool import Conn
+
+
+RATE_CHECK_MIN_CENTS: Final = 500
+"""A gift under this is never "clean" for verifying the rate (decision 9)."""
+
+
+@dataclass(frozen=True, slots=True)
+class DepositLine:
+    """One payout line as ``authz`` reads it: never shown as is except to the steward."""
+
+    line_id: PayoutLineId
+    category: PayoutLineCategory
+    gross_cents: SignedCents
+    fee_cents: SignedCents
+    net_cents: SignedCents
+    fund_id: FundId | None
+    giver_id: GiverId | None
+    acknowledged: bool
 
 
 class ReconcileApi(Protocol):
@@ -30,25 +54,74 @@ class ReconcileApi(Protocol):
     def record_rate_decision(
         self, conn: Conn, *, entered_card_rate: FeeRate, approved_on: date, at: datetime
     ) -> RateCheck:
-        """The officer pressed "Stripe said yes" (PLAN 3.2 step 1)."""
+        """The officer pressed "Stripe said yes" (PLAN 3.2 step 1). Locks the ``rate_check``
+        row (``select ... for update``) before reading it (decision 9, review F3)."""
+        ...
+
+    def record_rate_applied(self, conn: Conn, *, applied_on: date, at: datetime) -> RateCheck:
+        """The officer applied for the nonprofit rate: ``not_applied -> applied``
+        (contract-gaps 35). Locks the row."""
         ...
 
     def observe_payment_fee(self, conn: Conn, payment: PaymentState, *, at: datetime) -> None:
         """Judge one card payment for the rate check (PLAN 3.2 step 2). Called by P07 when a
-        payment's fee is known. Never reads a zero fee as free."""
+        payment's fee is known. Never reads a zero fee as free. Locks the ``rate_check`` row
+        first (decision 9). Counts a payment once: it inserts ``rate_check_payments``
+        ``(tenant_id, payment_ref)`` and counts only a new row (contract-gaps 32). A gift under
+        ``RATE_CHECK_MIN_CENTS`` is never clean, nor one made on or before the approval day,
+        nor one whose fee is the same at both rates (review F9, F10)."""
         ...
 
     def pull_payouts(self, tenant_id: TenantId, *, since: date) -> int:
-        """Fetch payouts and their lines, match each line to a gift or adjustment, and mark
-        each payout matched or mismatched to the cent (officer alert on mismatch)."""
+        """Fetch payouts and their lines from **every non-pending account**
+        (``ProviderFactory.accounts_to_visit``), match each line to a gift or adjustment, and
+        mark each payout matched or mismatched to the cent (officer alert when a verdict
+        changes, not every day). Returns how many payouts were recorded or re-checked.
+
+        Matching rules (decision 8): a charge line's gross equals its gift's total and its net
+        equals gross less fee; a resolved unmatched payment explains exactly one charge line of
+        its own amount, once; a ``payout_reversal`` line is explained by a recorded failed
+        payout of that reference and amount; any other line the books cannot explain keeps
+        the payout ``mismatch`` until acknowledged. A payout whose processor status changes
+        after its month was signed raises ``AlertCode.PAYOUT_REOPENED`` and is recorded
+        (``payout.reopened`` audit entry); the month is not silently left as it was. Fetches
+        run with no transaction open (R5); each payout in its own transaction (R2)."""
+        ...
+
+    def acknowledge_line(
+        self,
+        conn: Conn,
+        line_id: PayoutLineId,
+        *,
+        code: LineAcknowledgement,
+        note_sealed: bytes,
+        by: UserId,
+        at: datetime,
+    ) -> None:
+        """An officer explains a processor line the books cannot (decision 8): the code, the
+        officer's sealed note (``SealPurpose.AUDIT_REASON_NOTE``) and who, once; then the
+        payout is matched again. The caller decided ``ACKNOWLEDGE_DEPOSIT_LINE`` (officer,
+        fresh code) and writes the ``acknowledge_deposit_line`` audit entry in the same
+        transaction. The database refuses it in a signed month."""
+        ...
+
+    def deposit_lines(self, conn: Conn, payout_id: PayoutId) -> list[DepositLine]:
+        """One payout's lines with the fund and giver each belongs to, for ``authz``'s
+        ``DepositsApi`` only (which sums them by fund and never shows them to anyone but the
+        steward)."""
         ...
 
     def sign_off_month(self, conn: Conn, month: date, *, by: UserId, at: datetime) -> int:
         """Record one person's sign-off of ``month`` (its first day) with its totals;
         returns how many have signed. The database refuses while any payout of the month
-        is pending or mismatched."""
+        is pending or mismatched. Refuses (``Conflict``) unless a payout pull finished after
+        the month ended plus the settle days (review F5), and takes the payouts lock before
+        reading the totals (review F6)."""
         ...
 
     def self_check(self, tenant_id: TenantId) -> bool:
-        """The ledger against itself and against the processor (M7); alerts on failure."""
+        """The ledger against itself and against the processor (M7); alerts on failure. Also
+        counts: gifts whose corrections add up to more than the gift (review ledger M6),
+        ``provider_events`` that ended ``failed``, and items set aside in ``stuck_items``
+        (R1). Visits every non-pending account."""
         ...

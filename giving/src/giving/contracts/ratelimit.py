@@ -17,6 +17,7 @@ buckets older than two windows.
 
 from __future__ import annotations
 
+import ipaddress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -41,6 +42,11 @@ class LimitPurpose(StrEnum):
     TOTP_PER_USER = "totp_per_user"
     CHECKOUT_PER_ADDRESS = "checkout_per_address"
     CHECKOUT_PER_ADDRESS_ALL_CHURCHES = "checkout_per_address_all_churches"
+    # Added after the Phase 1 reviews (decision 32, contract-gaps 21, review auth L5).
+    WEBHOOK_PER_CHURCH = "webhook_per_church"  # posts to one church's hook address
+    WEBHOOK_PER_ADDRESS = "webhook_per_address"  # posts from one network address, any church
+    RETURN_PAGE_PER_ADDRESS = "return_page_per_address"  # the public checkout return page
+    SIGN_IN_LINK_PER_EMAIL_ALL_CHURCHES = "sign_in_link_per_email_all_churches"
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,10 +73,35 @@ RATE_LIMITS: Final[dict[LimitPurpose, RateLimit]] = {
             30,
             timedelta(hours=1),
         ),
+        RateLimit(LimitPurpose.WEBHOOK_PER_CHURCH, LimitScope.CHURCH, 600, timedelta(minutes=1)),
+        RateLimit(LimitPurpose.WEBHOOK_PER_ADDRESS, LimitScope.GLOBAL, 120, timedelta(minutes=1)),
+        RateLimit(LimitPurpose.RETURN_PAGE_PER_ADDRESS, LimitScope.CHURCH, 60, timedelta(hours=1)),
+        RateLimit(
+            LimitPurpose.SIGN_IN_LINK_PER_EMAIL_ALL_CHURCHES,
+            LimitScope.GLOBAL,
+            10,
+            timedelta(hours=1),
+        ),
     )
 }
 """Phase 0's starting numbers; P09 and I1 may tighten them, never loosen them, without a
-decision note."""
+decision note. A network address is limited by its /64 for IPv6 (review auth L2): the caller
+passes ``address_key(address)``. Webhook limits count **unsigned** posts only (a verified
+event is not counted against its church) and are checked by I1 before ``receive``; the
+per-church bucket is keyed by the account id in the address, so a flood at one church cannot
+exhaust another's (decision 32)."""
+
+
+def address_key(address: str) -> str:
+    """The value a per-address limit counts: an IPv4 address as it is, an IPv6 address as its
+    /64 network, so one host cannot escape the limit by rotating its interface id."""
+    try:
+        parsed = ipaddress.ip_address(address)
+    except ValueError as exc:
+        raise InvalidInput("not a network address") from exc
+    if parsed.version == 6:
+        return str(ipaddress.ip_network(f"{parsed}/64", strict=False))
+    return str(parsed)
 
 
 def window_start(now: datetime, window: timedelta) -> datetime:

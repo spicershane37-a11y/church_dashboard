@@ -133,11 +133,7 @@ class Env:
         assert row is not None
         user_id = UserId(row[0])
         if officer:
-            conn.execute(
-                "insert into user_roles (tenant_id, user_id, role, granted_at)"
-                " values (%s, %s, 'officer', %s)",
-                (self.tid, user_id, now),
-            )
+            f.grant_role_row(conn, user_id, "officer", self.clock)
         return user_id
 
     def login_token(

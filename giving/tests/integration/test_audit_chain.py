@@ -4,8 +4,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 
+import psycopg
 import pytest
 from psycopg import errors
 
@@ -14,13 +17,22 @@ from giving.core.clock import FakeClock
 from giving.core.ids import TenantId
 from giving.db import tenant_tx
 from giving.db.pool import Conn, Pool
+from tests.conftest import TestDatabase
 from tests.fixtures.factories import fake_sealed, make_church
 
-INSERT = (
-    "insert into audit_log (tenant_id, occurred_at, actor_kind, actor_id, action, subject_kind,"
-    " subject_id, reason_code, reason_sealed, data)"
-    " values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s) returning seq, prev_hash, hash"
-)
+# Migration 0002: the program appends only through append_audit() (decision 17).
+INSERT = "select seq, prev_hash, hash from append_audit(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
+
+
+@contextmanager
+def owner_church_tx(test_db: TestDatabase, tenant_id: TenantId) -> Iterator[Conn]:
+    """A transaction as giving_owner for one church: the trigger's own rules, proved even for
+    a writer that goes round append_audit()."""
+    with psycopg.Connection.connect(test_db.owner_url) as conn, conn.transaction():
+        conn.execute("select set_config('app.tenant_id', %s, true)", (str(tenant_id),))
+        yield conn
+
+
 Reason = tuple[str, bytes | None] | None
 
 
@@ -91,7 +103,9 @@ def test_the_database_chain_matches_the_contract_and_has_no_gaps(
             prev = digest
 
 
-def test_a_wrong_seq_prev_hash_or_hash_is_refused(app_pool: Pool, clock: FakeClock) -> None:
+def test_a_wrong_seq_prev_hash_or_hash_is_refused(
+    app_pool: Pool, clock: FakeClock, test_db: TestDatabase
+) -> None:
     church = make_church(app_pool, clock)
     tid = church.tenant_id
     with tenant_tx(app_pool, tid) as conn:
@@ -102,27 +116,32 @@ def test_a_wrong_seq_prev_hash_or_hash_is_refused(app_pool: Pool, clock: FakeClo
         ("hash", b"\x02" * 32, "hash does not match"),
     ]
     for column, value, message in bad_values:
-        with pytest.raises(errors.RaiseException, match=message), tenant_tx(app_pool, tid) as conn:
+        with (
+            pytest.raises(errors.RaiseException, match=message),
+            owner_church_tx(test_db, tid) as conn,
+        ):
             conn.execute(
-                f"insert into audit_log (tenant_id, occurred_at, actor_kind, actor_id, action,"  # noqa: S608 - fixed names
-                f" subject_kind, subject_id, data, {column})"
-                " values (%s, %s, 'system', 'tests', 'test.bad', 'church', 'c', '{}', %s)",
-                (tid, clock.now(), value),
+                f"insert into audit_log (tenant_id, occurred_at, recorded_at, actor_kind,"  # noqa: S608 - fixed names
+                f" actor_id, action, subject_kind, subject_id, data, {column})"
+                " values (%s, %s, %s, 'system', 'tests', 'test.bad', 'church', 'c', '{}', %s)",
+                (tid, clock.now(), clock.now(), value),
             )
 
 
-def test_supplying_the_right_values_is_accepted(app_pool: Pool, clock: FakeClock) -> None:
+def test_supplying_the_right_values_is_accepted(
+    app_pool: Pool, clock: FakeClock, test_db: TestDatabase
+) -> None:
     church = make_church(app_pool, clock)
     tid = church.tenant_id
     when = clock.now()
     digest = expected_hash(tid, 1, ZERO_HASH, when, None, "{}")
-    with tenant_tx(app_pool, tid) as conn:
+    with owner_church_tx(test_db, tid) as conn:
         row = conn.execute(
-            "insert into audit_log (tenant_id, seq, occurred_at, actor_kind, actor_id, action,"
-            " subject_kind, subject_id, data, prev_hash, hash)"
-            " values (%s, 1, %s, 'user', 'u-1', 'look_up_giver', 'giver', 'g-1', '{}', %s, %s)"
-            " returning hash",
-            (tid, when, ZERO_HASH, digest),
+            "insert into audit_log (tenant_id, seq, occurred_at, recorded_at, actor_kind,"
+            " actor_id, action, subject_kind, subject_id, data, prev_hash, hash)"
+            " values (%s, 1, %s, %s, 'user', 'u-1', 'look_up_giver', 'giver', 'g-1', '{}', %s,"
+            " %s) returning hash",
+            (tid, when, when, ZERO_HASH, digest),
         ).fetchone()
     assert row is not None
     assert bytes(row[0]) == digest
@@ -166,9 +185,7 @@ def test_the_audit_log_refuses_free_text(
         tenant_tx(app_pool, church.tenant_id) as conn,
     ):
         conn.execute(
-            "insert into audit_log (tenant_id, occurred_at, actor_kind, actor_id, action,"
-            " subject_kind, subject_id, reason_code, data)"
-            " values (%s, %s, 'user', %s, 'look_up_giver', 'giver', %s, %s, %s)",
+            "select append_audit(%s, %s, 'user', %s, 'look_up_giver', 'giver', %s, %s, null, %s)",
             (
                 church.tenant_id,
                 clock.now(),

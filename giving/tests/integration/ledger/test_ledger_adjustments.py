@@ -285,7 +285,7 @@ def test_bad_unmatched_payments_and_decisions_are_refused(world: World) -> None:
         resolve(
             conn,
             "pi_FAKE_open",
-            resolution=UnmatchedResolution.KEPT_AS_NEW_GIFT,
+            resolution=UnmatchedResolution.NOT_A_GIFT,
             by=officer,
             at=world.clock.now(),
         )

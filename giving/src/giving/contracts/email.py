@@ -6,16 +6,24 @@ rendered from a versioned template and handed to an ``EmailSender``. This build'
 writes to the outbox and the console only: nothing leaves the machine. Every template is
 marked DRAFT until the church approves its wording.
 
-**How other packages ask for an email (review B1):** they call ``EnqueueEmail`` (P11's
-``notify.enqueue_email``) **in the same transaction** as the change the email is about, so
-the email exists exactly when the change commits. They never write ``outbox_emails``
-themselves and never render anything. The scheduler, checkout, webhooks, reconcile and
-sign-in all use it the same way.
+**How other packages ask for an email (review B1):** they call an ``EnqueueEmail``
+**in the same transaction** as the change the email is about, so the email exists exactly
+when the change commits. They never write ``outbox_emails`` themselves and never render
+anything. The scheduler, checkout, webhooks, reconcile and sign-in all use it the same way.
+
+**``EnqueueEmail`` is an object, not a module function (contract-gaps 4).** P11 builds one
+``notify.Outbox(NotifyDeps(...))`` at start-up and that one instance is passed as
+``enqueue_email=`` to every package; there is no ``notify.enqueue_email`` to import.
+
+**Every email to officers carries the audit chain head** (``head_seq`` and the first 16 hex
+characters of its hash, read when the email is rendered), and ``AUDIT_DIGEST`` sends it to
+every officer weekly, so a cut chain is noticed within a week (decision 17).
 """
 
 from __future__ import annotations
 
 import re
+import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
@@ -49,6 +57,12 @@ class TemplateKind(StrEnum):
     OFFICER_ALERT = "officer_alert"  # ceiling reached, deposit mismatch, rate alarm, self-check
     AUDIT_MONTHLY_SUMMARY = "audit_monthly_summary"
     OPERATOR_ACCESS_NOTICE = "operator_access_notice"  # S15: the church is told of any access
+    # Added after the Phase 1 reviews.
+    GIFT_NOT_CONFIRMED = "gift_not_confirmed"  # to the giver: we could not confirm a charge
+    #                                            and will not retry it (decision 2)
+    GIFT_SKIPPED = "gift_skipped"  # to the giver: a recurring gift was skipped (decision 3, 35)
+    STATEMENT_RESEND = "statement_resend"  # the steward re-sends a statement (contract-gaps 77)
+    AUDIT_DIGEST = "audit_digest"  # weekly, to every officer: the chain head (decision 17)
 
 
 class OutboxStatus(StrEnum):
@@ -100,7 +114,9 @@ class EmailSender(Protocol):
 class RecipientKind(StrEnum):
     GIVER = "giver"  # the giver's own address, from their sealed identity
     USER = "user"  # one church user's address
-    OFFICERS = "officers"  # every active user holding the officer role, one email each
+    OFFICERS = "officers"  # every active user holding the officer role, one email each; if
+    #                        the church has none, its profile's contact address instead, and
+    #                        that is recorded (decision 27). An alert is never dropped.
 
 
 @dataclass(frozen=True, slots=True)
@@ -131,6 +147,17 @@ class AlertCode(StrEnum):
     UNKNOWN_NEEDS_PERSON = "unknown_needs_person"
     SWITCH_CHANGED = "switch_changed"
     PROVIDER_KEY_UNSAFE = "provider_key_unsafe"
+    # Added after the Phase 1 reviews (R1: nothing fails silently).
+    EVENT_FAILED = "event_failed"  # a processor event could not be applied (webhooks F3)
+    ITEM_SET_ASIDE = "item_set_aside"  # a stuck item set aside after its tries (R2)
+    GIFT_FAILED_FINAL = "gift_failed_final"  # a gift that will not be tried again
+    OUTCOME_NEVER_CONFIRMED = "outcome_never_confirmed"  # decision 2
+    GIFT_SKIPPED = "gift_skipped"  # a recurring gift skipped (missed, switched off; decision 3)
+    SIGN_IN_LOCKED = "sign_in_locked"  # five wrong codes locked a user (decision 21)
+    STEWARD_GRANTED = "steward_granted"  # a steward grant made; cancellable for 24 h (16)
+    AUTHENTICATOR_RESET = "authenticator_reset"  # a user's authenticator was reset (23)
+    PAYOUT_REOPENED = "payout_reopened"  # a signed month's payout changed status (8)
+    STATEMENT_UNSENT = "statement_unsent"  # a statement email given up after its tries (11)
 
 
 TEMPLATE_PARAMS: Final[Mapping[TemplateKind, frozenset[str]]] = {
@@ -147,6 +174,10 @@ TEMPLATE_PARAMS: Final[Mapping[TemplateKind, frozenset[str]]] = {
     TemplateKind.OFFICER_ALERT: frozenset({"alert", "subject_id", "day"}),
     TemplateKind.AUDIT_MONTHLY_SUMMARY: frozenset({"month", "head_seq", "head_hash"}),
     TemplateKind.OPERATOR_ACCESS_NOTICE: frozenset({"audit_seq"}),
+    TemplateKind.GIFT_NOT_CONFIRMED: frozenset({"gift_id", "attempt_id"}),
+    TemplateKind.GIFT_SKIPPED: frozenset({"schedule_id", "day"}),
+    TemplateKind.STATEMENT_RESEND: frozenset({"statement_id", "audit_seq"}),
+    TemplateKind.AUDIT_DIGEST: frozenset({"week", "head_seq", "head_hash"}),
 }
 """The exact parameter keys of each kind. Parameters are **ids and codes** (``day`` and
 ``month`` as ``YYYY-MM-DD`` / ``YYYY-MM``); the template reads the current rows (amount,
@@ -169,6 +200,10 @@ DEDUPE_PARTS: Final[Mapping[TemplateKind, tuple[str, ...]]] = {
     TemplateKind.OFFICER_ALERT: ("alert", "subject_id", "day"),
     TemplateKind.AUDIT_MONTHLY_SUMMARY: ("month",),
     TemplateKind.OPERATOR_ACCESS_NOTICE: ("audit_seq",),
+    TemplateKind.GIFT_NOT_CONFIRMED: ("attempt_id",),
+    TemplateKind.GIFT_SKIPPED: ("schedule_id", "day"),
+    TemplateKind.STATEMENT_RESEND: ("statement_id", "audit_seq"),
+    TemplateKind.AUDIT_DIGEST: ("week",),
 }
 """Which parameters, in order, make each kind's de-duplication key: one receipt per gift,
 one failure notice per attempt, one alert per (code, subject, day)."""
@@ -176,11 +211,21 @@ one failure notice per attempt, one alert per (code, subject, day)."""
 _DEDUPE_PART = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 
 
+def _canonical(value: object) -> str:
+    """An id in its one spelling (lower-case canonical UUID text), so the same gift written
+    two ways makes one key (review notify N8); any other value as it is."""
+    text = str(value)
+    try:
+        return str(uuid.UUID(text))
+    except ValueError:
+        return text
+
+
 def dedupe_key_for(kind: TemplateKind, params: Mapping[str, object]) -> str:
     """``<kind>:<part>[:<part>...]`` from ``DEDUPE_PARTS[kind]`` (the database checks the
     same pattern, so no address or sentence can be a key). Officers' alerts get one email
     per officer: P11 appends ``:<user id>`` itself when it fans out."""
-    parts = [str(params.get(name, "")) for name in DEDUPE_PARTS[kind]]
+    parts = [_canonical(params.get(name, "")) for name in DEDUPE_PARTS[kind]]
     if not all(_DEDUPE_PART.match(part) for part in parts):
         raise InvalidInput("de-duplication parts are ids and codes")
     return ":".join([kind.value, *parts])
@@ -192,8 +237,45 @@ def check_params(kind: TemplateKind, params: Mapping[str, object]) -> None:
         raise InvalidInput(f"{kind.value} takes exactly its own parameters")
 
 
+class SlugLookup(Protocol):
+    """A church's address slug from its id, for links in emails (contract-gaps 6). Built by
+    I1 from ``TenancyApi.tenant_by_id`` in a ``service_tx``."""
+
+    def slug_for(self, tenant_id: TenantId) -> str: ...
+
+
+class StatementsApi(Protocol):
+    """Year-end statements (P11 ``notify.Statements``; decision 11).
+
+    * ``issue_year`` refuses (``Conflict``) while ``LedgerApi.unsettled_gifts_in_year`` is not
+      zero, and before the year has ended in the church's zone.
+    * ``reissue_for_giver`` re-makes the statement of every year in which the giver has a
+      statement (queued **or** sent) whose content no longer matches the ledger; a queued
+      version that is superseded is cancelled, never sent stale (review N1). Called after
+      every correction and every gift that succeeds into a year that already has statements.
+    * A statement email that fails is retried by delivery and, once given up, alerted
+      (``AlertCode.STATEMENT_UNSENT``) and re-queued by the next ``issue_year`` or
+      ``reissue_for_giver`` with a new try number in its key; never abandoned (review N4).
+    * Sending and re-making a giver's year take one lock per (giver, year), so a re-make and a
+      delivery never race (``LockName.STATEMENT``, review N3).
+    """
+
+    def issue_year(self, conn: Conn, year: int, *, vault: KeyVault, at: datetime) -> int: ...
+
+    def reissue_for_giver(
+        self, conn: Conn, giver_id: GiverId, *, vault: KeyVault, at: datetime
+    ) -> list[int]: ...
+
+    def resend_statement(
+        self, conn: Conn, statement_id: str, *, audit_seq: int, vault: KeyVault, at: datetime
+    ) -> OutboxEmailId | None:
+        """Queue ``STATEMENT_RESEND`` for the latest version, keyed by the steward's audited
+        ``resend_statement`` entry, so each deliberate re-send is one email."""
+        ...
+
+
 class EnqueueEmail(Protocol):
-    """``notify.enqueue_email`` (P11): queue one email in the caller's ``tenant_tx``.
+    """``notify.Outbox`` (P11): queue one email in the caller's ``tenant_tx``.
 
     Checks ``params`` with ``check_params``, builds ``dedupe_key_for(kind, params)``,
     seals the recipient's address and the parameters, and inserts the outbox row with the

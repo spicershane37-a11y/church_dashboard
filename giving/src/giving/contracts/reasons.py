@@ -28,7 +28,9 @@ class GiftEventReason(StrEnum):
     PAYMENT_FAILED = "payment_failed"  # -> failed (declined, returned before success)
     OUTCOME_UNKNOWN = "outcome_unknown"  # -> unknown (decision D19)
     RESOLVER_FOUND_PAYMENT = "resolver_found_payment"  # unknown -> what the processor reports
-    RESOLVER_NOT_SENT = "resolver_not_sent"  # unknown -> failed: proved never sent
+    RESOLVER_NOT_SENT = "resolver_not_sent"  # unknown -> failed: no longer written (decision
+    #                                          2 replaced it with outcome_never_confirmed); kept
+    #                                          because events are append-only
     GIVER_CANCELLED = "giver_cancelled"  # -> cancelled by the giver (Manage My Giving)
     SCHEDULE_CANCELLED = "schedule_cancelled"  # -> cancelled because its schedule ended
     PAYMENT_METHOD_BLOCKED = "payment_method_blocked"  # -> cancelled: method can't be used
@@ -36,6 +38,9 @@ class GiftEventReason(StrEnum):
     SWITCHED_OFF = "switched_off"  # -> cancelled: an off switch or the recurring pause
     OVER_DAILY_CEILING = "over_daily_ceiling"  # -> cancelled: the run would pass the ceiling
     PERSON_DECIDED = "person_decided"  # an officer settled an unknown gift by hand (M5)
+    OUTCOME_NEVER_CONFIRMED = "outcome_never_confirmed"  # unknown -> failed: not found after
+    #                                                      the window; never retried (dec. 2)
+    RETRY_EXPIRED = "retry_expired"  # failed -> cancelled: no retry 10 days after due (dec. 4)
 
 
 class RevocationReason(StrEnum):
@@ -90,11 +95,26 @@ class UnmatchedReason(StrEnum):
     DUPLICATE_PAYMENT = "duplicate_payment"  # the gift it names already has a payment
     UNKNOWN_REFERENCE = "unknown_reference"  # it names no gift of ours, or none at all
     AMOUNT_DIFFERS = "amount_differs"  # it names a gift but the amount is not the gift's
+    GIFT_CANCELLED = "gift_cancelled"  # it names a gift that was cancelled (contract-gaps 18)
+    METHOD_KIND_DIFFERS = "method_kind_differs"  # paid by another method kind (decision 5)
 
 
 class UnmatchedResolution(StrEnum):
     """``unmatched_payments.resolution_code``: what an officer decided."""
 
     REFUNDED_BY_CHURCH = "refunded_by_church"  # refunded in the processor's dashboard
-    KEPT_AS_NEW_GIFT = "kept_as_new_gift"  # the giver meant it; recorded as its own gift
     NOT_A_GIFT = "not_a_gift"  # not giving at all (for example a test by the church)
+    # "kept as new gift" is removed until a flow makes a real gift of it (decision 36).
+
+
+class LineAcknowledgement(StrEnum):
+    """``payout_lines.ack_code`` / ``payouts.ack_code``: why an officer accepted a processor
+    line or payout the books cannot explain (decision 8). Every acknowledgement also needs a
+    sealed note (the officer's own words) and a fresh code, and is audited."""
+
+    PROCESSOR_RESERVE = "processor_reserve"  # money held back or released by the processor
+    PROCESSOR_ADJUSTMENT = "processor_adjustment"  # the processor's own correction
+    PAYOUT_RESENT = "payout_resent"  # money of a failed payout sent again
+    PAYOUT_FAILED = "payout_failed"  # a payout the bank refused; its money comes back later
+    FEES_BILLED_SEPARATELY = "fees_billed_separately"  # a lump fee line
+    OTHER = "other"

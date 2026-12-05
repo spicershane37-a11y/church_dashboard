@@ -35,6 +35,10 @@ LoginTokenId = NewType("LoginTokenId", uuid.UUID)
 TenantKeyId = NewType("TenantKeyId", uuid.UUID)
 SchedulerRunId = NewType("SchedulerRunId", uuid.UUID)
 MonthSignoffId = NewType("MonthSignoffId", uuid.UUID)
+UnmatchedPaymentId = NewType("UnmatchedPaymentId", uuid.UUID)
+StuckItemId = NewType("StuckItemId", uuid.UUID)
+SignInRequestId = NewType("SignInRequestId", uuid.UUID)
+TotalsSnapshotId = NewType("TotalsSnapshotId", uuid.UUID)
 
 
 def new_uuid() -> uuid.UUID:

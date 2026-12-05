@@ -40,7 +40,12 @@ from giving.providers.accounts import ProviderAccounts, church_of
 from giving.providers.factory import KEY_OPENED, DefaultProviderFactory, FakeProviderRegistry
 from giving.providers.fake import FakeProvider, safe_capabilities
 from giving.providers.stripe_provider import StripeProvider
-from tests.fixtures.factories import make_church, restricted_key, webhook_secret
+from tests.fixtures.factories import (
+    make_church,
+    prepare_for_activation,
+    restricted_key,
+    webhook_secret,
+)
 from tests.unit.providers.stub_http import StubHttp
 
 pytestmark = pytest.mark.db
@@ -374,6 +379,8 @@ def test_an_active_church_cannot_lose_its_only_active_account(world: World) -> N
     church = make_church(world.pool, world.clock)
     account_id = add(world, church.tenant_id)
     activate(world, church.tenant_id, account_id)
+    with tenant_tx(world.pool, church.tenant_id) as conn:
+        prepare_for_activation(conn, church.tenant_id, world.clock)
     with service_tx(world.pool) as conn:
         conn.execute(
             "select set_tenant_status(%s, 'active', %s)", (church.tenant_id, world.clock.now())

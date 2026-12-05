@@ -66,11 +66,18 @@ def limits(draw: st.DrawFn) -> Limits:
     return Limits(Cents(low), Cents(high), Cents(ceiling))
 
 
-rates = st.builds(
+# Within decision 10's limits (contracts.settings.FeeRates); above them is refused.
+card_rates = st.builds(
     FeeRate,
-    st.integers(min_value=0, max_value=9_999).map(BasisPoints),
-    st.integers(min_value=0, max_value=1_000).map(Cents),
+    st.integers(min_value=0, max_value=500).map(BasisPoints),
+    st.integers(min_value=0, max_value=100).map(Cents),
     st.one_of(st.none(), st.integers(min_value=0, max_value=10_000).map(Cents)),
+)
+bank_rates = st.builds(
+    FeeRate,
+    st.integers(min_value=0, max_value=200).map(BasisPoints),
+    st.integers(min_value=0, max_value=1_000).map(Cents),
+    st.one_of(st.none(), st.integers(min_value=0, max_value=1_000).map(Cents)),
 )
 policies = st.builds(
     ChurchPolicy,
@@ -86,7 +93,7 @@ def one_church(app_pool: Pool) -> object:
 
 
 @DB_SETTINGS
-@given(limits=limits(), card=rates, bank=rates, policy=policies)
+@given(limits=limits(), card=card_rates, bank=bank_rates, policy=policies)
 def test_every_valid_setting_comes_back_exactly(
     app_pool: Pool,
     one_church: object,

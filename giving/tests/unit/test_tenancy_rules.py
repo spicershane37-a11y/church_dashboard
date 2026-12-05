@@ -129,7 +129,9 @@ def test_a_valid_setting_is_stored_as_its_own_json(
 
 def test_a_policy_changed_in_place_to_widen_the_giver_is_refused() -> None:
     policy = ChurchPolicy()
-    policy.widen[Role.GIVER] = frozenset({Action.VIEW_TOTALS})  # type: ignore[index]
+    with pytest.raises(TypeError):  # the contract's tables are read-only (contract-gaps 56)
+        policy.widen[Role.GIVER] = frozenset({Action.VIEW_TOTALS})  # type: ignore[index]
+    object.__setattr__(policy, "widen", {Role.GIVER: frozenset({Action.VIEW_TOTALS})})
     with pytest.raises(InvalidInput, match="giver role"):
         checked_json(policy)
 

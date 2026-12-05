@@ -301,9 +301,12 @@ def touch_session(conn: Conn, tenant_id: TenantId, session_id: SessionId, at: da
 
 def mark_stepped_up(conn: Conn, tenant_id: TenantId, session_id: SessionId, at: datetime) -> None:
     conn.execute(
-        "update sessions set stepped_up_at = %s, last_seen_at = greatest(last_seen_at, %s)"
-        " where tenant_id = %s and id = %s",
-        (at, at, tenant_id, session_id),
+        # FIX-PHASE(auth): set code_confirmed_at on the first code only, stepped_up_at only
+        # for step_up=True, and replace the token (decision 20, review M2/M6). Until then
+        # both are set together, as before (migration 0002 needs a confirmed code first).
+        "update sessions set stepped_up_at = %s, code_confirmed_at = coalesce(code_confirmed_at,"
+        " %s), last_seen_at = greatest(last_seen_at, %s) where tenant_id = %s and id = %s",
+        (at, at, at, tenant_id, session_id),
     )
 
 

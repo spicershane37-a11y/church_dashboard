@@ -383,7 +383,9 @@ class EventApplier:
         kind = payment.method_kind or gift.method_kind
         days = None if kind is None else next_retry_in_days(kind, code, attempt.attempt_no)
         retry_on = None if days is None else local_date(ctx.now, self._zone(ctx)) + timedelta(days)
-        self._ledger.set_next_attempt(ctx.conn, gift.id, retry_on)
+        # FIX-PHASE(webhooks): replace this whole retry rule with SchedulerApi.record_failure
+        # (decision 7, review F1/F6); no retry rules of its own.
+        self._ledger.set_next_attempt(ctx.conn, gift.id, retry_on, at=ctx.now)
 
     def _after_success(self, ctx: _Ctx, gift: GiftRecord, payment: PaymentState) -> bool:
         """The fee (for the rate check) and a return after success. True if a new return
@@ -583,6 +585,10 @@ def _facts(payment: PaymentState, gift: GiftRecord) -> PaymentFacts | None:
         payment_ref=payment.payment_ref,
         method_kind=kind,
         payment_created_at=payment.created_at,
+        # FIX-PHASE(webhooks): PaymentState.succeeded_at must be present for a succeeded
+        # payment (providers fix); the created time is only the interim stand-in.
+        succeeded_at=payment.succeeded_at or payment.created_at,
+        amount_cents=payment.amount_cents,
         payment_method_id=gift.payment_method_id,
         funding=payment.funding,
         card_brand=payment.card_brand,

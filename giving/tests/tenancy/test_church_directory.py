@@ -21,6 +21,7 @@ from tests.fixtures.factories import (
     create_tenant_args,
     fake_sealed,
     make_church,
+    prepare_for_activation,
 )
 
 P0001 = errors.RaiseException
@@ -29,10 +30,19 @@ P0001 = errors.RaiseException
 def add_account(conn: Conn, tenant_id: TenantId, clock: FakeClock, status: str = "active") -> None:
     now = clock.now()
     conn.execute(
-        "insert into provider_accounts (tenant_id, processor, mode, key_sealed, capabilities,"
-        " capabilities_probed_at, status, created_at, updated_at)"
-        " values (%s, 'fake', 'test', %s, %s, %s, %s, %s, %s)",
-        (tenant_id, fake_sealed(), json.dumps(SAFE_CAPABILITIES.to_json()), now, status, now, now),
+        "insert into provider_accounts (tenant_id, processor, mode, key_sealed,"
+        " webhook_secret_sealed, capabilities, capabilities_probed_at, status, created_at,"
+        " updated_at) values (%s, 'fake', 'test', %s, %s, %s, %s, %s, %s, %s)",
+        (
+            tenant_id,
+            fake_sealed(),
+            fake_sealed(),
+            json.dumps(SAFE_CAPABILITIES.to_json()),
+            now,
+            status,
+            now,
+            now,
+        ),
     )
 
 
@@ -119,6 +129,7 @@ def test_a_church_becomes_active_only_with_a_safe_account(app_pool: Pool, clock:
         set_status(conn, tid, "active", clock)
     with tenant_tx(app_pool, tid) as conn:
         conn.execute("update provider_accounts set status = 'active'")
+        prepare_for_activation(conn, tid, clock)
         set_status(conn, tid, "active", clock)
     assert status_of(app_pool, tid) == "active"
 
@@ -176,6 +187,7 @@ def test_an_active_church_keeps_an_active_account(app_pool: Pool, clock: FakeClo
     tid = church.tenant_id
     with tenant_tx(app_pool, tid) as conn:
         add_account(conn, tid, clock)
+        prepare_for_activation(conn, tid, clock)
         set_status(conn, tid, "active", clock)
     with pytest.raises(P0001, match="active processor account"), tenant_tx(app_pool, tid) as c:
         c.execute("update provider_accounts set status = 'disabled'")

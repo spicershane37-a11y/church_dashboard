@@ -26,8 +26,6 @@ from giving.contracts.audit import SubjectRef
 from giving.contracts.authz import (
     Action,
     ChurchPolicy,
-    Decision,
-    Effect,
     Principal,
     PrincipalKind,
     Resource,
@@ -41,6 +39,7 @@ from giving.core.ids import GiverId, TenantId
 from giving.db import tenant_tx
 from giving.db.pool import Pool
 from tests.fixtures.factories import giver_name, make_church
+from tests.fixtures.strict import allowed_decision
 from tests.integration.audit.fakes import NOTE, FakeGivers, FakeSeal, FakeVault, church_user
 
 VAULT = FakeVault()
@@ -166,7 +165,7 @@ def test_another_churchs_or_another_givers_record_is_simply_not_found(
 
 
 def test_an_allowing_decision_raises_nothing() -> None:
-    raise_for(Decision(effect=Effect.ALLOW))
+    raise_for(allowed_decision())
 
 
 # --- The steward's look-up ----------------------------------------------------------------

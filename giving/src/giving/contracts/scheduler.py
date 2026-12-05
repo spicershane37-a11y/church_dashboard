@@ -12,7 +12,7 @@ question for the church (``docs/build-notes/phase0.md``).
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from enum import StrEnum
 from typing import TYPE_CHECKING, Final, Protocol
 
@@ -24,10 +24,13 @@ from giving.core.money import Cents
 if TYPE_CHECKING:
     from giving.contracts.settings import FeeRate
     from giving.core.ids import (
+        AttemptId,
         AuthorizationId,
         FundId,
+        GiftId,
         GiverId,
         PaymentMethodId,
+        ProviderAccountId,
         ScheduleId,
         TenantId,
     )
@@ -96,7 +99,20 @@ becomes ``blocked``; the giver is emailed to choose another way to give. Never r
 EMAIL_GIVER_AFTER_EVERY_FAILURE: Final = True
 CATCH_UP_MISSED_GIFTS: Final = False
 """A due date that passed while a schedule was paused, blocked, switched off or over the
-daily ceiling is skipped, never charged later."""
+daily ceiling is skipped, never charged later. Switching giving off skips that day's
+recurring gifts for good (decision 35)."""
+
+MAX_DAYS_LATE: Final = 3
+"""A due gift the daily run missed may be charged at most this many days after its due date,
+**measured from the church's real today** (``local_date(clock.now(), zone)``), never from a
+run date passed in (decision 3, review scheduler H1). Beyond it the gift is skipped and the
+giver (``TemplateKind.GIFT_SKIPPED``) and officers (``AlertCode.GIFT_SKIPPED``) told."""
+
+RETRY_EXPIRES_AFTER: Final = timedelta(days=10)
+"""A ``failed`` gift waiting for a retry is cancelled (``GiftEventReason.RETRY_EXPIRED``) once
+its ``due_date`` (or, for a one-time gift, its creation date) is this far behind the church's
+today; no retry date is ever set beyond it (decision 4, review scheduler M1). The giver and
+officers are told (``AlertCode.GIFT_FAILED_FINAL``)."""
 
 
 def next_retry_in_days(method_kind: MethodKind, failure: FailureCode, failures: int) -> int | None:
@@ -126,13 +142,35 @@ class LockName(StrEnum):
     PAYOUT_PULL = "giving.payout_pull"
     AUDIT_LOG = "giving.audit_log"  # taken by audit_log_chain()
     PAYOUTS = "giving.payouts"  # taken by the payout and sign-off triggers
+    # Locks the packages took under names of their own in Phase 1 (contract-gaps 30), and the
+    # ones the fix phase needs. Transaction-level (``pg_advisory_xact_lock``) unless noted.
+    TENANT_STATUS = "giving.tenant_status"  # P01: a church's status change (xact)
+    VAULT_KEYS = "giving.vault.keys"  # P02: exclusive to change keys, shared to use them
+    USER_ROLES = "giving.user_roles"  # P10: one role change per church at a time (xact)
+    CHECKOUT = "giving.checkout"  # P05: one completion per checkout page (xact; the key is
+    #                               ``lock_text_for_ref``, the page's reference, per church)
+    RATE_CHECK = "giving.rate_check"  # P08: one rate-check update at a time (xact)
+    STATEMENT = "giving.statement"  # P11: one (giver, year) statement at a time (xact; key
+    #                                 ``lock_text_for_ref`` with ``<giver id>:<year>``)
+    TOTALS_SNAPSHOT = "giving.totals_snapshot"  # P10: one snapshot publisher (xact)
+    SIGN_IN_QUEUE = "giving.sign_in_queue"  # P09: one sign-in queue worker (session)
+    CUSTOMER = "giving.customer"  # P05: one processor customer per giver (xact; key
+    #                               ``lock_text_for_ref`` with the giver id; decision 5)
 
 
 ADVISORY_TRY_LOCK: Final = "select pg_try_advisory_lock(hashtextextended(%s, 0))"
 """Run with ``lock_text(name, tenant_id)``. Session-level: a job takes it on one connection
-it holds for the whole run and releases it with ``pg_advisory_unlock`` (the pool also
-releases every advisory lock when a connection is returned). ``false`` means another
-worker has it: stop quietly."""
+it holds for the whole run and **releases it itself** with ``ADVISORY_UNLOCK`` in a
+``finally``. Do not rely on the pool's reset to release it (review scheduler section 8:
+a lock was seen still held), and never run behind a transaction-mode pooler. ``false``
+means another worker has it: stop quietly."""
+
+ADVISORY_UNLOCK: Final = "select pg_advisory_unlock(hashtextextended(%s, 0))"
+
+ADVISORY_XACT_LOCK: Final = "select pg_advisory_xact_lock(hashtextextended(%s, 0))"
+"""A transaction-level lock, released when the transaction ends. Every package takes its
+locks with this text or ``ADVISORY_TRY_LOCK`` and a ``lock_text``/``lock_text_for_ref``
+key, never with a name of its own."""
 
 
 def lock_text(name: LockName, tenant_id: TenantId) -> str:
@@ -140,6 +178,14 @@ def lock_text(name: LockName, tenant_id: TenantId) -> str:
     if name in {LockName.AUDIT_LOG, LockName.PAYOUTS}:
         raise InvalidInput("that lock belongs to the database's own triggers")
     return f"{name.value}:{tenant_id}"
+
+
+def lock_text_for_ref(name: LockName, tenant_id: TenantId, ref: str) -> str:
+    """The key of a lock on one thing of one church (a checkout page, a giver's customer, a
+    giver's statement year): ``<name>:<tenant>:<ref>``."""
+    if not ref or any(c.isspace() for c in ref):
+        raise InvalidInput("a lock reference is an id without spaces")
+    return f"{lock_text(name, tenant_id)}:{ref}"
 
 
 # --- Schedules and the daily run (P06) --------------------------------------------------------
@@ -222,7 +268,54 @@ class SchedulerApi(Protocol):
         at: datetime,
     ) -> None:
         """Make it ``active``. ``next_due_date`` becomes the due date after ``start_date``
-        when the first gift was taken at checkout, else ``start_date``."""
+        when the first gift was taken at checkout, else ``start_date``. Only for a method that
+        is ``active`` (a bank awaiting micro-deposits never activates a schedule)."""
+        ...
+
+    def set_setup_checkout(
+        self,
+        conn: Conn,
+        schedule_id: ScheduleId,
+        *,
+        checkout_ref: str,
+        account_id: ProviderAccountId,
+        at: datetime,
+    ) -> None:
+        """Record the set-up page of a ``pending_setup`` schedule and the processor account it
+        was made on, once (contract-gaps 15). P05 completes and expires set-ups with that
+        account (``provider_for_account``) and asks the processor before cancelling one."""
+        ...
+
+    def change_schedule(
+        self, conn: Conn, schedule_id: ScheduleId, change: ScheduleChange, *, at: datetime
+    ) -> None:
+        """A giver's (or, audited by I1, a staff member's) change of amount, method or dates
+        (contract-gaps 23). The new authorization was recorded first, for this schedule and
+        the change's method (``CheckoutApi.record_change_authorization``); the old one is
+        revoked here. Refuses (``Conflict``, never a raw database error) a blocked or removed
+        method (review L5), and a start date that is not a due date of the rule (review L3).
+        Queues ``schedule_changed``."""
+        ...
+
+    def record_failure(
+        self,
+        conn: Conn,
+        gift_id: GiftId,
+        attempt_id: AttemptId,
+        failure_code: FailureCode,
+        *,
+        at: datetime,
+    ) -> None:
+        """**The single owner of the rules for a failure learned later** (decision 7): a
+        saved charge (or a checkout's first gift) that the processor reported failed after
+        we had moved on, typically a bank debit days later. P07 has finished the attempt and
+        moved the gift to ``failed`` in the same transaction; this emails the giver, then sets
+        the next retry (``next_retry_in_days`` counting this gift's ``failed`` and
+        ``requires_action`` attempts, capped by ``RETRY_EXPIRES_AFTER``) or, for a
+        ``BLOCKS_PAYMENT_METHOD`` code, blocks the method (unless already ``removed``),
+        blocks every schedule using it, revokes their authorizations and queues
+        ``payment_method_blocked``. Its own side effects run in a savepoint: a refusal there
+        never undoes the gift's move (R4, review webhooks F1)."""
         ...
 
     def pause_schedule(self, conn: Conn, schedule_id: ScheduleId, *, at: datetime) -> None: ...
@@ -245,10 +338,45 @@ class SchedulerApi(Protocol):
         re-check, the gift (ledger), the attempt row, then ``charge_saved`` with the
         attempt's key; stops before passing the daily ceiling (``officer_alert``). The
         implementation is built with the pool, the ``ProviderFactory``, the ``Clock``, the
-        ``KeyVault`` and the other packages' APIs, not given them per call."""
+        ``KeyVault`` and the other packages' APIs, not given them per call.
+
+        **Runs only for today** (decision 3): ``run_date`` must equal
+        ``local_date(clock.now(), zone)``; any other date raises ``InvalidInput``. Lateness
+        (``MAX_DAYS_LATE``) and the daily ceiling (``Limits.daily_run_ceiling_cents``, per
+        real day) are measured from that date. Each item's failure is isolated, recorded and
+        alerted (R1, R2); one stuck gift never stops the ones behind it. Expired retries
+        (``RETRY_EXPIRES_AFTER``) are cancelled here. Before each item the run checks its own
+        ``scheduler_runs`` row is still ``running`` and stops if it was closed (review M2)."""
         ...
 
     def resolve_unknown(self, tenant_id: TenantId) -> None:
         """Under ``LockName.RESOLVER``: every ``unknown`` attempt whose ``next_check_at`` has
-        come, by ``contracts.provider.resolver_action`` and ``resolve_lookup``."""
+        come, by ``contracts.provider.resolver_action`` and ``resolve_lookup`` with
+        ``created_after = started_at - LOOKUP_SLACK``; and every ``started`` saved-charge
+        attempt older than an hour, marked ``unknown`` (review L2). Visits suspended and
+        closed churches too (decision 28) but never replays a charge for them. An item that
+        errors is rescheduled (``record_unknown_check``) and set aside after its tries
+        (review L1, R2)."""
         ...
+
+
+@dataclass(frozen=True, slots=True)
+class ScheduleChange:
+    """A giver's change to a schedule: new amount, new method, new dates, or several. Every
+    change is a new authorization (``RevocationReason.GIVER_CHANGED_GIFT`` or
+    ``GIVER_CHANGED_METHOD`` for the old one), which P05 or I1 records first, for this
+    schedule and ``payment_method_id``. ``cadence`` with ``start_date`` and the anchors
+    changes the dates; leave ``cadence`` ``None`` to keep them. A covered fee is the one
+    worked out for ``method_kind``, which must be the new method's kind."""
+
+    payment_method_id: PaymentMethodId
+    authorization_id: AuthorizationId
+    amount_cents: Cents
+    fee_cover_cents: Cents = NO_CENTS
+    fee_rate: FeeRate | None = None
+    method_kind: MethodKind | None = None
+    cadence: Cadence | None = None
+    start_date: date | None = None
+    anchor_weekday: int | None = None
+    anchor_day_1: int | None = None
+    anchor_day_2: int | None = None

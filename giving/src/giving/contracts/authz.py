@@ -12,15 +12,17 @@ The default table (``DEFAULT_PERMISSIONS``) is PLAN 5.3 written as data. A churc
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from enum import StrEnum
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Protocol
 
 from giving.contracts.reasons import AccessReason
-from giving.core.errors import InvalidInput
-from giving.core.ids import GiverId, TenantId, UserId
+from giving.core.errors import InvalidInput, PermissionDenied
+from giving.core.ids import FundId, GiverId, TenantId, UserId
+from giving.core.money import SignedCents
 
 if TYPE_CHECKING:
     from giving.db.pool import Conn
@@ -64,8 +66,13 @@ class Action(StrEnum):
     MANAGE_USERS = "manage_users"  # invite people, grant and remove roles
     MANAGE_PROCESSOR = "manage_processor"  # paste or replace keys, run the capability probe
     OPERATE_SWITCHES = "operate_switches"  # the church's off switch, pause all recurring
-    EXPORT_CHURCH_DATA = "export_church_data"  # everything, names included: granted to nobody
-    #                                            by default; the church's policy must add it
+    EXPORT_CHURCH_DATA = "export_church_data"  # everything; names only when the steward role
+    #                                            holds it (decision 19), with a reason; granted
+    #                                            to nobody by default
+    # Added after the Phase 1 reviews (DECISIONS-AFTER-REVIEW 8, 13, item 82 of contract-gaps).
+    VIEW_DEPOSIT_LINES = "view_deposit_lines"  # one deposit's lines, gift by gift: steward only
+    SETTLE_UNKNOWN = "settle_unknown"  # an officer settles a gift whose outcome is unknown
+    ACKNOWLEDGE_DEPOSIT_LINE = "acknowledge_deposit_line"  # explain a processor line (D-2)
     # The program itself.
     SEND_MESSAGE = "send_message"  # open a giver's or user's address to send them an email
 
@@ -82,6 +89,7 @@ REASON_REQUIRED: Final[frozenset[Action]] = frozenset(
         Action.RESEND_STATEMENT,
         Action.EXPORT_AUDIT_LOG,
         Action.EXPORT_CHURCH_DATA,
+        Action.VIEW_DEPOSIT_LINES,
     }
 )
 """The principal must give a reason: ``Principal.reason_code`` (a
@@ -99,6 +107,9 @@ STEP_UP_REQUIRED: Final[frozenset[Action]] = frozenset(
         Action.MANAGE_USERS,
         Action.MANAGE_PROCESSOR,
         Action.OPERATE_SWITCHES,
+        Action.VIEW_DEPOSIT_LINES,
+        Action.SETTLE_UNKNOWN,
+        Action.ACKNOWLEDGE_DEPOSIT_LINE,
     }
 )
 """The principal must have confirmed a fresh authenticator code (decision D16, S13)."""
@@ -120,7 +131,9 @@ DEFAULT_PERMISSIONS: Final[Mapping[Role, frozenset[Action]]] = {
     Role.GIVER: OWN_RECORD_ACTIONS,
     Role.LEADER: frozenset({Action.VIEW_TOTALS}),
     Role.BOOKKEEPER: frozenset({Action.VIEW_TOTALS, Action.VIEW_DEPOSITS}),
-    Role.STEWARD: frozenset({Action.LOOK_UP_GIVER, Action.RESEND_STATEMENT}),
+    Role.STEWARD: frozenset(
+        {Action.LOOK_UP_GIVER, Action.RESEND_STATEMENT, Action.VIEW_DEPOSIT_LINES}
+    ),
     Role.REVIEWER: frozenset({Action.VIEW_TOTALS, Action.VIEW_AUDIT_LOG, Action.EXPORT_AUDIT_LOG}),
     Role.OFFICER: frozenset(
         {
@@ -135,21 +148,40 @@ DEFAULT_PERMISSIONS: Final[Mapping[Role, frozenset[Action]]] = {
             Action.MANAGE_USERS,
             Action.MANAGE_PROCESSOR,
             Action.OPERATE_SWITCHES,
+            Action.SETTLE_UNKNOWN,
+            Action.ACKNOWLEDGE_DEPOSIT_LINE,
         }
     ),
 }
 """PLAN 5.3 as data. Notes:
 
 * Nobody but a giver (about themselves) and the steward (with a reason) sees a name or an
-  individual amount. The bookkeeper sees deposit lines with amounts but no names.
+  individual amount. **Deposits (decision 13)** are shown to officers and the bookkeeper as
+  totals by fund per deposit (``DepositView``), never gift by gift; the individual lines
+  (``VIEW_DEPOSIT_LINES``) are the steward's only, with a reason, logged.
 * ``officer`` is not a row in PLAN 5.3; this build gives officers the running of the church's
   giving (settings, switches, sign-off, the monthly log summary) and totals, no names.
 * ``reviewer`` holds nothing unless ``ChurchPolicy.reviewer_enabled`` is true.
 * An officer can grant roles to others and is logged doing so. **An officer may never grant
   themselves the steward role** (decision D34): the database refuses a ``user_roles`` row for
   ``steward`` whose ``granted_by`` is missing or is the user themselves, so a second officer
-  must do it. P10 refuses it first with a clear message.
+  must do it. P10 refuses it first with a clear message. **A steward grant takes effect only
+  ``STEWARD_GRANT_DELAY`` after it is made** (decision 16), every officer is emailed at once,
+  and any officer may cancel it before then (``RolesApi``).
+* ``POLICY_FLOOR``: no church policy can take from the officer role the right to manage
+  settings, to use the church's off switch, or to manage roles (decision 18).
 """
+
+POLICY_FLOOR: Final[frozenset[Action]] = frozenset(
+    {Action.MANAGE_SETTINGS, Action.OPERATE_SWITCHES, Action.MANAGE_USERS}
+)
+"""Actions the officer role always keeps: ``ChurchPolicy`` refuses to narrow them away
+(decision 18), so a church can never lock itself out of its settings, its off switch, or
+the granting of roles."""
+
+STEWARD_GRANT_DELAY: Final = timedelta(hours=24)
+"""How long after it is granted a steward role takes effect (decision 16). The database
+function ``role_grant`` refuses a steward row whose ``effective_at`` is earlier."""
 
 
 class PrincipalKind(StrEnum):
@@ -276,26 +308,151 @@ class DenyReason(StrEnum):
     REVIEWER_DISABLED = "reviewer_disabled"
 
 
+class _Minter:
+    """The private proof that ``authz`` made a decision. Only ``mint_decision`` holds it."""
+
+    __slots__ = ()
+
+
+_MINTER: Final = _Minter()
+
+
+def _binding(
+    effect: Effect,
+    redact: frozenset[Field],
+    must_audit: bool,
+    tenant_id: TenantId | None,
+    actor_id: str | None,
+    action: Action | None,
+    resource: Resource | None,
+) -> int:
+    return hash((_MINTER, effect, redact, must_audit, tenant_id, actor_id, action, resource))
+
+
 @dataclass(frozen=True, slots=True)
 class Decision:
     """The answer. When ``effect`` is ``deny``, ``deny_reason`` says why and the caller shows
     "not found" (for another church's or another giver's records) or "not allowed"; it never
     shows the record. When ``allow``, every field in ``redact`` must be withheld, and if
     ``must_audit`` the caller writes the audit entry in the same transaction before
-    returning anything."""
+    returning anything.
+
+    **Bound and mintable only by authz (decision 14; review vault-givers F1, authz F12).**
+    An allowing decision names the church (``tenant_id``), the principal (``actor_id``,
+    ``Principal.actor_id``), the ``action`` and the one ``resource`` it was made for, and
+    carries ``proof``: a value only ``mint_decision`` can make, which also covers every other
+    field, so a decision copied with ``dataclasses.replace`` and pointed at another resource
+    is refused when it is built. Constructing ``Decision(effect=ALLOW, ...)`` anywhere raises
+    ``InvalidInput``; ``mint_decision`` is called only by ``giving.authz`` (a source scan,
+    ``tests/security/test_decisions_are_minted_by_authz.py``, fails on any other caller).
+    A deny needs no proof and binds nothing. Whoever acts on a decision checks it with
+    ``require_decision_for`` (``GiversApi.read_identity`` does, for the one giver).
+    """
 
     effect: Effect
     redact: frozenset[Field] = frozenset()
     must_audit: bool = False
     deny_reason: DenyReason | None = None
+    tenant_id: TenantId | None = None
+    actor_id: str | None = None
+    action: Action | None = None
+    resource: Resource | None = None
+    proof: int | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if (self.effect is Effect.DENY) != (self.deny_reason is not None):
             raise InvalidInput("deny_reason is set exactly when the decision is deny")
+        if self.effect is Effect.DENY:
+            return
+        if (
+            self.tenant_id is None
+            or self.actor_id is None
+            or self.action is None
+            or self.resource is None
+        ):
+            raise InvalidInput("an allowing decision names its church, actor, action, resource")
+        if self.resource.tenant_id != self.tenant_id:
+            raise InvalidInput("an allowing decision's resource is in its own church")
+        expected = _binding(
+            self.effect,
+            self.redact,
+            self.must_audit,
+            self.tenant_id,
+            self.actor_id,
+            self.action,
+            self.resource,
+        )
+        if self.proof != expected:
+            raise InvalidInput("an allowing decision is made only by authz.decide")
 
     @property
     def allowed(self) -> bool:
         return self.effect is Effect.ALLOW
+
+
+def mint_decision(
+    principal: Principal,
+    action: Action,
+    resource: Resource,
+    *,
+    redact: frozenset[Field],
+    must_audit: bool,
+) -> Decision:
+    """Make an allowing ``Decision`` bound to ``principal``, ``action`` and ``resource``.
+
+    **Only ``giving.authz`` calls this** (decision 14; the source scan enforces it). Tests get
+    allowing decisions from the real ``authz.decide`` or from ``tests/fixtures/strict.py``.
+    """
+    if principal.tenant_id is None:
+        raise InvalidInput("a decision is made for a principal in a church")
+    actor_id = principal.actor_id
+    return Decision(
+        effect=Effect.ALLOW,
+        redact=redact,
+        must_audit=must_audit,
+        tenant_id=principal.tenant_id,
+        actor_id=actor_id,
+        action=action,
+        resource=resource,
+        proof=_binding(
+            Effect.ALLOW, redact, must_audit, principal.tenant_id, actor_id, action, resource
+        ),
+    )
+
+
+def require_decision_for(
+    decision: Decision,
+    *,
+    tenant_id: TenantId,
+    actions: frozenset[Action],
+    kind: ResourceKind,
+    owner_giver_id: GiverId | None = None,
+    ref: str | None = None,
+    unredacted: frozenset[Field] = frozenset(),
+) -> None:
+    """Refuse (``PermissionDenied``) unless ``decision`` allows one of ``actions`` on a
+    resource of ``kind`` in ``tenant_id`` (and, when given, owned by ``owner_giver_id`` and
+    with our id ``ref``), and redacts none of ``unredacted``.
+
+    The verification every consumer of a ``Decision`` calls before acting on it. For
+    example P02's ``read_identity(conn, giver_id, decision=...)`` calls
+    ``require_decision_for(decision, tenant_id=<church of conn>,
+    actions={LOOK_UP_GIVER, SEND_MESSAGE}, kind=GIVER_RECORD, owner_giver_id=giver_id,
+    unredacted={GIVER_NAME, GIVER_EMAIL})``. A decision made for giver X never opens giver Y;
+    a decision made in church A never acts in church B; a hand-made one cannot exist.
+    """
+    resource = decision.resource
+    if (
+        not decision.allowed
+        or decision.tenant_id != tenant_id
+        or decision.action not in actions
+        or resource is None
+        or resource.kind is not kind
+        or (owner_giver_id is not None and resource.owner_giver_id != owner_giver_id)
+        or (ref is not None and resource.ref != ref)
+        or decision.redact & unredacted
+    ):
+        raise PermissionDenied("not allowed")
 
 
 @dataclass(frozen=True, slots=True)
@@ -318,6 +475,12 @@ class ChurchPolicy:
     signoffs_required: int = 1
 
     def __post_init__(self) -> None:
+        object.__setattr__(self, "widen", MappingProxyType(dict(self.widen)))
+        object.__setattr__(self, "narrow", MappingProxyType(dict(self.narrow)))
+        if self.narrow.get(Role.OFFICER, frozenset()) & POLICY_FLOOR:
+            raise InvalidInput(
+                "a church's policy cannot take settings, the off switch or roles from officers"
+            )
         if not self.widen.get(Role.GIVER, frozenset()) <= OWN_RECORD_ACTIONS:
             raise InvalidInput("the giver role can only ever act on the giver's own records")
         if not MIN_SMALL_GROUP_THRESHOLD <= self.small_group_threshold <= 100:
@@ -344,8 +507,11 @@ class ChurchPolicy:
 
     @classmethod
     def from_json(cls, data: Mapping[str, object]) -> ChurchPolicy:
-        """Read back ``to_json`` output. An empty object gives the defaults."""
-        if data.get("version", 1) != 1:
+        """Read back ``to_json`` output exactly: every key ``to_json`` writes must be there,
+        and no other (contract-gaps item 56), like the other settings types."""
+        if set(data) != _POLICY_KEYS:
+            raise InvalidInput("a policy has exactly the keys to_json writes")
+        if data["version"] != 1:
             raise InvalidInput("unknown policy version")
 
         def table(name: str) -> dict[Role, frozenset[Action]]:
@@ -372,6 +538,11 @@ class ChurchPolicy:
             ),
             signoffs_required=_whole(data.get("signoffs_required", 1), "signoffs_required"),
         )
+
+
+_POLICY_KEYS: Final = frozenset(
+    {"version", "widen", "narrow", "reviewer_enabled", "small_group_threshold", "signoffs_required"}
+)
 
 
 def _whole(value: object, name: str) -> int:
@@ -403,15 +574,226 @@ class DecideFunction(Protocol):
 
 class RolesApi(Protocol):
     """Granting and removing church roles (``user_roles``): P10, after ``decide`` allowed
-    ``MANAGE_USERS`` for ``by``. The only writer of ``user_roles``."""
+    ``MANAGE_USERS`` for ``by``. The only caller of the database functions that write
+    ``user_roles``.
+
+    **The program's login cannot write ``user_roles`` directly (decision 16).** Every grant,
+    removal and cancellation goes through the ``SECURITY DEFINER`` functions ``role_grant``
+    and ``role_remove`` (migration 0002), which write the role row **and** its audit entry
+    (``role.granted``, ``role.removed``, ``role.grant_cancelled``) in the same statement, so
+    a role can never change without a log entry, whatever the Python does.
+
+    A role is **effective** from ``user_roles.effective_at``; readers (``roles_of``,
+    ``AuthApi.principal_for``) count only rows with ``effective_at <= at``.
+    """
 
     def grant_role(
         self, conn: Conn, user_id: UserId, role: Role, *, by: Principal, at: datetime
     ) -> None:
         """Grant ``role`` (never ``giver``). Refuses (``PermissionDenied``) ``steward`` for
-        ``by``'s own user id (decision D34; the database refuses it too). Audited."""
+        ``by``'s own user id or by anyone but a church user who is an effective officer
+        (decision D34; the database refuses it too). A ``steward`` grant takes effect at
+        ``at + STEWARD_GRANT_DELAY``; every other role at once. On a steward grant the caller
+        (P10) queues an ``officer_alert`` (``AlertCode.STEWARD_GRANTED``) to **every** active
+        officer in the same transaction (decision 16)."""
         ...
 
     def remove_role(
         self, conn: Conn, user_id: UserId, role: Role, *, by: Principal, at: datetime
-    ) -> None: ...
+    ) -> None:
+        """Remove a role. Refuses to remove the church's last **active** officer (an officer
+        whose user is ``active``; review authz F16). Removing a grant that is not yet effective
+        is a cancellation (``role.grant_cancelled``): any officer may cancel a pending steward
+        grant before it takes effect (decision 16)."""
+        ...
+
+    def roles_of(self, conn: Conn, user_id: UserId, *, at: datetime) -> frozenset[Role]:
+        """The roles ``user_id`` holds effectively at ``at``."""
+        ...
+
+    def pending_grants(self, conn: Conn, *, at: datetime) -> list[PendingGrant]:
+        """Grants made but not yet effective at ``at`` (the officers' screen shows them with a
+        cancel button)."""
+        ...
+
+
+@dataclass(frozen=True, slots=True)
+class PendingGrant:
+    user_id: UserId
+    role: Role
+    granted_by: UserId | None
+    granted_at: datetime
+    effective_at: datetime
+
+
+# --- Totals (decision 12) ------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class Period:
+    """One period of the standard breakdown: a ``year``; a ``quarter`` (1-4) of it; or a
+    ``month`` (1-12) of it, whose ``quarter`` is the month's. Nothing else exists: there are
+    no free date ranges (decision 12; review authz F1)."""
+
+    year: int
+    quarter: int | None = None
+    month: int | None = None
+
+    def __post_init__(self) -> None:
+        if not 2000 <= self.year <= 2200:
+            raise InvalidInput("year out of range")
+        if self.month is not None:
+            if not 1 <= self.month <= 12 or self.quarter != (self.month - 1) // 3 + 1:
+                raise InvalidInput("a month names its own quarter")
+        elif self.quarter is not None and not 1 <= self.quarter <= 4:
+            raise InvalidInput("quarter is 1 to 4")
+
+
+@dataclass(frozen=True, slots=True)
+class TotalsCell:
+    """One figure of a published snapshot: net cents (gifts less corrections) for ``fund_id``
+    (``None``: all funds) in ``period``. ``net_cents`` is ``None`` exactly when ``hidden``."""
+
+    fund_id: FundId | None
+    period: Period
+    net_cents: SignedCents | None
+    hidden: bool
+
+    def __post_init__(self) -> None:
+        if self.hidden != (self.net_cents is None):
+            raise InvalidInput("a hidden cell has no figure, a shown cell has one")
+
+
+@dataclass(frozen=True, slots=True)
+class TotalsView:
+    """What a totals screen shows: the latest **published** snapshot of one church-year,
+    never live figures. ``snapshot_seq`` and ``published_at`` say which snapshot; ``None``
+    when nothing has been published for the year yet (then ``cells`` is empty)."""
+
+    year: int
+    snapshot_seq: int | None
+    published_at: datetime | None
+    cells: tuple[TotalsCell, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class BreakdownCell:
+    """One fund-month of the ledger's standard breakdown (``LedgerApi.breakdown``): net cents
+    recorded in the window and the **exact** set of givers behind them. Giver ids stay in
+    memory inside ``authz``; they are never shown or stored with the snapshot."""
+
+    fund_id: FundId
+    month: int
+    net_cents: SignedCents
+    giver_ids: frozenset[GiverId]
+
+
+class TotalsApi(Protocol):
+    """Totals by fund and period, small groups hidden (decision 12). Built by P10 in
+    ``authz``; the only way any screen, export or report shows a total.
+
+    **One standard breakdown per church**: fund by calendar month in the church's zone,
+    rolled up to quarter and year, and all funds together. Figures are net cents
+    (``LedgerApi.breakdown``: gifts by the date their success was **recorded**, corrections by
+    the date they were recorded), so a month's figures stop changing when it ends.
+
+    **Everything shown comes from a published snapshot** (tables ``totals_snapshots`` and
+    ``totals_snapshot_cells``, migration 0002; ADR 0035). ``publish_snapshot`` (a job, run
+    for each church at least daily) computes the breakdown at a watermark and publishes it
+    only when at least ``policy.small_group_threshold`` (k) **distinct givers** have a gift or
+    a correction recorded since the previous snapshot's watermark (exact count). A cell is
+    shown in snapshot n only if all three hold:
+
+    1. the snapshot's own tree passes the small-group rule with exact giver sets (no cell
+       from fewer than k givers is shown or can be worked out from shown cells by
+       subtraction: complementary hiding, as ``authz.totals.protect_totals`` with exact
+       counts at **every** node, never lower bounds: review authz F3);
+    2. the **change tree** (snapshot n minus snapshot n-1, cell by cell, with each cell's
+       exact set of givers who changed it in the window) passes the same rule, a cell that did
+       not change counting as safe;
+    3. it was shown in snapshot n-1 of the same year (a hidden cell stays hidden until the
+       year ends).
+
+    Why no difference between shown figures isolates fewer than k givers: by (3) every cell
+    shown in snapshot n was shown in every earlier snapshot of the year, so everything a
+    viewer can derive from snapshots 1..n is a combination of the windows' change trees
+    restricted to shown cells. The windows cover disjoint sets of recorded gifts and
+    corrections, so a quantity about one group of givers is derivable only if its part in
+    each window is derivable from that window's shown changes, which (2) refuses for a group
+    under k. (1) adds the same guarantee for each snapshot read alone.
+
+    ``view_totals`` decides ``VIEW_TOTALS`` (audited) and returns the latest snapshot for
+    ``year``; there is no parameter for a date range, a root, or a tree shape.
+    """
+
+    def view_totals(
+        self, conn: Conn, principal: Principal, *, year: int, policy: ChurchPolicy, at: datetime
+    ) -> TotalsView: ...
+
+    def publish_snapshot(
+        self, conn: Conn, *, year: int, policy: ChurchPolicy, zone: str, at: datetime
+    ) -> int | None:
+        """Publish a new snapshot of ``year`` at watermark ``at`` if the rule above allows;
+        returns its ``seq`` or ``None``. Runs in the church's ``tenant_tx`` under the
+        ``LockName.TOTALS_SNAPSHOT`` lock."""
+        ...
+
+
+# --- Deposits (decision 13) ----------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class DepositFundRow:
+    """One row of a deposit: the gross of its gifts in ``fund_id`` (``None``: "other funds",
+    where funds given by fewer than the threshold of givers in this deposit are merged)."""
+
+    fund_id: FundId | None
+    gross_cents: SignedCents
+
+
+@dataclass(frozen=True, slots=True)
+class DepositView:
+    """One payout as officers and the bookkeeper see it (decision 13): totals by fund, fees
+    and corrections, never gift by gift, never a name or a giver id. Funds from fewer than
+    ``small_group_threshold`` givers in this payout are merged into the "other funds" row; if
+    that row would itself come from fewer, the smallest shown fund is merged into it until it
+    does not (or only it is left). ``unexplained_cents`` is what the books cannot explain."""
+
+    payout_id: str
+    arrival_date: date
+    amount_cents: SignedCents
+    funds: tuple[DepositFundRow, ...]
+    fees_cents: SignedCents
+    corrections_cents: SignedCents
+    unexplained_cents: SignedCents
+
+
+class DepositsApi(Protocol):
+    """Deposits for church screens (P10 ``authz``, reading P08's ``ReconcileApi``)."""
+
+    def view_deposit(
+        self,
+        conn: Conn,
+        principal: Principal,
+        payout_id: str,
+        *,
+        policy: ChurchPolicy,
+        at: datetime,
+    ) -> DepositView:
+        """Decides ``VIEW_DEPOSITS`` (audited). Never shows a line."""
+        ...
+
+    def deposit_lines(
+        self,
+        conn: Conn,
+        principal: Principal,
+        payout_id: str,
+        *,
+        policy: ChurchPolicy,
+        at: datetime,
+    ) -> Sequence[object]:
+        """The steward's gift-by-gift lines of one payout: decides ``VIEW_DEPOSIT_LINES``
+        (steward, reason, fresh code) and writes its audit entry **in its own committed
+        transaction before** returning anything (decision 15 applies to every read that shows
+        individual amounts)."""
+        ...

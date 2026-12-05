@@ -57,12 +57,20 @@ SEALED_COLUMNS: Final[tuple[tuple[str, str], ...]] = (
     ("outbox_emails", "recipient_sealed"),
     ("outbox_emails", "params_sealed"),
     ("statements", "content_sealed"),
+    # Migration 0002: an officer's own words acknowledging a deposit line (decision 8).
+    # FIX-PHASE(reconcile): supply a Resealer for these two columns (contracts.vault).
+    ("payout_lines", "ack_note_sealed"),
+    ("payout_status_changes", "ack_note_sealed"),
 )
 """Every sealed column in the schema. A test keeps this equal to the database."""
 
 INDEXED_COLUMNS: Final[tuple[tuple[str, str], ...]] = (
     ("givers", "email_bidx_key_version"),
     ("users", "email_bidx_key_version"),
+    # Migration 0002 (decision 22). FIX-PHASE(auth): its Reindexer cannot recompute an index
+    # without the address, so it marks queued requests made under the old version processed
+    # (the person asks again); processed rows are purged.
+    ("sign_in_requests", "email_bidx_key_version"),
 )
 """Every column recording which index key version made a stored blind index.
 (``rate_buckets.bucket_key`` is also a keyed hash, but its rows last one window: after an

@@ -37,8 +37,11 @@ from tests.fixtures.factories import (
     fake_sealed,
     make_church,
     next_church_number,
+    prepare_for_activation,
 )
 
+# The JSON form, with the route set kept as a set for the constructor.
+SAFE_JSON = {**SAFE_CAPABILITIES.to_json(), "refused_routes": SAFE_CAPABILITIES.refused_routes}
 T = Tenancy()
 
 
@@ -58,6 +61,7 @@ def new_church(pool: Pool, clock: FakeClock, **settings: object) -> TenantId:
 def activate(pool: Pool, clock: FakeClock, tenant_id: TenantId) -> None:
     with tenant_tx(pool, tenant_id) as conn:
         account_for(conn, tenant_id, clock)
+        prepare_for_activation(conn, tenant_id, clock)
         T.set_status(conn, tenant_id, TenantStatus.ACTIVE, at=clock.now())
 
 
@@ -325,7 +329,7 @@ def test_a_bad_setting_is_refused_and_nothing_changes(app_pool: Pool, clock: Fak
     church = make_church(app_pool, clock)
     before = settings_of(app_pool, church.tenant_id)
     tampered = ChurchPolicy()
-    tampered.widen[Role.GIVER] = frozenset({Action.VIEW_TOTALS})  # type: ignore[index]
+    object.__setattr__(tampered, "widen", {Role.GIVER: frozenset({Action.VIEW_TOTALS})})
     floor = ChurchPolicy()
     object.__setattr__(floor, "small_group_threshold", 2)
     no_method = Features()
@@ -400,11 +404,11 @@ def test_the_church_switches(app_pool: Pool, clock: FakeClock) -> None:
 def test_a_church_cannot_be_activated_with_an_unsafe_key(app_pool: Pool, clock: FakeClock) -> None:
     tenant_id = new_church(app_pool, clock, profile=church_profile(3))
     unsafe = [
-        Capabilities(**{**SAFE_CAPABILITIES.to_json(), flag: True, "key_kind": KeyKind.RESTRICTED})  # type: ignore[arg-type]
+        Capabilities(**{**SAFE_JSON, flag: True, "key_kind": KeyKind.RESTRICTED})  # type: ignore[arg-type]
         for flag in ("can_refund", "can_payout", "can_transfer", "can_edit_bank")
     ] + [
-        Capabilities(**{**SAFE_CAPABILITIES.to_json(), "key_kind": KeyKind.UNRESTRICTED}),  # type: ignore[arg-type]
-        Capabilities(**{**SAFE_CAPABILITIES.to_json(), "key_kind": KeyKind.RESTRICTED,  # type: ignore[arg-type]
+        Capabilities(**{**SAFE_JSON, "key_kind": KeyKind.UNRESTRICTED}),  # type: ignore[arg-type]
+        Capabilities(**{**SAFE_JSON, "key_kind": KeyKind.RESTRICTED,  # type: ignore[arg-type]
                         "can_create_payments": False}),
     ]  # fmt: skip
     for caps in unsafe:
@@ -430,6 +434,7 @@ def test_a_church_needs_a_complete_profile_to_be_activated(
     tenant_id = new_church(app_pool, clock, profile=ChurchProfile(legal_name="Test Church"))
     with tenant_tx(app_pool, tenant_id) as conn:
         account_for(conn, tenant_id, clock)
+        prepare_for_activation(conn, tenant_id, clock)
         with pytest.raises(Conflict, match="complete profile"):
             T.set_status(conn, tenant_id, TenantStatus.ACTIVE, at=clock.now())
         T.update_settings(conn, at=clock.now(), profile=church_profile(3))
@@ -499,6 +504,7 @@ def test_a_church_cannot_slip_past_a_suspension_in_flight(
     tenant_id = new_church(app_pool, clock, profile=church_profile(4))
     with tenant_tx(app_pool, tenant_id) as conn:
         account_for(conn, tenant_id, clock)
+        prepare_for_activation(conn, tenant_id, clock)
     app_url: str = test_db.app_url  # type: ignore[attr-defined]
     outcome: list[BaseException | None] = []
     with service_tx(app_pool) as operator:

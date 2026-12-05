@@ -38,6 +38,7 @@ from typing import Final
 from giving.contracts.provider import (
     Capabilities,
     KeyKind,
+    MoneyRoute,
     ProviderError,
     ProviderUnavailable,
 )
@@ -106,7 +107,21 @@ def probe_stripe_key(api: StripeApi, *, key_kind: KeyKind, livemode: bool) -> Ca
     can_create_payments = _has_power(api, "/v1/payment_intents") and _has_power(
         api, "/v1/checkout/sessions"
     )
+    # FIX-PHASE(providers): probe every MoneyRoute and count only a refusal that states the
+    # permission is missing (decision 29, review P04-4). Until then only these four routes
+    # are reported refused, so no Stripe key is ever safe.
+    refused = {
+        route
+        for route, power in (
+            (MoneyRoute.REFUND, can_refund),
+            (MoneyRoute.PAYOUT, can_payout),
+            (MoneyRoute.TRANSFER, can_transfer),
+            (MoneyRoute.BANK_ACCOUNT, can_edit_bank),
+        )
+        if not power
+    }
     return Capabilities(
+        refused_routes=frozenset(refused),
         can_refund=can_refund,
         can_payout=can_payout,
         can_transfer=can_transfer,

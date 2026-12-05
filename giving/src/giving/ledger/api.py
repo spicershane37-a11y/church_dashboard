@@ -181,9 +181,13 @@ class Ledger:
         row = conn.execute(sql.GIFT_BY_CHECKOUT_REF, (checkout_ref,)).fetchone()
         return None if row is None else sql.gift_record(row)
 
-    def set_checkout_ref(self, conn: Conn, gift_id: GiftId, checkout_ref: str) -> None:
+    def set_checkout_ref(
+        self, conn: Conn, gift_id: GiftId, checkout_ref: str, *, at: datetime | None = None
+    ) -> None:
         """Name the hosted checkout of a gift (and of its open checkout attempt). Allowed
         until the gift is final; naming the same checkout again changes nothing."""
+        # FIX-PHASE(ledger): make ``at`` required and stamp updated_at with it; refuse a
+        # different page while the open attempt names one (contract, review M4).
         gift = self._lock_gift(conn, gift_id)
         if gift.checkout_ref == checkout_ref:
             return
@@ -277,8 +281,11 @@ class Ledger:
             )
         return self.get_gift(conn, gift_id)
 
-    def set_next_attempt(self, conn: Conn, gift_id: GiftId, on: date | None) -> None:
+    def set_next_attempt(
+        self, conn: Conn, gift_id: GiftId, on: date | None, *, at: datetime | None = None
+    ) -> None:
         """The date of the next retry of a ``failed`` gift, or ``None`` for no more."""
+        # FIX-PHASE(ledger): make ``at`` required and stamp updated_at with it.
         gift = self._lock_gift(conn, gift_id)
         if on is not None and gift.status is not GiftStatus.FAILED:
             raise Conflict("only a failed gift has a next try")

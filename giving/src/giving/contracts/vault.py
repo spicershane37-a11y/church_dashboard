@@ -28,6 +28,8 @@ from giving.core.errors import InvalidInput
 from giving.core.ids import TenantId
 
 if TYPE_CHECKING:
+    from datetime import datetime
+
     from giving.db.pool import Conn
 
 SEALED_FORMAT_VERSION: Final = 1
@@ -40,7 +42,7 @@ class SealPurpose(StrEnum):
     will not open as another."""
 
     GIVER_IDENTITY = "giver.identity"  # JSON {"name": ..., "email": ...}
-    USER_IDENTITY = "user.identity"
+    USER_IDENTITY = "user.identity"  # JSON object {"name": ..., "email": ...} (contract-gaps 43)
     USER_TOTP_SEED = "user.totp_seed"
     PROVIDER_API_KEY = "provider.api_key"
     PROVIDER_WEBHOOK_SIGNING_KEY = "provider.webhook_signing_key"
@@ -193,3 +195,65 @@ class BlindIndexFunction(Protocol):
         vault: KeyVault,
         conn: Conn,
     ) -> bytes: ...
+
+
+class BlindIndexVersionedFunction(Protocol):
+    """``vault.blind_index_versioned``: as ``BlindIndexFunction``, also returning the index key
+    version used, read in the same statement as the key (contract-gaps 39). A caller storing
+    an index stores this version with it, and holds ``share_church_keys`` for the
+    transaction (review auth M5), never reads the version separately."""
+
+    def __call__(
+        self,
+        value: str,
+        *,
+        tenant_id: TenantId,
+        purpose: IndexPurpose,
+        vault: KeyVault,
+        conn: Conn,
+    ) -> tuple[bytes, int]: ...
+
+
+class EnsureChurchKeys(Protocol):
+    """``vault.ensure_church_keys``: make the church's first seal and index keys if missing
+    (idempotent), in its ``tenant_tx``. New churches get them from ``create_church``
+    (decision 26); this remains for churches made before migration 0002."""
+
+    def __call__(
+        self, conn: Conn, tenant_id: TenantId, *, vault: KeyVault, at: datetime
+    ) -> None: ...
+
+
+class Resealer(Protocol):
+    """Re-seals one package's own sealed columns under the church's current seal key
+    (contract-gaps 40; moved here from ``vault.rotation``). **Every package that owns a sealed
+    column supplies one** (P02 givers and payment methods, P04 provider accounts, P09 users,
+    P11 outbox ``recipient_sealed``/``params_sealed``) and **every** writer of that column
+    either holds ``share_church_keys`` for its transaction or the resealer updates
+    compare-and-swap (``... where id = %s and <column> = <old bytes>``, counting only rows
+    changed; review vault-givers F4). A value that will not open is skipped and counted,
+    never stops the run (review F11)."""
+
+    @property
+    def name(self) -> str: ...
+
+    def reseal_batch(
+        self, conn: Conn, tenant_id: TenantId, *, vault: KeyVault, version: int, limit: int
+    ) -> int:
+        """Re-seal at most ``limit`` values sealed under a version below ``version``, in
+        ``conn`` (the church's ``tenant_tx``). Returns how many it re-sealed."""
+        ...
+
+
+class Reindexer(Protocol):
+    """Recomputes one package's own blind indexes under a new index key (P02 ``givers``,
+    P09 ``users.email_bidx``; contract-gaps 40, review auth H1). Runs in the same transaction
+    as ``rotate_index_key``, which holds the church's exclusive key lock."""
+
+    @property
+    def name(self) -> str: ...
+
+    def reindex(self, conn: Conn, tenant_id: TenantId, *, vault: KeyVault, version: int) -> int:
+        """Recompute every index made under a version other than ``version``. Returns how
+        many rows it changed."""
+        ...

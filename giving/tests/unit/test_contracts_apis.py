@@ -105,7 +105,7 @@ def payment() -> PaymentState:
         (LookupResult.FOUND, timedelta(days=9), Resolution.PAYMENT_FOUND),
         # "Not found" proves nothing while a replay or late request could still create it.
         (LookupResult.NOT_FOUND, timedelta(hours=1), Resolution.STILL_UNKNOWN),
-        (LookupResult.NOT_FOUND, DEFAULT_REPLAY_WINDOW, Resolution.NOT_SENT),
+        (LookupResult.NOT_FOUND, DEFAULT_REPLAY_WINDOW, Resolution.NEVER_CONFIRMED),
         (LookupResult.CANNOT_TELL, timedelta(days=1), Resolution.STILL_UNKNOWN),
         (LookupResult.CANNOT_TELL, NEEDS_PERSON_AFTER, Resolution.NEEDS_PERSON),
     ],

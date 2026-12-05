@@ -64,6 +64,7 @@ from giving.contracts.vault import (
 )
 from giving.core.errors import InvalidInput
 from giving.core.ids import GiftId, GiverId, OutboxEmailId, TenantId, UserId
+from tests.fixtures.strict import allowed_decision
 
 TENANT = TenantId(uuid.UUID("11111111-2222-4333-8444-555555555555"))
 GIVER = GiverId(uuid.UUID("66666666-7777-4888-9999-000000000000"))
@@ -200,12 +201,17 @@ def test_the_default_table_matches_plan_part_5_3() -> None:
 def test_a_policy_widens_and_narrows_role_by_role() -> None:
     policy = ChurchPolicy(
         widen={Role.LEADER: frozenset({Action.VIEW_DEPOSITS})},
-        narrow={Role.OFFICER: frozenset({Action.MANAGE_USERS})},
+        narrow={Role.OFFICER: frozenset({Action.MANAGE_FUNDS})},
     )
     assert policy.permissions(Role.LEADER) == {Action.VIEW_TOTALS, Action.VIEW_DEPOSITS}
-    assert Action.MANAGE_USERS not in policy.permissions(Role.OFFICER)
+    assert Action.MANAGE_FUNDS not in policy.permissions(Role.OFFICER)
     assert ChurchPolicy.from_json(policy.to_json()) == policy
-    assert ChurchPolicy.from_json({}) == ChurchPolicy()
+    with pytest.raises(InvalidInput):  # strict: every key, no other (contract-gaps 56)
+        ChurchPolicy.from_json({})
+    with pytest.raises(InvalidInput):
+        ChurchPolicy.from_json({**ChurchPolicy().to_json(), "extra": 1})
+    with pytest.raises(TypeError):  # immutable once made (contract-gaps 56)
+        policy.widen[Role.GIVER] = frozenset()  # type: ignore[index]
     assert json.dumps(policy.to_json())  # plain JSON
 
 
@@ -213,6 +219,10 @@ def test_a_policy_widens_and_narrows_role_by_role() -> None:
     "fields",
     [
         {"widen": {Role.GIVER: frozenset({Action.VIEW_TOTALS})}},
+        # decision 18: officers always keep settings, the off switch and roles
+        {"narrow": {Role.OFFICER: frozenset({Action.MANAGE_SETTINGS})}},
+        {"narrow": {Role.OFFICER: frozenset({Action.OPERATE_SWITCHES})}},
+        {"narrow": {Role.OFFICER: frozenset({Action.MANAGE_USERS})}},
         {"small_group_threshold": 0},
         {"small_group_threshold": 2},
         {"small_group_threshold": 101},
@@ -284,7 +294,9 @@ def test_inconsistent_principals_are_refused(fields: dict[str, object]) -> None:
 
 
 def test_a_decision_says_why_exactly_when_it_denies() -> None:
-    assert Decision(Effect.ALLOW).allowed
+    assert allowed_decision().allowed
+    with pytest.raises(InvalidInput):
+        Decision(Effect.ALLOW)  # only authz mints an allowing decision (decision 14)
     assert not Decision(Effect.DENY, deny_reason=DenyReason.NOT_OWNER).allowed
     with pytest.raises(InvalidInput):
         Decision(Effect.DENY)

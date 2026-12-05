@@ -46,6 +46,7 @@ from giving.contracts.provider import (
     LookupResult,
     OutcomeUnknown,
     PaymentLookup,
+    PaymentMethodState,
     PaymentState,
     PayoutLine,
     PayoutSummary,
@@ -314,6 +315,12 @@ class StripeProvider:
     def verify_webhook(self, raw_body: bytes, headers: Mapping[str, str]) -> ProviderEvent:
         signature.verify(raw_body, headers, self._webhook_secret, now=self._clock.now())
         return parse_event_body(raw_body, livemode=self._livemode)
+
+    def fetch_payment_method(self, ref: str) -> PaymentMethodState:
+        """``PaymentProvider.fetch_payment_method``. FIX-PHASE(providers): ``ObjectGone`` on
+        Stripe's "no such payment method" and ``verified`` from the account's real state."""
+        data = self._call("get", f"{_OBJECT_PATHS[ProviderObjectKind.PAYMENT_METHOD]}{_ref(ref)}")
+        return self._read(lambda: shapes.payment_method_state(data))
 
     def fetch_event_object(self, event: ProviderEvent) -> ProviderObject:
         kind, ref = event.object_kind, event.object_ref

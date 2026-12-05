@@ -24,7 +24,7 @@ from datetime import date, timedelta
 
 from giving.contracts.authz import ChurchPolicy
 from giving.contracts.ledger import idempotency_key_for
-from giving.contracts.provider import Capabilities, KeyKind
+from giving.contracts.provider import ALL_MONEY_ROUTES, Capabilities, KeyKind
 from giving.contracts.settings import ChurchProfile, Features, FeeRates, Limits
 from giving.contracts.vault import IndexPurpose, Sealed, index_message
 from giving.core.clock import FakeClock
@@ -106,6 +106,7 @@ SAFE_CAPABILITIES = Capabilities(
     can_create_payments=True,
     key_kind=KeyKind.RESTRICTED,
     livemode=False,
+    refused_routes=ALL_MONEY_ROUTES,
 )
 
 
@@ -533,6 +534,67 @@ def insert_payout(
     return row[0]
 
 
+def grant_role_row(
+    conn: Conn,
+    user_id: UserId,
+    role: str,
+    clock: FakeClock,
+    *,
+    by: UserId | None = None,
+    effective_now: bool = True,
+) -> None:
+    """A ``user_roles`` row as the program now writes one: through ``role_grant`` (migration
+    0002, decision 16), which writes the audit entry too. A steward waits a day unless
+    ``effective_now`` back-dates the grant by a day so it is effective now (tests only)."""
+    now = clock.now()
+    granted = now - timedelta(days=1) if role == "steward" and effective_now else now
+    effective = granted + timedelta(days=1) if role == "steward" else granted
+    conn.execute(
+        "select role_grant(%s, %s, %s, 'system', 'tests', %s, %s)",
+        (user_id, role, by, effective, granted),
+    )
+
+
+def append_audit_row(
+    conn: Conn,
+    tenant_id: TenantId,
+    clock: FakeClock,
+    *,
+    action: str = "test.entry",
+    subject_id: str = "c",
+) -> tuple[int, bytes]:
+    """One audit entry through ``append_audit`` (migration 0002, decision 17); returns its seq
+    and hash."""
+    row = conn.execute(
+        "select seq, hash from append_audit(%s, %s, 'system', 'tests', %s, 'church', %s,"
+        " null, null, '{}')",
+        (tenant_id, clock.now(), action, subject_id),
+    ).fetchone()
+    assert row is not None
+    return int(row[0]), bytes(row[1])
+
+
+def prepare_for_activation(
+    conn: Conn, tenant_id: TenantId, clock: FakeClock, *, keys: bool = True
+) -> UserId:
+    """What migration 0002 needs before a church may become active, besides its account and
+    profile: both data keys (fake wrapped bytes, unless the church already has keys or
+    ``keys=False`` because the test made real ones) and an active officer. Returns the
+    officer."""
+    now = clock.now()
+    has_keys = conn.execute("select 1 from tenant_keys limit 1").fetchone()
+    if keys and has_keys is None:
+        conn.execute(
+            "insert into tenant_keys (tenant_id, kind, version, kek_id, kek_version,"
+            " wrapped_key, created_at) values (%s, 'seal', 1, 'local-test', 1, %s, %s),"
+            " (%s, 'index', 1, 'local-test', 1, %s, %s)",
+            (tenant_id, b"FAKE-wrapped", now, tenant_id, b"FAKE-wrapped", now),
+        )
+    user_id = insert_user(conn, tenant_id, clock)
+    grant_role_row(conn, user_id, "officer", clock)
+    return user_id
+
+
 @dataclass(frozen=True)
 class PopulatedChurch:
     church: Church
@@ -590,11 +652,7 @@ def populate_church(pool: Pool, clock: FakeClock) -> PopulatedChurch:
             (tid, payout_id, fake_ref("txn"), gift_id, now),
         )
         user_id = insert_user(conn, tid, clock)
-        conn.execute(
-            "insert into user_roles (tenant_id, user_id, role, granted_at)"
-            " values (%s, %s, 'officer', %s)",
-            (tid, user_id, now),
-        )
+        grant_role_row(conn, user_id, "officer", clock)
         conn.execute(
             "insert into month_signoffs (tenant_id, month, signed_by, signed_at, totals)"
             " values (%s, '2026-11-01', %s, %s, '{}')",
@@ -623,12 +681,7 @@ def populate_church(pool: Pool, clock: FakeClock) -> PopulatedChurch:
                 now,
             ),
         )
-        conn.execute(
-            "insert into audit_log (tenant_id, occurred_at, actor_kind, actor_id, action,"
-            " subject_kind, subject_id, data)"
-            " values (%s, %s, 'system', 'tests', 'test.populate', 'church', %s, '{}')",
-            (tid, now, str(tid)),
-        )
+        append_audit_row(conn, tid, clock, action="test.populate", subject_id=str(tid))
         conn.execute(
             "insert into outbox_emails (tenant_id, kind, template_version, recipient_sealed,"
             " params_sealed, dedupe_key, created_at, send_after)"
@@ -655,6 +708,38 @@ def populate_church(pool: Pool, clock: FakeClock) -> PopulatedChurch:
             " amount_cents, claimed_gift_id, reason_code, seen_at)"
             " values (%s, %s, %s, 5000, %s, 'duplicate_payment', %s)",
             (tid, account, fake_ref("pi"), gift_id, now),
+        )
+        # Tables added by migration 0002.
+        conn.execute(
+            "insert into sign_in_requests (tenant_id, kind, email_bidx, email_bidx_key_version,"
+            " requested_at) values (%s, 'giver', %s, 1, %s)",
+            (tid, fake_bidx(IndexPurpose.GIVER_EMAIL, giver_email(1)), now),
+        )
+        conn.execute(
+            "insert into payout_status_changes (tenant_id, payout_id, from_status, to_status,"
+            " seen_at) values (%s, %s, 'paid', 'failed', %s)",
+            (tid, payout_id, now),
+        )
+        conn.execute(
+            "insert into rate_check_payments (tenant_id, payment_ref, counted_at)"
+            " values (%s, %s, %s)",
+            (tid, fake_ref("pi"), now),
+        )
+        conn.execute(
+            "insert into stuck_items (tenant_id, kind, subject_id, tries, last_error_code,"
+            " first_failed_at, last_failed_at) values (%s, 'outbox_email', %s, 1, 'test', %s, %s)",
+            (tid, fake_ref("ob"), now, now),
+        )
+        snapshot = conn.execute(
+            "insert into totals_snapshots (tenant_id, year, seq, watermark_at, published_at)"
+            " values (%s, 2026, 1, %s, %s) returning id",
+            (tid, now, now),
+        ).fetchone()
+        assert snapshot is not None
+        conn.execute(
+            "insert into totals_snapshot_cells (tenant_id, snapshot_id, fund_id, hidden,"
+            " net_cents) values (%s, %s, %s, false, 4900)",
+            (tid, snapshot[0], fund_id),
         )
     return PopulatedChurch(
         church=church, giver_id=giver_id, fund_id=fund_id, gift_id=gift_id, user_id=user_id

@@ -236,6 +236,10 @@ def record_answer(
                 payment_ref=present(result.payment_ref),
                 method_kind=method.kind,
                 payment_created_at=answer.created_at or at,
+                # FIX-PHASE(scheduler): the processor's time and amount (PaymentState after
+                # fetch_payment), never our clock (decision 1, 6).
+                succeeded_at=answer.created_at or at,
+                amount_cents=gift.total_cents,
                 payment_method_id=method.id,
                 funding=(answer.funding or method.funding) if card else None,
                 card_brand=(answer.card_brand or method.card_brand) if card else None,
@@ -315,13 +319,14 @@ def after_failure(
         at=place.at,
     )  # fmt: skip
     if code in BLOCKS_PAYMENT_METHOD:
-        deps.ledger.set_next_attempt(conn, gift.id, None)
+        deps.ledger.set_next_attempt(conn, gift.id, None, at=place.at)
         block_method(deps, conn, method, code, at=place.at)
         return
     failures = repo.count_attempts(conn, gift.id, ("failed", "requires_action"))
     days = next_retry_in_days(method.kind, code, failures)
+    # FIX-PHASE(scheduler): cap the retry date at due_date + RETRY_EXPIRES_AFTER (decision 4).
     deps.ledger.set_next_attempt(
-        conn, gift.id, None if days is None else place.today + timedelta(days=days)
+        conn, gift.id, None if days is None else place.today + timedelta(days=days), at=place.at
     )
 
 
@@ -419,7 +424,7 @@ def cancel_gift(
     zone: str,
     at: datetime,
 ) -> None:
-    deps.ledger.set_next_attempt(conn, gift_id, None)
+    deps.ledger.set_next_attempt(conn, gift_id, None, at=at)
     deps.ledger.move_gift(conn, gift_id, GiftStatus.CANCELLED, reason=reason, at=at, zone=zone)
 
 

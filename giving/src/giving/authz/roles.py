@@ -19,12 +19,17 @@ Every grant and removal is written to the church's audit log in the same transac
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 from datetime import datetime
 from typing import TYPE_CHECKING
 
-from giving.contracts.audit import AuditFunction, JsonValue, SubjectRef
-from giving.contracts.authz import CHURCH_ROLES, Principal, PrincipalKind, Role
+from giving.contracts.audit import AuditFunction
+from giving.contracts.authz import (
+    CHURCH_ROLES,
+    STEWARD_GRANT_DELAY,
+    Principal,
+    PrincipalKind,
+    Role,
+)
 from giving.core.errors import Conflict, InvalidInput, NotFound, PermissionDenied
 from giving.core.ids import TenantId, UserId
 
@@ -42,11 +47,11 @@ _OFFICERS = "select count(*) from user_roles where role = 'officer'"
 # every name in contracts.scheduler.LockName.
 _LOCK = "select pg_advisory_xact_lock(hashtextextended(%s, 0))"
 LOCK_NAME = "giving.user_roles"
-_GRANT = (
-    "insert into user_roles (tenant_id, user_id, role, granted_at, granted_by)"
-    " values (%s, %s, %s, %s, %s)"
-)
-_REMOVE = "delete from user_roles where user_id = %s and role = %s"
+# Migration 0002 (decision 16): user_roles is written only by these database functions,
+# which write the role.granted / role.removed / role.grant_cancelled entry themselves.
+_GRANT = "select role_grant(%s, %s, %s, %s, %s, %s, %s)"
+_REMOVE = "select role_remove(%s, %s, %s, %s, %s)"
+# FIX-PHASE(authz-audit): count only rows effective at the caller's time (decision 16).
 _ROLES_OF = "select role from user_roles where user_id = %s"
 
 
@@ -81,20 +86,6 @@ class Roles:
         self._audit = audit
         self._vault = vault
 
-    def _log(
-        self, conn: Conn, by: Principal, action: str, user_id: UserId, role: Role, at: datetime
-    ) -> None:
-        data: Mapping[str, JsonValue] = {"role": role.value}
-        self._audit(
-            conn,
-            actor=by,
-            action=action,
-            subject=SubjectRef(kind="user", id=str(user_id)),
-            data=data,
-            occurred_at=at,
-            vault=self._vault,
-        )
-
     def roles_of(self, conn: Conn, user_id: UserId) -> frozenset[Role]:
         """The roles a user holds now (``AuthApi.principal_for`` reads them each request)."""
         rows = conn.execute(_ROLES_OF, (user_id,)).fetchall()
@@ -111,8 +102,13 @@ class Roles:
         _check_user(conn, user_id)
         if conn.execute(_HOLDS, (user_id, role.value)).fetchone() is not None:
             raise Conflict("the user already holds that role")
-        conn.execute(_GRANT, (tenant_id, user_id, role.value, at, by.user_id))
-        self._log(conn, by, "role.granted", user_id, role, at)
+        # FIX-PHASE(authz-audit): alert every officer on a steward grant, list and cancel
+        # pending grants (decision 16).
+        effective = at + STEWARD_GRANT_DELAY if role is Role.STEWARD else at
+        conn.execute(
+            _GRANT,
+            (user_id, role.value, by.user_id, by.kind.value, by.actor_id, effective, at),
+        )
 
     def remove_role(
         self, conn: Conn, user_id: UserId, role: Role, *, by: Principal, at: datetime
@@ -126,5 +122,4 @@ class Roles:
             [(officers,)] = conn.execute(_OFFICERS).fetchall()
             if officers <= 1:
                 raise Conflict("a church always keeps at least one officer")
-        conn.execute(_REMOVE, (user_id, role.value))
-        self._log(conn, by, "role.removed", user_id, role, at)
+        conn.execute(_REMOVE, (user_id, role.value, by.kind.value, by.actor_id, at))

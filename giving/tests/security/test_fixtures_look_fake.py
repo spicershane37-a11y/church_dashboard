@@ -6,6 +6,7 @@ The patterns are assembled from pieces so that this file does not match itself.
 
 from __future__ import annotations
 
+import ast
 import re
 from pathlib import Path
 
@@ -120,21 +121,49 @@ def test_the_factories_only_make_obviously_fake_values() -> None:
     assert "FAKE" in factories.fake_ref("cus")
 
 
+def _slug_functions_without_the_counter(source: str) -> list[int]:
+    """Lines of functions that format a ``test-church-...`` slug from a number without calling
+    ``next_church_number`` themselves."""
+    tree = ast.parse(source)
+    bad = []
+    for func in ast.walk(tree):
+        if not isinstance(func, ast.FunctionDef | ast.AsyncFunctionDef):
+            continue
+        formats = any(
+            isinstance(node, ast.JoinedStr)
+            and any(
+                isinstance(part, ast.Constant) and "test-church-" in str(part.value)
+                for part in node.values
+            )
+            and any(isinstance(part, ast.FormattedValue) for part in node.values)
+            for node in ast.walk(func)
+        )
+        counts = any(
+            isinstance(node, ast.Call)
+            and getattr(node.func, "id", getattr(node.func, "attr", None)) == "next_church_number"
+            for node in ast.walk(func)
+        )
+        if formats and not counts:
+            bad.append(func.lineno)
+    return bad
+
+
 def test_church_slugs_come_from_the_one_shared_counter() -> None:
     """Every numbered ``test-church-NNN`` slug is drawn from ``factories.next_church_number``.
 
     A second counter in the same namespace collided once the merged suite had made about 500
-    churches (the ten Phase 1 tenancy failures). Only ``factories.py`` may format the slug.
+    churches (the ten Phase 1 tenancy failures). Any function that formats such a slug must
+    take its number from the shared counter itself.
     """
-    pattern = re.compile(r"test-church-\{")
     offenders = [
-        relative(path)
+        f"{relative(path)}:{line}"
         for path in sorted((GIVING_ROOT / "tests").rglob("*.py"))
         if path.name != "factories.py"
-        and pattern.search(path.read_text(encoding="utf-8"))
-        and "next_church_number" not in path.read_text(encoding="utf-8")
+        for line in _slug_functions_without_the_counter(path.read_text(encoding="utf-8"))
     ]
     assert offenders == []
+    sample = "def f():\n    n = 500\n    return f'test-church-{n:03d}'\n"
+    assert _slug_functions_without_the_counter(sample) == [1]
     numbers = [factories.next_church_number() for _ in range(3)]
     assert numbers == sorted(numbers)
     assert len(set(numbers)) == 3

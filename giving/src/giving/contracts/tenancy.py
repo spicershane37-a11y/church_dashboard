@@ -16,9 +16,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Final, Protocol
 
-from giving.contracts.authz import ChurchPolicy
+from giving.contracts.authz import Action, ChurchPolicy
 from giving.contracts.settings import ChurchProfile, Features, FeeRates, Limits
 from giving.contracts.states import GlobalSwitch, TenantStatus
 
@@ -71,8 +71,21 @@ class Switches:
         }[switch]
 
 
+ACTIVATION_ACTION: Final = Action.MANAGE_SETTINGS
+"""The action that guards a church's own activation and stepping back to ``pending``
+(``ChurchAdmin.set_church_status``; contract-gaps 60), with a fresh code."""
+
+
+class FirstChurchKeys(Protocol):
+    """Makes a new church's first data keys, wrapped (P02's ``vault.first_church_keys``):
+    ``(kek_id, kek_version, seal_key_wrapped, index_key_wrapped)``. Pure: no database."""
+
+    def __call__(self, tenant_id: TenantId) -> tuple[str, int, bytes, bytes]: ...
+
+
 class TenancyApi(Protocol):
-    """P01. Errors: ``NotFound``, ``SwitchedOff``, ``Conflict``, ``InvalidInput``."""
+    """P01. Errors: ``NotFound``, ``SwitchedOff``, ``Conflict``, ``InvalidInput``,
+    ``PermissionDenied`` (a church may not make that status change itself)."""
 
     def get_tenant(self, conn: Conn) -> TenantRecord:
         """The church of this ``tenant_tx``."""
@@ -123,9 +136,12 @@ class TenancyApi(Protocol):
     def set_status(
         self, conn: Conn, tenant_id: TenantId, status: TenantStatus, *, at: datetime
     ) -> None:
-        """Through ``set_tenant_status``: in a ``tenant_tx`` only for that church; in a
-        ``service_tx`` for any. ``active`` needs an active processor account and a complete
-        profile (the database refuses otherwise)."""
+        """Through ``set_tenant_status``. In a ``tenant_tx`` a church may only move itself
+        ``pending -> active`` and ``active -> pending``; every other move is the operator's,
+        in a ``service_tx`` (decision D31; migration 0002 enforces it, review tenancy T6).
+        ``active`` needs an active processor account with a webhook secret, a complete
+        profile, both data keys, and at least one **active** officer (decisions 26, 27); the
+        database refuses otherwise. Bad enum values raise ``InvalidInput`` (review T10)."""
         ...
 
     # Service scope.
@@ -144,7 +160,23 @@ class TenancyApi(Protocol):
         limits: Limits | None = None,
     ) -> TenantId:
         """*Service.* A new ``pending`` church with its settings (defaults where ``None``)
-        and rate-check row, atomically, through ``create_tenant``."""
+        and rate-check row through ``create_tenant``, **and its first data keys** through
+        ``add_first_church_keys`` in the same transaction (decision 26; the keys come from
+        ``FirstChurchKeys``, which the implementation is built with). The time zone may be
+        changed later only while the church has no succeeded gift (review T9)."""
+        ...
+
+    def tenant_by_id(self, conn: Conn, tenant_id: TenantId) -> TenantRecord | None:
+        """*Service.* A church by id, whatever its status (for ``SlugLookup``)."""
+        ...
+
+    def churches_for_jobs(self, conn: Conn, *, charging: bool) -> list[TenantId]:
+        """*Service.* The churches a job visits (decision 28). ``charging=True`` (the daily
+        run): ``active`` churches only. ``charging=False`` (the resolver, the event catch-up,
+        payout pulls, the self-check, the outbox, expiring abandoned pages): every church that
+        is not ``pending`` with no history, i.e. ``active``, ``suspended`` and ``closed``
+        churches too, so money already in flight is resolved and recorded. Those jobs never
+        start a charge."""
         ...
 
     def tenant_by_slug(self, conn: Conn, slug: str) -> TenantRecord | None:
@@ -153,7 +185,7 @@ class TenancyApi(Protocol):
         ...
 
     def active_tenants(self, conn: Conn) -> list[TenantId]:
-        """*Service.* Churches the jobs (scheduler, resolver, catch-up, payouts) visit."""
+        """*Service.* ``active`` churches: ``churches_for_jobs(charging=True)``."""
         ...
 
     def set_global_switch(
@@ -166,5 +198,7 @@ class TenancyApi(Protocol):
         changed_by: str,
         at: datetime,
     ) -> None:
-        """*Service.* The operator's off switch. ``changed_by`` is an operator label."""
+        """*Service.* The operator's off switch. ``changed_by`` is an operator label. The
+        operator's command writes ``switch.global`` to **every** non-closed church's audit log
+        (decision 35); turning giving off skips that day's recurring gifts for good."""
         ...

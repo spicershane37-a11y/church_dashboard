@@ -490,7 +490,9 @@ class DbLedger:
         assert found is not None
         return _attempt(found)
 
-    def set_next_attempt(self, conn: Conn, gift_id: GiftId, on: date | None) -> None:
+    def set_next_attempt(
+        self, conn: Conn, gift_id: GiftId, on: date | None, *, at: object = None
+    ) -> None:
         self.calls.append("set_next_attempt")
         conn.execute("update gifts set next_attempt_on = %s where id = %s", (on, gift_id))
 
@@ -591,6 +593,8 @@ class FakeCheckout:
             payment_ref=payment.payment_ref,
             method_kind=payment.method_kind or MethodKind.CARD,
             payment_created_at=payment.created_at,
+            succeeded_at=payment.succeeded_at or payment.created_at,
+            amount_cents=payment.amount_cents,
         )
         self.ledger.move_gift(conn, gift.id, to, reason="payment_succeeded", at=at, zone=ZONE,
                               attempt_id=attempt_id, payment=facts)  # fmt: skip

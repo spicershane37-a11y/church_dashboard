@@ -44,7 +44,14 @@ from giving.core.errors import InvalidInput
 from giving.core.ids import GiverId, OutboxEmailId, TenantId, UserId, new_uuid
 from giving.db.pool import Conn, Pool
 from giving.db.tx import tenant_tx
-from tests.fixtures.factories import Church, fake_bidx, giver_email, make_church, user_email
+from tests.fixtures.factories import (
+    Church,
+    fake_bidx,
+    giver_email,
+    grant_role_row,
+    make_church,
+    user_email,
+)
 
 FAKE_SEAL_ROOT = b"FAKE-test-seal-root-not-a-secret"
 FAKE_INDEX_ROOT = b"FAKE-test-index-root-not-a-secret"
@@ -264,11 +271,7 @@ class Kit:
         user_id, email = self.invite(church)
         with tenant_tx(self.pool, church.tenant_id) as conn:
             for role in roles:
-                conn.execute(
-                    "insert into user_roles (tenant_id, user_id, role, granted_at)"
-                    " values (%s, %s, %s, %s)",
-                    (church.tenant_id, user_id, role, self.now()),
-                )
+                grant_role_row(conn, user_id, role, self.clock)
         session = self.user_link_session(church, email)
         secret = self.enrol(church, user_id)
         assert self.confirm(church, session.token, self.code(secret))

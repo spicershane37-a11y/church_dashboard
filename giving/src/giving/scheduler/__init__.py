@@ -6,11 +6,11 @@
 ``docs/build-notes/scheduler.md`` for how it is wired in.
 """
 
+from giving.contracts.scheduler import ScheduleChange
 from giving.scheduler.calendar import next_due_date
 from giving.scheduler.charging import SchedulerDeps
 from giving.scheduler.resolver import ResolveReport
 from giving.scheduler.runner import Outcome, RunReport
-from giving.scheduler.schedules import ScheduleChange
 from giving.scheduler.service import Scheduler
 
 __all__ = [

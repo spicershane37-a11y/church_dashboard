@@ -35,6 +35,10 @@ GOOD: dict[TemplateKind, dict[str, Any]] = {
     T.OFFICER_ALERT: {"alert": "rate_mismatch", "subject_id": "po_FAKE000001", "day": "2026-12-01"},
     T.AUDIT_MONTHLY_SUMMARY: {"month": "2026-11", "head_seq": 0, "head_hash": "0" * 64},
     T.OPERATOR_ACCESS_NOTICE: {"audit_seq": 1},
+    T.GIFT_NOT_CONFIRMED: {"gift_id": ID, "attempt_id": ID},
+    T.GIFT_SKIPPED: {"schedule_id": ID, "day": "2026-12-01"},
+    T.STATEMENT_RESEND: {"statement_id": ID, "audit_seq": 3},
+    T.AUDIT_DIGEST: {"week": "2026-W49", "head_seq": 0, "head_hash": "0" * 64},
 }
 
 
@@ -51,6 +55,7 @@ def test_every_kind_has_a_recipient_kind_and_good_parameters() -> None:
     [
         (T.GIFT_RECEIPT, {"gift_id": "giver001@example.test"}),
         (T.GIFT_RECEIPT, {"gift_id": 12}),
+        (T.AUDIT_DIGEST, {"week": "2026-W54", "head_seq": 0, "head_hash": "0" * 64}),
         (T.GIFT_RECEIPT, {"gift_id": ID, "note": "thanks"}),
         (T.GIFT_FAILED, {"failure_code": "Your card is bad"}),
         (T.OFFICER_ALERT, {"alert": "anything"}),

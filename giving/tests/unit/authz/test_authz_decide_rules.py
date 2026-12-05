@@ -13,6 +13,7 @@ from hypothesis import strategies as st
 from giving.authz import decide, effective_roles, roles_holding
 from giving.contracts.authz import (
     OWN_RECORD_ACTIONS,
+    POLICY_FLOOR,
     REASON_REQUIRED,
     STEP_UP_REQUIRED,
     Action,
@@ -288,6 +289,8 @@ church_roles = [r for r in Role if r is not Role.GIVER]
 def policies(draw: st.DrawFn) -> ChurchPolicy:
     widen = draw(st.dictionaries(st.sampled_from(church_roles), action_sets, max_size=3))
     narrow = draw(st.dictionaries(st.sampled_from(list(Role)), action_sets, max_size=3))
+    if Role.OFFICER in narrow:  # decision 18: the floor cannot be narrowed away
+        narrow[Role.OFFICER] = narrow[Role.OFFICER] - POLICY_FLOOR
     own = draw(st.frozensets(st.sampled_from(sorted(OWN_RECORD_ACTIONS))))
     return ChurchPolicy(
         widen={**widen, Role.GIVER: own},

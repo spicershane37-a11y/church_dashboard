@@ -91,7 +91,8 @@ class ProviderEventOutcome(StrEnum):
     APPLIED = "applied"
     IGNORED = "ignored"
     RETRY_LATER = "retry_later"  # our own record was not ready yet
-    FAILED = "failed"
+    FAILED = "failed"  # final; always with an officer alert (R1)
+    SKIPPED = "skipped"  # no object id, or a kind we do not act on (decision 31)
 
 
 class SchedulerRunOutcome(StrEnum):
@@ -125,6 +126,22 @@ class DataKeyKind(StrEnum):
 
     SEAL = "seal"  # AES-256-GCM key for sealed values
     INDEX = "index"  # HMAC-SHA256 key for blind indexes
+
+
+class SignInRequestStatus(StrEnum):
+    """``sign_in_requests.status`` (decision 22)."""
+
+    QUEUED = "queued"
+    PROCESSED = "processed"  # a link was sent, or the email is not known: the same to anyone
+    SET_ASIDE = "set_aside"
+
+
+class StuckItemStatus(StrEnum):
+    """``stuck_items.status`` (R1, R2)."""
+
+    FAILING = "failing"  # failed at least once, still being tried
+    SET_ASIDE = "set_aside"  # tried ``SET_ASIDE_AFTER_TRIES`` times; alerted; skipped by sweeps
+    RESOLVED = "resolved"  # it later succeeded, or a person dealt with it
 
 
 class UnmatchedStatus(StrEnum):

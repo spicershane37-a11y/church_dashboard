@@ -13,7 +13,7 @@ import pytest
 from psycopg import errors, sql
 
 from giving.contracts.ledger import GIFT_TRANSITIONS, GiftStatus
-from giving.contracts.provider import Capabilities, KeyKind
+from giving.contracts.provider import ALL_MONEY_ROUTES, Capabilities, KeyKind
 from giving.core.clock import FakeClock
 from giving.db import tenant_tx
 from giving.db.pool import Conn, Pool
@@ -338,14 +338,56 @@ def test_another_churchs_mismatch_does_not_block_this_church(
         )
 
 
-def _account(conn: Conn, tid: object, clock: FakeClock, caps: dict[str, object], mode: str) -> None:
+def _account(
+    conn: Conn,
+    tid: object,
+    clock: FakeClock,
+    caps: dict[str, object],
+    mode: str,
+    *,
+    with_secret: bool = True,
+) -> None:
     now = clock.now()
     conn.execute(
-        "insert into provider_accounts (tenant_id, processor, mode, key_sealed, capabilities,"
-        " capabilities_probed_at, status, created_at, updated_at)"
-        " values (%s, 'stripe', %s, %s, %s, %s, 'active', %s, %s)",
-        (tid, mode, fake_sealed(), json.dumps(caps), now, now, now),
-    )
+        "insert into provider_accounts (tenant_id, processor, mode, key_sealed,"
+        " webhook_secret_sealed, capabilities, capabilities_probed_at, status, created_at,"
+        " updated_at) values (%s, 'stripe', %s, %s, %s, %s, %s, 'active', %s, %s)",
+        (tid, mode, fake_sealed(), fake_sealed() if with_secret else None, json.dumps(caps), now,
+         now, now),
+    )  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    "routes",
+    [[], sorted(r.value for r in ALL_MONEY_ROUTES)[1:], None],
+    ids=["none", "one-missing", "absent"],
+)
+def test_an_account_is_active_only_when_every_money_route_was_refused(
+    app_pool: Pool, clock: FakeClock, routes: list[str] | None
+) -> None:
+    """Decision 29: the probe must have seen the processor refuse every money route."""
+    church = make_church(app_pool, clock)
+    caps: dict[str, object] = {**SAFE_CAPABILITIES.to_json(), "livemode": True}
+    if routes is None:
+        del caps["refused_routes"]
+    else:
+        caps["refused_routes"] = routes
+    with (
+        pytest.raises(errors.CheckViolation, match="active_refused_every_route"),
+        tenant_tx(app_pool, church.tenant_id) as conn,
+    ):
+        _account(conn, church.tenant_id, clock, caps, "live")
+
+
+def test_an_active_account_has_its_webhook_secret(app_pool: Pool, clock: FakeClock) -> None:
+    """Contract-gaps 14: the secret may come after the account, but before it is active."""
+    church = make_church(app_pool, clock)
+    caps = {**SAFE_CAPABILITIES.to_json(), "livemode": True}
+    with (
+        pytest.raises(errors.CheckViolation, match="active_has_webhook_secret"),
+        tenant_tx(app_pool, church.tenant_id) as conn,
+    ):
+        _account(conn, church.tenant_id, clock, caps, "live", with_secret=False)
 
 
 @pytest.mark.parametrize(
@@ -384,6 +426,7 @@ def test_a_safe_live_account_can_be_active_but_only_one_at_a_time(
         can_create_payments=True,
         key_kind=KeyKind.RESTRICTED,
         livemode=True,
+        refused_routes=ALL_MONEY_ROUTES,
     )
     with tenant_tx(app_pool, church.tenant_id) as conn:
         _account(conn, church.tenant_id, clock, dict(live.to_json()), "live")

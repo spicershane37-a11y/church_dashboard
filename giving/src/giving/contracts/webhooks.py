@@ -33,6 +33,12 @@ if TYPE_CHECKING:
 
 WEBHOOK_PATH: Final = "/hooks/{tenant_id}/{provider_account_id}"
 
+EVENT_SET_ASIDE_AFTER_TRIES: Final = 10
+"""An event that still cannot be applied after this many tries (a permanent ``ObjectGone``
+at once) is finished ``failed``, an officer alert (``AlertCode.EVENT_FAILED``, subject the
+event id) is queued in the same transaction, and catch-up moves past it: one event never pins
+the cursor (decision 31, R1, R2; review webhooks F2, F3)."""
+
 
 @dataclass(frozen=True, slots=True)
 class WebhookReply:
@@ -55,12 +61,26 @@ class WebhookApi(Protocol):
         headers: Mapping[str, str],
     ) -> WebhookReply:
         """Verify on the exact raw body, record, fetch, apply (module docstring). The body
-        is never stored or logged."""
+        is never stored or logged.
+
+        Order (decision 32): the signature is checked first with
+        ``ProviderFactory.verifier_for_account`` (no key opened, nothing audited); only a
+        verified event binds the account to act. A refused post writes nothing and leaves
+        no audit row (it raises inside the transaction so nothing commits). I1 rate-limits
+        unsigned posts per church and per address (``LimitPurpose.WEBHOOK_PER_CHURCH``,
+        ``WEBHOOK_PER_ADDRESS``) before calling this, and answers 400 and 404 with identical
+        bodies. An event of a kind we do not act on, or with no object id, is recorded
+        ``skipped`` and answered 200. No database transaction is held open across a
+        processor call (R5): record and claim, commit, fetch, then apply in a new transaction
+        that re-locks the event row (review F8)."""
         ...
 
     def catch_up(self, tenant_id: TenantId) -> int:
         """Under ``LockName.EVENTS_CATCH_UP``: read ``list_events_since(events_cursor)`` for
-        each of the church's accounts, apply any event not yet recorded, and move
-        ``provider_accounts.events_cursor`` and ``events_caught_up_at``. Returns how many
-        events it applied."""
+        each of the church's non-pending accounts (one account that cannot be opened never
+        stops the others; review F4), apply any event not yet recorded, and move
+        ``provider_accounts.events_cursor`` and ``events_caught_up_at``. A ``retry_later``
+        event holds the cursor only until ``EVENT_SET_ASIDE_AFTER_TRIES``; ``CursorExpired``
+        resets the cursor and alerts. Visits suspended and closed churches (decision 28).
+        Returns how many events it applied."""
         ...

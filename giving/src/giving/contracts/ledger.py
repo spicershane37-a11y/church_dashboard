@@ -36,11 +36,13 @@ from giving.core.ids import (
     PaymentMethodId,
     ProviderAccountId,
     ScheduleId,
+    UnmatchedPaymentId,
     UserId,
 )
 from giving.core.money import Cents, SignedCents
 
 if TYPE_CHECKING:
+    from giving.contracts.authz import BreakdownCell
     from giving.contracts.settings import FeeRate
     from giving.contracts.vault import KeyVault
     from giving.db.pool import Conn
@@ -415,12 +417,27 @@ class AttemptOutcome:
 @dataclass(frozen=True, slots=True)
 class PaymentFacts:
     """What the processor reported about the payment that moved a gift (taken from
-    ``PaymentState``/``CheckoutResult``). ``payment_created_at`` feeds
-    ``effective_date_for``."""
+    ``PaymentState``/``CheckoutResult``).
+
+    * ``payment_created_at``: when the processor created the payment (bank gifts are dated
+      by it, ``effective_date_for``).
+    * ``succeeded_at``: **when the money was taken, by the processor's clock**
+      (``PaymentState.succeeded_at``; decision 1, review ledger H1). Never the time we
+      handled the message. ``gifts.succeeded_at`` and a card gift's ``effective_date`` come
+      from it. When a caller truly has no processor time (a ``ChargeResult`` answered
+      synchronously, which carries none), it passes the payment's ``created_at`` read back
+      with ``fetch_payment``; it never passes its own clock.
+    * ``amount_cents``: what the processor took. ``move_gift`` to ``succeeded`` refuses
+      (``Conflict``) unless it equals the gift's ``total_cents`` (decision 6, review ledger M7);
+      the caller then records an unmatched payment (``UnmatchedReason.AMOUNT_DIFFERS``) and
+      alerts.
+    """
 
     payment_ref: str
     method_kind: MethodKind
     payment_created_at: datetime
+    succeeded_at: datetime
+    amount_cents: Cents
     payment_method_id: PaymentMethodId | None = None
     funding: Funding | None = None
     card_brand: CardBrand | None = None
@@ -439,6 +456,17 @@ class FundTotal:
     net_cents: SignedCents
     gift_count: int
     giver_count: int
+
+
+@dataclass(frozen=True, slots=True)
+class AdjustmentRecord:
+    id: AdjustmentId
+    gift_id: GiftId
+    kind: AdjustmentKind
+    amount_cents: SignedCents
+    processor_ref: str
+    effective_date: date
+    recorded_at: datetime
 
 
 @dataclass(frozen=True, slots=True)
@@ -478,7 +506,30 @@ class LedgerApi(Protocol):
     def get_gift(self, conn: Conn, gift_id: GiftId) -> GiftRecord: ...
     def gift_by_payment_ref(self, conn: Conn, payment_ref: str) -> GiftRecord | None: ...
     def gift_by_checkout_ref(self, conn: Conn, checkout_ref: str) -> GiftRecord | None: ...
-    def set_checkout_ref(self, conn: Conn, gift_id: GiftId, checkout_ref: str) -> None: ...
+    def set_checkout_ref(
+        self, conn: Conn, gift_id: GiftId, checkout_ref: str, *, at: datetime
+    ) -> None:
+        """Name the hosted page of a ``created``/``pending`` gift, on the gift **and** on its
+        open checkout attempt (the attempt's ``checkout_ref`` setter; contract-gaps 69).
+        ``Conflict`` if the gift or its open attempt already names a different page (review
+        ledger M4). ``at`` stamps ``updated_at``."""
+        ...
+
+    def get_attempt(
+        self, conn: Conn, attempt_id: AttemptId, *, for_update: bool = False
+    ) -> AttemptRecord:
+        """One attempt (``NotFound`` if none in this church). ``for_update`` locks its row
+        until the transaction ends (the resolver and webhooks lock before writing). Other
+        packages read attempts only through this and ``latest_attempt``, never the table
+        (contract-gaps 25)."""
+        ...
+
+    def latest_attempt(
+        self, conn: Conn, gift_id: GiftId, *, kind: AttemptKind | None = None
+    ) -> AttemptRecord | None:
+        """The gift's attempt with the highest ``attempt_no`` (of ``kind``, if given)."""
+        ...
+
     def gifts_for_giver(
         self, conn: Conn, giver_id: GiverId, page: PageRequest
     ) -> Page[GiftRecord]: ...
@@ -499,14 +550,47 @@ class LedgerApi(Protocol):
         """**The one function that changes a gift's status** (BUILD P03). In one
         transaction it locks the gift, checks ``GIFT_TRANSITIONS``, writes the
         ``gift_events`` row and updates the gift. Moving to ``succeeded`` needs ``payment``
-        and sets ``succeeded_at = at`` and ``effective_date = effective_date_for(
-        payment.method_kind, payment.payment_created_at, at, zone)``; ``zone`` is the
-        church's ``tenant_settings.time_zone``. A move to the status the gift already has
-        returns the gift unchanged (so a repeated webhook is harmless)."""
+        and sets ``succeeded_at = payment.succeeded_at`` and ``effective_date =
+        effective_date_for(payment.method_kind, payment.payment_created_at,
+        payment.succeeded_at, zone)`` (decision 1); ``zone`` is the church's
+        ``tenant_settings.time_zone``. ``at`` is when we recorded the move (the event's
+        ``occurred_at``; totals count by it, ``TotalsApi``).
+
+        Refusals (``Conflict``) the caller turns into an unmatched payment and an alert:
+        ``payment.amount_cents != total_cents`` (decision 6); a payment of another method kind
+        than the gift's (decision 5, ``UnmatchedReason.METHOD_KIND_DIFFERS``); a payment while
+        the gift already has a different ``payment_ref``, **even when the status would not
+        change** (review ledger M1); ``succeeded`` with an ``attempt_id`` whose attempt is not
+        ``succeeded``/``processing`` or while another attempt of the gift is open (review M3,
+        webhooks F9). A move to the status the gift already has, with the same payment (or
+        none), returns the gift unchanged (so a repeated webhook is harmless)."""
         ...
 
-    def set_next_attempt(self, conn: Conn, gift_id: GiftId, on: date | None) -> None:
-        """The date of the next retry of a ``failed`` gift, or ``None`` for no more."""
+    def set_next_attempt(
+        self, conn: Conn, gift_id: GiftId, on: date | None, *, at: datetime
+    ) -> None:
+        """The date of the next retry of a ``failed`` gift, or ``None`` for no more. Only the
+        scheduler's ``record_failure`` and its runner call it (decision 7). A retry date is
+        never later than ``due_date + RETRY_EXPIRES_AFTER`` (``contracts.scheduler``;
+        decision 4); past that the scheduler expires the gift instead."""
+        ...
+
+    def settle_unknown(
+        self,
+        conn: Conn,
+        attempt_id: AttemptId,
+        *,
+        outcome: AttemptOutcome,
+        payment: PaymentFacts | None,
+        by: UserId,
+        at: datetime,
+        zone: str,
+    ) -> GiftRecord:
+        """A person settles an attempt whose outcome is ``unknown`` (contract-gaps 82; review
+        ledger M3): in one call it finishes the attempt with ``outcome`` and moves the gift
+        to the matching status with reason ``person_decided`` (``succeeded`` needs
+        ``payment``). The caller decided ``SETTLE_UNKNOWN`` (officer, fresh code) and writes
+        its audit entry in the same transaction."""
         ...
 
     # Attempts.
@@ -514,12 +598,21 @@ class LedgerApi(Protocol):
         self, conn: Conn, gift_id: GiftId, *, kind: AttemptKind, at: datetime
     ) -> AttemptRecord:
         """Write the next attempt (number, idempotency key and amount derived from the gift)
-        **before** the processor is asked. ``Conflict`` if one is already open."""
+        **before** the processor is asked. ``Conflict`` if one is already open, or if any
+        attempt of the gift has ``succeeded`` or carries a payment and is not
+        ``failed``/``not_sent``/``expired`` (review ledger M2: never a second key after money
+        may have moved). **The caller commits this row before calling the processor** (R5)."""
         ...
 
     def finish_attempt(
         self, conn: Conn, attempt_id: AttemptId, outcome: AttemptOutcome, *, at: datetime
-    ) -> AttemptRecord: ...
+    ) -> AttemptRecord:
+        """Record what became of an attempt. ``started -> unknown`` is allowed; the caller
+        then calls ``record_unknown_check(next_check_at=at + 10 minutes)``, which counts as
+        the first check (contract-gaps 24). Writes only if the attempt is still in a state the
+        outcome may follow; ``Conflict`` otherwise (review scheduler M2: a run whose attempt
+        the resolver already marked ``unknown`` must not overwrite it)."""
+        ...
 
     def record_unknown_check(
         self,
@@ -562,9 +655,18 @@ class LedgerApi(Protocol):
         claimed_gift_id: GiftId | None,
         reason: UnmatchedReason,
         at: datetime,
-    ) -> bool:
-        """Record a payment that can be no gift's (False if already recorded). The caller
-        then enqueues an ``officer_alert`` (``AlertCode.UNMATCHED_PAYMENT``)."""
+    ) -> UnmatchedPaymentId | None:
+        """Record a payment that can be no gift's; returns its id, or ``None`` if this
+        ``payment_ref`` is already recorded. The caller then enqueues an ``officer_alert``
+        (``AlertCode.UNMATCHED_PAYMENT``) with **this id** as ``subject_id`` (contract-gaps 17:
+        the same subject whichever package saw the payment).
+
+        **One rule for every caller (decision 5, contract-gaps 16):** a payment is recorded
+        here only once it is ``succeeded`` (a ``processing`` bank debit is not money yet); it
+        is a duplicate when the gift already has a different ``payment_ref``, whatever the
+        gift's status; it is ``GIFT_CANCELLED`` when the gift it names is cancelled;
+        ``METHOD_KIND_DIFFERS`` when its method kind is not the gift's; ``AMOUNT_DIFFERS``
+        when the amount is not the gift's total."""
         ...
 
     def resolve_unmatched_payment(
@@ -616,11 +718,45 @@ class LedgerApi(Protocol):
         """The exact wording accepted (for the confirmation email and a printed copy)."""
         ...
 
+    def list_adjustments(
+        self, conn: Conn, *, payment_ref: str | None = None, gift_id: GiftId | None = None
+    ) -> list[AdjustmentRecord]:
+        """Corrections recorded for one payment or one gift (P08 matches deposit lines with
+        them instead of reading ``adjustments``; reconcile review section 3)."""
+        ...
+
     # Totals (P10 decides what may be shown; I1 shows it).
     def totals_by_fund(self, conn: Conn, *, start: date, end: date) -> Sequence[FundTotal]:
-        """Totals for ``start <= effective_date < end``, one row per fund with money."""
+        """Totals for ``start <= effective_date < end``, one row per fund with money.
+        **Not for screens** (decision 12): only ``TotalsApi`` shows totals, from
+        ``breakdown``. Kept for the reconcile self-check."""
+        ...
+
+    def breakdown(
+        self,
+        conn: Conn,
+        *,
+        year: int,
+        zone: str,
+        recorded_after: datetime | None,
+        recorded_until: datetime,
+    ) -> Sequence[BreakdownCell]:
+        """The standard breakdown's fund-month cells for ``year`` (``TotalsApi``, decision 12),
+        counting what was **recorded** in ``(recorded_after, recorded_until]``: each gift moved
+        to ``succeeded`` in the window, by the local date (``zone``) of that move's event, and
+        each correction recorded in the window, by the local date it was recorded. Each cell
+        carries the exact set of givers behind it. ``recorded_after=None`` means from the
+        beginning. Only cells with money."""
+        ...
+
+    def unsettled_gifts_in_year(self, conn: Conn, *, year: int, zone: str) -> int:
+        """How many gifts that would be dated in ``year`` are still ``pending``,
+        ``processing`` or ``unknown`` (decision 11: no statement for a year while any is)."""
         ...
 
     def statement_lines(self, conn: Conn, giver_id: GiverId, year: int) -> list[StatementLine]:
-        """A giver's gifts for a calendar year (by ``effective_date``) for P11's statement."""
+        """A giver's gifts for a calendar year (by ``effective_date``) for P11's statement,
+        each less **every** refund, return and lost dispute, whatever its date (decision 11).
+        A statement and the year's totals therefore differ by corrections recorded in later
+        years; that is the rule, not a fault."""
         ...

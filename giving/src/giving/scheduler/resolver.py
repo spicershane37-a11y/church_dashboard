@@ -252,7 +252,10 @@ class _Resolver:
                 self._apply(attempt, plan, _answer(payment))
                 return
             resolution = Resolution.NEEDS_PERSON  # it does not match: never guess
-        if resolution is Resolution.NOT_SENT:
+        # FIX-PHASE(scheduler): NEVER_CONFIRMED means failed with OUTCOME_NEVER_CONFIRMED and
+        # **no** automatic retry, giver and officers told (decision 2); this branch still
+        # retries as the old NOT_SENT rule did.
+        if resolution is Resolution.NEVER_CONFIRMED:
             self._not_sent(attempt, plan)
         elif resolution is Resolution.NEEDS_PERSON:
             self._needs_person(attempt)
@@ -284,7 +287,9 @@ class _Resolver:
                 and repo.count_attempts(conn, plan.gift.id, ("not_sent",)) <= MAX_NOT_SENT_RETRIES
             )
             if again:
-                deps.ledger.set_next_attempt(conn, plan.gift.id, place.today + timedelta(days=1))
+                deps.ledger.set_next_attempt(
+                    conn, plan.gift.id, place.today + timedelta(days=1), at=place.at
+                )
             else:
                 cancel_gift(
                     deps, conn, plan.gift.id, GiftEventReason.NOT_WANTED_AT_CHARGE_TIME,

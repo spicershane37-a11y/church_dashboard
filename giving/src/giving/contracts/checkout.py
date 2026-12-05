@@ -20,6 +20,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date, datetime
+from enum import StrEnum
 from typing import TYPE_CHECKING, Protocol
 
 from giving.contracts.ledger import Cadence
@@ -29,7 +30,8 @@ from giving.core.money import Cents
 
 if TYPE_CHECKING:
     from giving.contracts.provider import CheckoutRedirect, CheckoutResult
-    from giving.core.ids import FundId, GiftId, ScheduleId
+    from giving.contracts.scheduler import ScheduleChange
+    from giving.core.ids import AuthorizationId, FundId, GiftId, ScheduleId, TenantId
     from giving.db.pool import Conn
 
 
@@ -39,7 +41,14 @@ class GiftRequest:
     ``cover_fee`` is chosen (the giver picks bank or card on our page first, review H7);
     otherwise ``None`` offers every method the church allows. For a recurring gift,
     ``cadence`` and ``start_date`` (a date in the church's time zone; today means "take the
-    first gift now") are set together."""
+    first gift now") are set together. For twice a month the two anchor days are the start
+    date's day and the day 15 later, wrapping past the month's end (contract-gaps 90); P05
+    never sends a start date that is not a due date of the rule (review scheduler L3).
+
+    ``shown_text_sha256``: the SHA-256 of the authorization text the giver was shown (our page
+    posts it back); ``start`` refuses (``Conflict``, "please review again") when its own
+    rendering differs, so the stored authorization is always the text the giver saw (review
+    checkout F5). ``None`` only for a one-time card gift, which has no authorization text."""
 
     fund_id: FundId
     amount_cents: Cents
@@ -49,6 +58,7 @@ class GiftRequest:
     method_kind: MethodKind | None = None
     cadence: Cadence | None = None
     start_date: date | None = None
+    shown_text_sha256: bytes | None = None
 
     def __post_init__(self) -> None:
         if self.cover_fee and self.method_kind is None:
@@ -62,12 +72,21 @@ class GiftRequest:
 
 @dataclass(frozen=True, slots=True)
 class Completed:
-    """What ``complete_checkout`` found or did. ``already`` is true when an earlier call
-    had already completed it."""
+    """What ``complete_checkout`` found or did. ``already`` is true exactly when this call
+    changed nothing because an earlier one had done it all (review checkout F14)."""
 
     gift_id: GiftId | None
     schedule_id: ScheduleId | None
     already: bool
+
+
+class ReturnOutcome(StrEnum):
+    """What the public return page may say (review checkout F7): thanks only for
+    ``COMPLETED``."""
+
+    COMPLETED = "completed"
+    NOT_FINISHED = "not_finished"  # the page is still open or the processor has not said
+    NOTHING_TO_DO = "nothing_to_do"  # no such gift, or already final: no processor call made
 
 
 class CheckoutApi(Protocol):
@@ -75,16 +94,64 @@ class CheckoutApi(Protocol):
     packages' APIs. Errors: ``SwitchedOff``, ``InvalidInput`` (limits, features),
     ``Conflict``."""
 
-    def start(self, conn: Conn, request: GiftRequest, *, at: datetime) -> CheckoutRedirect:
-        """Validate on the server (``require_giving_enabled``, ``Limits.allows``,
-        ``Features``), find or create the giver, create the gift (and the pending schedule
-        and first gift for a recurring gift), write the attempt, and create the page."""
+    def start(self, tenant_id: TenantId, request: GiftRequest, *, at: datetime) -> CheckoutRedirect:
+        """**Two transactions (decision 5, R5).** First, in a ``tenant_tx`` it opens and
+        commits: validate on the server (``require_giving_enabled``, ``Limits.allows``,
+        ``Features``), find or create the giver, make sure the giver has **one** processor
+        customer (created under ``LockName.CUSTOMER`` before any hosted page, so two tabs
+        never make two customers), create the gift (and the pending schedule and first gift
+        for a recurring gift) and write the attempt. Then, with no transaction open, create
+        the page with the attempt's key. Then, in a second ``tenant_tx``, name the page
+        (``set_checkout_ref``) and move the gift to ``pending``. A crash between leaves a
+        ``created`` gift with a ``started`` checkout attempt, which ``expire_abandoned``
+        settles by replaying ``create_checkout`` with the same key. I1 sends the redirect only
+        after ``start`` returns."""
         ...
 
     def complete_checkout(self, conn: Conn, result: CheckoutResult, *, at: datetime) -> Completed:
-        """Apply a fetched ``CheckoutResult``: complete, expired, or still open (nothing)."""
+        """Apply a fetched ``CheckoutResult``: complete, expired, or still open (nothing).
+
+        **Records the money first (decision 5, R4):** finish the attempt, move the gift,
+        queue the receipt; only then, in a savepoint, store the customer, save the method
+        and activate the schedule. A refusal there (another customer, giver not active,
+        method not ready) is logged by id, alerted to officers, and leaves the schedule
+        ``pending_setup``; it never undoes the gift and never raises out. A payment that does
+        not fit the gift (amount, method kind, cancelled gift, a second payment) is recorded
+        with ``record_unmatched_payment`` **only once it is ``succeeded``**, with an alert.
+        Never raises on a payment that took money (review checkout F1, F3)."""
         ...
 
-    def expire_abandoned(self, conn: Conn, *, at: datetime) -> int:
-        """Cancel gifts (``checkout_expired``) and schedules whose page has expired."""
+    def complete_from_return(
+        self, conn: Conn, *, reference: str, checkout_ref: str | None, at: datetime
+    ) -> ReturnOutcome:
+        """The public return page. Makes no processor call for a gift already final (review
+        F6). I1 rate-limits it per address first (``RETURN_PAGE_PER_ADDRESS``)."""
+        ...
+
+    def expire_abandoned(self, tenant_id: TenantId, *, at: datetime) -> int:
+        """Cancel gifts (``checkout_expired``) and schedules whose page has expired, **each in
+        its own transaction** (R2, review F2/F11): one that fails is recorded in
+        ``stuck_items``, retried on later sweeps, set aside and alerted after its tries; the
+        rest go on. A set-up is cancelled only after asking the processor about its page
+        (``SchedulerApi.set_setup_checkout``) and the giver is told (review F8)."""
+        ...
+
+    def authorization_text_for_change(
+        self, conn: Conn, schedule_id: ScheduleId, change: ScheduleChange, *, at: datetime
+    ) -> str:
+        """The wording the giver is shown for a change to a schedule (contract-gaps 23)."""
+        ...
+
+    def record_change_authorization(
+        self,
+        conn: Conn,
+        schedule_id: ScheduleId,
+        change: ScheduleChange,
+        *,
+        shown_text_sha256: bytes,
+        at: datetime,
+    ) -> AuthorizationId:
+        """Render the change's wording again, refuse if it differs from what was shown, and
+        record it (sealed) for the schedule; the caller then calls
+        ``SchedulerApi.change_schedule`` with the returned id."""
         ...

@@ -394,7 +394,7 @@ class _Run:
                 self._alert_ceiling(conn)
                 return _Stop.CEILING
             if not waiting:
-                deps.ledger.set_next_attempt(conn, gift_id, None)
+                deps.ledger.set_next_attempt(conn, gift_id, None, at=place.at)
             charge = self._start(conn, gift, context, retry=not waiting)
         return self._send(charge)
 
@@ -428,7 +428,9 @@ class _Run:
                     conn, attempt.id, AttemptOutcome(AttemptStatus.NOT_SENT), at=place.at
                 )
                 if charge.retry:
-                    deps.ledger.set_next_attempt(conn, gift.id, place.today + timedelta(days=1))
+                    deps.ledger.set_next_attempt(
+                        conn, gift.id, place.today + timedelta(days=1), at=place.at
+                    )
             return _Stop.UNAVAILABLE if isinstance(exc, ProviderUnavailable) else None
         with tenant_tx(deps.pool, self.tenant_id) as conn:
             record_answer(

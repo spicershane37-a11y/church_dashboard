@@ -349,7 +349,9 @@ class FakeLedger:
             raise NotFound("no such gift")
         return self.gifts[gift_id]
 
-    def set_checkout_ref(self, conn: object, gift_id: GiftId, checkout_ref: str) -> None:
+    def set_checkout_ref(
+        self, conn: object, gift_id: GiftId, checkout_ref: str, *, at: object = None
+    ) -> None:
         gift = self.gifts[gift_id]
         if gift.checkout_ref not in {None, checkout_ref}:
             raise Conflict("checkout_ref is set once")

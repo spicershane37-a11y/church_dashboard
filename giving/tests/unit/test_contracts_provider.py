@@ -9,6 +9,7 @@ from datetime import UTC, datetime
 import pytest
 
 from giving.contracts.provider import (
+    ALL_MONEY_ROUTES,
     Capabilities,
     ChargeResult,
     ChargeStatus,
@@ -63,6 +64,7 @@ def test_the_processor_interface_has_no_method_that_can_move_money() -> None:
         "list_payouts",
         "list_payout_lines",
         "detach_payment_method",
+        "fetch_payment_method",
     }
 
 
@@ -81,21 +83,42 @@ def test_keys_are_classified_by_prefix(key: str, kind: KeyKind, live: bool) -> N
     assert key_is_live(key) is live
 
 
-SAFE = Capabilities(False, False, False, False, True, KeyKind.RESTRICTED, False)
+SAFE = Capabilities(
+    False, False, False, False, True, KeyKind.RESTRICTED, False, refused_routes=ALL_MONEY_ROUTES
+)
+
+
+def test_a_key_is_safe_only_when_every_money_route_was_refused() -> None:
+    """Decision 29: one route the probe did not see refused leaves the key unsafe."""
+    for route in ALL_MONEY_ROUTES:
+        caps = Capabilities(
+            False, False, False, False, True, KeyKind.RESTRICTED, False,
+            refused_routes=ALL_MONEY_ROUTES - {route},
+        )  # fmt: skip
+        assert not caps.is_safe()
+    assert Capabilities.from_json(SAFE.to_json()) == SAFE
+    old = {k: v for k, v in SAFE.to_json().items() if k != "refused_routes"}
+    assert not Capabilities.from_json(old).is_safe()  # probed before 0002: not safe
+    with pytest.raises(InvalidInput):
+        Capabilities.from_json({**SAFE.to_json(), "refused_routes": ["no_such_route"]})
 
 
 def test_only_a_restricted_key_without_money_moving_powers_is_safe() -> None:
     assert SAFE.is_safe()
     assert SAFE.is_usable()
     assert not Capabilities(
-        False, False, False, False, False, KeyKind.RESTRICTED, False
+        False, False, False, False, False, KeyKind.RESTRICTED, False, ALL_MONEY_ROUTES
     ).is_usable()
     for power in range(4):
         flags = [False] * 4
         flags[power] = True
-        caps = Capabilities(*flags, True, KeyKind.RESTRICTED, False)  # type: ignore[arg-type]
+        caps = Capabilities(
+            *flags, True, KeyKind.RESTRICTED, False, refused_routes=ALL_MONEY_ROUTES
+        )  # type: ignore[arg-type]
         assert not caps.is_safe()
-    assert not Capabilities(False, False, False, False, True, KeyKind.UNRESTRICTED, False).is_safe()
+    assert not Capabilities(
+        False, False, False, False, True, KeyKind.UNRESTRICTED, False, ALL_MONEY_ROUTES
+    ).is_safe()
 
 
 def test_capabilities_round_trip_through_json_and_refuse_bad_json() -> None:

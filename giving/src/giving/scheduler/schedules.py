@@ -9,13 +9,13 @@ schedule is ``active`` only with its own unrevoked authorization for an active m
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from typing import TYPE_CHECKING
 
 from giving.contracts.email import TemplateKind
-from giving.contracts.ledger import NO_CENTS, Cadence, ScheduleStatus
+from giving.contracts.ledger import Cadence, ScheduleStatus
 from giving.contracts.reasons import GiftEventReason, RevocationReason
+from giving.contracts.scheduler import ScheduleChange
 from giving.core.clock import local_date
 from giving.core.errors import Conflict, InvalidInput
 from giving.scheduler import repository as repo
@@ -208,28 +208,6 @@ def block_schedules_using(
     used). The caller marks the method ``blocked`` (``GiversApi``) and emails the giver
     with the failure that caused it."""
     return block_schedules(deps, conn, payment_method_id, at=at)
-
-
-@dataclass(frozen=True, slots=True)
-class ScheduleChange:
-    """A giver's change to a schedule: new amount, new method, new dates, or several. Every
-    change is a new authorization (``RevocationReason.GIVER_CHANGED_GIFT`` or
-    ``GIVER_CHANGED_METHOD`` for the old one), which P05 or I1 records first, for this
-    schedule and ``payment_method_id``. ``cadence`` with ``start_date`` and the anchors
-    changes the dates; leave ``cadence`` ``None`` to keep them. A covered fee is the one
-    worked out for ``method_kind``, which must be the new method's kind."""
-
-    payment_method_id: PaymentMethodId
-    authorization_id: AuthorizationId
-    amount_cents: Cents
-    fee_cover_cents: Cents = NO_CENTS
-    fee_rate: FeeRate | None = None
-    method_kind: MethodKind | None = None
-    cadence: Cadence | None = None
-    start_date: date | None = None
-    anchor_weekday: int | None = None
-    anchor_day_1: int | None = None
-    anchor_day_2: int | None = None
 
 
 def change_schedule(

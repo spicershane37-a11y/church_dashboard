@@ -18,6 +18,7 @@ from giving.contracts.authz import Principal, PrincipalKind, Role
 from giving.core.errors import Conflict, InvalidInput, NotFound, PermissionDenied
 from giving.db.tx import tenant_tx
 from tests.auth.conftest import Kit
+from tests.fixtures.factories import grant_role_row, insert_user
 
 
 def test_only_the_hash_of_a_session_token_is_stored(kit: Kit) -> None:
@@ -136,8 +137,10 @@ def test_roles_are_read_on_every_request(kit: Kit) -> None:
     assert principal is not None
     assert principal.roles == {Role.OFFICER, Role.BOOKKEEPER}
     with tenant_tx(kit.pool, church.tenant_id) as conn:
+        other = insert_user(conn, church.tenant_id, kit.clock)
+        grant_role_row(conn, other, "officer", kit.clock)
         conn.execute(
-            "delete from user_roles where user_id = %s and role = 'officer'", (user.user_id,)
+            "select role_remove(%s, 'officer', 'system', 'tests', %s)", (user.user_id, kit.now())
         )
     principal = kit.principal(church, user.session.token)
     assert principal is not None

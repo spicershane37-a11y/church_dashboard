@@ -27,4 +27,5 @@ Modules (each names the package that implements it and who may call it; the whol
 ``scheduler``      retry rules, job locks, ``SchedulerApi`` (P06)
 ``webhooks``       the webhook address and ``WebhookApi`` (P07)
 ``reconcile``      ``ReconcileApi`` (P08)
+``stuck``          items set aside after repeated failures (R1, R2; ``giving.db.stuck``)
 """

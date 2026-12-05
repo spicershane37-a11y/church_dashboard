@@ -1,0 +1,79 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Items that keep failing, and setting them aside (DECISIONS-AFTER-REVIEW R1, R2).
+
+**R2: one stuck item never blocks the ones behind it.** Every sweep, catch-up and delivery loop
+handles each item in its own transaction (or savepoint), and when an item fails it calls
+``record_failure`` instead of raising out of the loop. After ``SET_ASIDE_AFTER_TRIES`` failures
+the item is **set aside**: sweeps skip it (``is_set_aside``), and the caller queues an officer
+alert (``AlertCode.ITEM_SET_ASIDE``, subject the item's id) in the same transaction, once,
+when ``StuckState.newly_set_aside`` is true.
+
+**R1: nothing fails silently.** The reconcile self-check counts set-aside items and reports
+them every day until a person resolves them (``resolve``).
+
+The table is ``stuck_items`` (migration 0002). Its one writer is ``giving.db.stuck``, a
+shared module every package calls; no package writes the table itself.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime
+from enum import StrEnum
+from typing import TYPE_CHECKING, Final, Protocol
+
+if TYPE_CHECKING:
+    from giving.db.pool import Conn
+
+SET_ASIDE_AFTER_TRIES: Final = 5
+
+
+class StuckKind(StrEnum):
+    """What kind of thing is stuck; ``subject_id`` is our id (or the processor's) of it."""
+
+    CHECKOUT_EXPIRY = "checkout_expiry"  # P05 expire_abandoned: a gift or schedule
+    SCHEDULED_GIFT = "scheduled_gift"  # P06 the daily run: a gift
+    UNKNOWN_ATTEMPT = "unknown_attempt"  # P06 the resolver: an attempt
+    PROVIDER_EVENT = "provider_event"  # P07: an event id
+    PAYOUT = "payout"  # P08 a payout reference
+    OUTBOX_EMAIL = "outbox_email"  # P11: an outbox row
+    STATEMENT = "statement"  # P11: a statement
+    SIGN_IN_REQUEST = "sign_in_request"  # P09: a queued request
+
+
+@dataclass(frozen=True, slots=True)
+class StuckState:
+    tries: int
+    set_aside: bool
+    newly_set_aside: bool  # this failure set it aside: alert now, once
+
+
+@dataclass(frozen=True, slots=True)
+class StuckItem:
+    kind: StuckKind
+    subject_id: str
+    tries: int
+    last_error_code: str
+    first_failed_at: datetime
+    set_aside_at: datetime | None
+
+
+class StuckItemsApi(Protocol):
+    """``giving.db.stuck``. Every function takes the church's ``tenant_tx``."""
+
+    def record_failure(
+        self, conn: Conn, *, kind: StuckKind, subject_id: str, error_code: str, at: datetime
+    ) -> StuckState:
+        """Count one failure of the item (``error_code``: a code such as an exception's class
+        name in lower case, never a message)."""
+        ...
+
+    def is_set_aside(self, conn: Conn, *, kind: StuckKind, subject_id: str) -> bool: ...
+
+    def resolve(self, conn: Conn, *, kind: StuckKind, subject_id: str, at: datetime) -> None:
+        """The item later succeeded, or a person dealt with it."""
+        ...
+
+    def set_aside_items(self, conn: Conn) -> list[StuckItem]:
+        """Every item set aside and not resolved, for the self-check and the officers."""
+        ...

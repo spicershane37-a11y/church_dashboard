@@ -292,9 +292,16 @@ def test_the_program_cannot_rewrite_or_delete_a_wrapped_key(
     app_pool: Pool, clock: FakeClock
 ) -> None:
     tenant = _church_with_keys(app_pool, clock)
-    for statement in (
-        "update tenant_keys set wrapped_key = '\\x00'",
-        "delete from tenant_keys",
+    with tenant_tx(app_pool, tenant) as conn, pytest.raises(errors.InsufficientPrivilege):
+        conn.execute("delete from tenant_keys")
+    with tenant_tx(app_pool, tenant) as conn, pytest.raises(errors.InsufficientPrivilege):
+        conn.execute("update tenant_keys set version = version + 10")
+    # Migration 0002 (contract-gaps 61): a key may be re-wrapped under a new master key, and
+    # its guard refuses every other change.
+    with (
+        tenant_tx(app_pool, tenant) as conn,
+        pytest.raises(errors.RaiseException, match="newest data key"),
     ):
-        with tenant_tx(app_pool, tenant) as conn, pytest.raises(errors.InsufficientPrivilege):
-            conn.execute(statement)
+        conn.execute("update tenant_keys set retired_at = %s", (clock.now(),))
+    with tenant_tx(app_pool, tenant) as conn:
+        assert conn.execute("update tenant_keys set kek_version = kek_version").rowcount == 2

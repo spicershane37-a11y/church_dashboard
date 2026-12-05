@@ -29,7 +29,7 @@ EXPECTED: dict[str, tuple[set[str], str | set[str]]] = {
             "updated_at",
         },
     ),
-    "tenant_keys": ({S, INS}, {"retired_at"}),
+    "tenant_keys": ({S, INS}, {"retired_at", "wrapped_key", "kek_id", "kek_version"}),
     "provider_accounts": ({S, INS, U}, ALL_COLUMNS),
     "funds": ({S, INS, U}, ALL_COLUMNS),
     "givers": ({S, INS, U}, ALL_COLUMNS),
@@ -42,13 +42,19 @@ EXPECTED: dict[str, tuple[set[str], str | set[str]]] = {
     "adjustments": ({S, INS}, set()),
     "provider_events": ({S, INS, U}, ALL_COLUMNS),
     "payouts": ({S, INS, U}, ALL_COLUMNS),
-    "payout_lines": ({S, INS}, {"gift_id", "adjustment_id"}),
+    "payout_lines": (
+        {S, INS},
+        {"gift_id", "adjustment_id", "ack_code", "ack_note_sealed", "ack_by", "ack_at"},
+    ),
     "month_signoffs": ({S, INS}, set()),
     "users": ({S, INS, U}, ALL_COLUMNS),
-    "user_roles": ({S, INS, D}, set()),
+    "user_roles": ({S}, set()),  # written only by role_grant/role_remove (decision 16)
     "login_tokens": ({S, INS, D}, {"used_at"}),
-    "sessions": ({S, INS, D}, {"last_seen_at", "stepped_up_at", "revoked_at", "expires_at"}),
-    "audit_log": ({S, INS}, set()),
+    "sessions": (
+        {S, INS, D},
+        {"last_seen_at", "stepped_up_at", "revoked_at", "expires_at", "code_confirmed_at"},
+    ),
+    "audit_log": ({S}, set()),  # appended only by append_audit (decision 17)
     "outbox_emails": (
         {S, INS},
         {"status", "tries", "last_error_code", "send_after", "sent_at", "params_sealed"},
@@ -68,14 +74,28 @@ EXPECTED: dict[str, tuple[set[str], str | set[str]]] = {
             "last_mismatch_at",
             "last_mismatch_payment_ref",
             "updated_at",
+            "last_counted_payment_ref",
         },
     ),
     "rate_buckets": ({S, INS, U, D}, ALL_COLUMNS),
     "scheduler_runs": ({S, INS, U}, ALL_COLUMNS),
     "unmatched_payments": ({S, INS}, {"status", "resolution_code", "resolved_at", "resolved_by"}),
+    # migration 0002
+    "sign_in_requests": ({S, INS, D}, {"status", "processed_at"}),
+    "payout_status_changes": ({S, INS}, {"ack_code", "ack_note_sealed", "ack_by", "ack_at"}),
+    "rate_check_payments": ({S, INS}, set()),
+    "stuck_items": (
+        {S, INS},
+        {"status", "tries", "last_error_code", "last_failed_at", "set_aside_at", "resolved_at"},
+    ),
+    "totals_snapshots": ({S, INS}, set()),
+    "totals_snapshot_cells": ({S, INS}, set()),
 }
 
-APPEND_ONLY = {"gift_events", "adjustments", "audit_log", "month_signoffs", "authorizations"}
+APPEND_ONLY = {
+    "gift_events", "adjustments", "audit_log", "month_signoffs", "authorizations",
+    "rate_check_payments", "totals_snapshots", "totals_snapshot_cells",
+}  # fmt: skip
 
 
 def test_giving_app_has_exactly_the_expected_privileges(test_db: TestDatabase) -> None:
@@ -159,10 +179,14 @@ def test_every_foreign_key_and_every_tenant_id_has_an_index(test_db: TestDatabas
     assert missing == []
 
 
-SECURITY_DEFINER = {"create_tenant", "set_tenant_status"}
+SECURITY_DEFINER = {
+    "create_tenant", "set_tenant_status",
+    # migration 0002 (decisions 16, 17, 26)
+    "append_audit", "role_grant", "role_remove", "add_first_church_keys",
+}  # fmt: skip
 
 
-def test_no_function_is_callable_by_public_and_only_two_run_as_the_owner(
+def test_no_function_is_callable_by_public_and_only_the_listed_ones_run_as_the_owner(
     test_db: TestDatabase,
 ) -> None:
     with psycopg.Connection.connect(test_db.owner_url) as conn:

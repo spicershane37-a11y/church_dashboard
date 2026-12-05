@@ -55,8 +55,9 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, time, timedelta
 from typing import Final
 
-from giving.contracts.fake_provider import ChargeScript, EventOrder, Scenario, SignedEvent
+from giving.contracts.fake_provider import ChargeScript, EventOrder, Fault, Scenario, SignedEvent
 from giving.contracts.provider import (
+    ALL_MONEY_ROUTES,
     Capabilities,
     CardBrand,
     ChargeResult,
@@ -147,6 +148,7 @@ def safe_capabilities(*, livemode: bool = False) -> Capabilities:
         can_create_payments=True,
         key_kind=KeyKind.RESTRICTED,
         livemode=livemode,
+        refused_routes=ALL_MONEY_ROUTES,
     )
 
 
@@ -393,6 +395,21 @@ class FakeProvider:
     def set_capabilities(self, capabilities: Capabilities) -> None:
         self._capabilities = capabilities
 
+    # FIX-PHASE(providers): the controls added to FakeProviderControl after the reviews
+    # (contract-gaps 71; decision 8, 31). Each must make the Fake produce the shape Stripe
+    # does, with a test in tests/unit/providers. Until then they say so plainly.
+    def inject(self, fault: Fault, *, times: int = 1) -> None:
+        raise NotImplementedError(f"FakeProvider.inject({fault.value}) is not built yet")
+
+    def emit_objectless_event(self, event_type: str = "balance.available") -> str:
+        raise NotImplementedError("FakeProvider.emit_objectless_event is not built yet")
+
+    def fail_payout(self, payout_ref: str) -> None:
+        raise NotImplementedError("FakeProvider.fail_payout is not built yet")
+
+    def add_reserve(self, amount_cents: int) -> None:
+        raise NotImplementedError("FakeProvider.add_reserve is not built yet")
+
     def complete_checkout(
         self,
         checkout_ref: str,
@@ -581,6 +598,12 @@ class FakeProvider:
         self._calls.append("verify_webhook")
         signature.verify(raw_body, headers, self._webhook_secret, now=self._clock.now())
         return parse_event_body(raw_body, livemode=self.livemode)
+
+    def fetch_payment_method(self, ref: str) -> PaymentMethodState:
+        """``PaymentProvider.fetch_payment_method``. FIX-PHASE(providers): raise ``ObjectGone``
+        for an unknown method and report ``mandate_ref=None`` like Stripe (contract-gaps 10)."""
+        self._calls.append("fetch_payment_method")
+        return self._lookup(self._methods, ref).state()
 
     def fetch_event_object(self, event: ProviderEvent) -> ProviderObject:
         self._calls.append("fetch_event_object")

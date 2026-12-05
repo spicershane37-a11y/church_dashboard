@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import itertools
 import threading
-from datetime import date
+from datetime import date, timedelta
 
 import pytest
 from psycopg import errors
@@ -17,7 +17,7 @@ from giving.core.ids import TenantId, UserId
 from giving.db import make_pool, tenant_tx
 from giving.db.pool import Conn, Pool
 from tests.conftest import TestDatabase
-from tests.fixtures.factories import insert_payout, insert_user, make_church
+from tests.fixtures.factories import append_audit_row, insert_payout, insert_user, make_church
 
 P0001 = errors.RaiseException
 
@@ -117,13 +117,7 @@ def test_concurrent_audit_writers_never_fork_or_gap_the_chain(
             for _ in range(25):
                 try:
                     with tenant_tx(pool, tid) as conn:
-                        conn.execute(
-                            "insert into audit_log (tenant_id, occurred_at, actor_kind,"
-                            " actor_id, action, subject_kind, subject_id, data)"
-                            " values (%s, %s, 'system', 'tests', 'test.concurrent', 'church',"
-                            " 'c', '{}')",
-                            (tid, clock.now()),
-                        )
+                        append_audit_row(conn, tid, clock, action="test.concurrent")
                 except errors.Error as exc:  # collected, then asserted below
                     failures.append(type(exc).__name__)
 
@@ -181,10 +175,11 @@ def test_the_last_accepted_authenticator_step_only_goes_up(
 def grant(
     conn: Conn, tid: TenantId, user: UserId, role: str, by: UserId | None, clock: FakeClock
 ) -> None:
+    """Through ``role_grant`` (migration 0002): the program cannot insert roles itself."""
+    effective = clock.now() + (timedelta(days=1) if role == "steward" else timedelta(0))
     conn.execute(
-        "insert into user_roles (tenant_id, user_id, role, granted_at, granted_by)"
-        " values (%s, %s, %s, %s, %s)",
-        (tid, user, role, clock.now(), by),
+        "select role_grant(%s, %s, %s, 'system', 'tests', %s, %s)",
+        (user, role, by, effective, clock.now()),
     )
 
 
@@ -194,11 +189,29 @@ def test_an_officer_cannot_make_themselves_a_steward(app_pool: Pool, clock: Fake
         other = insert_user(conn, tid, clock)
         grant(conn, tid, officer, "officer", None, clock)
         grant(conn, tid, officer, "bookkeeper", officer, clock)
-    for by in (officer, None):
+    # Decision 16: a steward is made only by another active officer, and the program cannot
+    # write user_roles itself to go round that.
+    for by in (officer, None, other):
         with (
-            pytest.raises(errors.CheckViolation, match="no_self_granted_steward"),
+            pytest.raises(errors.InsufficientPrivilege, match="another active officer"),
             tenant_tx(app_pool, tid) as conn,
         ):
             grant(conn, tid, officer, "steward", by, clock)
+    with (
+        pytest.raises(errors.InsufficientPrivilege),
+        tenant_tx(app_pool, tid) as conn,
+    ):
+        conn.execute(
+            "insert into user_roles (tenant_id, user_id, role, granted_at, granted_by,"
+            " effective_at) values (%s, %s, 'steward', %s, %s, %s)",
+            (tid, officer, clock.now(), other, clock.now() + timedelta(days=1)),
+        )
     with tenant_tx(app_pool, tid) as conn:
+        grant(conn, tid, other, "officer", officer, clock)
         grant(conn, tid, officer, "steward", other, clock)
+        held = conn.execute(
+            "select effective_at - granted_at from user_roles where user_id = %s"
+            " and role = 'steward'",
+            (officer,),
+        ).fetchone()
+    assert held == (timedelta(days=1),)

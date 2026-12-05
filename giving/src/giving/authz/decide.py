@@ -60,6 +60,7 @@ from giving.contracts.authz import (
     Resource,
     ResourceKind,
     Role,
+    mint_decision,
 )
 from giving.contracts.reasons import REASON_NOTE_REQUIRED
 
@@ -141,7 +142,7 @@ def decide(
 
     if principal.kind is PrincipalKind.SYSTEM:
         if action in SYSTEM_ACTIONS:
-            return Decision(effect=Effect.ALLOW)
+            return mint_decision(principal, action, resource, redact=frozenset(), must_audit=False)
         return _deny(DenyReason.NOT_PERMITTED)
 
     holders = roles_holding(principal, action, policy)
@@ -165,8 +166,12 @@ def decide(
     if action in STEP_UP_REQUIRED and not principal.stepped_up:
         return _deny(DenyReason.STEP_UP_REQUIRED)
 
-    return Decision(
-        effect=Effect.ALLOW,
+    # FIX-PHASE(authz-audit): VIEW_DEPOSITS must stop showing individual amounts
+    # (decision 13, review F2); check the resource kind fits the action (review F9).
+    return mint_decision(
+        principal,
+        action,
+        resource,
         redact=_redactions(principal, action, resource, policy, holders),
         must_audit=action in AUDITED,
     )

@@ -81,9 +81,13 @@ class GiversApi(Protocol):
     def read_identity(
         self, conn: Conn, giver_id: GiverId, *, decision: Decision, vault: KeyVault
     ) -> GiverIdentity:
-        """Open the giver's identity. Raises ``PermissionDenied`` unless ``decision`` is
-        allowed and redacts neither ``Field.GIVER_NAME`` nor ``Field.GIVER_EMAIL``. The
-        caller writes the audit entry the decision asks for (``must_audit``)."""
+        """Open the giver's identity. Raises ``PermissionDenied`` unless
+        ``contracts.authz.require_decision_for(decision, tenant_id=<this church>,
+        actions={LOOK_UP_GIVER, SEND_MESSAGE}, kind=GIVER_RECORD, owner_giver_id=giver_id,
+        unredacted={GIVER_NAME, GIVER_EMAIL})`` passes (decision 14): a decision made by
+        ``authz`` for **this** giver, in this church, for an action that reveals identity. The
+        caller writes the audit entry the decision asks for (``must_audit``), in its own
+        committed transaction before the name is shown (decision 15)."""
         ...
 
     def set_customer_ref(self, conn: Conn, giver_id: GiverId, customer_ref: str) -> None:
@@ -93,7 +97,10 @@ class GiversApi(Protocol):
 
     def erase(self, conn: Conn, giver_id: GiverId, *, vault: KeyVault, at: datetime) -> None:
         """On request: replace the sealed identity with a sealed empty object, set
-        ``erased``. Gift rows stay for the church's books (they carry no identity)."""
+        ``erased``. Gift rows stay for the church's books (they carry no identity). Locks the
+        giver row first (``for update``) so a method saved at the same moment is either seen
+        and cleared or refused (review vault-givers F2). Every method of the giver becomes
+        ``removed``; the caller (I1) cancels the giver's schedules and queued emails."""
         ...
 
     # Saved payment methods.
@@ -108,7 +115,16 @@ class GiversApi(Protocol):
     ) -> PaymentMethodRecord:
         """Record a method the processor saved (the bank's name sealed). Idempotent on
         ``state.payment_method_ref``. ``pending_verification`` when ``state.verified`` is
-        false."""
+        false. Holds the giver row ``for share`` while checking its status (review F2).
+        ``Conflict`` when the giver is not active, or when the method's customer differs from
+        the giver's, **including** when the giver has no customer yet but the state names one
+        (review F3). Callers that have just taken money record it first and call this after
+        (R4): a refusal here never undoes the gift."""
+        ...
+
+    def payment_method_by_ref(self, conn: Conn, processor_ref: str) -> PaymentMethodRecord | None:
+        """A saved method by the processor's reference (contract-gaps 13), for payment-method
+        events."""
         ...
 
     def get_payment_method(self, conn: Conn, method_id: PaymentMethodId) -> PaymentMethodRecord: ...

@@ -56,7 +56,13 @@ def test_a_grant_and_a_removal_take_effect_and_are_logged(app_pool: Pool, clock:
     assert [(r.actor_kind, r.action, r.subject_id, r.data) for r in rows] == [
         ("operator", "role.granted", str(alice), '{"role":"officer"}'),
         ("user", "role.granted", str(bob), '{"role":"bookkeeper"}'),
-        ("user", "role.granted", str(bob), '{"role":"steward"}'),
+        # decision 16: a steward grant takes effect a day later, and the entry says when
+        (
+            "user",
+            "role.granted",
+            str(bob),
+            '{"effective_at":"2026-12-02T12:00:00.000000Z","role":"steward"}',
+        ),
         ("user", "role.removed", str(bob), '{"role":"bookkeeper"}'),
     ]
 

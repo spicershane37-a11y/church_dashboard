@@ -491,7 +491,7 @@ class CheckoutService:
             idempotency_key=attempt.idempotency_key,
         )
         _checked(redirect)
-        self._ledger.set_checkout_ref(conn, gift.id, redirect.checkout_ref)
+        self._ledger.set_checkout_ref(conn, gift.id, redirect.checkout_ref, at=at)
         self._ledger.move_gift(
             conn,
             gift.id,
@@ -548,6 +548,10 @@ class CheckoutService:
             payment_ref=payment.payment_ref,
             method_kind=method_kind,
             payment_created_at=payment.created_at,
+            # FIX-PHASE(checkout): record the money first (decision 4/R4, review F1) and
+            # take succeeded_at from the processor only.
+            succeeded_at=payment.succeeded_at or payment.created_at,
+            amount_cents=payment.amount_cents,
             payment_method_id=(
                 method.id if method is not None and method.kind is method_kind else None
             ),

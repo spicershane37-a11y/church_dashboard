@@ -50,10 +50,10 @@ if TYPE_CHECKING:
 _REASON_REQUIRED_NAMES: Final = frozenset(a.value for a in REASON_REQUIRED)
 
 _INSERT = (
-    "insert into audit_log (tenant_id, occurred_at, actor_kind, actor_id, action,"
-    " subject_kind, subject_id, reason_code, reason_sealed, data)"
-    " values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
-    " returning seq, prev_hash, hash"
+    # Migration 0002: the program may only append through append_audit(), which takes the
+    # church from the transaction, refuses a backdated entry and stamps recorded_at
+    # (decision 17). The church is still checked below against the actor's.
+    "select seq, prev_hash, hash from append_audit(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
 )
 
 

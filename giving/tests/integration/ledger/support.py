@@ -173,21 +173,25 @@ REASON_FOR: dict[GiftStatus, GiftEventReason] = {
 """An event reason that explains a move to each status (``ledger.machine``)."""
 
 
-def card_payment(created: datetime, ref: str | None = None) -> PaymentFacts:
+def card_payment(created: datetime, ref: str | None = None, amount: int = 5000) -> PaymentFacts:
     return PaymentFacts(
         payment_ref=ref or fake_ref("pi"),
         method_kind=MethodKind.CARD,
         payment_created_at=created,
+        succeeded_at=created,
+        amount_cents=Cents(amount),
         funding=Funding.DEBIT,
         card_brand=CardBrand.VISA,
     )
 
 
-def bank_payment(created: datetime, ref: str | None = None) -> PaymentFacts:
+def bank_payment(created: datetime, ref: str | None = None, amount: int = 5000) -> PaymentFacts:
     return PaymentFacts(
         payment_ref=ref or fake_ref("pi"),
         method_kind=MethodKind.BANK,
         payment_created_at=created,
+        succeeded_at=created,
+        amount_cents=Cents(amount),
         funding=Funding.UNKNOWN,
     )
 

@@ -5,24 +5,31 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from giving.core.errors import Conflict
 from giving.scheduler import charging, resolver, runner, schedules
+
+_SET_SETUP_CHECKOUT = (
+    "update schedules set setup_checkout_ref = %s, setup_provider_account_id = %s,"
+    " updated_at = %s where id = %s and status = 'pending_setup'"
+    " and setup_checkout_ref is null"
+)
 
 if TYPE_CHECKING:
     from datetime import date, datetime
 
     from giving.contracts.provider import FailureCode
-    from giving.contracts.scheduler import NewSchedule, SchedulerApi
+    from giving.contracts.scheduler import NewSchedule, ScheduleChange, SchedulerApi
     from giving.core.ids import (
         AttemptId,
         AuthorizationId,
         GiftId,
         PaymentMethodId,
+        ProviderAccountId,
         ScheduleId,
         TenantId,
     )
     from giving.db.pool import Conn
     from giving.scheduler.charging import SchedulerDeps
-    from giving.scheduler.schedules import ScheduleChange
 
 
 class Scheduler:
@@ -93,6 +100,21 @@ class Scheduler:
         days later). Emails the giver, then retries, or blocks the method and its
         schedules, by the same rules as a failure the run saw itself."""
         charging.failure_learned_later(self.deps, conn, gift_id, attempt_id, failure_code, at=at)
+
+    def set_setup_checkout(
+        self,
+        conn: Conn,
+        schedule_id: ScheduleId,
+        *,
+        checkout_ref: str,
+        account_id: ProviderAccountId,
+        at: datetime,
+    ) -> None:
+        """``SchedulerApi.set_setup_checkout`` (added by the fix-phase foundations; the
+        database's ``schedules_setup_checkout_guard`` refuses a second or late write too)."""
+        done = conn.execute(_SET_SETUP_CHECKOUT, (checkout_ref, account_id, at, schedule_id))
+        if done.rowcount != 1:
+            raise Conflict("only a schedule being set up, once, names its set-up page")
 
     def run_day(self, tenant_id: TenantId, *, run_date: date) -> None:
         self.run(tenant_id, run_date=run_date)

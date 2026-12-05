@@ -9,7 +9,7 @@ from datetime import UTC, datetime
 
 import pytest
 
-from giving.contracts.fake_provider import FakeProviderControl
+from giving.contracts.fake_provider import FakeProviderControl, Fault
 from giving.contracts.provider import PaymentProvider, ProviderAccountsApi, ProviderFactory
 from giving.core.clock import FakeClock
 from giving.providers import accounts, factory, fake, stripe_api, stripe_provider
@@ -19,7 +19,8 @@ INTERFACE = {name for name, _ in inspect.getmembers(PaymentProvider) if not name
 CONTROL = {name for name, _ in inspect.getmembers(FakeProviderControl) if not name.startswith("_")}
 MONEY_WORDS = ("refund", "payout", "transfer", "bank", "capture", "reverse", "credit")
 READERS = {"list_payouts", "list_payout_lines"}
-SIMULATED = {"add_payout"}  # FakeProviderControl: the test plays Stripe paying the church
+# FakeProviderControl: the test plays Stripe paying the church, or the bank refusing a payout
+SIMULATED = {"add_payout", "fail_payout"}
 
 
 def public(cls: type) -> set[str]:
@@ -70,3 +71,20 @@ def test_the_implementations_satisfy_the_contracts_statically() -> None:
 
 def test_the_stripe_api_layer_has_one_door() -> None:
     assert public(stripe_api.LibraryStripeApi) == {"request", "for_key"}
+
+
+def test_the_controls_added_after_review_say_they_are_not_built_yet() -> None:
+    """FIX-PHASE(providers) replaces this with tests of the real behaviour of each control."""
+    the_fake = fake.FakeProvider(
+        FakeClock(datetime(2026, 12, 1, tzinfo=UTC)),
+        account_ref="acct_FAKE1",
+        webhook_secret="whsec_FAKE1",
+    )
+    with pytest.raises(NotImplementedError):
+        the_fake.inject(Fault.KEY_REVOKED)
+    with pytest.raises(NotImplementedError):
+        the_fake.emit_objectless_event()
+    with pytest.raises(NotImplementedError):
+        the_fake.fail_payout("po_FAKE00000001")
+    with pytest.raises(NotImplementedError):
+        the_fake.add_reserve(-100)

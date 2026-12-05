@@ -12,14 +12,17 @@ import pytest
 
 from giving.audit import AuditRow, entry_for
 from giving.audit.log import HIDDEN
-from giving.contracts.authz import Decision, DenyReason, Effect, Field
+from giving.contracts.authz import Action, Decision, DenyReason, Effect, Field
 from giving.core.errors import InvalidInput
 from giving.core.ids import TenantId
+from tests.fixtures.strict import allowed_decision
 
 CHURCH = TenantId(uuid.UUID("00000000-0000-4000-8000-000000000001"))
 GIVER = "00000000-0000-4000-8000-0000000000a1"
-BLIND = Decision(effect=Effect.ALLOW, redact=frozenset({Field.GIVER_ID, Field.GIVER_NAME}))
-SEES_IDS = Decision(effect=Effect.ALLOW, redact=frozenset({Field.GIVER_NAME}))
+BLIND = allowed_decision(
+    Action.VIEW_AUDIT_LOG, redact=frozenset({Field.GIVER_ID, Field.GIVER_NAME})
+)
+SEES_IDS = allowed_decision(Action.VIEW_AUDIT_LOG, redact=frozenset({Field.GIVER_NAME}))
 
 
 def row(**change: object) -> AuditRow:

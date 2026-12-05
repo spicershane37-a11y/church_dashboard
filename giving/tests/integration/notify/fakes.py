@@ -29,16 +29,13 @@ from typing import Any
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
+from giving.authz import decide as real_decide
 from giving.contracts.authz import (
-    SYSTEM_ACTIONS,
     Action,
     ChurchPolicy,
     Decision,
-    DenyReason,
-    Effect,
     Field,
     Principal,
-    PrincipalKind,
     Resource,
 )
 from giving.contracts.email import OutgoingEmail
@@ -131,13 +128,8 @@ VAULT: Any = SimpleNamespace(name="fake-vault")  # notify only passes the vault 
 def fake_decide(
     principal: Principal, action: Action, resource: Resource, policy: ChurchPolicy
 ) -> Decision:
-    if resource.tenant_id != principal.tenant_id:
-        return Decision(Effect.DENY, deny_reason=DenyReason.WRONG_CHURCH)
-    if (principal.kind is PrincipalKind.SYSTEM) != (action in SYSTEM_ACTIONS):
-        return Decision(Effect.DENY, deny_reason=DenyReason.NOT_PERMITTED)
-    if principal.kind is PrincipalKind.SYSTEM:
-        return Decision(Effect.ALLOW)
-    return Decision(Effect.DENY, deny_reason=DenyReason.NOT_PERMITTED)
+    """The real, pure ``authz.decide`` (R6: no stand-in where the real one exists)."""
+    return real_decide(principal, action, resource, policy)
 
 
 class FakeGivers:

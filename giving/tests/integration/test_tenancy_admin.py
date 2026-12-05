@@ -15,13 +15,12 @@ from typing import cast
 
 import pytest
 
+from giving.authz import decide as real_decide
 from giving.contracts.audit import JsonValue, SubjectRef, canonical_json
 from giving.contracts.authz import (
     Action,
     ChurchPolicy,
     Decision,
-    DenyReason,
-    Effect,
     Principal,
     PrincipalKind,
     Resource,
@@ -42,26 +41,23 @@ from tests.fixtures.factories import (
     SAFE_CAPABILITIES,
     fake_sealed,
     make_church,
+    prepare_for_activation,
     restricted_key,
     webhook_secret,
 )
+from tests.fixtures.strict import StrictAudit
 
-UNSAFE = Capabilities(**{**SAFE_CAPABILITIES.to_json(), "can_refund": True,  # type: ignore[arg-type]
+# The JSON form, with the route set kept as a set for the constructor.
+SAFE_JSON = {**SAFE_CAPABILITIES.to_json(), "refused_routes": SAFE_CAPABILITIES.refused_routes}
+UNSAFE = Capabilities(**{**SAFE_JSON, "can_refund": True,  # type: ignore[arg-type]
                          "key_kind": KeyKind.RESTRICTED})  # fmt: skip
 
 
 def fake_decide(
     principal: Principal, action: Action, resource: Resource, policy: ChurchPolicy
 ) -> Decision:
-    """The parts of ``authz.decide`` these actions need: same church, a role that holds the
-    action under the policy, a fresh code for step-up actions."""
-    if principal.tenant_id != resource.tenant_id:
-        return Decision(Effect.DENY, deny_reason=DenyReason.WRONG_CHURCH)
-    if not any(action in policy.permissions(role) for role in principal.roles):
-        return Decision(Effect.DENY, deny_reason=DenyReason.NOT_PERMITTED)
-    if not principal.stepped_up:
-        return Decision(Effect.DENY, deny_reason=DenyReason.STEP_UP_REQUIRED)
-    return Decision(Effect.ALLOW, must_audit=True)
+    """The real, pure ``authz.decide`` (R6: no stand-in where the real one exists)."""
+    return real_decide(principal, action, resource, policy)
 
 
 @dataclass
@@ -87,6 +83,9 @@ class Recorder:
         vault: KeyVault,
     ) -> int:
         conn.execute("select 1")  # in the caller's transaction
+        # R6: refuse what the real writer refuses (the one registry, decision 39).
+        StrictAudit()(conn, actor=actor, action=action, subject=subject, data=data,
+                      occurred_at=occurred_at, vault=vault)  # fmt: skip
         self.entries.append((action, subject, canonical_json(data), occurred_at))
         return len(self.entries)
 
@@ -259,17 +258,21 @@ def test_a_refused_change_changes_nothing_and_records_nothing(
 def test_the_policy_before_the_change_decides(
     app_pool: Pool, clock: FakeClock, admin: ChurchAdmin, rec: Recorder
 ) -> None:
-    """An officer who narrows away their own ``manage_settings`` cannot use it again."""
+    """Someone who narrows away their own ``manage_settings`` cannot use it again. (Since
+    decision 18 an officer can no longer lose it, so a leader given it by the policy does.)"""
     church = make_church(app_pool, clock)
-    actor = officer(church.tenant_id)
-    narrowed = ChurchPolicy(narrow={Role.OFFICER: frozenset({Action.MANAGE_SETTINGS})})
+    widened = ChurchPolicy(widen={Role.LEADER: frozenset({Action.MANAGE_SETTINGS})})
+    with tenant_tx(app_pool, church.tenant_id) as conn:
+        admin.change_settings(conn, officer(church.tenant_id), at=clock.now(), policy=widened)
+    actor = leader(church.tenant_id)
+    narrowed = ChurchPolicy()
     with tenant_tx(app_pool, church.tenant_id) as conn:
         admin.change_settings(conn, actor, at=clock.now(), policy=narrowed)
-    assert rec.decided[-1] == (Action.MANAGE_SETTINGS, ChurchPolicy())
+    assert rec.decided[-1] == (Action.MANAGE_SETTINGS, widened)
     with pytest.raises(PermissionDenied), tenant_tx(app_pool, church.tenant_id) as conn:
-        admin.change_settings(conn, actor, at=clock.now(), policy=ChurchPolicy())
+        admin.change_settings(conn, actor, at=clock.now(), policy=widened)
     assert rec.decided[-1] == (Action.MANAGE_SETTINGS, narrowed)
-    assert len(rec.entries) == 1
+    assert len(rec.entries) == 2
 
 
 def test_nothing_to_change_records_nothing(
@@ -330,6 +333,7 @@ def test_connecting_a_safe_key_then_activating_the_church(
             webhook_secret=webhook_secret(2),
             at=clock.now(),
         )
+        prepare_for_activation(conn, church.tenant_id, clock)
         admin.set_church_status(conn, actor, TenantStatus.ACTIVE, at=clock.now())
         assert Tenancy().get_tenant(conn).status is TenantStatus.ACTIVE
     assert outcome.active

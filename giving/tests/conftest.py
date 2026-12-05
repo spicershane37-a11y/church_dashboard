@@ -176,3 +176,13 @@ def owner_conn(test_db: TestDatabase) -> Iterator[Conn]:
 @pytest.fixture
 def clock() -> FakeClock:
     return FakeClock(EPOCH)
+
+
+@pytest.fixture
+def real_stack(app_pool: Pool, clock: FakeClock) -> object:
+    """Every package's real implementation wired on FakeProvider (``tests/fixtures/real_stack``;
+    DECISIONS-AFTER-REVIEW R6). Typed ``object`` here to keep this file free of package
+    imports; annotate the parameter as ``RealStack`` in the test."""
+    from tests.fixtures.real_stack import build_real_stack
+
+    return build_real_stack(app_pool, clock)

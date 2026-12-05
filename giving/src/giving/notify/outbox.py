@@ -57,6 +57,7 @@ from giving.notify.deps import NotifyDeps, require_send
 from giving.notify.templates import TEMPLATE_VERSIONS
 
 T = TemplateKind
+_WEEK: Final = re.compile(r"^[0-9]{4}-W(0[1-9]|[1-4][0-9]|5[0-3])$")
 
 GIVER_KINDS: Final[frozenset[TemplateKind]] = frozenset(
     {
@@ -69,10 +70,14 @@ GIVER_KINDS: Final[frozenset[TemplateKind]] = frozenset(
         T.YEAR_END_STATEMENT,
         T.CORRECTED_STATEMENT,
         T.GIVER_SIGN_IN_LINK,
+        # FIX-PHASE(notify): templates and delivery for the kinds added after review.
+        T.GIFT_NOT_CONFIRMED,
+        T.GIFT_SKIPPED,
+        T.STATEMENT_RESEND,
     }
 )
 OFFICER_KINDS: Final[frozenset[TemplateKind]] = frozenset(
-    {T.OFFICER_ALERT, T.AUDIT_MONTHLY_SUMMARY, T.OPERATOR_ACCESS_NOTICE}
+    {T.OFFICER_ALERT, T.AUDIT_MONTHLY_SUMMARY, T.OPERATOR_ACCESS_NOTICE, T.AUDIT_DIGEST}
 )
 RECIPIENT_FOR: Final[Mapping[TemplateKind, RecipientKind]] = {
     **dict.fromkeys(GIVER_KINDS, RecipientKind.GIVER),
@@ -151,6 +156,9 @@ def _check_one(name: str, value: JsonValue) -> None:
             raise InvalidInput("head_hash must be 64 lower-case hex digits")
     elif name == "audit_seq":
         _whole(value, name, 1)
+    elif name == "week":
+        if not _WEEK.match(_text(value, name)):
+            raise InvalidInput("week must be YYYY-Www")
     else:  # the only other parameter of any kind is the sign-in token
         if not _TOKEN.match(_text(value, name)):
             raise InvalidInput("a sign-in token is URL-safe base64")

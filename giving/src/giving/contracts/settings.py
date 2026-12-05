@@ -111,9 +111,21 @@ STANDARD_BANK_RATE: Final = FeeRate(BasisPoints(80), Cents(0), Cents(500))
 """Stripe's published US bank debit price: 0.8%, capped at $5.00."""
 
 
+MAX_CARD_PCT_BP: Final = 500
+MAX_CARD_FIXED_CENTS: Final = 100
+MAX_BANK_PCT_BP: Final = 200
+MAX_BANK_CAP_CENTS: Final = 1000
+
+
 @dataclass(frozen=True, slots=True)
 class FeeRates:
     """The processor's standard prices for this church (``tenant_settings.fee_rates``).
+
+    **Limits (decision 10; review tenancy T3):** card percent at most ``MAX_CARD_PCT_BP``
+    (5%), card fixed at most ``MAX_CARD_FIXED_CENTS`` (100 cents), bank percent at most
+    ``MAX_BANK_PCT_BP`` (2%), bank cap at most ``MAX_BANK_CAP_CENTS`` (1,000 cents). Refused
+    above that, here and by the database (migration 0002); the same limits bound the
+    nonprofit rate an officer enters.
 
     These are the rates "cover the fee" uses until the nonprofit rate is verified
     (PLAN 3.2 item 4), and always for bank gifts. A church edits them only if its processor
@@ -122,6 +134,14 @@ class FeeRates:
 
     card: FeeRate = STANDARD_CARD_RATE
     bank: FeeRate = STANDARD_BANK_RATE
+
+    def __post_init__(self) -> None:
+        if self.card.pct > MAX_CARD_PCT_BP or self.card.fixed > MAX_CARD_FIXED_CENTS:
+            raise InvalidInput("a card rate above 5% plus 100 cents is refused")
+        if self.bank.pct > MAX_BANK_PCT_BP or (
+            self.bank.cap is not None and self.bank.cap > MAX_BANK_CAP_CENTS
+        ):
+            raise InvalidInput("a bank rate above 2%, or capped above 1,000 cents, is refused")
 
     def to_json(self) -> dict[str, object]:
         return {
@@ -330,7 +350,9 @@ class Limits:
 
     ``min_gift_cents``/``max_gift_cents`` bound one gift's **amount** (before any covered
     fee). ``daily_run_ceiling_cents`` bounds the total of one day's scheduler run (PLAN 4.2);
-    the run stops before passing it. Defaults: $5, $10,000 and $50,000.
+    the run stops before passing it. "One day" is the church's **real** today, and the total
+    is the sum of ``scheduler_runs.total_cents`` asked that day, retries included, across every
+    run of the day (contract-gaps 28, decision 3). Defaults: $5, $10,000 and $50,000.
     """
 
     min_gift_cents: Cents = DEFAULT_MIN_GIFT

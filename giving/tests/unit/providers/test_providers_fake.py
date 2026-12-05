@@ -926,3 +926,13 @@ def test_the_probe_reports_what_the_test_set(fake: FakeProvider) -> None:
     assert fake.probe_capabilities() == unsafe
     assert fake.calls == ["probe_capabilities", "probe_capabilities"]
     assert "FAKE001" not in repr(fake).replace("acct_FAKE001", "")
+
+
+def test_a_saved_method_is_read_on_its_own(fake: FakeProvider) -> None:
+    """``PaymentProvider.fetch_payment_method`` (contract-gaps 12)."""
+    redirect = fake.create_checkout(setup_page(), idempotency_key="schedule-2-setup")
+    result = fake.complete_checkout(redirect.checkout_ref, method_kind=MethodKind.CARD)
+    assert result.payment_method_ref is not None
+    state = fake.fetch_payment_method(result.payment_method_ref)
+    assert (state.payment_method_ref, state.kind) == (result.payment_method_ref, MethodKind.CARD)
+    assert "fetch_payment_method" in fake.calls

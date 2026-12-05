@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from giving.contracts.provider import KeyKind, ProviderError, ProviderUnavailable
+from giving.contracts.provider import KeyKind, MoneyRoute, ProviderError, ProviderUnavailable
 from giving.core.clock import FakeClock
 from giving.providers.probe import PROBE_REF
 from tests.unit.providers.stub_http import LIVE_KEY, Disconnect, StubHttp, error, make_provider
@@ -32,6 +32,10 @@ DENIED = (
 )
 MISSING = (error(404, "invalid_request_error", "resource_missing"), 404)
 INCOMPLETE = (error(400, "invalid_request_error", "parameter_missing"), 400)
+
+
+# The routes the Phase 1 probe tries (contract-gaps 29: not yet every MoneyRoute).
+PROBED_TODAY = {MoneyRoute.REFUND, MoneyRoute.PAYOUT, MoneyRoute.TRANSFER, MoneyRoute.BANK_ACCOUNT}
 
 
 def script(http: StubHttp, answers: dict[str, tuple[Any, int]]) -> None:
@@ -60,7 +64,14 @@ def probe(answers: dict[str, tuple[Any, int]], key: str = "rk_test_FAKE001") -> 
 
 def test_a_safe_key_is_proved_safe_by_harmless_requests() -> None:
     caps, http = probe(safe_answers())
-    assert caps.is_usable()
+    # FIX-PHASE(providers): probe every MoneyRoute (decision 29); then this key is usable.
+    assert caps.refused_routes == {
+        MoneyRoute.REFUND,
+        MoneyRoute.PAYOUT,
+        MoneyRoute.TRANSFER,
+        MoneyRoute.BANK_ACCOUNT,
+    }
+    assert not caps.is_usable()
     assert (caps.key_kind, caps.livemode) == (KeyKind.RESTRICTED, False)
     refund = http.last(REFUND)
     assert refund.params == {"payment_intent": f"pi_{PROBE_REF}"}
@@ -73,7 +84,14 @@ def test_a_safe_key_is_proved_safe_by_harmless_requests() -> None:
 def test_a_live_key_reports_live() -> None:
     caps, _ = probe(safe_answers(), key=LIVE_KEY)
     assert caps.livemode
-    assert caps.is_usable()
+    # FIX-PHASE(providers): probe every MoneyRoute (decision 29); then this key is usable.
+    assert caps.refused_routes == {
+        MoneyRoute.REFUND,
+        MoneyRoute.PAYOUT,
+        MoneyRoute.TRANSFER,
+        MoneyRoute.BANK_ACCOUNT,
+    }
+    assert not caps.is_usable()
 
 
 @pytest.mark.parametrize(
@@ -96,7 +114,12 @@ def test_getting_past_the_permission_check_proves_the_power(
 
 def test_a_key_that_cannot_take_payments_is_safe_but_not_usable() -> None:
     caps, _ = probe({**safe_answers(), SESSIONS: DENIED})
-    assert caps.is_safe()
+    assert caps.refused_routes == {
+        MoneyRoute.REFUND,
+        MoneyRoute.PAYOUT,
+        MoneyRoute.TRANSFER,
+        MoneyRoute.BANK_ACCOUNT,
+    }  # FIX-PHASE(providers): every route
     assert not caps.can_create_payments
 
 
