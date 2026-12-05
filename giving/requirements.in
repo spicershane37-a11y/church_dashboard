@@ -1,0 +1,11 @@
+# Runtime dependencies. Every entry is allowed by decision D6 in docs/giving/BUILD.md.
+# Adding one needs a decision note in docs/adr/ and Fable's yes.
+fastapi
+uvicorn
+psycopg[binary,pool]
+jinja2
+python-multipart
+cryptography
+stripe
+pyotp
+itsdangerous

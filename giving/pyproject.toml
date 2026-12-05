@@ -1,0 +1,91 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# The package is not installed: tests and tools put `src/` on the path themselves
+# (see [tool.pytest.ini_options] and [tool.mypy]). This keeps the build backend
+# (setuptools or similar) out of the dependency list; decision D6 allows no others.
+
+[project]
+name = "giving"
+version = "0.0.0"
+description = "Open-source church giving platform. Not yet independently reviewed. Pretend money only."
+readme = "README.md"
+license = "AGPL-3.0-or-later"
+requires-python = ">=3.12"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = ["src", "."]
+extend-exclude = [".venv"]
+
+[tool.ruff.lint]
+select = [
+  "E", "W", "F",   # pycodestyle, pyflakes
+  "I",             # import order
+  "B",             # bugbear
+  "UP",            # modern syntax
+  "S",             # bandit rules
+  "DTZ",           # no naive datetimes
+  "N",             # naming
+  "SIM", "C4", "PIE", "RET",
+  "RUF",
+  "T20",           # no print in program code
+  "PT",            # pytest style
+  "BLE",           # no bare "except Exception"
+  "TID",           # banned APIs (below)
+]
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"datetime.datetime.now".msg = "Read time from the injected Clock (giving.core.clock). Decision D8."
+"datetime.datetime.utcnow".msg = "Read time from the injected Clock (giving.core.clock). Decision D8."
+"datetime.date.today".msg = "Use giving.core.clock.local_date(clock.now(), zone). Decision D8."
+"time.time".msg = "Read time from the injected Clock (giving.core.clock). Decision D8."
+"random".msg = "Use the secrets module for anything security related; tests use fixed seeds."
+
+[tool.ruff.lint.per-file-ignores]
+"src/giving/core/clock.py" = ["TID251"]
+"tests/**" = [
+  "S101",  # assert is how pytest checks
+  "S105", "S106",  # fake secrets in fixtures are deliberate and guarded by tests/security
+  "S603", "S607",  # the test harness starts a local PostgreSQL
+  "TID251",  # tests may build FakeClock values from fixed dates
+]
+"scripts/**" = ["T20"]
+
+[tool.ruff.format]
+quote-style = "double"
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+mypy_path = "src"
+explicit_package_bases = true
+warn_unreachable = true
+extra_checks = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src", "."]
+addopts = ["--strict-markers", "--strict-config", "-ra"]
+xfail_strict = true
+filterwarnings = ["error"]
+markers = [
+  "db: needs the local PostgreSQL test cluster (started automatically)",
+]
+
+[tool.coverage.run]
+branch = true
+source = ["src/giving"]
+
+[tool.coverage.report]
+# 100% is the floor for everything that exists today. ENGINEERING-STANDARDS 3.3
+# item 6: money, permission and separation code stays at 100%; coverage elsewhere
+# never drops. scripts/check.sh also checks core/ and db/ on their own.
+fail_under = 100
+show_missing = true
+skip_covered = true
+exclude_also = [
+  "if TYPE_CHECKING:",
+  "^\\s*\\.\\.\\.\\s*$",
+  "@overload",
+]

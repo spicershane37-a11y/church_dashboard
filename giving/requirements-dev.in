@@ -1,0 +1,11 @@
+# Development and test tools. Every entry is allowed by decision D6 in docs/giving/BUILD.md.
+-c requirements.txt
+pytest
+pytest-cov
+hypothesis
+mutmut
+ruff
+mypy
+bandit
+pip-audit
+httpx
