@@ -23,7 +23,7 @@ from giving.contracts.ledger import (
     PaymentMethodStatus,
     ScheduleStatus,
 )
-from giving.contracts.provider import MethodKind
+from giving.contracts.provider import CheckoutMode, MethodKind
 from giving.contracts.reasons import GiftEventReason
 from giving.contracts.stuck import SET_ASIDE_AFTER_TRIES, StuckKind
 from giving.core.errors import Conflict
@@ -161,8 +161,8 @@ def test_a_failing_item_is_set_aside_after_its_tries_and_alerted_once(world: Wor
     gift_id = one_time(world)
     world.provider.expire(page_of(world, gift_id))
     world.provider.fail_fetch = True
-    for _ in range(SET_ASIDE_AFTER_TRIES + 2):
-        assert sweep(world) == 0
+    for day in range(SET_ASIDE_AFTER_TRIES + 2):  # one sweep a day: the outbox keys by day
+        assert sweep(world, AFTER + timedelta(days=day)) == 0
     item = world.stuck.items[(StuckKind.CHECKOUT_EXPIRY, str(gift_id))]
     assert item == {"tries": SET_ASIDE_AFTER_TRIES, "status": "set_aside", "code": "provider_error"}
     (alert,) = world.outbox.alerts()
@@ -315,6 +315,14 @@ def test_a_set_up_page_naming_another_schedule_is_never_applied(world: World) ->
     world.provider.expire(session.redirect.checkout_ref)
     assert sweep(world) == 0
     assert world.scheduler.rows[schedule_id].status is ScheduleStatus.PENDING_SETUP
+    assert world.stuck.items[(StuckKind.CHECKOUT_EXPIRY, str(schedule_id))]["code"] == "conflict"
+    session.request = replace(
+        session.request, reference=str(schedule_id), mode=CheckoutMode.PAYMENT,
+        amount_cents=Cents(5000), attempt_reference=str(new_uuid()), save_method=False,
+    )  # fmt: skip
+    world.stuck.items.clear()
+    assert sweep(world) == 0
+    assert world.stuck.items[(StuckKind.CHECKOUT_EXPIRY, str(schedule_id))]["code"] == "conflict"
 
 
 def test_a_set_up_cancelled_meanwhile_is_left_alone(world: World) -> None:

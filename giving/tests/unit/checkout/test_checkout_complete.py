@@ -592,6 +592,8 @@ def test_a_giver_no_longer_active_still_has_their_first_gift_recorded(world: Wor
     assert world.ledger.gifts[gift_id].status is GiftStatus.SUCCEEDED
     assert world.scheduler.rows[schedule_id].status is ScheduleStatus.PENDING_SETUP
     assert alerts(world, AlertCode.EVENT_FAILED) == [str(schedule_id)]
+    # The customer stored inside the refused steps went with them (the savepoint).
+    assert world.givers.givers[giver_id].processor_customer_ref is None
 
 
 def test_a_method_the_processor_will_not_return_is_alerted_after_the_money(world: World) -> None:
