@@ -1,7 +1,11 @@
 # 0020. Choices made while building the foundations (Phase 0)
 
-Status: Proposed, 2026-12-05. For Fable's review of the contracts and schema before Phase 1
-(BUILD.md section 7). Each item can be accepted, changed, or split into its own note.
+Status: Accepted with changes, 2026-12-05, after the adversarial Phase 0 review
+(`docs/build-notes/phase0-review.md`). Replaced in part: item 1 (a tenant transaction now
+reads its own church row and the switches) by 0026; item 12 (plain authorization text) by
+0024; item 13's JSON blobs by 0023; item 21 (Python 3.12) by 0021. Extended: items 3 and
+18 by 0028; items 6, 7 and 11 by 0025; item 10 by 0031; item 20 by 0029. Everything else
+stands.
 
 ## Context
 

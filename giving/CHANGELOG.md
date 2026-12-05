@@ -19,6 +19,23 @@ Nothing has been released yet.
 - The agreed interfaces every later part is built against.
 - Checks that run on every change.
 
+### Changed after the Phase 0 review
+
+- The interfaces between all parts are now fixed in one place, with a map of who builds
+  what and who may call what.
+- No name, email, bank name or typed explanation is stored readable anywhere it would be
+  kept for years; the wording a giver agreed to is kept locked, with its fingerprint.
+- Stronger money rules in the database: one charge attempt at a time per gift, a gift's
+  amount fixed once money is asked for, a recurring gift's first date never charged twice,
+  rows can only point at the same giver's card and schedule, and a gift's history always
+  matches its status.
+- A church can only be switched on with a safe processor account; an officer cannot make
+  themselves a steward; an authenticator code works once; a signed-off month's deposits are
+  frozen.
+- A charge whose result was lost is settled by asking the processor in a way that cannot
+  charge twice (to be checked against Stripe's real test mode).
+- Python 3.13.
+
 ### Being phased out
 
 Nothing yet.

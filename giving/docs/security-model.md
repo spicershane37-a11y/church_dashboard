@@ -23,6 +23,11 @@ security", "fully audited" or "nobody can ever see your giving".
 The database itself keeps each church's records apart (see `architecture.md`). If the
 program forgets to say which church it is working for, the database shows nothing.
 
+**What separation does not hide (accepted, review L4):** the program's database login can
+see PostgreSQL's own statistics, which count the rows in each table across all churches
+(for example "40,000 gifts in total"). It cannot see any row, any value, or which church a
+count belongs to. Per-column statistics, which could show values, are hidden from it.
+
 ## Blind by default
 
 - Staff and leaders see totals, not who gave what. A total from fewer than three givers is
@@ -44,7 +49,11 @@ program forgets to say which church it is working for, the database shows nothin
   email that cannot be turned back.
 - Stripe keys and webhook secrets: sealed the same way.
 - Webhook messages: only the event id, type and object reference; never the body.
-- Sign-in links and sessions: only a hash of the token.
+- Sign-in links and sessions: only a hash of the token. Authenticator codes work once.
+- The wording each giver agreed to (which names them and their bank): sealed, with its
+  fingerprint. A bank's name: sealed.
+- Reasons ("why did the steward look?"): a code from a fixed list; anything a person typed
+  is sealed. The record of who did what holds ids and codes, never names or sentences.
 - A stolen copy of the database should show no usable keys and no names.
 
 ## What the operator can and cannot see

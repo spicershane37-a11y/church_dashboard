@@ -1,6 +1,6 @@
 # 0010. The processor sits behind PaymentProvider; only restricted keys
 
-Status: Accepted, 2026-12-05 (D11, D12 in `docs/giving/BUILD.md` section 1).
+Status: Accepted, 2026-12-05 (D11, D12 in `docs/giving/BUILD.md` section 1). Its lookup by idempotency key is replaced by note 0027.
 
 ## Context
 

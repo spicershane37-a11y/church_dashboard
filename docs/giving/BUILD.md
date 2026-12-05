@@ -28,7 +28,7 @@ Made by Fable on Shane's instruction. Any of them can be changed by Shane before
 |---|---|---|
 | D1 | Code lives in the folder `giving/` of this repository, fully self-contained (its own `pyproject.toml`, docs, tests, licence). Nothing outside `giving/` is touched except `docs/giving/`. | It can be lifted into its own repository later with its history. Shane has not asked for a new repository. |
 | D2 | Licence: **AGPL-3.0-or-later**. Every source file starts with `# SPDX-License-Identifier: AGPL-3.0-or-later`. | Shane's aim is that nobody can put a middleman back in. He may switch to MIT before the code is public. |
-| D3 | Python 3.12. FastAPI. Postgres 16. Server-rendered pages (Jinja2), small plain JavaScript, **no third-party scripts**. | Same family as the rest of this repo's plans. Simple to review. |
+| D3 | Python 3.12 (now 3.13: D24). FastAPI. Postgres 16. Server-rendered pages (Jinja2), small plain JavaScript, **no third-party scripts**. | Same family as the rest of this repo's plans. Simple to review. |
 | D4 | **No ORM.** `psycopg` 3 with explicit SQL, kept in one repository module per package. | Row-level security and database rules are SQL. Explicit SQL is easier to review than generated SQL. Fewer libraries. |
 | D5 | Database changes are **numbered SQL files** (`0001_*.sql`, ...) applied in order by a small runner. Never edited once merged. | Matches the WHM practice in this repo's plans; the rules live in SQL anyway. |
 | D6 | Dependencies: as few as possible, locked with hashes (`pip-tools`, `--generate-hashes`). Allowed at start: `fastapi`, `uvicorn`, `psycopg[binary,pool]`, `jinja2`, `python-multipart`, `cryptography`, `stripe`, `pyotp`, `itsdangerous`. Dev: `pytest`, `pytest-cov`, `hypothesis`, `mutmut`, `ruff`, `mypy`, `bandit`, `pip-audit`, `httpx`. **Any other library needs a decision note and Fable's yes.** | ENGINEERING-STANDARDS S17 |
@@ -50,6 +50,19 @@ Made by Fable on Shane's instruction. Any of them can be changed by Shane before
 | D22 | The operator has no web login in this build. Operator actions are command-line only and are written to the affected church's audit log. | S15 |
 | D23 | Commits use Conventional Commit titles and end with the attribution lines the session gives. Each names the model that wrote it. | ENGINEERING-STANDARDS 3.3 |
 | D24 | **Python 3.13** or later, replacing 3.12 in D3. One lock, one tested version. | Phase 0 review; the locks were made on 3.13 and 3.12 was never tested |
+| D25 | **Every call one package makes on another is a typed contract** in `giving/src/giving/contracts/`, with the only writer of each table named. `giving/docs/dev/package-contracts.md` lists, per package, what it implements, may call and must never do. | Phase 0 review B1: eleven builders would each invent them |
+| D26 | Church settings are typed (`FeeRates`, `Features`, `ChurchProfile`, `ChurchPolicy`, `Limits`), stored as JSON with a version, validated on read and write. `fee_rate_for` uses the nonprofit card rate only once it is `verified`. The small-group threshold cannot go below 3. | Review B2 |
+| D27 | **No name, email, bank name or free words in plain text** in any long-lived column. Authorization text is sealed with its hash and wording version; every reason is a code; a person's own words are sealed. | Review B3, B4; S8 |
+| D28 | A recurring gift starts as a `pending_setup` schedule; its first gift, if taken now, is linked with `due_date` = the start date. | Review B5 |
+| D29 | At most one open attempt per gift; each attempt records the amount asked; a gift's money, fund and giver freeze once it leaves `created`. | Review B6 |
+| D30 | Schedules, gifts, payment methods and authorizations reference each other with church **and giver** in the key. | Review B7 |
+| D31 | A church's own transaction may read its own `tenants` row and the global switches. Creating a church and changing its status go only through the owner functions `create_tenant` and `set_tenant_status`; `active` needs a safe, active processor account and a complete profile. | Review B8 |
+| D32 | A charge with no known result: within 20 hours the resolver replays the identical request with the same key; after that it looks the payment up by our attempt id, which every payment carries; "not found" means "never sent" only after the window. Rests on Stripe's documented behaviour; **to be verified in Stripe's test mode.** | Review B9; M5 |
+| D33 | The program's database login cannot be a superuser, bypass row security, make roles or databases, own anything, belong to another role, or carry stored settings; functions are not callable by PUBLIC by default. | Review M1, L2, L6 |
+| D34 | An officer cannot grant themselves the steward role; another officer must (enforced by the database). | Phase 0 question 5 |
+| D35 | pip-tools and pre-commit stay unlocked developer tools at the versions in `giving/docs/dev/setup.md`. `opentelemetry-api` stays: FastAPI requires it. | Phase 0 questions 7, 9 |
+| D36 | One restricted key per processor account, able to take gifts and read deposits, unable to move money. | Review M12; PLAN 1.3 |
+| D37 | Payouts and month sign-off share one lock per church; nothing about a signed month's payouts changes. | Review H4 |
 
 Open for Shane (none blocks the build): the licence (D2); whether the code moves to its own repository (D1).
 
@@ -148,7 +161,14 @@ giving/
 
 ## 4. The contracts (Phase 0 turns these into code; then they are frozen)
 
-Signatures are indicative; Phase 0 fixes exact names and types and documents each one.
+Signatures are indicative; Phase 0 fixes exact names and types and documents each one. The
+code in `giving/src/giving/contracts/` is the authority; where this section and the code
+differ, the code wins. Beyond the interfaces below, the contracts hold every cross-package
+API (D25): `TenancyApi` (P01), `GiversApi` (P02), `LedgerApi` (P03), `ProviderFactory` and
+`ProviderAccountsApi` (P04), `CheckoutApi` (P05), `SchedulerApi` (P06), `WebhookApi` (P07),
+`ReconcileApi` (P08), `AuthApi` and `RateLimiter` (P09), `RolesApi` (P10), `enqueue_email`
+(P11), the typed settings (D26), the reason codes (D27), pagination, and FakeProvider's
+scenario vocabulary. `giving/docs/dev/package-contracts.md` maps them package by package.
 
 ### 4.1 Core
 
@@ -194,14 +214,16 @@ def blind_index(value: str, *, tenant_id, purpose: str, vault, conn) -> bytes   
 class PaymentProvider(Protocol):
     def probe_capabilities(self) -> Capabilities
         # can_refund, can_payout, can_transfer, can_edit_bank, can_create_payments, key_kind
-    def create_checkout(self, req: CheckoutRequest) -> CheckoutRedirect
-        # mode: "payment" | "setup"; amount; method kinds allowed; our reference; return urls
+    def create_checkout(self, req: CheckoutRequest, *, idempotency_key: str) -> CheckoutRedirect
+        # mode: "payment" | "setup"; amount; method kinds allowed (one if it covers the fee);
+        # our gift and attempt references; return urls; the provider makes the customer
     def fetch_checkout(self, ref: str) -> CheckoutResult
     def charge_saved(self, req: SavedChargeRequest, *, idempotency_key: str) -> ChargeResult
         # status: succeeded | processing | failed(code) | requires_action
         # raises OutcomeUnknown when the call may or may not have happened
     def fetch_payment(self, ref: str) -> PaymentState
-    def find_payment_by_idempotency_key(self, key: str) -> PaymentState | None
+    def find_payment_for_attempt(self, attempt_reference: str, *, customer_ref, created_after) -> PaymentLookup
+        # found(payment) | not_found | cannot_tell; how each is used is decision D32
     def verify_webhook(self, raw_body: bytes, headers: Mapping[str, str]) -> ProviderEvent
     def fetch_event_object(self, event: ProviderEvent) -> ProviderObject
     def list_events_since(self, cursor: str | None) -> Iterable[ProviderEvent]
@@ -224,8 +246,9 @@ every line type, fees billed separately. It takes the same `Clock`.
 ```python
 def decide(principal: Principal, action: Action, resource: Resource, policy: ChurchPolicy) -> Decision
     # Decision: allow | deny, plus redactions (which fields must be withheld)
-def audit(conn, *, actor: Principal, action: str, subject: SubjectRef, reason: str | None, data: Mapping) -> None
-    # appends to the church's hash chain inside the caller's transaction
+def audit(conn, *, actor: Principal, action: str, subject: SubjectRef, data: Mapping, occurred_at, vault) -> int
+    # appends to the church's hash chain inside the caller's transaction; the reason is the
+    # principal's reason code, and their own words, if any, are sealed (D27)
 ```
 
 Roles: `giver`, `officer`, `steward`, `bookkeeper`, `leader`, `reviewer`. Defaults are the table in `PLAN.md`
@@ -236,47 +259,52 @@ part 5.3. The church's policy can widen or narrow them; nothing else can.
 ```python
 class EmailSender(Protocol):
     def send(self, msg: OutgoingEmail) -> None      # this build: outbox + console only
+
+def enqueue_email(conn, *, kind, recipient, params, vault, at, send_after=None) -> OutboxEmailId | None
+    # every package queues email this way, in the transaction of the change it is about
 ```
 
 ---
 
 ## 5. The schema (migration 0001; Phase 0 writes the SQL, then it is frozen)
 
-Every table below except `tenants`, `service_switches` and `schema_migrations` has `tenant_id uuid not null`,
+Every table below except `tenants`, `service_switches`, `rate_buckets_global` and `schema_migrations` has `tenant_id uuid not null`,
 row-level security enabled and forced, a policy `tenant_id = current_setting('app.tenant_id', true)::uuid` for
 both reading and writing, and per-church uniqueness. Ids are `uuid`. Money columns are `bigint` cents with
 `CHECK` constraints. Status columns are `text` with `CHECK` lists.
 
 | Table | Purpose and the rules the database itself enforces |
 |---|---|
-| `tenants` | The churches. `slug` unique. `status`: pending, active, suspended, closed. Readable only through `service_tx`. |
-| `tenant_settings` | One row per church: profile, **policy**, feature switches, fee rates, limits (minimum and maximum gift, daily run ceiling), time zone, `giving_enabled`, `recurring_paused`. |
-| `service_switches` | Global off switch. |
+| `tenants` | The churches. `slug` unique. `status`: pending, active, suspended, closed. A `service_tx` reads all; a church's own transaction reads only its own row. Rows are made and statuses changed only by the owner functions `create_tenant` and `set_tenant_status` (D31). |
+| `tenant_settings` | One row per church, made by `create_tenant`: profile, **policy**, features, fee rates, limits (typed JSON with a version, D26), time zone (checked), `giving_enabled`, `recurring_paused`. |
+| `service_switches` | Global off switches, readable in any transaction, changed only in `service_tx`; reason as a code. |
 | `tenant_keys` | Per-church data keys, wrapped. `version`, `created_at`, `retired_at`. |
-| `provider_accounts` | Processor, mode (test or live), sealed key, sealed webhook secret, key version, capabilities as last probed, `status`. A church cannot be `active` with a live account whose capabilities include refund, payout, transfer or bank edit (`CHECK`). |
+| `provider_accounts` | Processor, mode (test or live), sealed key, sealed webhook secret, key version, capabilities as last probed, `status`, the event catch-up cursor. An `active` account must be probed restricted, unable to refund, pay out, transfer or edit a bank, and able to take payments (`CHECK`); `fake` only in test mode. An active church always keeps an active account. |
 | `funds` | `name` unique per church (case-insensitive). `status`: active, archived. |
 | `givers` | Random id, processor customer reference, `email_bidx` unique per church, sealed identity, `status`. |
-| `payment_methods` | Giver, processor reference, `kind` card or bank, brand, last four, `funding` debit, credit or unknown, mandate reference, `status`: active, blocked, removed. |
-| `authorizations` | What the giver agreed to: kind, wording version, hash, the exact text shown, when. **Append-only** (a trigger refuses update and delete; revocation is a new column set once). |
-| `schedules` | Giver, fund, payment method, amount, cover-the-fee flag, cadence (weekly, every two weeks, twice a month, monthly), anchors, `start_date`, `next_due_date`, authorization, `status`: active, paused, cancelled, blocked. Amount > 0. |
-| `gifts` | Giver, fund, optional schedule and `due_date`, `amount_cents` > 0, `fee_cover_cents` >= 0, method, `status`: created, pending, processing, succeeded, failed, unknown, cancelled; `effective_date` (the date used on statements). **`UNIQUE (schedule_id, due_date)`**. A trigger refuses any change to amounts, fund or giver once status has been `succeeded`. |
-| `gift_attempts` | One row per try: `attempt_no`, `idempotency_key` **unique**, processor references, `status`, timestamps, failure code. `UNIQUE (gift_id, attempt_no)`. |
-| `gift_events` | Every status change: from, to, when, why. **Append-only.** |
-| `adjustments` | Refunds, disputes, dispute reversals, returns: signed amount, processor reference unique per church. Never edits the gift. |
-| `provider_events` | Event id (unique per church), type, object reference, received, processed, outcome. **No body.** |
-| `payouts` | Processor payout reference (unique), amount, arrival date, `reconcile_status`: pending, matched, mismatch; `mismatch_cents`. |
-| `payout_lines` | Each line of a payout: category, gross, fee, net, linked gift or adjustment. Processor reference unique. |
-| `month_signoffs` | Church, month, who signed, when, totals. Cannot be created while any payout in the month is `mismatch` (trigger). |
-| `users` | Church people who are not givers: sealed identity, `email_bidx`, sealed TOTP secret, `status`. |
-| `user_roles` | User, role. |
+| `payment_methods` | Giver, processor reference, `kind` card or bank, card brand (a list), sealed bank name, last four, `funding` debit, credit or unknown, mandate reference, `status`: pending_verification, active, blocked, removed. |
+| `authorizations` | What the giver agreed to: kind, wording version, the exact text shown **sealed** with its key version and SHA-256, its schedule, when. **Append-only**: only naming the payment method once and revoking once (with a reason code). |
+| `schedules` | Giver, fund, payment method, authorization (both empty while `pending_setup`, D28), amount, cover-the-fee amount and rate (at most the gift), cadence (weekly, every two weeks, twice a month, monthly), anchors (a weekly anchor matches the start date), `start_date`, `next_due_date`, `status`: pending_setup, active, paused, cancelled, blocked. Active needs its own unrevoked authorization for an active method. |
+| `gifts` | Giver, fund, optional schedule and `due_date`, processor account, `amount_cents` > 0, `fee_cover_cents` with the rate used, method, card funding and brand, `status`: created, pending, processing, succeeded, failed, unknown, cancelled; `next_attempt_on`; `effective_date`. **`UNIQUE (tenant_id, schedule_id, due_date)`**. Money, fund and giver freeze once it leaves `created`; how it was paid freezes at success (D29). Its status always equals its latest event when a transaction commits. |
+| `gift_attempts` | One row per try, written before the processor is asked: `attempt_no` (1, 2, 3 ...), kind, processor account, the amount asked (= the gift's total), `idempotency_key` unique per church, references, `status` (with its own status machine), failure code, the resolver's `next_check_at`, `check_count`, `needs_person`. **At most one open attempt per gift** (D29). |
+| `gift_events` | Every status change, numbered per gift: from (the previous event's to), to, when, a reason code, the attempt (of this gift). **Append-only.** |
+| `adjustments` | Refunds, refund reversals, disputes, dispute reversals, returns: signed amount, unique per (church, kind, processor reference); only on a succeeded gift, never more than its total. Never edits the gift. |
+| `unmatched_payments` | A payment that can be no gift's (for example paid twice in two tabs): reference, amount, the gift it names, a reason code, and what an officer decided. |
+| `provider_events` | Event id (unique per church), type, object reference, the event's own time, received, processed, outcome. **No body.** |
+| `payouts` | Processor account, payout reference (unique per church), amount, arrival date, `reconcile_status`: pending, matched, mismatch; `mismatch_cents`. Reference, amount and date never change; nothing changes once its month is signed (D37). |
+| `payout_lines` | Each line of a payout: category, gross, fee, net, linked gift or adjustment. Processor reference unique per church. Frozen once the month is signed. |
+| `month_signoffs` | Church, month, who signed, when, totals. Cannot be created while any payout in the month is `pending` or `mismatch`, and takes the same lock as payouts (trigger). |
+| `users` | Church people who are not givers: sealed identity, `email_bidx`, sealed TOTP secret, `totp_last_step` (only goes up, so a code works once), `status`. |
+| `user_roles` | User, role, who granted it. Nobody grants themselves `steward` (D34). |
 | `login_tokens` | Hash of a single-use sign-in token, purpose, expiry, used-at. The token itself is never stored. |
 | `sessions` | Hash of the session token, principal, expiry, `stepped_up_at`, `revoked_at`. |
-| `audit_log` | Per church: `seq` (unique per church, no gaps), actor, action, subject, reason, data, `prev_hash`, `hash`. **Append-only.** `giving_app` has INSERT and SELECT only. |
-| `outbox_emails` | What was to be sent and when: kind, template and version, sealed parameters, `dedupe_key` unique, status. |
-| `statements` | Giver, year, version, total, content hash, sealed content, sent-at. |
+| `audit_log` | Per church: `seq` (unique per church, no gaps), actor (an id or label), action, subject (an id), reason code, sealed reason note, data (ids and codes only), `prev_hash`, `hash`. **Append-only.** `giving_app` has INSERT and SELECT only. |
+| `outbox_emails` | What was to be sent and when: kind, template version, sealed recipient, sealed parameters, `dedupe_key` (ids and codes) unique per church, status. |
+| `statements` | Giver, year, version, total, content hash, sealed content; sent-at, by email (with the outbox row, whose sealed recipient is the address) or print, set once. |
 | `rate_check` | The nonprofit rate state for the church: state, dates, expected rate, count of clean matches, last mismatch. |
-| `rate_buckets` | Counters for rate limits. |
-| `scheduler_runs` | Each run: when, how many, how it ended. |
+| `rate_buckets` | Counters for rate limits, per church, keyed by a keyed hash. |
+| `rate_buckets_global` | Counters for limits across churches (service scope only), keyed by the vault's service-wide MAC. |
+| `scheduler_runs` | Each run: when, how many, how it ended. At most one running per church. |
 
 Indexes are Phase 0's to choose; every foreign key and every `tenant_id` gets one.
 

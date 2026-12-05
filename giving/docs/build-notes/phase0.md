@@ -64,7 +64,8 @@ its reason. Ruff per-file ignores for tests are listed with reasons in `pyprojec
 
 ## 4. Assumptions and departures from BUILD.md
 
-Each is also in `docs/adr/0020-phase0-schema-and-contract-choices.md` where it is a design
+*Several of these were changed after the review: see `phase0-fixes.md` (items 3, 4, 5, 7,
+8 and 13 in particular).* Each is also in `docs/adr/0020-phase0-schema-and-contract-choices.md` where it is a design
 choice.
 
 1. **Licence text source.** gnu.org could not be reached through the session's proxy
@@ -159,77 +160,133 @@ item 8 are the closest (BUILD.md asks for things its own D1 and D6 do not list).
 
 ## 6. What each Phase 1 builder needs to know
 
+*Rewritten after the Phase 0 review and its fixes (`phase0-review.md`, `phase0-fixes.md`).
+Where sections 1 to 5 above disagree with this section, this section is right.*
+
 **Everyone**
 
-- Use only `tenant_tx(pool, tenant_id)` for church data and `service_tx(pool)` for
-  `tenants` and `service_switches`. Never call `set_config`, `SET ROLE` or mention
-  `app.tenant_id` outside `giving.db`: a test fails the build. Never write a church id from
-  the request body into a row without it being the transaction's church; the database will
-  refuse it anyway (row security `WITH CHECK`).
-- Pass every timestamp from the injected `Clock`. Columns have no defaults.
+- Read `docs/dev/package-contracts.md` first: what your package implements, what it may
+  call, what it must never do, and the shared questions answered once. Then the contract
+  modules it names. Code against the `Protocol`s in `src/giving/contracts/`; use stubs of
+  other packages' Protocols in your tests until they are merged. Do not change a contract
+  or the schema; if one is wrong, stop and report it.
+- Use only `tenant_tx(pool, tenant_id)` for church data and `service_tx(pool)` for the
+  global tables. A `tenant_tx` can also **read its own `tenants` row and both
+  `service_switches`** (decision D31), so `require_giving_enabled` and every M9 re-check run
+  in the same transaction as the work. Never call `set_config`, `SET ROLE` or mention
+  `app.tenant_id` outside `giving.db`: a test fails the build.
+- **One writer per table** (the list is in `package-contracts.md`). Call the writer's API;
+  never write its table yourself.
+- Pass every timestamp from the injected `Clock`. Columns have no defaults. SQL must not
+  read the server clock (`now()`, `current_date` ...): a test scans for it.
 - Money is `Cents`/`SignedCents`; no floats, `Decimal`, `math` or `/` in `contracts`,
   `core/money.py`, `ledger`, `checkout`, `scheduler`, `reconcile` (scanned).
-- Status strings come from the enumerations in `contracts/`; a test keeps them equal to the
-  database `CHECK` lists.
-- Test data from `tests/fixtures/factories.py` only. `populate_church()` gives a church with
-  a row in every table. Fixtures: `app_pool` (session, `giving_app`), `owner_conn`,
-  `clock` (`FakeClock` at 2026-12-01 12:00 UTC), `test_db`, `empty_database`.
-- Coverage fails under 100% overall today. Keep it there.
+- **No free text, names or emails in plain text in any column** (D27). A "why" is a code
+  from `contracts.reasons`; a person's own words are sealed. A test fails on any text
+  column whose name suggests identity or free words.
+- Status strings and reason codes come from the enumerations in `contracts/`; a test keeps
+  them equal to the database `CHECK` lists. Status machines exist for gifts, attempts,
+  schedules and churches, each enforced by a trigger generated from the contract.
+- Lists are paginated by keyset (`contracts.common`), at most 200 per page.
+- Test data from `tests/fixtures/factories.py` only. `populate_church()` gives a church
+  with a row in every church table. `make_church()` uses `create_tenant()`. Helpers write
+  rows the way the owning package must: `insert_gift` also writes the first event,
+  `move_gift` writes the event then the status, `insert_attempt` derives number, key and
+  amount, `insert_active_schedule` follows the set-up order. Fixtures: `app_pool`
+  (session, `giving_app`), `owner_conn`, `clock` (`FakeClock` at 2026-12-01 12:00 UTC),
+  `test_db`, `empty_database`.
+- Coverage fails under 100% overall. Keep it there.
 - Errors: raise the `giving.core.errors` types. Messages never contain names, emails, keys
   or amounts tied to a person.
 
-**P01 tenancy.** `tenants` (slug pattern, `pending` default) via `service_tx`;
-`tenant_settings` via `tenant_tx`. Policy JSON is `ChurchPolicy.to_json()`; capabilities JSON
-is `Capabilities.to_json()`. Activation must check `Capabilities.is_usable()` (question 2).
-Global switches: rows `all_giving`, `recurring_runs` in `service_switches` (`is_off`).
-Church switches: `tenant_settings.giving_enabled`, `recurring_paused`.
+**P01 tenancy.** Implement `contracts.tenancy.TenancyApi`. Churches are created only with
+the database function `create_tenant(...)` (service scope; makes the settings and
+`rate_check` rows too) and their status changed only with `set_tenant_status(...)`, which
+follows `TENANT_TRANSITIONS` and refuses `active` without an active processor account and a
+complete `ChurchProfile`. Settings JSON is the `to_json()` of the `contracts.settings` types
+and `ChurchPolicy`; read with `from_json`. The small-group threshold floor is 3. Switch
+reasons are `SwitchReason` codes; `changed_by` is an operator label.
 
-**P02 vault, givers.** `Sealed.encode()` is the storage format; AAD is `aad_for()`;
-blind-index input is `index_message()`. Data keys: `tenant_keys` with `kind` `seal` or
-`index`, `version`, `kek_id`, `kek_version`, `wrapped_key`; `giving_app` may update only
-`retired_at`. `givers.identity_sealed` holds JSON `{"name", "email"}` sealed for
-`giver.identity`.
+**P02 vault, givers.** Implement `KeyVault` (including `service_mac`), sealing,
+`GiversApi`. `Sealed.encode()` is the storage format; AAD is `aad_for()`; blind-index input
+is `index_message()`. New purposes: `AUTHORIZATION_TEXT`, `BANK_NAME`, `AUDIT_REASON_NOTE`;
+`IndexPurpose.RATE_LIMIT`. `givers.identity_sealed` holds JSON `{"name", "email"}`.
+`read_identity` needs an allowing `Decision`. A bank's name is stored only in
+`payment_methods.bank_name_sealed`; `card_brand` is a `CardBrand`.
 
-**P03 ledger.** `GIFT_TRANSITIONS` is enforced by the database trigger as well; on moving to
-`succeeded` set `succeeded_at` and `effective_date` in the same update (checks require both).
-`gift_events` and `adjustments` are insert-only; adjustment signs per `ADJUSTMENT_SIGN`.
-Attempts: `idempotency_key` must be `idempotency_key_for(gift_id, attempt_no)`;
-`failure_code` is set exactly when status is `failed` or `requires_action`.
+**P03 ledger.** Implement `LedgerApi`. A gift is inserted only as `created`, with its first
+event in the same transaction; every status change is `move_gift` (event then status, in
+one transaction); at commit the database checks the gift's status equals its latest event.
+Events are numbered per gift by the database and must follow one another. On `succeeded`
+set `succeeded_at`, `effective_date` (from `effective_date_for`), `payment_ref` and
+`method_kind`. Attempts: one open per gift (index `gift_attempts_one_open`), `attempt_no`
+1, 2, 3, `amount_cents` = the gift's total, `idempotency_key_for`, kind and processor
+account; only `ATTEMPT_TRANSITIONS`; a finished attempt never changes. A gift's money,
+fund and giver freeze once it leaves `created`; its method cannot change while
+`processing`/`unknown`. Adjustments: unique per (church, kind, reference), only on a
+succeeded gift, never more than its total; `refund_reversal` exists. Authorizations are
+recorded sealed, with `text_key_version` equal to the sealed value's version.
 
-**P04 providers.** Implement `PaymentProvider` exactly; do not add methods (a test lists
-them). `ChargeResult` validates its own consistency. `OutcomeUnknown(idempotency_key,
-detail)`. `classify_key`, `key_is_live` exist. Map processor codes to `FailureCode`.
+**P04 providers.** Implement `PaymentProvider` exactly (no other methods; a test lists
+them), `FakeProviderControl` on `FakeProvider` (`contracts.fake_provider`),
+`ProviderFactory` and `ProviderAccountsApi`. `create_checkout` takes the idempotency key;
+the provider creates the processor customer. Every payment carries
+`metadata["giving_attempt"]`. `find_payment_for_attempt` answers found / not found /
+cannot tell. List every Stripe behaviour you assume (D32 is one) in your hand-back.
 
-**P05 checkout.** `CheckoutRequest` requires https URLs and refuses an amount in set-up
-mode. Fees: `fee_for`/`gross_up` with `BasisPoints`; bank 0.8% capped at 500 cents.
-`authorizations.text_sha256` must be SHA-256 of `text_shown` as UTF-8 (database check).
+**P05 checkout.** Implement `CheckoutApi`. A checkout that covers the fee offers exactly
+one method kind (`CheckoutRequest.covers_fee`), and its rate is
+`fee_rate_for(method, funding, settings.fee_rates, rate_check)`, stored on the gift
+(`fee_rate_*`). Write the attempt (kind `checkout`) before `create_checkout`. Recurring
+set-up order: `SchedulerApi.create_pending_schedule`, the first gift with
+`due_date = start_date` if taken now, the page, then method, authorization (with
+`schedule_id`; method may be attached once later), `activate_schedule`. A second payment
+for one gift goes to `record_unmatched_payment` plus an officer alert.
 
-**P06 scheduler.** `UNIQUE (schedule_id, due_date)` named `gifts_one_per_schedule_and_date`.
-Retry rules: `contracts.scheduler` (`next_retry_in_days`, `BLOCKS_PAYMENT_METHOD`,
-`CATCH_UP_MISSED_GIFTS = False`). `scheduler_runs.outcome` values in
-`SchedulerRunOutcome`; `finished_at` is null exactly while `running`. `tests/crash/` is
-empty and yours.
+**P06 scheduler.** Implement `SchedulerApi` and `DueDates`. Schedules start
+`pending_setup`; the database refuses `active` without the schedule's own unrevoked
+authorization for an active method, refuses gifts on a schedule that is not active (except
+the first gift of one being set up), and refuses a second gift for (schedule, date).
+`UNIQUE (tenant_id, schedule_id, due_date)` is named `gifts_one_per_schedule_and_date`.
+Locks: `LockName.SCHEDULER` / `RESOLVER` with `ADVISORY_TRY_LOCK` and `lock_text`, plus one
+running `scheduler_runs` row per church (index `scheduler_runs_one_running`). Unknown
+attempts: `resolver_action`, `resolve_lookup` (D32). Retry rules as before
+(`next_retry_in_days`, `BLOCKS_PAYMENT_METHOD`, `CATCH_UP_MISSED_GIFTS = False`);
+`gifts.next_attempt_on` holds the next retry date. `tests/crash/` is yours.
 
-**P07 webhooks.** `provider_events` keeps id, type, `object_kind`, `object_ref`, `livemode`,
-`outcome` and `tries`; no body. `(tenant_id, event_id)` is unique: insert first to dedupe.
+**P07 webhooks.** Implement `WebhookApi`. The address is
+`/hooks/<tenant uuid>/<provider_account uuid>`; open `tenant_tx` for that id; verify with
+that account's own secret (`provider_for_account`). `provider_events` keeps id, type,
+`object_kind`, `object_ref`, `livemode`, the event's `created_at`, `outcome`, `tries`; no
+body. `(tenant_id, event_id)` is unique: insert first to dedupe. The catch-up job keeps its
+place in `provider_accounts.events_cursor`.
 
-**P08 reconcile.** `payouts.reconcile_status` pending/matched/mismatch; `reconciled_at` is
-null exactly while pending; `matched` requires `mismatch_cents = 0`. `payout_lines`:
-`net = gross - fee` (check); link to a gift or an adjustment, not both; `giving_app` can
-update only `gift_id` and `adjustment_id`. The sign-off trigger refuses months with pending
-or mismatched payouts. `rate_check` columns per `RateState`.
+**P08 reconcile.** Implement `ReconcileApi`. Payouts record their processor account; a
+payout's reference, amount and date never change; payouts, payout lines and sign-off share
+one per-church lock taken by the triggers; once a month has a sign-off, nothing about its
+payouts or lines can be added or changed. Sign-off is refused while a payout of the month
+is pending or mismatched. `rate_check` rows exist from `create_tenant`; `RateCheck` and
+`fee_rate_for` say how they are used.
 
-**P09 auth.** Store only SHA-256 of tokens (32 bytes). `login_tokens.purpose` decides
-whether `giver_id` or `user_id` is set; `used_at` is the only updatable column. An `active`
-user must have `totp_secret_sealed`. `sessions.stepped_up_at` only for users.
+**P09 auth.** Implement `AuthApi` and `RateLimiter`. Store only SHA-256 of tokens.
+`users.totp_last_step` only goes up (the database refuses otherwise): accept a code only for
+a greater step and store it in the same transaction. `login_tokens.used_at` is the only
+updatable column. Constants (lifetimes, step-up age, TOTP settings) are in
+`contracts.auth`; limits in `contracts.ratelimit`.
 
-**P10 authz, audit.** Implement `DecideFunction` exactly as its docstring orders the rules.
-Audit writer: insert with `seq`, `prev_hash`, `hash` left NULL and `RETURNING` them; `data`
-is `canonical_json(...)`; `occurred_at` from the clock. Verifier: walk by `seq`, recompute
-`audit_hash(prev, audit_payload(...))`. `tests/integration/test_audit_chain.py` shows the
-database and the contract agree.
+**P10 authz, audit.** Implement `DecideFunction` exactly as its docstring orders the rules
+(a `SYSTEM` principal holds exactly `SYSTEM_ACTIONS`), `RolesApi` (nobody grants themselves
+`steward`; the database refuses it too) and `AuditFunction`. Audit rows: `actor_id` an id
+or label, `subject_id` an id, `reason_code` an `AccessReason`, `reason_sealed` the sealed
+note (required for `other`), `data` from `canonical_json` (no spaces, no `@`). The hash
+covers `reason_code` and the hex of `reason_sealed`. Verifier: walk by `seq`, recompute.
+`tests/integration/test_audit_chain.py` shows the database and the contract agree,
+including under eight concurrent writers.
 
-**P11 notify.** `TemplateKind` values are the only allowed `outbox_emails.kind`;
-`(tenant_id, dedupe_key)` is unique; `sent_at` is set exactly when `status = 'sent'`.
-Statements: `(tenant_id, giver_id, year, version)` unique; only `sent_at` may be set, once.
+**P11 notify.** Implement `enqueue_email` and the outbox sender. `TEMPLATE_PARAMS`,
+`DEDUPE_PARTS` and `dedupe_key_for` fix every kind's parameters and key; the database
+checks the key's pattern. `(tenant_id, dedupe_key)` is unique; `sent_at` is set exactly
+when `status = 'sent'`; overwrite `params_sealed` after sending a sign-in link.
+Statements: `(tenant_id, giver_id, year, version)` unique; only `sent_at`, `delivery`
+(email or print) and `outbox_email_id` may be set, once, together.
 `OutgoingEmail.__repr__` hides the address and body; keep it that way in logs.

@@ -1,6 +1,6 @@
 # 0006. Few dependencies, locked with hashes
 
-Status: Accepted, 2026-12-05 (D6 in `docs/giving/BUILD.md` section 1).
+Status: Accepted, 2026-12-05 (D6 in `docs/giving/BUILD.md` section 1). Tool versions and transitive dependencies: note 0029.
 
 ## Context
 
