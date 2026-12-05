@@ -22,9 +22,18 @@ A new **master** key does not touch sealed values: ``vault.keys.rewrap_church_ke
 re-wraps the church's data keys (contract-gaps 61).
 
 Columns in append-only tables (``authorizations.text_sealed``, ``audit_log.reason_sealed``,
-``statements.content_sealed``, ``outbox_emails.recipient_sealed``) can never be rewritten,
-so their old seal keys stay needed for as long as those rows are kept. ``rotation_status``
-reports, for every sealed column in the schema, how many values each key version holds.
+``statements.content_sealed``) can never be rewritten, so their old seal keys stay needed for
+as long as those rows are kept. ``outbox_emails.recipient_sealed`` and the two
+acknowledgement notes (``payout_lines.ack_note_sealed``,
+``payout_status_changes.ack_note_sealed``) are otherwise unchangeable too, but migration 0003
+lets the database accept exactly one more change to them: the same value sealed under the
+church's current, newer seal key (``sealed_value_upgrade``), so notify's and reconcile's
+resealers move them forward. ``rotation_status`` reports, for every sealed column in the
+schema, how many values each key version holds.
+
+The resealers I1 passes to ``reseal_all``: P02's ``givers.rotation.GIVER_RESEALERS``,
+P09's ``AuthService.resealers()``, P04's (``provider_accounts``), P11's
+``notify.outbox_resealers(...)`` and P08's ``reconcile.resealer.AckNoteResealer(...)``.
 
 **Index keys** rotate in one transaction (review Q3): a new index key, every blind index
 recomputed through the ``Reindexer`` of each owning package, the old key retired. Sign-in
@@ -65,8 +74,8 @@ SEALED_COLUMNS: Final[tuple[tuple[str, str], ...]] = (
     ("outbox_emails", "recipient_sealed"),
     ("outbox_emails", "params_sealed"),
     ("statements", "content_sealed"),
-    # Migration 0002: an officer's own words acknowledging a deposit line (decision 8).
-    # FIX-PHASE(reconcile): supply a Resealer for these two columns (contracts.vault).
+    # Migration 0002: an officer's own words acknowledging a deposit line (decision 8),
+    # re-sealed by reconcile.resealer.AckNoteResealer (migration 0003 allows exactly that).
     ("payout_lines", "ack_note_sealed"),
     ("payout_status_changes", "ack_note_sealed"),
 )
@@ -75,9 +84,9 @@ SEALED_COLUMNS: Final[tuple[tuple[str, str], ...]] = (
 INDEXED_COLUMNS: Final[tuple[tuple[str, str], ...]] = (
     ("givers", "email_bidx_key_version"),
     ("users", "email_bidx_key_version"),
-    # Migration 0002 (decision 22). FIX-PHASE(auth): its Reindexer cannot recompute an index
-    # without the address, so it marks queued requests made under the old version processed
-    # (the person asks again); processed rows are purged.
+    # Migration 0002 (decision 22). P09's Reindexer cannot recompute an index without the
+    # address, so it deletes the requests made under the old version (the person asks
+    # again): giving_app may update only their status and time, not the index.
     ("sign_in_requests", "email_bidx_key_version"),
 )
 """Every column recording which index key version made a stored blind index.

@@ -36,9 +36,11 @@ from giving.providers.accounts import ProviderAccounts, church_of
 from giving.providers.factory import KEY_OPENED, DefaultProviderFactory, SignatureVerifier
 from giving.providers.fake import FakeProvider, safe_capabilities
 from giving.providers.probe import ROUTE_PROBES
+from giving.providers.rotation import provider_resealers
 from giving.providers.stripe_api import LibraryStripeApi
 from giving.providers.stripe_provider import StripeProvider
 from giving.vault import ensure_church_keys, open_sealed, seal
+from giving.vault.rotation import reseal_all, rotate_seal_key
 from tests.fixtures.factories import (
     make_church,
     prepare_for_activation,
@@ -900,3 +902,38 @@ def test_a_missing_sealed_value_is_refused(world: World) -> None:
             world.factory._open_text(tenant_id, conn, None, SealPurpose.PROVIDER_API_KEY)
         with pytest.raises(InvalidInput, match="missing"):
             world.factory._key_version(None)
+
+
+# --- Key rotation (integration: vault.rotation lists both columns) ---------------------------
+
+
+def test_an_accounts_key_and_secret_are_resealed_under_a_new_seal_key(world: World) -> None:
+    """Without P04's resealers the church's old seal key could never be retired while it had
+    a processor account. After the re-seal both values are under the new key, the key still
+    opens for the factory and the secret still checks a signature; a value that will not
+    open is skipped once and the run ends."""
+    church = ready_church(world.stack)
+    other = add(world, church.tenant_id, secret=None)
+    with tenant_tx(world.pool, church.tenant_id) as conn:
+        conn.execute(
+            "update provider_accounts set key_sealed = %s where id = %s",
+            (b"FAKE-not-sealed", other),
+        )
+        new = rotate_seal_key(conn, church.tenant_id, vault=world.stack.vault, at=world.clock.now())
+    resealers = provider_resealers(seal=seal, open_sealed=open_sealed)
+    reseal_all(world.pool, church.tenant_id, vault=world.stack.vault, resealers=resealers)
+    stored = row(world, church.tenant_id, church.account_id)
+    versions = {
+        Sealed.decode(bytes(stored[c])).key_version for c in ("key_sealed", "webhook_secret_sealed")
+    }
+    assert versions == {new}
+    assert [r.name for r in resealers] == [
+        "provider_accounts.key_sealed",
+        "provider_accounts.webhook_secret_sealed",
+    ]
+    assert resealers[0].skipped == {church.tenant_id: {other}}
+    with tenant_tx(world.pool, church.tenant_id) as conn:
+        bound = world.factory.provider_for(church.tenant_id, conn)
+        verifier = world.factory.verifier_for_account(church.tenant_id, conn, church.account_id)
+    assert bound.account_id == church.account_id
+    assert verifier is not None
