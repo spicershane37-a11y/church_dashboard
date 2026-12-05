@@ -1,0 +1,528 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Starting a gift: every check on the server, the order of writes, cover-the-fee, and the
+authorization recorded exactly as rendered."""
+
+from __future__ import annotations
+
+import hashlib
+from dataclasses import replace
+from datetime import date, timedelta
+from typing import Any
+
+import pytest
+from hypothesis import given
+from hypothesis import strategies as st
+
+from giving.checkout.rules import CHECKOUT_LIFETIME
+from giving.checkout.wording import WORDING_VERSIONS
+from giving.contracts.checkout import GiftRequest
+from giving.contracts.ledger import (
+    AttemptKind,
+    AttemptStatus,
+    AuthorizationKind,
+    Cadence,
+    GiftStatus,
+    GiverStatus,
+    ScheduleStatus,
+)
+from giving.contracts.provider import (
+    CheckoutMode,
+    CheckoutRequest,
+    MethodKind,
+    ProviderError,
+    setup_idempotency_key_for,
+)
+from giving.contracts.reasons import GiftEventReason
+from giving.contracts.settings import (
+    STANDARD_BANK_RATE,
+    STANDARD_CARD_RATE,
+    Features,
+    FeeRate,
+    Limits,
+    fee_rate_for,
+)
+from giving.contracts.states import RateState
+from giving.core.errors import InvalidInput, SwitchedOff
+from giving.core.ids import FundId, new_uuid
+from giving.core.money import BasisPoints, Cents, fee_for
+from tests.conftest import EPOCH
+from tests.unit.checkout.fakes import World, person, profile_without_phone, set_rate
+
+TODAY = date(2026, 12, 1)  # EPOCH in America/New_York
+NONPROFIT = FeeRate(BasisPoints(220), Cents(30))
+
+
+def one_time(world: World, amount: int = 5000, **kw: Any) -> GiftRequest:
+    return GiftRequest(fund_id=world.fund_id, amount_cents=Cents(amount), **{**person(), **kw})
+
+
+def monthly(
+    world: World,
+    start: date = TODAY,
+    amount: int = 5000,
+    *,
+    cadence: Cadence = Cadence.MONTHLY,
+    method_kind: MethodKind | None = MethodKind.CARD,
+    **kw: Any,
+) -> GiftRequest:
+    return GiftRequest(
+        fund_id=world.fund_id,
+        amount_cents=Cents(amount),
+        cadence=cadence,
+        start_date=start,
+        method_kind=method_kind,
+        **{**person(), **kw},
+    )
+
+
+# --- One-time gifts ---------------------------------------------------------------------------
+
+
+def test_a_one_time_gift_is_written_then_sent_to_the_hosted_page(world: World) -> None:
+    redirect = world.service.start(None, one_time(world), at=EPOCH)
+
+    (gift,) = world.ledger.gifts.values()
+    (attempt,) = world.ledger.attempts_of(gift.id)
+    session = world.provider.only_session()
+    req = session.request
+    assert redirect == session.redirect
+    assert redirect.url.startswith("https://")
+    assert gift.status is GiftStatus.PENDING
+    assert gift.checkout_ref == redirect.checkout_ref
+    assert gift.amount_cents == 5000
+    assert gift.fee_cover_cents == 0
+    assert gift.provider_account_id == world.factory.account_id
+    assert attempt.kind is AttemptKind.CHECKOUT
+    assert attempt.status is AttemptStatus.STARTED
+    assert session.idempotency_key == attempt.idempotency_key
+    assert req.mode is CheckoutMode.PAYMENT
+    assert req.amount_cents == gift.total_cents
+    assert req.reference == str(gift.id)
+    assert req.attempt_reference == str(attempt.id)
+    assert req.method_kinds == (MethodKind.BANK, MethodKind.CARD)  # bank first (PLAN 4.1)
+    assert req.save_method is False
+    assert req.covers_fee is False
+    assert req.description == "Gift to General Fund"
+    assert req.expires_at == EPOCH + CHECKOUT_LIFETIME
+    slug = world.tenancy.tenant.slug
+    assert req.success_url == f"https://giving.example.test/c/{slug}/give/return/{gift.id}"
+    assert req.cancel_url == f"https://giving.example.test/c/{slug}/give/cancelled/{gift.id}"
+    assert [e.reason for e in world.ledger.events_of(gift.id)] == [
+        GiftEventReason.GIFT_CREATED,
+        GiftEventReason.CHECKOUT_OPENED,
+    ]
+    assert world.ledger.events_of(gift.id)[1].attempt_id == attempt.id
+    assert world.tenancy.calls == ["require_giving_enabled(recurring=False)"]
+
+
+def test_the_attempt_row_exists_before_the_processor_is_asked(world: World) -> None:
+    seen: list[tuple[str, list[AttemptStatus]]] = []
+
+    def look(req: CheckoutRequest, key: str) -> None:
+        gift = next(iter(world.ledger.gifts.values()))
+        seen.append((key, [a.status for a in world.ledger.attempts_of(gift.id)]))
+
+    world.provider.on_create.append(look)
+    world.service.start(None, one_time(world), at=EPOCH)
+    (gift,) = world.ledger.gifts.values()
+    assert seen == [(f"gift-{gift.id}-attempt-1", [AttemptStatus.STARTED])]
+
+
+def test_the_giver_is_found_by_email_and_their_processor_customer_reused(world: World) -> None:
+    world.service.start(None, one_time(world), at=EPOCH)
+    (giver_id,) = world.givers.givers
+    world.givers.set_customer_ref(None, giver_id, "cus_FAKE000001")
+    world.service.start(None, one_time(world, email="GIVER001@example.test"), at=EPOCH)
+    assert len(world.givers.givers) == 1
+    assert world.provider.last_session().request.customer_ref == "cus_FAKE000001"
+
+
+def test_a_giver_who_is_not_active_cannot_start_a_gift(world: World) -> None:
+    world.service.start(None, one_time(world), at=EPOCH)
+    (giver_id,) = world.givers.givers
+    world.givers.set_status(giver_id, GiverStatus.DISABLED)
+    with pytest.raises(InvalidInput):
+        world.service.start(None, one_time(world), at=EPOCH)
+    assert len(world.ledger.gifts) == 1
+
+
+def test_a_page_that_is_not_https_is_never_used(world: World) -> None:
+    world.provider.url_scheme = "http://"
+    with pytest.raises(ProviderError):
+        world.service.start(None, one_time(world), at=EPOCH)
+    (gift,) = world.ledger.gifts.values()
+    assert gift.status is GiftStatus.CREATED
+    assert gift.checkout_ref is None
+
+
+def test_a_set_up_page_that_is_not_https_is_never_used(world: World) -> None:
+    world.provider.url_scheme = "javascript:"
+    with pytest.raises(ProviderError):
+        world.service.start(None, monthly(world, start=TODAY + timedelta(days=5)), at=EPOCH)
+
+
+# --- Limits, switches and features are checked on the server -----------------------------------
+
+
+@given(amount=st.integers(min_value=-(10**9), max_value=10**9))
+def test_amounts_outside_the_churchs_limits_are_refused_before_anything_is_written(
+    amount: int,
+) -> None:
+    world = World(EPOCH)
+    world.tenancy.set(limits=Limits(Cents(500), Cents(100_000)))
+    request = one_time(world, amount=amount)
+    if 500 <= amount <= 100_000:
+        world.service.start(None, request, at=EPOCH)
+        (gift,) = world.ledger.gifts.values()
+        assert gift.amount_cents == amount
+    else:
+        with pytest.raises(InvalidInput):
+            world.service.start(None, request, at=EPOCH)
+        assert world.nothing_written()
+
+
+@pytest.mark.parametrize("amount", [499, 1_000_001, 0, -5])
+def test_the_limits_apply_to_repeating_gifts_too(world: World, amount: int) -> None:
+    with pytest.raises(InvalidInput):
+        world.service.start(None, monthly(world, amount=amount), at=EPOCH)
+    assert world.nothing_written()
+
+
+def test_an_amount_that_is_not_whole_cents_is_refused(world: World) -> None:
+    request = one_time(world)
+    object.__setattr__(request, "amount_cents", True)
+    with pytest.raises(InvalidInput):
+        world.service.start(None, request, at=EPOCH)
+    object.__setattr__(request, "amount_cents", "5000")
+    with pytest.raises(InvalidInput):
+        world.service.start(None, request, at=EPOCH)
+    assert world.nothing_written()
+
+
+@pytest.mark.parametrize(
+    "switch",
+    ["all_giving_off", "church_off", "church_not_active"],
+)
+def test_the_off_switches_stop_a_gift_before_anything_is_written(world: World, switch: str) -> None:
+    from giving.contracts.states import TenantStatus
+
+    if switch == "all_giving_off":
+        world.tenancy.all_giving_off = True
+    elif switch == "church_off":
+        world.tenancy.set(giving_enabled=False)
+    else:
+        world.tenancy.tenant = replace(world.tenancy.tenant, status=TenantStatus.SUSPENDED)
+    with pytest.raises(SwitchedOff):
+        world.service.start(None, one_time(world), at=EPOCH)
+    with pytest.raises(SwitchedOff):
+        world.service.start(None, monthly(world), at=EPOCH)
+    assert world.nothing_written()
+
+
+def test_no_active_processor_account_means_no_gift(world: World) -> None:
+    world.factory.active = False
+    with pytest.raises(SwitchedOff):
+        world.service.start(None, one_time(world), at=EPOCH)
+    assert world.nothing_written()
+
+
+@pytest.mark.parametrize(
+    ("features", "request_kw"),
+    [
+        (Features(one_time=False), {}),
+        (Features(card=False), {"method_kind": MethodKind.CARD}),
+        (Features(bank=False), {"method_kind": MethodKind.BANK}),
+        (Features(cover_fee=False), {"cover_fee": True, "method_kind": MethodKind.CARD}),
+    ],
+)
+def test_features_the_church_has_switched_off_are_refused(
+    world: World, features: Features, request_kw: dict[str, Any]
+) -> None:
+    world.tenancy.set(features=features)
+    with pytest.raises(InvalidInput):
+        world.service.start(None, one_time(world, **request_kw), at=EPOCH)
+    assert world.nothing_written()
+
+
+@pytest.mark.parametrize(
+    "features",
+    [Features(recurring=False), Features(cadences=frozenset({Cadence.WEEKLY}))],
+)
+def test_repeating_gifts_the_church_does_not_offer_are_refused(
+    world: World, features: Features
+) -> None:
+    world.tenancy.set(features=features)
+    with pytest.raises(InvalidInput):
+        world.service.start(None, monthly(world), at=EPOCH)
+    assert world.nothing_written()
+
+
+def test_only_the_methods_the_church_offers_are_shown(world: World) -> None:
+    world.tenancy.set(features=Features(bank=False))
+    world.service.start(None, one_time(world), at=EPOCH)
+    assert world.provider.only_session().request.method_kinds == (MethodKind.CARD,)
+
+
+def test_an_unknown_or_archived_fund_is_refused(world: World) -> None:
+    archived = world.ledger.add_fund("Old Roof Fund", EPOCH, archived=True)
+    for fund_id in (archived, FundId(new_uuid())):
+        request = GiftRequest(fund_id=fund_id, amount_cents=Cents(5000), **person())
+        with pytest.raises(InvalidInput):
+            world.service.start(None, request, at=EPOCH)
+    assert world.nothing_written()
+
+
+@pytest.mark.parametrize(
+    ("name", "email"),
+    [
+        ("", "giver001@example.test"),
+        (" Test Giver 001", "giver001@example.test"),
+        ("Test\nGiver 001", "giver001@example.test"),
+        ("x" * 201, "giver001@example.test"),
+        ("Test Giver 001", "not-an-address"),
+        ("Test Giver 001", "giver001@example.test\n"),
+        ("Test Giver 001", "a b@example.test"),
+        ("Test Giver 001", ("x" * 250) + "@example.test"),
+    ],
+)
+def test_names_and_addresses_are_checked(world: World, name: str, email: str) -> None:
+    with pytest.raises(InvalidInput):
+        world.service.start(None, one_time(world, name=name, email=email), at=EPOCH)
+    assert world.nothing_written()
+
+
+# --- Cover the fee ------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("kind", "fee", "rate"),
+    [
+        (MethodKind.CARD, 330, STANDARD_CARD_RATE),  # PLAN 4.3: about $3.30 on $100
+        (MethodKind.BANK, 81, STANDARD_BANK_RATE),  # PLAN 4.3: about $0.81 on $100
+    ],
+)
+def test_covering_the_fee_adds_the_plans_amounts_and_offers_one_method(
+    world: World, kind: MethodKind, fee: int, rate: FeeRate
+) -> None:
+    world.service.start(None, one_time(world, 10_000, cover_fee=True, method_kind=kind), at=EPOCH)
+    (gift,) = world.ledger.gifts.values()
+    req = world.provider.only_session().request
+    assert gift.fee_cover_cents == fee
+    assert gift.total_cents == 10_000 + fee
+    assert world.ledger.gift_rates[gift.id] == rate
+    assert gift.method_kind is kind
+    assert req.method_kinds == (kind,)
+    assert req.covers_fee is True
+    assert req.amount_cents == 10_000 + fee
+    assert world.service.cover_fee_offer(None, Cents(10_000), kind) == fee
+
+
+@pytest.mark.parametrize("state", list(RateState))
+def test_the_nonprofit_card_rate_is_used_only_once_verified(world: World, state: RateState) -> None:
+    entered = NONPROFIT if state in {RateState.CHURCH_SAYS_APPROVED, RateState.VERIFIED,
+                                     RateState.MISMATCH} else None  # fmt: skip
+    set_rate(world, state, entered)
+    world.service.start(
+        None, one_time(world, 10_000, cover_fee=True, method_kind=MethodKind.CARD), at=EPOCH
+    )
+    (gift,) = world.ledger.gifts.values()
+    expected = NONPROFIT if state is RateState.VERIFIED else STANDARD_CARD_RATE
+    assert world.ledger.gift_rates[gift.id] == expected
+    # (10000 + 30) / (1 - 0.022) rounded up is 10256; at the standard rate 10330.
+    assert gift.fee_cover_cents == (256 if state is RateState.VERIFIED else 330)
+
+
+def test_a_bank_gift_uses_the_bank_rate_even_with_a_verified_card_rate(world: World) -> None:
+    set_rate(world, RateState.VERIFIED, NONPROFIT)
+    world.service.start(
+        None, one_time(world, 10_000, cover_fee=True, method_kind=MethodKind.BANK), at=EPOCH
+    )
+    (gift,) = world.ledger.gifts.values()
+    assert world.ledger.gift_rates[gift.id] == STANDARD_BANK_RATE
+
+
+@given(
+    amount=st.integers(min_value=500, max_value=1_000_000),
+    kind=st.sampled_from(list(MethodKind)),
+    verified=st.booleans(),
+)
+def test_the_covered_fee_is_always_fee_rate_fors_and_the_church_nets_the_gift(
+    amount: int, kind: MethodKind, verified: bool
+) -> None:
+    world = World(EPOCH)
+    if verified:
+        set_rate(world, RateState.VERIFIED, NONPROFIT)
+    world.service.start(None, one_time(world, amount, cover_fee=True, method_kind=kind), at=EPOCH)
+    (gift,) = world.ledger.gifts.values()
+    rate = fee_rate_for(kind, None, world.tenancy.settings.fee_rates, world.reconcile.rate_check)
+    assert world.ledger.gift_rates[gift.id] == rate
+    total = gift.total_cents
+    assert total - fee_for(total, rate.pct, rate.fixed, rate.cap) >= amount
+    assert total - 1 - fee_for(Cents(total - 1), rate.pct, rate.fixed, rate.cap) < amount
+    assert gift.fee_cover_cents <= amount
+
+
+def test_no_fee_rate_is_looked_up_when_the_giver_does_not_cover_it(world: World) -> None:
+    world.reconcile.rate_check = None  # type: ignore[assignment]
+    world.service.start(None, one_time(world, method_kind=MethodKind.CARD), at=EPOCH)
+    (gift,) = world.ledger.gifts.values()
+    assert gift.fee_cover_cents == 0
+    assert world.ledger.gift_rates[gift.id] is None
+
+
+def test_a_fee_larger_than_the_gift_is_refused(world: World) -> None:
+    world.tenancy.set(limits=Limits(Cents(1), Cents(100_000)))
+    with pytest.raises(InvalidInput):
+        world.service.start(
+            None, one_time(world, 10, cover_fee=True, method_kind=MethodKind.CARD), at=EPOCH
+        )
+    assert world.nothing_written()
+
+
+# --- Repeating gifts ----------------------------------------------------------------------------
+
+
+def test_a_repeating_gift_starting_today_takes_its_first_gift_now(world: World) -> None:
+    request = monthly(world, cover_fee=True)
+    shown = world.service.authorization_text(None, request, at=EPOCH)
+    world.service.start(None, request, at=EPOCH)
+
+    (schedule,) = world.scheduler.rows.values()
+    (gift,) = world.ledger.gifts.values()
+    (auth,) = world.ledger.authorizations.values()
+    req = world.provider.only_session().request
+    assert schedule.status is ScheduleStatus.PENDING_SETUP
+    new = schedule.new
+    assert (new.cadence, new.start_date, new.anchor_day_1) == (Cadence.MONTHLY, TODAY, 1)
+    assert new.fee_cover_cents == gift.fee_cover_cents == 180
+    assert new.fee_rate == STANDARD_CARD_RATE
+    assert new.method_kind is MethodKind.CARD
+    assert gift.schedule_id == schedule.id
+    assert gift.due_date == TODAY
+    assert gift.status is GiftStatus.PENDING
+    assert req.mode is CheckoutMode.PAYMENT
+    assert req.save_method is True
+    assert req.method_kinds == (MethodKind.CARD,)
+    # The authorization: recorded when the giver pressed the button, for this schedule,
+    # with no method yet, and exactly the text our page showed.
+    assert auth.kind is AuthorizationKind.RECURRING_CARD
+    assert auth.wording_version == WORDING_VERSIONS[AuthorizationKind.RECURRING_CARD]
+    assert auth.schedule_id == schedule.id
+    assert auth.payment_method_id is None
+    assert auth.accepted_at == EPOCH
+    assert shown is not None
+    assert auth.text.encode("utf-8") == shown.encode("utf-8")
+    assert auth.text_sha256 == hashlib.sha256(shown.encode("utf-8")).digest()
+
+
+@pytest.mark.parametrize("kind", list(MethodKind))
+@pytest.mark.parametrize("cadence", list(Cadence))
+@pytest.mark.parametrize("cover_fee", [False, True])
+def test_the_authorization_stored_equals_the_text_rendered_byte_for_byte(
+    world: World, kind: MethodKind, cadence: Cadence, cover_fee: bool
+) -> None:
+    request = monthly(
+        world,
+        start=TODAY + timedelta(days=30),
+        method_kind=kind,
+        cadence=cadence,
+        cover_fee=cover_fee,
+        name="Test Giver 001 Ünïcødé",
+    )
+    shown = world.service.authorization_text(None, request, at=EPOCH)
+    world.service.start(None, request, at=EPOCH)
+    (auth,) = world.ledger.authorizations.values()
+    assert shown is not None
+    assert auth.text.encode("utf-8") == shown.encode("utf-8")
+    assert auth.text_sha256 == hashlib.sha256(shown.encode("utf-8")).digest()
+    assert auth.kind is (
+        AuthorizationKind.RECURRING_BANK if kind is MethodKind.BANK
+        else AuthorizationKind.RECURRING_CARD
+    )  # fmt: skip
+    assert "Ünïcødé" in auth.text
+    assert "DRAFT" in auth.text
+
+
+def test_a_church_without_a_legal_name_or_phone_still_has_wording(world: World) -> None:
+    world.tenancy.set(profile=profile_without_phone())
+    text = world.service.authorization_text(None, monthly(world), at=EPOCH)
+    assert text is not None
+    assert "Test Church 001" in text
+    assert "the church office" in text
+
+
+def test_a_one_time_gift_has_no_authorization_box(world: World) -> None:
+    assert world.service.authorization_text(None, one_time(world), at=EPOCH) is None
+    world.service.start(None, one_time(world, method_kind=MethodKind.BANK), at=EPOCH)
+    assert world.ledger.authorizations == {}
+
+
+def test_a_repeating_gift_starting_later_saves_a_method_only(world: World) -> None:
+    start = TODAY + timedelta(days=6)
+    world.service.start(None, monthly(world, start=start, method_kind=MethodKind.BANK), at=EPOCH)
+    (schedule,) = world.scheduler.rows.values()
+    session = world.provider.only_session()
+    assert world.ledger.gifts == {}
+    assert session.request.mode is CheckoutMode.SETUP
+    assert session.request.amount_cents is None
+    assert session.request.attempt_reference is None
+    assert session.request.reference == str(schedule.id)
+    assert session.request.method_kinds == (MethodKind.BANK,)
+    assert session.idempotency_key == setup_idempotency_key_for(schedule.id)
+    assert session.request.expires_at == EPOCH + CHECKOUT_LIFETIME
+
+
+@pytest.mark.parametrize(
+    ("cadence", "start", "anchors"),
+    [
+        (Cadence.WEEKLY, date(2026, 12, 6), (7, None, None)),
+        (Cadence.BIWEEKLY, date(2026, 12, 2), (3, None, None)),
+        (Cadence.MONTHLY, date(2027, 1, 31), (None, 31, None)),
+        (Cadence.SEMIMONTHLY, date(2026, 12, 1), (None, 1, 16)),
+        (Cadence.SEMIMONTHLY, date(2026, 12, 16), (None, 16, 31)),
+        (Cadence.SEMIMONTHLY, date(2026, 12, 17), (None, 2, 17)),
+        (Cadence.SEMIMONTHLY, date(2026, 12, 31), (None, 16, 31)),
+    ],
+)
+def test_a_schedules_anchors_follow_its_start_date(
+    world: World, cadence: Cadence, start: date, anchors: tuple[int | None, ...]
+) -> None:
+    world.service.start(None, monthly(world, start=start, cadence=cadence), at=EPOCH)
+    (schedule,) = world.scheduler.rows.values()
+    new = schedule.new
+    assert (new.anchor_weekday, new.anchor_day_1, new.anchor_day_2) == anchors
+
+
+def test_a_repeating_gift_needs_its_method_chosen_first(world: World) -> None:
+    request = GiftRequest(
+        fund_id=world.fund_id, amount_cents=Cents(5000), cadence=Cadence.MONTHLY,
+        start_date=TODAY, **person(),
+    )  # fmt: skip
+    with pytest.raises(InvalidInput):
+        world.service.start(None, request, at=EPOCH)
+    assert world.nothing_written()
+
+
+@pytest.mark.parametrize("start", [TODAY - timedelta(days=1), TODAY + timedelta(days=367)])
+def test_a_repeating_gift_starts_between_today_and_a_year_ahead(world: World, start: date) -> None:
+    with pytest.raises(InvalidInput):
+        world.service.start(None, monthly(world, start=start), at=EPOCH)
+    assert world.nothing_written()
+
+
+def test_today_is_the_churchs_today_not_utcs(world: World) -> None:
+    late = EPOCH.replace(hour=23, minute=30)  # 18:30 in New York, still December 1st there
+    world.tenancy.set(time_zone="Pacific/Kiritimati")  # UTC+14: already December 2nd
+    with pytest.raises(InvalidInput):
+        world.service.start(None, monthly(world, start=TODAY), at=late)
+    world.tenancy.set(time_zone="America/New_York")
+    world.service.start(None, monthly(world, start=TODAY), at=late)
+    assert len(world.ledger.gifts) == 1
+
+
+def test_a_request_without_a_start_date_is_refused_even_if_built_by_hand(world: World) -> None:
+    request = monthly(world)
+    object.__setattr__(request, "start_date", None)
+    with pytest.raises(InvalidInput):
+        world.service.start(None, request, at=EPOCH)
+    assert world.nothing_written()
