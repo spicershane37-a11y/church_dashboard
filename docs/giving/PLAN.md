@@ -32,7 +32,7 @@ Shane's direction, 2026-12-05:
 | 2026-12-05 | Build so stage two is not blocked: every record is tagged with its church from day one, so the same code can run as one copy per church or as a shared service. | Shane |
 
 | 2026-12-05 | **Open source, plus a free shared service.** All code is open source. Churches may use one free shared service (one system, many churches) or run their own copy. This replaces "each church gets its own copy" as the main offer. Lakeland Family Church is still first. | Shane |
-| 2026-12-05 | **Built to the standard of the best long-established open source projects**, because it is open to everyone and others will build on it: code, notes, security, testing. Slower and more careful than the CRM. The standard is being written from a study of such projects: `docs/giving/ENGINEERING-STANDARDS.md` (in progress). | Shane |
+| 2026-12-05 | **Built to the standard of the best long-established open source projects**, because it is open to everyone and others will build on it: code, notes, security, testing. Slower and more careful than the CRM. The standard is being written from a study of such projects: `docs/giving/ENGINEERING-STANDARDS.md`. It also reports that a nonprofit, ChurchApps, already runs a free open source shared giving service on churches' own Stripe accounts; talking to them comes before building the shared service. | Shane |
 
 Open items the shared-service decision creates (parts 1.4 and 1.6 below were written before it and will be
 revised): who the operator is in law (Shane personally, or a small nonprofit or a sponsor organization); how
