@@ -1,0 +1,554 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Applying payments and checkouts: fetched state only, every order of arrival, the one
+completion path, unmatched payments, failures and "try later" (BUILD.md P07)."""
+
+from __future__ import annotations
+
+import itertools
+from datetime import date, timedelta
+
+import pytest
+
+from giving.contracts.provider import (
+    CardBrand,
+    CheckoutStatus,
+    FailureCode,
+    Funding,
+    MethodKind,
+    PaymentStatus,
+    ProviderObject,
+    ProviderObjectKind,
+    RefundState,
+    RefundStatus,
+)
+from giving.core.money import Cents
+from tests.integration.webhooks.conftest import Gift, World, new_gift_id
+from tests.integration.webhooks.fakes import (
+    Delivery,
+    checkout_obj,
+    payment_obj,
+    ref,
+    with_payment,
+)
+
+pytestmark = pytest.mark.db
+
+
+def _pay(world: World, gift: Gift, status: PaymentStatus, *, payment_ref: str | None = None,
+         amount: int = 5000, method: MethodKind | None = MethodKind.CARD,
+         **more: object) -> ProviderObject:  # fmt: skip
+    return payment_obj(
+        payment_ref or ref("pi"),
+        status=status,
+        amount=amount,
+        gift_id=gift.id,
+        attempt_id=gift.attempt_id,
+        created_at=world.clock.now(),
+        method_kind=method,
+        **more,
+    )
+
+
+# --- Every order of arrival for one gift -----------------------------------------------------
+
+
+def _one_time_bank_gift_events(world: World) -> tuple[Gift, str, list[Delivery]]:
+    """A one-time bank gift through the hosted page: page completed (payment processing),
+    payment processing, payment succeeded, then a partial refund in the dashboard. All four
+    events exist before any is delivered; the processor's state is the final one."""
+    gift = world.checkout_gift()
+    p = world.processor
+    pay = _pay(world, gift, PaymentStatus.PROCESSING, method=MethodKind.BANK)
+    payment_ref = pay.ref
+    refund_ref = ref("re")
+    events = [
+        p.emit("checkout.session.completed", checkout_obj(
+            gift.checkout_ref or "", gift_id=gift.id, status=CheckoutStatus.COMPLETE, amount=5000,
+            payment_ref=payment_ref, method_kind=MethodKind.BANK)),
+        p.emit("payment_intent.processing", pay),
+        p.emit("payment_intent.succeeded", with_payment(pay, status=PaymentStatus.SUCCEEDED)),
+        p.emit("charge.refunded", ProviderObject(
+            kind=ProviderObjectKind.REFUND, ref=refund_ref,
+            refund=RefundState(refund_ref=refund_ref, payment_ref=payment_ref,
+                               amount_cents=Cents(1000), status=RefundStatus.SUCCEEDED,
+                               created_at=world.clock.now()))),
+    ]  # fmt: skip
+    return gift, payment_ref, events
+
+
+@pytest.mark.parametrize("order", list(itertools.permutations(range(4))))
+def test_every_order_of_arrival_gives_one_gift_and_one_refund(
+    world: World, order: tuple[int, ...]
+) -> None:
+    gift, payment_ref, events = _one_time_bank_gift_events(world)
+    replies = [world.receive(events[i]) for i in order]
+    replies += [world.receive(events[i]) for i in order]  # and each again
+    assert {r.status_code for r in replies} == {200}
+    assert world.gift_status(gift.id) == "succeeded"
+    assert world.one("select payment_ref from gifts where id = %s", gift.id) == payment_ref
+    assert world.attempt_status(gift.attempt_id) == "succeeded"
+    assert world.adjustments() == [("refund", -1000)]
+    assert world.unmatched() == []
+    outcomes = world.all("select outcome from provider_events")
+    assert len(outcomes) == 4
+    assert "applied" in outcomes
+    assert set(outcomes) <= {"applied", "ignored"}
+
+
+def test_events_applied_as_they_happen_move_the_gift_step_by_step(world: World) -> None:
+    gift = world.checkout_gift()
+    p = world.processor
+    pay = _pay(world, gift, PaymentStatus.PROCESSING, method=MethodKind.BANK)
+    p.put(pay)
+    completed = p.emit("checkout.session.completed", checkout_obj(
+        gift.checkout_ref or "", gift_id=gift.id, status=CheckoutStatus.COMPLETE, amount=5000,
+        payment_ref=pay.ref, method_kind=MethodKind.BANK))  # fmt: skip
+    assert world.receive(completed).outcome == "applied"
+    assert world.gift_status(gift.id) == "processing"
+    world.clock.advance(timedelta(days=4))
+    settled = p.emit("payment_intent.succeeded", with_payment(pay, status=PaymentStatus.SUCCEEDED))
+    assert world.receive(settled).outcome == "applied"
+    assert world.gift_status(gift.id) == "succeeded"
+    assert world.outbox.kinds() == ["gift_receipt"]
+    assert world.one("select effective_date from gifts where id = %s", gift.id) == date(2026, 12, 1)
+    late = world.processor.deliver(world.processor.events[0])
+    assert world.receive(late).outcome == "applied"  # a repeat: answered from the record
+
+
+@pytest.mark.parametrize("order", list(itertools.permutations(range(3))))
+def test_every_order_for_a_recurring_gift_and_its_dispute(
+    world: World, order: tuple[int, ...]
+) -> None:
+    """A recurring card gift charged by the scheduler: succeeded, disputed, dispute won."""
+    from giving.contracts.provider import DisputeState, DisputeStatus
+
+    gift = world.charged_gift(method=MethodKind.CARD)
+    p = world.processor
+    pay = _pay(world, gift, PaymentStatus.SUCCEEDED, fee_cents=Cents(175))
+    dispute_ref = ref("du")
+
+    def dispute(status: DisputeStatus) -> ProviderObject:
+        return ProviderObject(kind=ProviderObjectKind.DISPUTE, ref=dispute_ref,
+                              dispute=DisputeState(dispute_ref=dispute_ref, payment_ref=pay.ref,
+                                                   amount_cents=Cents(5000), status=status,
+                                                   created_at=world.clock.now()))  # fmt: skip
+
+    events = [
+        p.emit("payment_intent.succeeded", pay),
+        p.emit("charge.dispute.created", dispute(DisputeStatus.OPEN)),
+        p.emit("charge.dispute.closed", dispute(DisputeStatus.WON)),
+    ]
+    for i in order:
+        assert world.receive(events[i]).status_code == 200
+    assert world.gift_status(gift.id) == "succeeded"
+    assert world.adjustments() == [("dispute", -5000), ("dispute_reversal", 5000)]
+    assert world.outbox.kinds() == ["gift_receipt"]
+    assert world.reconcile.observed  # the card fee went to the rate check
+
+
+# --- Payments ------------------------------------------------------------------------------
+
+
+def test_a_bank_debit_that_settles_moves_the_gift_and_queues_the_receipt(world: World) -> None:
+    gift = world.charged_gift(method=MethodKind.BANK)
+    pay = _pay(world, gift, PaymentStatus.SUCCEEDED, method=MethodKind.BANK)
+    assert world.receive(world.processor.emit("payment_intent.succeeded", pay)).outcome == "applied"
+    assert world.gift_status(gift.id) == "succeeded"
+    assert world.attempt_status(gift.attempt_id) == "succeeded"
+    assert world.reconcile.observed == []  # bank: no card fee to judge
+    recorded = world.one(
+        "select provider_event_id from gift_events where to_status = 'succeeded' and gift_id = %s",
+        gift.id,
+    )
+    assert recorded == world.processor.events[-1].event_id
+    email = world.outbox.emails[0]
+    assert (email.kind, email.recipient.giver_id, email.params) == (
+        "gift_receipt", world.giver_id, {"gift_id": str(gift.id)})  # fmt: skip
+
+
+def test_an_unknown_charge_is_settled_by_the_processors_word(world: World) -> None:
+    gift = world.charged_gift(method=MethodKind.CARD, status="unknown")
+    pay = _pay(world, gift, PaymentStatus.SUCCEEDED, card_brand=CardBrand.VISA,
+               funding=Funding.CREDIT)  # fmt: skip
+    assert world.receive(world.processor.emit("payment_intent.succeeded", pay)).outcome == "applied"
+    assert world.gift_status(gift.id) == "succeeded"
+    assert world.one("select funding, card_brand from gifts where id = %s", gift.id) == (
+        "credit", "visa")  # fmt: skip
+
+
+def test_an_unknown_charge_found_processing_moves_to_processing(world: World) -> None:
+    gift = world.charged_gift(method=MethodKind.BANK, status="unknown")
+    pay = _pay(world, gift, PaymentStatus.PROCESSING, method=MethodKind.BANK)
+    assert world.receive(world.processor.emit("payment_intent.processing", pay)).outcome == (
+        "applied")  # fmt: skip
+    assert (world.gift_status(gift.id), world.attempt_status(gift.attempt_id)) == (
+        "processing", "processing")  # fmt: skip
+    assert world.outbox.emails == []
+
+
+def test_the_message_is_never_trusted_only_the_fetched_state(world: World) -> None:
+    """The event says "succeeded" but the processor now says the payment failed."""
+    gift = world.charged_gift(method=MethodKind.BANK)
+    pay = _pay(world, gift, PaymentStatus.SUCCEEDED, method=MethodKind.BANK)
+    delivery = world.processor.emit("payment_intent.succeeded", pay)
+    world.processor.put(with_payment(pay, status=PaymentStatus.FAILED,
+                                     failure_code=FailureCode.INSUFFICIENT_FUNDS))  # fmt: skip
+    world.receive(delivery)
+    assert world.gift_status(gift.id) == "failed"
+    assert world.processor.fetches == [delivery.event_id]
+
+
+def test_a_bank_debit_that_fails_later_is_scheduled_for_its_retry(world: World) -> None:
+    gift = world.charged_gift(method=MethodKind.BANK)
+    pay = _pay(world, gift, PaymentStatus.FAILED, method=MethodKind.BANK,
+               failure_code=FailureCode.INSUFFICIENT_FUNDS, processor_code="R01")  # fmt: skip
+    assert world.receive(world.processor.emit("payment_intent.payment_failed", pay)).outcome == (
+        "applied")  # fmt: skip
+    assert world.gift_status(gift.id) == "failed"
+    attempt = world.one(
+        "select status, failure_code, processor_code from gift_attempts where id = %s",
+        gift.attempt_id,
+    )
+    assert attempt == ("failed", "insufficient_funds", "R01")
+    # Bank, first failure, insufficient funds: next try 3 days later (contracts.scheduler).
+    assert world.one("select next_attempt_on from gifts where id = %s", gift.id) == date(
+        2026, 12, 4
+    )
+    email = world.outbox.emails[0]
+    assert (email.kind, email.params) == ("gift_failed", {
+        "gift_id": str(gift.id), "attempt_id": str(gift.attempt_id),
+        "failure_code": "insufficient_funds"})  # fmt: skip
+    assert world.givers.blocked == []
+
+
+def test_a_failure_that_closes_the_account_blocks_the_method_and_ends_retries(
+    world: World,
+) -> None:
+    gift = world.charged_gift(method=MethodKind.BANK)
+    pay = _pay(world, gift, PaymentStatus.FAILED, method=MethodKind.BANK,
+               failure_code=FailureCode.ACCOUNT_CLOSED)  # fmt: skip
+    world.receive(world.processor.emit("payment_intent.payment_failed", pay))
+    assert world.givers.blocked == [gift.payment_method_id]
+    assert world.one("select next_attempt_on from gifts where id = %s", gift.id) is None
+    assert "set_next_attempt" in world.ledger.calls
+
+
+def test_a_one_time_bank_gift_that_fails_later_is_not_retried(world: World) -> None:
+    gift = world.charged_gift(method=MethodKind.BANK, recurring=False, attempt_kind="checkout")
+    pay = _pay(world, gift, PaymentStatus.FAILED, method=MethodKind.BANK,
+               failure_code=FailureCode.ACCOUNT_CLOSED)  # fmt: skip
+    world.receive(world.processor.emit("payment_intent.payment_failed", pay))
+    assert world.gift_status(gift.id) == "failed"
+    assert world.outbox.kinds() == ["gift_failed"]
+    assert world.givers.blocked == []
+    assert "set_next_attempt" not in world.ledger.calls
+
+
+def test_a_failure_with_no_method_kind_known_gets_no_retry_date(world: World) -> None:
+    gift = world.charged_gift(method=MethodKind.CARD, with_method=False)
+    pay = _pay(world, gift, PaymentStatus.FAILED, method=None,
+               failure_code=FailureCode.INSUFFICIENT_FUNDS)  # fmt: skip
+    world.receive(world.processor.emit("payment_intent.payment_failed", pay))
+    assert world.gift_status(gift.id) == "failed"
+    assert "set_next_attempt" in world.ledger.calls
+    assert world.one("select next_attempt_on from gifts where id = %s", gift.id) is None
+    assert world.givers.blocked == []
+
+
+def test_a_card_failure_uses_the_gifts_own_method_kind_when_the_payment_does_not_say(
+    world: World,
+) -> None:
+    gift = world.charged_gift(method=MethodKind.CARD)
+    pay = _pay(world, gift, PaymentStatus.FAILED, method=None,
+               failure_code=FailureCode.GENERIC_DECLINE)  # fmt: skip
+    world.receive(world.processor.emit("payment_intent.payment_failed", pay))
+    # Card, first failure, soft decline: next try 1 day later (contracts.scheduler).
+    assert world.one("select next_attempt_on from gifts where id = %s", gift.id) == date(
+        2026, 12, 2
+    )
+
+
+def test_an_off_session_charge_that_needs_the_giver_fails_without_a_retry(world: World) -> None:
+    gift = world.charged_gift(method=MethodKind.CARD, status="unknown")
+    pay = _pay(world, gift, PaymentStatus.REQUIRES_ACTION)
+    world.receive(world.processor.emit("payment_intent.requires_action", pay))
+    assert world.attempt_status(gift.attempt_id) == "requires_action"
+    assert world.gift_status(gift.id) == "failed"
+    assert world.outbox.emails[0].params["failure_code"] == "authentication_required"
+    assert world.one("select next_attempt_on from gifts where id = %s", gift.id) is None
+
+
+def test_a_cancelled_payment_moves_nothing(world: World) -> None:
+    gift = world.charged_gift(method=MethodKind.CARD, status="unknown")
+    reply = world.receive(world.processor.emit(
+        "payment_intent.canceled", _pay(world, gift, PaymentStatus.CANCELED)))  # fmt: skip
+    assert reply.outcome == "ignored"
+    assert world.gift_status(gift.id) == "unknown"
+
+
+def test_late_news_of_an_old_attempt_does_not_move_the_gift_back(world: World) -> None:
+    """Attempt 1 failed; attempt 2 is processing. A late "failed" for attempt 1 changes
+    nothing: its attempt is already finished."""
+    from giving.db.tx import tenant_tx
+    from tests.fixtures.factories import insert_attempt, move_gift
+
+    gift = world.charged_gift(method=MethodKind.BANK)
+    first_pay = _pay(world, gift, PaymentStatus.FAILED, method=MethodKind.BANK,
+                     failure_code=FailureCode.INSUFFICIENT_FUNDS)  # fmt: skip
+    first = world.processor.emit("payment_intent.payment_failed", first_pay)
+    world.receive(first)
+    with tenant_tx(world.pool, world.tenant_id) as conn:
+        conn.execute("update gifts set next_attempt_on = null where id = %s", (gift.id,))
+        second = insert_attempt(conn, world.tenant_id, gift.id, world.clock)
+        conn.execute("update gift_attempts set status = 'processing' where id = %s", (second,))
+        move_gift(conn, gift.id, "processing", world.clock, reason="processor_accepted",
+                  attempt_id=second)  # fmt: skip
+    replay = world.processor.emit("payment_intent.payment_failed", first_pay)  # a new event id
+    reply = world.receive(replay)
+    assert reply.outcome == "ignored"
+    assert world.gift_status(gift.id) == "processing"
+    assert world.attempt_status(second) == "processing"
+
+
+def test_a_payment_naming_another_gifts_attempt_fails(world: World) -> None:
+    gift = world.charged_gift(method=MethodKind.CARD)
+    other = world.charged_gift(method=MethodKind.CARD)
+    pay = payment_obj(ref("pi"), status=PaymentStatus.SUCCEEDED, amount=5000, gift_id=gift.id,
+                      attempt_id=other.attempt_id, created_at=world.clock.now())  # fmt: skip
+    assert world.receive(world.processor.emit("payment_intent.succeeded", pay)).outcome == (
+        "failed")  # fmt: skip
+    assert (world.gift_status(gift.id), world.gift_status(other.id)) == (
+        "processing", "processing")  # fmt: skip
+
+
+def test_a_payment_whose_attempt_is_not_visible_yet_waits_then_fails(world: World) -> None:
+    import uuid
+
+    gift = world.charged_gift(method=MethodKind.CARD)
+    pay = payment_obj(ref("pi"), status=PaymentStatus.SUCCEEDED, amount=5000, gift_id=gift.id,
+                      attempt_id=uuid.uuid4(), created_at=world.clock.now())  # fmt: skip
+    assert world.receive(world.processor.emit("payment_intent.succeeded", pay)).status_code == 503
+    world.clock.advance(timedelta(hours=1))
+    assert world.receive(world.processor.deliver(world.processor.events[-1])).outcome == "failed"
+    assert world.gift_status(gift.id) == "processing"
+
+
+def test_an_answer_the_open_attempt_cannot_take_changes_nothing(world: World) -> None:
+    """A processing bank debit cannot become "requires action": the ledger (here, the
+    database) refuses, and the gift is left as it was, inside a usable transaction."""
+    gift = world.charged_gift(method=MethodKind.BANK)
+    pay = _pay(world, gift, PaymentStatus.REQUIRES_ACTION, method=MethodKind.BANK)
+    delivery = world.processor.emit("payment_intent.requires_action", pay)
+    assert world.receive(delivery).outcome == "ignored"
+    assert (world.gift_status(gift.id), world.attempt_status(gift.attempt_id)) == (
+        "processing", "processing")  # fmt: skip
+    assert world.event_row(delivery.event_id) == ("ignored", 1, True)
+
+
+def test_a_payment_of_ours_without_its_attempt_fails_and_changes_nothing(world: World) -> None:
+    gift = world.charged_gift(method=MethodKind.CARD)
+    pay = payment_obj(ref("pi"), status=PaymentStatus.SUCCEEDED, amount=5000, gift_id=gift.id,
+                      attempt_id=None, created_at=world.clock.now())  # fmt: skip
+    delivery = world.processor.emit("payment_intent.succeeded", pay)
+    reply = world.receive(delivery)
+    assert (reply.status_code, reply.outcome) == (200, "failed")
+    assert world.gift_status(gift.id) == "processing"
+    assert world.event_row(delivery.event_id) == ("failed", 1, True)
+    world.receive(world.processor.deliver(world.processor.events[-1]))
+    assert world.processor.fetches == [delivery.event_id]  # a failed event is finished
+
+
+def test_a_payment_with_no_method_kind_anywhere_cannot_succeed_a_gift(world: World) -> None:
+    gift = world.checkout_gift()
+    world.processor.put(checkout_obj(gift.checkout_ref or "", gift_id=gift.id,
+                                     status=CheckoutStatus.EXPIRED, amount=5000,
+                                     payment_ref=None))  # fmt: skip
+    # Not pending any more: put the gift where the scheduler would, with no method kind.
+    from giving.db.tx import tenant_tx
+    from tests.fixtures.factories import move_gift
+
+    with tenant_tx(world.pool, world.tenant_id) as conn:
+        conn.execute("update gift_attempts set status = 'unknown' where id = %s",
+                     (gift.attempt_id,))  # fmt: skip
+        move_gift(conn, gift.id, "unknown", world.clock, reason="outcome_unknown",
+                  attempt_id=gift.attempt_id)  # fmt: skip
+    pay = _pay(world, gift, PaymentStatus.SUCCEEDED, method=None)
+    reply = world.receive(world.processor.emit("payment_intent.succeeded", pay))
+    assert reply.outcome == "failed"
+    assert world.gift_status(gift.id) == "unknown"
+    assert world.attempt_status(gift.attempt_id) == "unknown"  # rolled back with the rest
+
+
+def test_a_card_fee_is_passed_to_the_rate_check_when_known(world: World) -> None:
+    gift = world.charged_gift(method=MethodKind.CARD)
+    no_fee = _pay(world, gift, PaymentStatus.SUCCEEDED)
+    world.receive(world.processor.emit("payment_intent.succeeded", no_fee))
+    assert world.reconcile.observed == []
+    billed = with_payment(no_fee, fee_billed_separately=True)
+    world.receive(world.processor.emit("charge.updated", billed))
+    assert world.reconcile.observed == [no_fee.ref]
+
+
+def test_a_return_after_success_is_an_adjustment(world: World) -> None:
+    gift = world.charged_gift(method=MethodKind.BANK)
+    pay = _pay(world, gift, PaymentStatus.SUCCEEDED, method=MethodKind.BANK)
+    world.receive(world.processor.emit("payment_intent.succeeded", pay))
+    returned = with_payment(pay, returned_after_success=True)
+    reply = world.receive(world.processor.emit("charge.refund.updated", returned))
+    assert reply.outcome == "applied"
+    assert world.adjustments() == [("return", -5000)]
+    again = world.receive(world.processor.emit("charge.updated", returned))
+    assert again.outcome == "ignored"
+    assert world.gift_status(gift.id) == "succeeded"
+
+
+# --- Checkouts: one completion path --------------------------------------------------------
+
+
+def test_a_completed_checkout_goes_to_the_checkout_package(world: World) -> None:
+    gift = world.checkout_gift()
+    pay = _pay(world, gift, PaymentStatus.SUCCEEDED)
+    world.processor.put(pay)
+    reply = world.receive(world.processor.emit("checkout.session.completed", checkout_obj(
+        gift.checkout_ref or "", gift_id=gift.id, status=CheckoutStatus.COMPLETE, amount=5000,
+        payment_ref=pay.ref)))  # fmt: skip
+    assert reply.outcome == "applied"
+    assert world.checkout.calls == [f"{gift.checkout_ref}:complete"]
+    assert world.gift_status(gift.id) == "succeeded"
+
+
+def test_an_open_checkout_is_ignored_and_an_expired_one_cancels_the_gift(world: World) -> None:
+    gift = world.checkout_gift()
+    cs = gift.checkout_ref or ""
+    still_open = checkout_obj(cs, gift_id=gift.id, status=CheckoutStatus.OPEN, amount=5000,
+                              payment_ref=None)  # fmt: skip
+    assert world.receive(world.processor.emit("checkout.session.updated", still_open)).outcome == (
+        "ignored")  # fmt: skip
+    expired = checkout_obj(cs, gift_id=gift.id, status=CheckoutStatus.EXPIRED, amount=5000,
+                           payment_ref=None)  # fmt: skip
+    assert world.receive(world.processor.emit("checkout.session.expired", expired)).outcome == (
+        "applied")  # fmt: skip
+    assert world.gift_status(gift.id) == "cancelled"
+
+
+def test_a_payment_before_its_checkout_completes_goes_through_the_checkout(world: World) -> None:
+    gift = world.checkout_gift()
+    pay = _pay(world, gift, PaymentStatus.SUCCEEDED)
+    world.processor.put(checkout_obj(gift.checkout_ref or "", gift_id=gift.id,
+                                     status=CheckoutStatus.COMPLETE, amount=5000,
+                                     payment_ref=pay.ref))  # fmt: skip
+    reply = world.receive(world.processor.emit("payment_intent.succeeded", pay))
+    assert reply.status_code == 200
+    assert world.checkout.calls == [f"{gift.checkout_ref}:complete"]
+    assert world.gift_status(gift.id) == "succeeded"
+
+
+def test_money_on_a_page_that_is_still_open_is_tried_again_later(world: World) -> None:
+    gift = world.checkout_gift()
+    world.processor.put(checkout_obj(gift.checkout_ref or "", gift_id=gift.id,
+                                     status=CheckoutStatus.OPEN, amount=5000,
+                                     payment_ref=None))  # fmt: skip
+    pay = _pay(world, gift, PaymentStatus.SUCCEEDED)
+    delivery = world.processor.emit("payment_intent.succeeded", pay)
+    reply = world.receive(delivery)
+    assert (reply.status_code, reply.outcome) == (503, "retry_later")
+    assert world.event_row(delivery.event_id) == ("retry_later", 1, False)
+    world.clock.advance(timedelta(hours=2))  # the page never closed: something is wrong
+    reply = world.receive(world.processor.deliver(world.processor.events[-1]))
+    assert (reply.status_code, reply.outcome) == (200, "failed")
+    assert world.event_row(delivery.event_id) == ("failed", 2, True)
+    assert world.gift_status(gift.id) == "pending"
+
+
+def test_a_failed_try_on_an_open_page_is_ignored(world: World) -> None:
+    gift = world.checkout_gift()
+    world.processor.put(checkout_obj(gift.checkout_ref or "", gift_id=gift.id,
+                                     status=CheckoutStatus.OPEN, amount=5000,
+                                     payment_ref=None))  # fmt: skip
+    pay = _pay(world, gift, PaymentStatus.FAILED, failure_code=FailureCode.GENERIC_DECLINE)
+    assert world.receive(world.processor.emit("payment_intent.payment_failed", pay)).outcome == (
+        "ignored")  # fmt: skip
+    assert world.gift_status(gift.id) == "pending"
+    assert world.outbox.emails == []
+
+
+def test_a_checkout_for_a_gift_not_yet_visible_is_tried_again_then_failed(world: World) -> None:
+    missing = new_gift_id()
+    obj = checkout_obj(ref("cs"), gift_id=missing, status=CheckoutStatus.COMPLETE, amount=5000,
+                       payment_ref=ref("pi"))  # fmt: skip
+    delivery = world.processor.emit("checkout.session.completed", obj)
+    assert world.receive(delivery).status_code == 503
+    world.clock.advance(timedelta(hours=2))
+    assert world.receive(world.processor.deliver(world.processor.events[-1])).outcome == "failed"
+
+
+# --- "Our own record is not ready yet" -------------------------------------------------------
+
+
+def test_a_payment_for_a_gift_not_yet_committed_is_tried_again_and_then_applied(
+    world: World,
+) -> None:
+    gift_id = new_gift_id()
+    pay = payment_obj(ref("pi"), status=PaymentStatus.SUCCEEDED, amount=5000, gift_id=gift_id,
+                      attempt_id=None, created_at=world.clock.now())  # fmt: skip
+    delivery = world.processor.emit("payment_intent.succeeded", pay)
+    reply = world.receive(delivery)
+    assert (reply.status_code, reply.outcome) == (503, "retry_later")
+    assert world.unmatched() == []
+    gift = world.charged_gift(method=MethodKind.CARD, gift_id=gift_id)
+    world.processor.put(with_payment(pay, attempt_reference=str(gift.attempt_id)))
+    world.clock.advance(timedelta(minutes=5))
+    reply = world.receive(world.processor.deliver(world.processor.events[-1]))
+    assert (reply.status_code, reply.outcome) == (200, "applied")
+    assert world.event_row(delivery.event_id) == ("applied", 2, True)
+    assert world.gift_status(gift_id) == "succeeded"
+
+
+def test_a_processor_that_cannot_be_reached_means_try_later(world: World) -> None:
+    gift = world.charged_gift(method=MethodKind.CARD)
+    delivery = world.processor.emit("payment_intent.succeeded",
+                                    _pay(world, gift, PaymentStatus.SUCCEEDED))  # fmt: skip
+    world.processor.down = True
+    assert world.receive(delivery).status_code == 503
+    assert world.gift_status(gift.id) == "processing"
+    world.processor.down = False
+    assert world.receive(world.processor.deliver(world.processor.events[-1])).status_code == 200
+    assert world.gift_status(gift.id) == "succeeded"
+
+
+def test_an_object_other_than_the_one_named_is_refused(world: World) -> None:
+    gift = world.charged_gift(method=MethodKind.CARD)
+    first = world.processor.emit("payment_intent.succeeded",
+                                 _pay(world, gift, PaymentStatus.SUCCEEDED))  # fmt: skip
+    world.processor.wrong_object = _pay(world, gift, PaymentStatus.SUCCEEDED)  # another id
+    assert world.receive(first).outcome == "failed"
+    second = world.processor.emit("payment_intent.succeeded",
+                                  _pay(world, gift, PaymentStatus.SUCCEEDED))  # fmt: skip
+    named = world.processor.events[-1].object_ref
+    world.processor.wrong_object = ProviderObject(kind=ProviderObjectKind.OTHER, ref=named)
+    assert world.receive(second).outcome == "failed"
+    assert world.gift_status(gift.id) == "processing"
+
+
+@pytest.mark.parametrize("kind", ["payment_method", "payout", "other"])
+def test_objects_p07_does_not_act_on_are_recorded_and_ignored(world: World, kind: str) -> None:
+    from giving.contracts.provider import (
+        PaymentMethodState,
+        PayoutStatus,
+        PayoutSummary,
+    )
+
+    r = ref("obj")
+    objects = {
+        "payment_method": ProviderObject(kind=ProviderObjectKind.PAYMENT_METHOD, ref=r,
+            payment_method=PaymentMethodState(payment_method_ref=r, customer_ref=None,
+                kind=MethodKind.CARD, card_brand=CardBrand.VISA, bank_name=None, last4="4242",
+                funding=Funding.DEBIT, mandate_ref=None, usable=False)),
+        "payout": ProviderObject(kind=ProviderObjectKind.PAYOUT, ref=r,
+            payout=PayoutSummary(payout_ref=r, amount_cents=10_000, arrival_date=date(2026, 12, 3),  # type: ignore[arg-type]
+                status=PayoutStatus.PAID, created_at=world.clock.now(), automatic=True)),
+        "other": ProviderObject(kind=ProviderObjectKind.OTHER, ref=r),
+    }  # fmt: skip
+    delivery = world.processor.emit(f"{kind}.updated", objects[kind])
+    assert world.receive(delivery).outcome == "ignored"
+    assert world.event_row(delivery.event_id) == ("ignored", 1, True)
