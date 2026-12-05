@@ -10,6 +10,7 @@ names no person and no amount.
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass
 from datetime import date, timedelta
 from typing import TYPE_CHECKING, Final
@@ -23,15 +24,17 @@ if TYPE_CHECKING:
     from giving.contracts.tenancy import TenantSettings
 
 CHECKOUT_LIFETIME: Final = timedelta(hours=1)
-"""How long a hosted checkout page stays open (``CheckoutRequest.expires_at``). After it, an
-unpaid page is expired by the processor and ``expire_abandoned`` asks the processor and
-cancels the gift (Stripe allows 30 minutes to 24 hours)."""
+"""How long a hosted checkout page stays open (``CheckoutRequest.expires_at``), payment and
+set-up pages alike. After it, ``expire_abandoned`` asks the processor about the page (its
+reference is on the gift, or on the schedule through ``SchedulerApi.set_setup_checkout``)
+and applies the answer: completed after all, or expired and cancelled (Stripe allows 30
+minutes to 24 hours)."""
 
-SETUP_ABANDONED_AFTER: Final = timedelta(days=4)
-"""A set-up-only schedule (start date in the future) whose giver never finished is cancelled
-this long after it was made. Its page is not stored anywhere we can ask the processor about
-(no column holds a set-up checkout's reference), so we wait well past the page's hour and
-past the processor's webhook retries (Stripe: up to three days) before giving up on it."""
+REFUSED_CHARACTERS: Final = frozenset({"Cc", "Cf", "Zl", "Zp"})
+"""Unicode categories never allowed in a name or an address (review checkout F10): control
+characters (C0, C1, DEL), format characters (bidirectional overrides such as U+202E, zero
+widths) and the line and paragraph separators. They could break a line of the sealed
+authorization or an email, or make one name look like another."""
 
 MAX_START_AHEAD: Final = timedelta(days=366)
 """A repeating gift may start at most about a year ahead."""
@@ -75,10 +78,10 @@ def schedule_anchors(cadence: Cadence, start: date) -> Anchors:
     """The anchors for a schedule starting on ``start`` (its first due date).
 
     Weekly and every two weeks: ``start``'s weekday. Monthly: ``start``'s day. Twice a
-    month: ``start``'s day and the day 15 days from it within a month, smaller first
-    (the 1st and 16th, the 10th and 25th, the 2nd and 17th for a start on the 17th).
-    ``GiftRequest`` carries one date only, so this is P05's rule (shared with P06's
-    ``DueDates`` through the stored anchors; see the hand-back note).
+    month: ``start``'s day and the day 15 days from it, wrapping past the month's end,
+    smaller first (the 1st and 16th, the 10th and 25th, the 2nd and 17th for a start on the
+    17th; contract-gaps 90, written into ``GiftRequest``). ``start`` is always one of the two
+    days, so it is a due date of the rule P06 charges by (review scheduler L3).
     """
     if cadence in {Cadence.WEEKLY, Cadence.BIWEEKLY}:
         return Anchors(weekday=start.isoweekday())
@@ -101,17 +104,22 @@ def page_description(fund_name: str) -> str:
     return f"Gift to {fund_name.strip()}"
 
 
+def one_line(text: str) -> bool:
+    """Whether ``text`` has no character of a ``REFUSED_CHARACTERS`` category."""
+    return not any(unicodedata.category(ch) in REFUSED_CHARACTERS for ch in text)
+
+
 def check_giver_details(name: str, email: str) -> None:
     """A name of 1 to 200 printable characters on one line, and one plausible address."""
     if not isinstance(name, str) or not 1 <= len(name.strip()) <= MAX_NAME_LENGTH:
         raise InvalidInput("the name must be 1 to 200 characters")
-    if name != name.strip() or any(ch < " " or ch == "\x7f" for ch in name):
+    if name != name.strip() or not one_line(name):
         raise InvalidInput("the name must be one line without surrounding spaces")
     if (
         not isinstance(email, str)
         or len(email) > MAX_EMAIL_LENGTH
         or not _EMAIL.match(email)
-        or any(ch < " " or ch == "\x7f" for ch in email)
+        or not one_line(email)
     ):
         raise InvalidInput("the email address is not valid")
 

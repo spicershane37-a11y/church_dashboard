@@ -89,7 +89,9 @@ def test_the_card_wording_says_exactly_what_was_agreed() -> None:
         " it.\n"
         "Each gift goes to the General Fund fund.\n"
         "To stop: use the Manage My Giving link in any receipt, or call 555-0100.\n"
-        "If a charge does not go through, the church will email me. It will not keep trying.\n"
+        "If a charge does not go through, the church will email me. For some reasons, such as"
+        " a temporary decline, it may try the charge up to three more times, within 10 days of"
+        " the date it was due. Then it will stop trying.\n"
         "Today is December 1, 2026. By ticking the box and pressing Start My Gift, I agree. I"
         " will get a receipt after each gift.\n"
     )
@@ -231,7 +233,8 @@ def test_return_addresses_are_https_on_our_own_site() -> None:
     )  # fmt: skip
     urls = HttpsReturnUrls("https://giving.example.test")
     assert urls(tenant, "abc") == (
-        "https://giving.example.test/c/test-church-001/give/return/abc",
+        "https://giving.example.test/c/test-church-001/give/return/abc"
+        "?session_id={CHECKOUT_SESSION_ID}",
         "https://giving.example.test/c/test-church-001/give/cancelled/abc",
     )
 

@@ -27,15 +27,28 @@ from dataclasses import dataclass
 from datetime import date
 from typing import Final
 
+from giving.checkout.rules import one_line
 from giving.contracts.ledger import AuthorizationKind, Cadence
 from giving.core.errors import InvalidInput
 from giving.core.money import Cents
 
 WORDING_VERSIONS: Final[dict[AuthorizationKind, str]] = {
     AuthorizationKind.RECURRING_BANK: "draft-2026-12-05.recurring-bank",
-    AuthorizationKind.RECURRING_CARD: "draft-2026-12-05.recurring-card",
+    AuthorizationKind.RECURRING_CARD: "draft-2026-12-06.recurring-card",
 }
-"""The wording version stored with each authorization (``authorizations.wording_version``)."""
+"""The wording version stored with each authorization (``authorizations.wording_version``).
+The card wording changed on 2026-12-06 to say what the retry rules do (decision 38)."""
+
+CHANGE_WORDING_VERSIONS: Final[dict[AuthorizationKind, str]] = {
+    AuthorizationKind.RECURRING_BANK: "draft-2026-12-06.recurring-bank-change",
+    AuthorizationKind.RECURRING_CARD: "draft-2026-12-06.recurring-card-change",
+}
+"""The wording version of a giver's change to a schedule (contract-gaps 23): the same text
+without the giver's name, which P05 cannot open (``AuthorizationTerms.giver_name``).
+
+**One-time gifts have no wording of ours** (decision 37): a one-time card gift needs none, and
+a one-time bank gift relies on the processor's own mandate wording on its hosted page, which
+is flagged for the church's attorney (``docs/build-notes/checkout.md``)."""
 
 DRAFT_LINE: Final = "DRAFT WORDING: not yet approved by the church or its attorney."
 
@@ -60,10 +73,13 @@ _WEEKDAYS: Final = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Sat
 class AuthorizationTerms:
     """Everything the wording says. ``amount_cents`` is the gift; ``fee_cover_cents`` the
     extra the giver chose to add (0 if none); each charge is their sum. ``accepted_on`` is
-    "today" in the church's time zone."""
+    "today" in the church's time zone. ``giver_name`` is ``None`` only for a change to a
+    schedule: ``CheckoutApi.authorization_text_for_change`` is given no name and P05 may not
+    open a giver's identity (only a ``Decision`` from authz can), so the change wording says
+    "I" and the record names the giver by id (``authorizations.giver_id``)."""
 
     kind: AuthorizationKind
-    giver_name: str
+    giver_name: str | None
     church_name: str
     church_phone: str
     fund_name: str
@@ -140,12 +156,12 @@ def _what_is_given(terms: AuthorizationTerms) -> str:
 def render_authorization(terms: AuthorizationTerms) -> str:
     """The exact wording for ``terms``. Pure: the same terms always give the same text."""
     for label, value in (
-        ("giver_name", terms.giver_name),
+        ("giver_name", "I" if terms.giver_name is None else terms.giver_name),
         ("church_name", terms.church_name),
         ("church_phone", terms.church_phone),
         ("fund_name", terms.fund_name),
     ):
-        if not value or value != value.strip() or any(ch < " " for ch in value):
+        if not value or value != value.strip() or not one_line(value):
             raise InvalidInput(f"{label} must be one line of text")
     if terms.amount_cents <= 0 or not 0 <= terms.fee_cover_cents <= terms.amount_cents:
         raise InvalidInput("a gift is above zero and its covered fee is at most the gift")
@@ -158,11 +174,12 @@ def render_authorization(terms: AuthorizationTerms) -> str:
     )
     start = format_date(terms.start_date)
     today = format_date(terms.accepted_on)
+    me = "I" if terms.giver_name is None else f"I, {terms.giver_name},"
     if terms.kind is AuthorizationKind.RECURRING_BANK:
         lines = [
             DRAFT_LINE,
             "Permission For A Repeating Bank Gift",
-            f"I, {terms.giver_name}, give {terms.church_name} permission to take {total} from"
+            f"{me} give {terms.church_name} permission to take {total} from"
             f" the bank account I choose on the next page, {when}, starting {start}, until I"
             " stop it.",
             _what_is_given(terms),
@@ -180,12 +197,14 @@ def render_authorization(terms: AuthorizationTerms) -> str:
         lines = [
             DRAFT_LINE,
             "Permission For A Repeating Card Gift",
-            f"I, {terms.giver_name}, give {terms.church_name}, {terms.church_phone},"
+            f"{me} give {terms.church_name}, {terms.church_phone},"
             f" permission to charge the card I choose on the next page, or the card that"
             f" replaces it, {total} {when}, starting {start}, until I stop it.",
             _what_is_given(terms),
             f"To stop: use the Manage My Giving link in any receipt, or call {terms.church_phone}.",
-            "If a charge does not go through, the church will email me. It will not keep trying.",
+            "If a charge does not go through, the church will email me. For some reasons, such"
+            " as a temporary decline, it may try the charge up to three more times, within 10"
+            " days of the date it was due. Then it will stop trying.",
             f"Today is {today}. By ticking the box and pressing Start My Gift, I agree. I will"
             " get a receipt after each gift.",
         ]

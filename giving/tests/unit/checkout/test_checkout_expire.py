@@ -1,17 +1,33 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Abandoned checkouts expire: only after the processor says so, never a page that was paid."""
+"""The sweep (``expire_abandoned``): pages expire only after the processor says so, a page
+found paid is completed, each item is settled in its own transactions and one that fails never
+stops the rest (R2, review checkout F2, F11), a start that stopped before its page was named
+is settled by replaying it (F4), and a set-up is cancelled only after asking (F8)."""
 
 from __future__ import annotations
 
 from dataclasses import replace
 from datetime import date, timedelta
 
-from giving.checkout.rules import CHECKOUT_LIFETIME, SETUP_ABANDONED_AFTER
+import pytest
+
+from giving.checkout.rules import CHECKOUT_LIFETIME
 from giving.contracts.checkout import GiftRequest
-from giving.contracts.ledger import AttemptStatus, Cadence, GiftStatus, ScheduleStatus
+from giving.contracts.email import AlertCode, TemplateKind
+from giving.contracts.ledger import (
+    AttemptKind,
+    AttemptStatus,
+    Cadence,
+    GiftStatus,
+    NewGift,
+    PaymentMethodStatus,
+    ScheduleStatus,
+)
 from giving.contracts.provider import MethodKind
 from giving.contracts.reasons import GiftEventReason
-from giving.core.ids import new_uuid
+from giving.contracts.stuck import SET_ASIDE_AFTER_TRIES, StuckKind
+from giving.core.errors import Conflict
+from giving.core.ids import GiftId, ScheduleId, new_uuid
 from giving.core.money import Cents
 from tests.conftest import EPOCH
 from tests.unit.checkout.fakes import World, person
@@ -20,98 +36,338 @@ TODAY = date(2026, 12, 1)
 AFTER = EPOCH + CHECKOUT_LIFETIME
 
 
-def one_time(world: World) -> None:
-    request = GiftRequest(fund_id=world.fund_id, amount_cents=Cents(5000), **person())
-    world.service.start(None, request, at=EPOCH)
+def one_time(world: World, n: int = 1) -> GiftId:
+    request = GiftRequest(fund_id=world.fund_id, amount_cents=Cents(5000), **person(n))
+    world.service.start(world.tenant_id, request, at=EPOCH)
+    return list(world.ledger.gifts)[-1]
 
 
-def monthly(world: World, start: date) -> None:
+def monthly(world: World, start: date, kind: MethodKind = MethodKind.CARD) -> ScheduleId:
     request = GiftRequest(
         fund_id=world.fund_id, amount_cents=Cents(5000), cadence=Cadence.MONTHLY,
-        start_date=start, method_kind=MethodKind.CARD, **person(),
+        start_date=start, method_kind=kind, **person(),
     )  # fmt: skip
-    world.service.start(None, request, at=EPOCH)
+    world.service.start(world.tenant_id, world.shown(request), at=EPOCH)
+    return list(world.scheduler.rows)[-1]
+
+
+def page_of(world: World, gift_id: GiftId) -> str:
+    ref = world.ledger.gifts[gift_id].checkout_ref
+    assert ref is not None
+    return ref
+
+
+def sweep(world: World, at: object = AFTER) -> int:
+    return world.service.expire_abandoned(world.tenant_id, at=at)  # type: ignore[arg-type]
+
+
+# --- Pages that closed ------------------------------------------------------------------------
 
 
 def test_an_abandoned_checkout_is_cancelled_once_the_processor_says_expired(world: World) -> None:
-    one_time(world)
-    (gift_id,) = world.ledger.gifts
-    checkout_ref = world.provider.only_session().redirect.checkout_ref
+    gift_id = one_time(world)
 
     # Before the page's hour is up nothing is even asked.
-    assert world.service.expire_abandoned(None, at=AFTER - timedelta(seconds=1)) == 0
+    assert sweep(world, AFTER - timedelta(seconds=1)) == 0
     assert "fetch_checkout" not in world.provider.calls
     # After it, the processor is asked; a page still open is left alone.
-    assert world.service.expire_abandoned(None, at=AFTER) == 0
+    assert sweep(world) == 0
     assert world.ledger.gifts[gift_id].status is GiftStatus.PENDING
 
-    world.provider.expire(checkout_ref)
-    assert world.service.expire_abandoned(None, at=AFTER) == 1
+    world.provider.expire(page_of(world, gift_id))
+    assert sweep(world) == 1
     assert world.ledger.gifts[gift_id].status is GiftStatus.CANCELLED
     assert world.ledger.events_of(gift_id)[-1].reason is GiftEventReason.CHECKOUT_EXPIRED
     assert world.ledger.attempts_of(gift_id)[0].status is AttemptStatus.EXPIRED
-    assert world.service.expire_abandoned(None, at=AFTER) == 0
+    assert sweep(world) == 0
 
 
 def test_a_page_found_paid_is_completed_not_cancelled(world: World) -> None:
-    one_time(world)
-    (gift_id,) = world.ledger.gifts
-    world.provider.pay(world.provider.only_session().redirect.checkout_ref)
-    assert world.service.expire_abandoned(None, at=AFTER) == 0
+    gift_id = one_time(world)
+    world.provider.pay(page_of(world, gift_id))
+    assert sweep(world) == 0
     assert world.ledger.gifts[gift_id].status is GiftStatus.SUCCEEDED
 
 
-def test_a_processor_that_cannot_answer_is_asked_again_next_time(world: World) -> None:
-    one_time(world)
+def test_the_sweep_reads_the_processor_with_no_transaction_open(world: World) -> None:
+    """R5, review F11: every processor call of the sweep is made between transactions."""
+    gift_id = one_time(world)
+    world.provider.pay(page_of(world, gift_id))
+    seen: list[int] = []
+    for name in ("fetch_checkout", "fetch_payment"):
+        real = getattr(world.provider, name)
+
+        def watch(ref: str, real: object = real) -> object:
+            seen.append(world.open_transactions)
+            return real(ref)  # type: ignore[operator]
+
+        setattr(world.provider, name, watch)
+    assert sweep(world) == 0
+    assert seen == [0, 0]
+    assert world.ledger.gifts[gift_id].status is GiftStatus.SUCCEEDED
+
+
+def test_an_abandoned_first_gift_cancels_its_schedule_and_tells_the_giver(world: World) -> None:
+    schedule_id = monthly(world, TODAY)
     (gift_id,) = world.ledger.gifts
-    world.provider.expire(world.provider.only_session().redirect.checkout_ref)
-    world.provider.fail_fetch = True
-    assert world.service.expire_abandoned(None, at=AFTER) == 0
-    assert world.ledger.gifts[gift_id].status is GiftStatus.PENDING
-    world.provider.fail_fetch = False
-    assert world.service.expire_abandoned(None, at=AFTER) == 1
+    world.provider.expire(page_of(world, gift_id))
+    assert sweep(world) == 1
+    assert world.scheduler.rows[schedule_id].status is ScheduleStatus.CANCELLED
+    (told,) = world.outbox.of(TemplateKind.SCHEDULE_CANCELLED)
+    assert told.params == {"schedule_id": str(schedule_id)}
 
 
 def test_a_page_that_names_another_gift_is_never_applied(world: World) -> None:
-    one_time(world)
-    (gift_id,) = world.ledger.gifts
+    gift_id = one_time(world)
     session = world.provider.only_session()
     world.provider.expire(session.redirect.checkout_ref)
     session.request = replace(session.request, reference=str(new_uuid()))
-    assert world.service.expire_abandoned(None, at=AFTER) == 0
+    assert sweep(world) == 0
     assert world.ledger.gifts[gift_id].status is GiftStatus.PENDING
+    assert world.stuck.items[(StuckKind.CHECKOUT_EXPIRY, str(gift_id))]["code"] == "conflict"
 
 
-def test_an_abandoned_first_gift_cancels_its_schedule(world: World) -> None:
-    monthly(world, TODAY)
-    (schedule_id,) = world.scheduler.rows
-    world.provider.expire(world.provider.only_session().redirect.checkout_ref)
-    assert world.service.expire_abandoned(None, at=AFTER) == 1
-    assert world.scheduler.rows[schedule_id].status is ScheduleStatus.CANCELLED
+def test_a_gift_not_waiting_on_a_page_is_not_swept(world: World) -> None:
+    """The sweep's list holds only gifts waiting on a page (review R11)."""
+    gift_id = one_time(world)
+    world.ledger.gifts[gift_id] = replace(world.ledger.gifts[gift_id], status=GiftStatus.FAILED)
+    world.provider.expire(page_of(world, gift_id))
+    assert sweep(world) == 0
+    assert "fetch_checkout" not in world.provider.calls
 
 
-def test_an_abandoned_set_up_is_cancelled_only_after_the_waiting_time(world: World) -> None:
-    monthly(world, TODAY + timedelta(days=20))
-    (schedule_id,) = world.scheduler.rows
-    early = EPOCH + SETUP_ABANDONED_AFTER - timedelta(seconds=1)
-    assert world.service.expire_abandoned(None, at=early) == 0
-    assert world.scheduler.rows[schedule_id].status is ScheduleStatus.PENDING_SETUP
-    assert world.service.expire_abandoned(None, at=EPOCH + SETUP_ABANDONED_AFTER) == 1
-    assert world.scheduler.rows[schedule_id].status is ScheduleStatus.CANCELLED
-    assert world.service.expire_abandoned(None, at=EPOCH + SETUP_ABANDONED_AFTER) == 0
+# --- One stuck item never blocks the others (R2, review F2) -----------------------------------
 
 
-def test_a_set_up_completed_in_the_meantime_is_not_cancelled(world: World) -> None:
-    monthly(world, TODAY + timedelta(days=20))
-    (schedule_id,) = world.scheduler.rows
-    world.reads.abandoned_setups = lambda conn, created_before: [schedule_id]  # type: ignore[method-assign]
-    world.provider.pay(world.provider.only_session().redirect.checkout_ref)
-    world.service.complete_checkout(
-        None,
-        world.provider.fetch_checkout(world.provider.only_session().redirect.checkout_ref),
-        at=EPOCH,
+def test_one_failing_checkout_never_stops_the_others(world: World) -> None:
+    first, second = one_time(world, 1), one_time(world, 2)
+    world.provider.expire(page_of(world, first))
+    world.provider.expire(page_of(world, second))
+    real_get = world.ledger.get_gift
+
+    def broken(conn: object, gift_id: GiftId) -> object:
+        if gift_id == first and world.open_transactions:
+            raise Conflict("this one is stuck")
+        return real_get(conn, gift_id)
+
+    world.ledger.get_gift = broken  # type: ignore[method-assign,assignment]
+    assert sweep(world) == 1
+    assert world.ledger.gifts[second].status is GiftStatus.CANCELLED
+    assert world.ledger.gifts[first].status is GiftStatus.PENDING
+    assert world.stuck.items[(StuckKind.CHECKOUT_EXPIRY, str(first))]["tries"] == 1
+
+
+def test_a_failing_item_is_set_aside_after_its_tries_and_alerted_once(world: World) -> None:
+    gift_id = one_time(world)
+    world.provider.expire(page_of(world, gift_id))
+    world.provider.fail_fetch = True
+    for _ in range(SET_ASIDE_AFTER_TRIES + 2):
+        assert sweep(world) == 0
+    item = world.stuck.items[(StuckKind.CHECKOUT_EXPIRY, str(gift_id))]
+    assert item == {"tries": SET_ASIDE_AFTER_TRIES, "status": "set_aside", "code": "provider_error"}
+    (alert,) = world.outbox.alerts()
+    assert alert["alert"] == AlertCode.ITEM_SET_ASIDE.value
+    assert alert["subject_id"] == str(gift_id)
+    calls = world.provider.calls.count("fetch_checkout")
+    assert calls == SET_ASIDE_AFTER_TRIES  # set aside: not asked about again
+
+
+def test_an_item_that_recovers_is_resolved(world: World) -> None:
+    gift_id = one_time(world)
+    world.provider.expire(page_of(world, gift_id))
+    world.provider.fail_fetch = True
+    assert sweep(world) == 0
+    world.provider.fail_fetch = False
+    assert sweep(world) == 1
+    assert world.stuck.items[(StuckKind.CHECKOUT_EXPIRY, str(gift_id))]["status"] == "resolved"
+
+
+def test_a_failure_rolls_back_only_its_own_item(world: World) -> None:
+    gift_id = one_time(world)
+    world.provider.expire(page_of(world, gift_id))
+    real_move = world.ledger.move_gift
+
+    def refuse(*args: object, **kw: object) -> object:
+        if kw.get("reason") is GiftEventReason.CHECKOUT_EXPIRED:
+            raise Conflict("refused")
+        return real_move(*args, **kw)  # type: ignore[arg-type]
+
+    world.ledger.move_gift = refuse  # type: ignore[method-assign,assignment]
+    assert sweep(world) == 0
+    # The attempt was finished before the refusal; the rollback put it back.
+    assert world.ledger.attempts_of(gift_id)[0].status is AttemptStatus.STARTED
+
+
+# --- A start that stopped before its page was named (review F4) --------------------------------
+
+
+def orphan(world: World) -> GiftId:
+    """A gift and attempt committed by ``start``'s first transaction, then a crash."""
+    giver = world.givers.find_or_create_by_email(
+        None, email=person()["email"], name=person()["name"], vault=None, at=EPOCH
     )
+    gift = world.ledger.create_gift(
+        None,
+        NewGift(
+            giver_id=giver.id, fund_id=world.fund_id, provider_account_id=world.factory.account_id,
+            amount_cents=Cents(5000),
+        ),
+        at=EPOCH,
+    )  # fmt: skip
+    world.ledger.start_attempt(None, gift.id, kind=AttemptKind.CHECKOUT, at=EPOCH)
+    return gift.id
+
+
+def test_a_crashed_start_is_settled_by_replaying_its_page(world: World) -> None:
+    """The second transaction failed after the processor made the page: the replay with the
+    same key and the identical request returns that same page, which is then named."""
+    real = world.ledger.set_checkout_ref
+
+    def crash(*args: object, **kw: object) -> None:
+        raise Conflict("the database went away")
+
+    world.ledger.set_checkout_ref = crash  # type: ignore[method-assign,assignment]
+    request = GiftRequest(fund_id=world.fund_id, amount_cents=Cents(5000), **person())
+    with pytest.raises(Conflict):
+        world.service.start(world.tenant_id, request, at=EPOCH)
+    world.ledger.set_checkout_ref = real  # type: ignore[method-assign]
+    (gift_id,) = world.ledger.gifts
+    assert world.ledger.gifts[gift_id].status is GiftStatus.CREATED
+    first = world.provider.only_session().redirect.checkout_ref
+
+    assert sweep(world) == 0  # replayed: the same page, still open
+    gift = world.ledger.gifts[gift_id]
+    assert gift.status is GiftStatus.PENDING
+    assert gift.checkout_ref == first
+    assert len(world.provider.sessions) == 1
+    world.provider.expire(first)
+    assert sweep(world) == 1
+    assert world.ledger.gifts[gift_id].status is GiftStatus.CANCELLED
+
+
+def test_a_crashed_start_whose_replay_is_refused_is_abandoned(world: World) -> None:
+    gift_id = orphan(world)
+    world.provider.fail_create = True
+    assert sweep(world) == 1
+    assert world.ledger.gifts[gift_id].status is GiftStatus.CANCELLED
+    assert world.ledger.attempts_of(gift_id)[0].status is AttemptStatus.EXPIRED
+
+
+def test_a_crashed_start_paid_meanwhile_is_completed(world: World) -> None:
+    gift_id = orphan(world)
+    assert sweep(world) == 0
+    world.provider.pay(page_of(world, gift_id))
+    assert sweep(world) == 0
+    assert world.ledger.gifts[gift_id].status is GiftStatus.SUCCEEDED
+
+
+# --- Set-ups (review F8) ------------------------------------------------------------------------
+
+
+def test_a_set_up_is_cancelled_only_after_the_processor_says_its_page_expired(
+    world: World,
+) -> None:
+    schedule_id = monthly(world, TODAY + timedelta(days=20))
+    assert sweep(world) == 0  # the page is still open: left alone
+    assert world.scheduler.rows[schedule_id].status is ScheduleStatus.PENDING_SETUP
+    world.provider.expire(world.provider.only_session().redirect.checkout_ref)
+    assert sweep(world) == 1
+    assert world.scheduler.rows[schedule_id].status is ScheduleStatus.CANCELLED
+    (told,) = world.outbox.of(TemplateKind.SCHEDULE_CANCELLED)
+    assert told.params == {"schedule_id": str(schedule_id)}
+    assert sweep(world) == 0
+
+
+def test_a_set_up_finished_but_never_reported_is_completed_not_cancelled(world: World) -> None:
+    schedule_id = monthly(world, TODAY + timedelta(days=20))
+    world.provider.pay(world.provider.only_session().redirect.checkout_ref)
+    assert sweep(world) == 0
     assert world.scheduler.rows[schedule_id].status is ScheduleStatus.ACTIVE
-    assert world.service.expire_abandoned(None, at=EPOCH + SETUP_ABANDONED_AFTER) == 0
-    assert world.scheduler.rows[schedule_id].status is ScheduleStatus.ACTIVE
-    assert world.reads.locks[-1] == str(schedule_id)
+    assert world.outbox.of(TemplateKind.SCHEDULE_CANCELLED) == []
+
+
+def test_a_crashed_set_up_is_settled_by_replaying_its_page(world: World) -> None:
+    schedule_id = monthly(world, TODAY + timedelta(days=20))
+    row = world.scheduler.rows[schedule_id]
+    row.setup_checkout_ref = row.setup_account_id = None  # the second transaction never ran
+    assert sweep(world) == 0
+    assert row.setup_checkout_ref == world.provider.only_session().redirect.checkout_ref
+    assert row.setup_account_id == world.factory.account_id
+    world.provider.fail_create = True  # (not asked again: the page is named now)
+    world.provider.expire(row.setup_checkout_ref)
+    assert sweep(world) == 1
+    assert row.status is ScheduleStatus.CANCELLED
+
+
+def test_a_crashed_set_up_whose_replay_is_refused_is_cancelled(world: World) -> None:
+    schedule_id = monthly(world, TODAY + timedelta(days=20))
+    row = world.scheduler.rows[schedule_id]
+    row.setup_checkout_ref = row.setup_account_id = None
+    world.provider.fail_create = True
+    assert sweep(world) == 1
+    assert row.status is ScheduleStatus.CANCELLED
+
+
+def test_a_set_up_page_naming_another_schedule_is_never_applied(world: World) -> None:
+    schedule_id = monthly(world, TODAY + timedelta(days=20))
+    session = world.provider.only_session()
+    session.request = replace(session.request, reference=str(new_uuid()))
+    world.provider.expire(session.redirect.checkout_ref)
+    assert sweep(world) == 0
+    assert world.scheduler.rows[schedule_id].status is ScheduleStatus.PENDING_SETUP
+
+
+def test_a_set_up_cancelled_meanwhile_is_left_alone(world: World) -> None:
+    schedule_id = monthly(world, TODAY + timedelta(days=20))
+    world.reads.pending_setups = lambda conn, created_before: [schedule_id]  # type: ignore[method-assign]
+    world.scheduler.cancel_schedule(None, schedule_id, at=EPOCH)
+    assert sweep(world) == 0
+    assert "fetch_checkout" not in world.provider.calls
+
+
+# --- Schedules whose method became usable -------------------------------------------------------
+
+
+def test_a_schedule_whose_bank_account_became_active_is_activated(world: World) -> None:
+    schedule_id = monthly(world, TODAY + timedelta(days=20), MethodKind.BANK)
+    world.provider.pay(
+        world.provider.only_session().redirect.checkout_ref, kind=MethodKind.BANK, verified=False
+    )
+    assert sweep(world) == 0
+    assert world.scheduler.rows[schedule_id].status is ScheduleStatus.PENDING_SETUP
+    (method,) = world.givers.methods.values()
+    world.givers.set_payment_method_status(None, method.id, PaymentMethodStatus.ACTIVE, at=EPOCH)
+    assert sweep(world) == 0
+    row = world.scheduler.rows[schedule_id]
+    assert row.status is ScheduleStatus.ACTIVE
+    assert row.first_gift_taken is False
+
+
+def test_a_ready_schedule_settled_meanwhile_is_left_alone(world: World) -> None:
+    schedule_id = monthly(world, TODAY + timedelta(days=20))
+    world.reads.ready_schedules = lambda conn: [  # type: ignore[method-assign]
+        type("R", (), {"schedule_id": schedule_id})()
+    ]
+    world.reads.pending_setups = lambda conn, created_before: []  # type: ignore[method-assign]
+    assert sweep(world) == 0
+    assert world.scheduler.rows[schedule_id].status is ScheduleStatus.PENDING_SETUP
+
+
+def test_a_ready_schedule_with_a_method_of_another_kind_is_counted_not_activated(
+    world: World,
+) -> None:
+    """F12: such a schedule never activates; it is counted and set aside, never starving."""
+    schedule_id = monthly(world, TODAY + timedelta(days=20), MethodKind.CARD)
+    world.provider.pay(world.provider.only_session().redirect.checkout_ref, kind=MethodKind.CARD)
+    assert sweep(world) == 0
+    method = next(iter(world.givers.methods.values()))
+    world.givers.methods[method.id] = replace(method, kind=MethodKind.BANK)
+    world.scheduler.rows[schedule_id].status = ScheduleStatus.PENDING_SETUP
+    world.reads.ready_schedules = lambda conn: [  # type: ignore[method-assign]
+        type("R", (), {"schedule_id": schedule_id})()
+    ]
+    for _ in range(SET_ASIDE_AFTER_TRIES):
+        sweep(world)
+    item = world.stuck.items[(StuckKind.CHECKOUT_EXPIRY, str(schedule_id))]
+    assert item["status"] == "set_aside"
+    assert world.scheduler.rows[schedule_id].status is ScheduleStatus.PENDING_SETUP
