@@ -377,11 +377,19 @@ def test_two_workers_never_send_the_same_email(env: Env) -> None:
     worker = threading.Thread(target=slow_worker)
     worker.start()
     assert held.wait(10)
-    second = env.deliver()  # runs while the first worker still holds its row
+    second: list[DeliveryReport] = []
+    other = threading.Thread(target=lambda: second.append(env.deliver()))
+    other.start()
+    other.join(5)
+    # The second worker finished while the first still held its row: it skipped that row
+    # rather than waiting for it (or, worse, taking it).
+    finished_while_held = not other.is_alive()
     release.set()
     worker.join(10)
+    other.join(10)
+    assert finished_while_held
     assert first_report.sent == 1
-    assert second.sent == 1
+    assert second[0].sent == 1
     assert len(env.sender.sent) == 2
     assert len({m.outbox_id for m in env.sender.sent}) == 2
     assert env.deliver().sent == 0

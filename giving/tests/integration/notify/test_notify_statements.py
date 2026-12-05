@@ -222,6 +222,8 @@ def test_a_version_replaced_before_it_went_out_is_never_sent(env: Env) -> None:
         assert (report.created, report.queued) == (1, 1)
         versions = repo.statement_versions(conn, giver, 2026)
         assert [v.version for v in versions] == [1, 2]
+    with env.tx() as conn, pytest.raises(Conflict):
+        env.statements.mark_printed(conn, versions[0].id, at=env.clock.now())
     report = env.deliver()
     assert (report.sent, report.cancelled, report.codes) == (1, 1, ["statement_superseded"])
     (msg,) = env.sender.sent
