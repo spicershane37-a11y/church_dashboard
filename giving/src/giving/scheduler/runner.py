@@ -323,7 +323,10 @@ class _Run:
         """A ``started`` attempt left by a run that died: ``unknown``, for the resolver."""
         with tenant_tx(self.deps.pool, self.tenant_id) as conn:
             self._mine(conn)
-            if repo.lock_attempt_status(conn, attempt_id) == AttemptStatus.STARTED.value:
+            if (
+                self.deps.ledger.get_attempt(conn, attempt_id, for_update=True).status
+                is AttemptStatus.STARTED
+            ):
                 mark_unknown(self.deps, conn, gift_id, attempt_id, self._place())
 
     def _expire(self, gift_id: GiftId) -> None:
@@ -578,7 +581,10 @@ class _Run:
     def _still_started(self, conn: Conn, attempt: AttemptRecord) -> bool:
         """Write an answer only while the attempt is still ``started``: if a later run
         marked it ``unknown`` meanwhile, the resolver owns it (review M2)."""
-        return repo.lock_attempt_status(conn, attempt.id) == AttemptStatus.STARTED.value
+        return (
+            self.deps.ledger.get_attempt(conn, attempt.id, for_update=True).status
+            is AttemptStatus.STARTED
+        )
 
     def _unknown(self, charge: _Charge) -> None:
         with tenant_tx(self.deps.pool, self.tenant_id) as conn:

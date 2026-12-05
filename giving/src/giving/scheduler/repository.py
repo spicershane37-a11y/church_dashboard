@@ -453,11 +453,3 @@ def authorization_fits(
         (authorization_id, schedule_id, payment_method_id),
     ).fetchone()
     return row is not None
-
-
-def lock_attempt_status(conn: Conn, attempt_id: AttemptId) -> str:
-    """An attempt's current status, its row locked until the transaction ends."""
-    row = _only_row(
-        conn.execute("select status from gift_attempts where id = %s for update", (attempt_id,))
-    )
-    return str(row[0])

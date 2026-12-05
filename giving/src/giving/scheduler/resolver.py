@@ -177,13 +177,19 @@ class _Resolver:
         return found
 
     def _still_unknown(self, conn: Conn, attempt: AttemptRecord) -> bool:
-        return repo.lock_attempt_status(conn, attempt.id) == AttemptStatus.UNKNOWN.value
+        return (
+            self.deps.ledger.get_attempt(conn, attempt.id, for_update=True).status
+            is AttemptStatus.UNKNOWN
+        )
 
     # --- the sweeps -------------------------------------------------------------------------
 
     def _orphan(self, attempt_id: AttemptId, gift_id: GiftId) -> None:
         with tenant_tx(self.deps.pool, self.tenant_id) as conn:
-            if repo.lock_attempt_status(conn, attempt_id) != AttemptStatus.STARTED.value:
+            if (
+                self.deps.ledger.get_attempt(conn, attempt_id, for_update=True).status
+                is not AttemptStatus.STARTED
+            ):
                 return
             mark_unknown(self.deps, conn, gift_id, attempt_id, self._place())
         self.report.orphans += 1
