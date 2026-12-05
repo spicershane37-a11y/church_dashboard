@@ -827,7 +827,24 @@ class FakeProvider:
     fail_payment_fetch: bool = False
     fail_method_fetch: bool = False
     fail_detach: bool = False
+    fail_customer: bool = False
     on_create: list[Any] = field(default_factory=list)
+    customers: dict[str, tuple[str, str]] = field(default_factory=dict)  # key: (ref, cus)
+
+    def create_customer(self, *, reference: str, idempotency_key: str) -> str:
+        """Like Stripe: the same key with the same reference is the same customer; with
+        another reference, refused."""
+        self.calls.append("create_customer")
+        if self.fail_customer:
+            raise ProviderError("down")
+        if idempotency_key in self.customers:
+            kept_reference, customer = self.customers[idempotency_key]
+            if kept_reference != reference:
+                raise ProviderError("the same key with another request")
+            return customer
+        customer = ref("cus")
+        self.customers[idempotency_key] = (reference, customer)
+        return customer
 
     def create_checkout(self, req: CheckoutRequest, *, idempotency_key: str) -> CheckoutRedirect:
         self.calls.append("create_checkout")

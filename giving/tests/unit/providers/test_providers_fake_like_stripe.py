@@ -614,3 +614,15 @@ def test_a_bank_page_whose_debit_fails_later_is_no_longer_ready(
     after = fake.fetch_checkout(redirect.checkout_ref)
     assert after.status is CheckoutStatus.COMPLETE
     assert not after.method_ready
+
+
+def test_a_givers_customer_is_made_once_per_key_like_stripe(fake: FakeProvider) -> None:
+    """Decision 5: the same key and reference give the same customer; the key reused for
+    another reference is refused, as Stripe's idempotency_error is."""
+    first = fake.create_customer(reference="giver-1", idempotency_key="giver-1-customer")
+    again = fake.create_customer(reference="giver-1", idempotency_key="giver-1-customer")
+    other = fake.create_customer(reference="giver-2", idempotency_key="giver-2-customer")
+    assert first == again != other
+    assert first.startswith("cus_")
+    with pytest.raises(ProviderError):
+        fake.create_customer(reference="giver-3", idempotency_key="giver-1-customer")

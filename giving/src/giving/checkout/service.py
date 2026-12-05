@@ -52,6 +52,7 @@ import psycopg
 from giving.checkout.rules import (
     CHECKOUT_LIFETIME,
     MAX_START_AHEAD,
+    GiftPlan,
     RecurringPlan,
     authorization_kind,
     page_description,
@@ -89,6 +90,7 @@ from giving.contracts.provider import (
     MethodKind,
     PaymentStatus,
     ProviderError,
+    customer_idempotency_key_for,
     setup_idempotency_key_for,
 )
 from giving.contracts.reasons import GiftEventReason, UnmatchedReason
@@ -320,6 +322,7 @@ class CheckoutService:
     # --- CheckoutApi: start ---------------------------------------------------------------
 
     def start(self, tenant_id: TenantId, request: GiftRequest, *, at: datetime) -> CheckoutRedirect:
+        self._ensure_customer(tenant_id, request, at)
         with self._tx(tenant_id) as conn:
             opened = self._open(conn, tenant_id, request, at)
         try:
@@ -335,9 +338,46 @@ class CheckoutService:
             self._name_page(conn, tenant_id, opened, redirect.checkout_ref, at)
         return redirect
 
-    def _open(self, conn: Conn, tenant_id: TenantId, request: GiftRequest, at: datetime) -> _Opened:
+    def _ensure_customer(self, tenant_id: TenantId, request: GiftRequest, at: datetime) -> None:
+        """Decision 5: the giver's one processor customer exists before any page. The request
+        is checked first exactly as ``_open`` checks it (a refused request writes nothing and
+        makes no customer); the customer is read under the giver's lock; if there is none it
+        is made with no transaction open (R5), keyed by the giver, so two pages started at
+        once get the same one, and stored under the lock unless another start stored one
+        meanwhile (then that one stays: set once)."""
+        with self._tx(tenant_id) as conn:
+            self._checked_request(conn, request, at)
+            bound = self._providers.provider_for(tenant_id, conn)
+            found = self._givers.find_or_create_by_email(
+                conn, email=request.email, name=request.name, vault=self._vault, at=at
+            )
+            if found.status is not GiverStatus.ACTIVE:
+                raise InvalidInput("online giving is not available for this giver")
+            self._reads.lock_customer(conn, tenant_id, found.id)
+            if self._givers.get_giver(conn, found.id).processor_customer_ref is not None:
+                return
+        made = bound.provider.create_customer(
+            reference=str(found.id), idempotency_key=customer_idempotency_key_for(found.id)
+        )
+        with self._tx(tenant_id) as conn:
+            self._reads.lock_customer(conn, tenant_id, found.id)
+            if self._givers.get_giver(conn, found.id).processor_customer_ref is None:
+                self._givers.set_customer_ref(conn, found.id, made)
+
+    def _checked_request(
+        self, conn: Conn, request: GiftRequest, at: datetime
+    ) -> tuple[
+        TenantSettings,
+        GiftPlan,
+        FundRecord,
+        FeeRate | None,
+        Cents,
+        AuthorizationTerms | None,
+        str | None,
+    ]:
+        """Every check of a request that writes nothing: the gate, the plan, the fund, the
+        fee, and for a repeating gift its wording and the hash of what was shown."""
         settings = self._tenancy.require_giving_enabled(conn)
-        tenant = self._tenancy.get_tenant(conn)
         plan = plan_gift(request, settings, local_date(at, settings.time_zone))
         fund = self._active_fund(conn, request)
         rate, fee = self._fee_for_request(conn, settings, request)
@@ -347,6 +387,11 @@ class CheckoutService:
             terms = self._terms(conn, request, settings, plan.recurring, fund, fee, at)
             text = render_authorization(terms)
             _check_shown(text, request.shown_text_sha256)
+        return settings, plan, fund, rate, fee, terms, text
+
+    def _open(self, conn: Conn, tenant_id: TenantId, request: GiftRequest, at: datetime) -> _Opened:
+        settings, plan, fund, rate, fee, terms, text = self._checked_request(conn, request, at)
+        tenant = self._tenancy.get_tenant(conn)
         bound = self._providers.provider_for(tenant_id, conn)
         found = self._givers.find_or_create_by_email(
             conn, email=request.email, name=request.name, vault=self._vault, at=at

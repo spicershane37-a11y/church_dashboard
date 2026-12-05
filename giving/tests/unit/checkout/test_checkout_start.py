@@ -30,6 +30,7 @@ from giving.contracts.provider import (
     CheckoutRequest,
     MethodKind,
     ProviderError,
+    customer_idempotency_key_for,
     setup_idempotency_key_for,
 )
 from giving.contracts.reasons import GiftEventReason
@@ -117,7 +118,10 @@ def test_a_one_time_gift_is_written_then_sent_to_the_hosted_page(world: World) -
         GiftEventReason.CHECKOUT_OPENED,
     ]
     assert world.ledger.events_of(gift.id)[1].attempt_id == attempt.id
-    assert world.tenancy.calls == ["require_giving_enabled(recurring=False)"]
+    # Checked once before the giver's customer is made (decision 5), and again with the gift.
+    assert world.tenancy.calls == ["require_giving_enabled(recurring=False)"] * 2
+    (giver,) = world.givers.givers.values()
+    assert req.customer_ref == giver.processor_customer_ref is not None
 
 
 def test_the_attempt_is_committed_before_the_processor_is_asked(world: World) -> None:
@@ -133,18 +137,67 @@ def test_the_attempt_is_committed_before_the_processor_is_asked(world: World) ->
     world.provider.on_create.append(look)
     world.service.start(world.tenant_id, one_time(world), at=EPOCH)
     (gift,) = world.ledger.gifts.values()
-    assert seen == [(f"gift-{gift.id}-attempt-1", [AttemptStatus.STARTED], 0, 1)]
-    assert world.transactions_opened == 2
+    # Two short transactions made the giver's customer first (decision 5), then the gift's.
+    assert seen == [(f"gift-{gift.id}-attempt-1", [AttemptStatus.STARTED], 0, 3)]
+    assert world.transactions_opened == 4
     assert gift.status is GiftStatus.PENDING
 
 
 def test_the_giver_is_found_by_email_and_their_processor_customer_reused(world: World) -> None:
     world.service.start(world.tenant_id, one_time(world), at=EPOCH)
     (giver_id,) = world.givers.givers
-    world.givers.set_customer_ref(None, giver_id, "cus_FAKE000001")
+    first = world.givers.givers[giver_id].processor_customer_ref
     world.service.start(world.tenant_id, one_time(world, email="GIVER001@example.test"), at=EPOCH)
     assert len(world.givers.givers) == 1
-    assert world.provider.last_session().request.customer_ref == "cus_FAKE000001"
+    assert world.provider.last_session().request.customer_ref == first is not None
+    assert world.provider.calls.count("create_customer") == 1
+
+
+def test_the_givers_one_customer_is_made_before_any_page_with_no_transaction_open(
+    world: World,
+) -> None:
+    """Decision 5 (review checkout F1's cause): the processor customer is made before the
+    first page, with no transaction open (R5), keyed by the giver, and stored; a one-time and
+    a monthly page opened one after the other share it."""
+    seen: list[int] = []
+    real = world.provider.create_customer
+
+    def look(*, reference: str, idempotency_key: str) -> str:
+        seen.append(world.open_transactions)
+        return real(reference=reference, idempotency_key=idempotency_key)
+
+    world.provider.create_customer = look  # type: ignore[method-assign]
+    world.service.start(world.tenant_id, one_time(world), at=EPOCH)
+    world.service.start(world.tenant_id, monthly(world, start=TODAY), at=EPOCH)
+    (giver_id,) = world.givers.givers
+    customer = world.givers.givers[giver_id].processor_customer_ref
+    assert seen == [0]
+    assert list(world.provider.customers) == [customer_idempotency_key_for(giver_id)]
+    assert {s.request.customer_ref for s in world.provider.sessions.values()} == {customer}
+
+
+def test_a_customer_stored_meanwhile_by_another_start_is_kept(world: World) -> None:
+    """Set once: if another start stored the giver's customer while this one was asking the
+    processor, that one stays and is used."""
+    real = world.provider.create_customer
+
+    def other_tab_first(*, reference: str, idempotency_key: str) -> str:
+        made = real(reference=reference, idempotency_key=idempotency_key)
+        (giver_id,) = world.givers.givers
+        world.givers.set_customer_ref(None, giver_id, "cus_FAKE_OTHER_TAB")
+        return made
+
+    world.provider.create_customer = other_tab_first  # type: ignore[method-assign]
+    world.service.start(world.tenant_id, one_time(world), at=EPOCH)
+    assert world.provider.only_session().request.customer_ref == "cus_FAKE_OTHER_TAB"
+
+
+def test_a_refused_customer_starts_nothing(world: World) -> None:
+    world.provider.fail_customer = True
+    with pytest.raises(ProviderError):
+        world.service.start(world.tenant_id, one_time(world), at=EPOCH)
+    assert world.ledger.gifts == {}
+    assert world.provider.sessions == {}
 
 
 def test_a_giver_who_is_not_active_cannot_start_a_gift(world: World) -> None:
@@ -612,7 +665,8 @@ def test_a_settings_change_after_the_page_was_shown_is_caught(world: World) -> N
 def test_the_givers_customer_is_read_under_the_givers_lock(world: World) -> None:
     world.service.start(world.tenant_id, one_time(world), at=EPOCH)
     (giver_id,) = world.givers.givers
-    assert world.reads.locks == [f"customer:{giver_id}", f"{next(iter(world.ledger.gifts))}"]
+    # Read, made and stored under the lock (decision 5), then read again for the page.
+    assert world.reads.locks == [f"customer:{giver_id}"] * 3 + [f"{next(iter(world.ledger.gifts))}"]
 
 
 def test_a_customer_stored_by_another_tab_is_used_for_the_next_page(world: World) -> None:

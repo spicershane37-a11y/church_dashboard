@@ -914,6 +914,15 @@ class PaymentProvider(Protocol):
         can). Also reports the key kind and mode."""
         ...
 
+    def create_customer(self, *, reference: str, idempotency_key: str) -> str:
+        """Make a processor customer carrying only our ``reference`` (the giver's id: no
+        name, no email) and return its ``customer_ref``. Decision 5: P05 makes the giver's one
+        customer under ``LockName.CUSTOMER`` before any hosted page, with no transaction open
+        (R5), keyed by ``customer_idempotency_key_for(giver_id)``, so two pages opened at once
+        share one customer. Repeating the identical call within the processor's idempotency
+        window returns the same customer."""
+        ...
+
     def create_checkout(self, req: CheckoutRequest, *, idempotency_key: str) -> CheckoutRedirect:
         """Create a hosted checkout page. In payment mode ``idempotency_key`` is the
         attempt's key (``idempotency_key_for(gift, attempt_no)``); in set-up mode it is
@@ -999,6 +1008,12 @@ class WebhookVerifier(Protocol):
 def setup_idempotency_key_for(schedule_id: object) -> str:
     """The idempotency key of a set-up-only checkout for a schedule."""
     return f"schedule-{schedule_id}-setup"
+
+
+def customer_idempotency_key_for(giver_id: object) -> str:
+    """The idempotency key of a giver's processor customer (decision 5): one giver, one key,
+    so two pages opened at once get the same customer."""
+    return f"giver-{giver_id}-customer"
 
 
 # --- Getting a church's provider (P04 builds it; P05 to P08 use it) -----------------------

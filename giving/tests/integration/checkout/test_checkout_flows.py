@@ -186,18 +186,37 @@ def test_a_monthly_card_gift_starting_today_activates_its_schedule(giving: Givin
     assert len(outbox(giving, "schedule_confirmation")) == 1
 
 
-def test_the_money_is_recorded_when_the_real_givers_refuse_the_method(giving: Giving) -> None:
-    """Review F1 (BLOCKER), E1: a new giver opens a one-time page and a monthly page before
-    finishing either. Each page makes its own processor customer; the one-time completion
-    stores the first, so the real P02 refuses the monthly page's method. The first gift of the
-    monthly gift is still recorded, the receipt queued, the officers alerted, and the schedule
-    waits for a person."""
+def test_two_first_pages_of_a_new_giver_share_one_customer_and_both_complete(
+    giving: Giving,
+) -> None:
+    """Review F1's trigger (E1) is gone with decision 5: a new giver who opens a one-time page
+    and a monthly page before finishing either gets one processor customer, made before the
+    first page, so the real P02 saves the monthly page's method and the schedule starts."""
     tid = giving.church.tenant_id
     once = giving.checkout.start(tid, giving.one_time(), at=giving.now())
     monthly = giving.checkout.start(tid, giving.recurring(TODAY), at=giving.now())
+    assert {giving.fake.fetch_checkout(r.checkout_ref).customer_ref for r in (once, monthly)} == {
+        giving.rows("select processor_customer_ref from givers")[0][0]
+    }
     giving.fake.complete_checkout(once.checkout_ref, method_kind=MethodKind.CARD)
     giving.fake.complete_checkout(monthly.checkout_ref, method_kind=MethodKind.CARD)
     assert complete(giving, once.checkout_ref).already is False
+    done = complete(giving, monthly.checkout_ref)
+    assert schedule_status(giving, done.schedule_id) == "active"
+    assert giving.fake.calls.count("create_customer") == 1
+
+
+def test_the_money_is_recorded_when_the_real_givers_refuse_the_method(giving: Giving) -> None:
+    """Review F1 (BLOCKER), R4: the real P02 refuses the monthly page's method (here: the
+    giver was erased while the page was open). The first gift of the monthly gift is still
+    recorded, the officers alerted, and the schedule waits for a person (an erased giver is
+    sent no receipt: notify, review N6)."""
+    tid = giving.church.tenant_id
+    monthly = giving.checkout.start(tid, giving.recurring(TODAY), at=giving.now())
+    giving.fake.complete_checkout(monthly.checkout_ref, method_kind=MethodKind.CARD)
+    ((giver_id,),) = giving.rows("select id from givers")
+    with giving.tx() as conn:
+        giving.stack.givers.erase(conn, giver_id, vault=giving.stack.vault, at=giving.now())
 
     done = complete(giving, monthly.checkout_ref)
 
@@ -205,7 +224,7 @@ def test_the_money_is_recorded_when_the_real_givers_refuse_the_method(giving: Gi
     assert done == Completed(gift_id=gift_id, schedule_id=done.schedule_id, already=False)
     assert status_of(giving, gift_id) is GiftStatus.SUCCEEDED
     assert giving.rows("select count(*) from unmatched_payments") == [(0,)]
-    assert len(outbox(giving, "gift_receipt")) == 2
+    assert outbox(giving, "gift_receipt") == []
     assert schedule_status(giving, done.schedule_id) == "pending_setup"
     assert giving.rows("select count(*) from payment_methods") == [(0,)]
     assert alerts(giving, "schedule_not_started") != []

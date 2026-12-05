@@ -452,6 +452,12 @@ def test_a_crashed_start_replays_with_the_fund_it_was_given(world: World) -> Non
 
 def test_a_set_up_finished_with_no_customer_reported_is_still_activated(world: World) -> None:
     schedule_id = monthly(world, TODAY + timedelta(days=20))
+    # A giver with no customer recorded (one from before decision 5, or a start that crashed
+    # between making the customer and storing it).
+    ((giver_id, recorded),) = world.givers.givers.items()
+    world.givers.givers[giver_id] = replace(recorded, processor_customer_ref=None)
+    session = world.provider.only_session()
+    session.request = replace(session.request, customer_ref=None)  # a page from before then
     world.provider.pay(world.provider.only_session().redirect.checkout_ref, customer_ref=None)
     world.provider.methods[next(iter(world.provider.methods))] = replace(
         next(iter(world.provider.methods.values())), customer_ref=None

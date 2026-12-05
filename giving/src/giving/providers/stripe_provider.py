@@ -216,6 +216,18 @@ class StripeProvider:
         self._probed_account = result.account_ref
         return result.capabilities
 
+    def create_customer(self, *, reference: str, idempotency_key: str) -> str:
+        """A customer carrying our reference only (no name, no email); the same key and
+        reference within Stripe's idempotency window return the same customer."""
+        # VERIFY-WITH-STRIPE: 14 - a customer made first, before any page, keyed by the giver.
+        made = self._call(
+            "post",
+            "/v1/customers",
+            {"metadata": {shapes.REFERENCE_KEY: reference}},
+            idempotency_key=idempotency_key,
+        )
+        return self._read(lambda: j.text(made, "id"))
+
     def create_checkout(self, req: CheckoutRequest, *, idempotency_key: str) -> CheckoutRedirect:
         """Every parameter comes from ``req`` alone, so the identical call within the
         idempotency window is the identical request and gets the same page (review P04-13):

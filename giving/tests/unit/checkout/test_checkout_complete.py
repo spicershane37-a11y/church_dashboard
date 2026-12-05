@@ -35,7 +35,7 @@ from giving.contracts.provider import (
 from giving.contracts.reasons import GiftEventReason, RevocationReason, UnmatchedReason
 from giving.contracts.states import ProviderMode
 from giving.core.errors import Conflict, InvalidId, InvalidInput, NotFound
-from giving.core.ids import GiftId, ScheduleId, new_uuid
+from giving.core.ids import GiftId, GiverId, ScheduleId, new_uuid
 from giving.core.money import Cents
 from tests.conftest import EPOCH
 from tests.unit.checkout.fakes import World, person, ref
@@ -48,6 +48,15 @@ def start_one_time(world: World, amount: int = 5000, **kw: object) -> GiftId:
     request = GiftRequest(fund_id=world.fund_id, amount_cents=Cents(amount), **person(), **kw)  # type: ignore[arg-type]
     world.service.start(world.tenant_id, request, at=EPOCH)
     return list(world.ledger.gifts)[-1]
+
+
+def without_customer(world: World) -> GiverId:
+    """The only giver, with no processor customer recorded. Since decision 5 ``start`` makes
+    and stores one before the page; a giver may still have none (one recorded before that
+    rule, or a start that crashed between making and storing it), and completion must cope."""
+    ((giver_id, giver),) = world.givers.givers.items()
+    world.givers.givers[giver_id] = replace(giver, processor_customer_ref=None)
+    return giver_id
 
 
 def start_monthly(
@@ -185,7 +194,7 @@ def test_the_processor_customer_is_stored_on_the_giver(world: World) -> None:
 
 def test_a_different_customer_on_the_giver_does_not_lose_the_gift(world: World) -> None:
     gift_id = start_one_time(world)
-    (giver_id,) = world.givers.givers
+    giver_id = without_customer(world)
     session = world.provider.pay(page(world))
     world.givers.set_customer_ref(None, giver_id, "cus_FAKE999999")
     assert session.customer_ref != "cus_FAKE999999"
@@ -196,6 +205,7 @@ def test_a_different_customer_on_the_giver_does_not_lose_the_gift(world: World) 
 
 def test_a_customer_the_giver_refuses_is_logged_and_the_gift_kept(world: World) -> None:
     gift_id = start_one_time(world)
+    without_customer(world)
     world.provider.pay(page(world))
 
     def refuse(*args: object, **kw: object) -> None:
@@ -209,6 +219,9 @@ def test_a_customer_the_giver_refuses_is_logged_and_the_gift_kept(world: World) 
 
 def test_no_customer_reported_leaves_the_giver_alone(world: World) -> None:
     start_one_time(world)
+    without_customer(world)
+    session = world.provider.only_session()
+    session.request = replace(session.request, customer_ref=None)  # a page made before decision 5
     world.provider.pay(page(world), customer_ref=None)
     complete(world)
     (giver,) = world.givers.givers.values()
@@ -559,12 +572,13 @@ def test_a_live_account_reads_the_method(world: World) -> None:
 
 
 def test_the_money_is_recorded_first_when_saving_the_method_is_refused(world: World) -> None:
-    """Review F1 (BLOCKER), R4: the giver has another processor customer (two first pages),
-    so P02 refuses the method. The gift is still recorded, the officers are alerted, and the
-    schedule waits; nothing of the refused steps is kept."""
+    """Review F1 (BLOCKER), R4: the giver has another processor customer, so P02 refuses the
+    method. (Decision 5 now makes one customer before the first page; a giver recorded with
+    none, or another one, still reaches this path.) The gift is still recorded, the officers
+    are alerted, and the schedule waits; nothing of the refused steps is kept."""
     schedule_id = start_monthly(world)
     (gift_id,) = world.ledger.gifts
-    (giver_id,) = world.givers.givers
+    giver_id = without_customer(world)
     world.provider.pay(page(world))
     world.givers.set_customer_ref(None, giver_id, "cus_FAKE_OTHER_TAB")
 
@@ -585,7 +599,7 @@ def test_the_money_is_recorded_first_when_saving_the_method_is_refused(world: Wo
 def test_a_giver_no_longer_active_still_has_their_first_gift_recorded(world: World) -> None:
     schedule_id = start_monthly(world)
     (gift_id,) = world.ledger.gifts
-    (giver_id,) = world.givers.givers
+    giver_id = without_customer(world)
     world.provider.pay(page(world))
     world.givers.set_status(giver_id, GiverStatus.DISABLED)
     complete(world)

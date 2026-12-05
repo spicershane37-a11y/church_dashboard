@@ -346,7 +346,14 @@ class _ServerError:
 
 SERVER_ERROR_KEPT: Final = _ServerError()
 
-type _Answer = ChargeResult | CheckoutRedirect | _ServerError
+type _Answer = ChargeResult | CheckoutRedirect | _ServerError | str
+
+
+@dataclass(frozen=True, slots=True)
+class _CustomerRequest:
+    """A ``create_customer`` call, as its idempotency key remembers it."""
+
+    reference: str
 
 
 @dataclass(slots=True)
@@ -354,7 +361,7 @@ class _Kept:
     """What an idempotency key remembers: the request, its answer (``None`` while the first
     request is still running), and when it was first used."""
 
-    request: SavedChargeRequest | CheckoutRequest
+    request: SavedChargeRequest | CheckoutRequest | _CustomerRequest
     answer: _Answer | None
     at: datetime
 
@@ -372,7 +379,9 @@ class _Keys:
         self._clock = clock
         self._kept: dict[str, _Kept] = {}
 
-    def find(self, key: str, request: SavedChargeRequest | CheckoutRequest) -> _Kept | None:
+    def find(
+        self, key: str, request: SavedChargeRequest | CheckoutRequest | _CustomerRequest
+    ) -> _Kept | None:
         cutoff = self._clock.now() - IDEMPOTENCY_KEPT
         self._kept = {k: kept for k, kept in self._kept.items() if kept.at > cutoff}
         kept = self._kept.get(key)
@@ -381,7 +390,10 @@ class _Keys:
         return kept
 
     def keep(
-        self, key: str, request: SavedChargeRequest | CheckoutRequest, answer: _Answer | None
+        self,
+        key: str,
+        request: SavedChargeRequest | CheckoutRequest | _CustomerRequest,
+        answer: _Answer | None,
     ) -> _Kept:
         kept = _Kept(request, answer, self._clock.now())
         self._kept[key] = kept
@@ -623,6 +635,21 @@ class FakeProvider:
     def probe_capabilities(self) -> Capabilities:
         self._enter("probe_capabilities")
         return self._capabilities
+
+    def create_customer(self, *, reference: str, idempotency_key: str) -> str:
+        """A new customer, or the same one for the same key and reference (as Stripe keeps
+        keys); the same key for another reference is refused as Stripe's 400 is."""
+        self._enter("create_customer")
+        request = _CustomerRequest(reference)
+        try:
+            kept = self._keys.find(idempotency_key, request)
+        except _KeyMisused:
+            raise ProviderError("the idempotency key was used for another request") from None
+        if kept is not None and isinstance(kept.answer, str):
+            return kept.answer
+        customer = _new_ref("cus")
+        self._keys.keep(idempotency_key, request, customer)
+        return customer
 
     def create_checkout(self, req: CheckoutRequest, *, idempotency_key: str) -> CheckoutRedirect:
         self._enter("create_checkout")

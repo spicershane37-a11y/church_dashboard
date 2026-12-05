@@ -53,6 +53,7 @@ def test_the_processor_interface_has_no_method_that_can_move_money() -> None:
     assert forbidden == set()
     assert methods == {
         "probe_capabilities",
+        "create_customer",  # decision 5: one customer per giver, moves no money
         "create_checkout",
         "fetch_checkout",
         "charge_saved",

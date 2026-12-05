@@ -288,6 +288,7 @@ def payment_state(intent: j.Json) -> PaymentState:
     if status is PaymentStatus.SUCCEEDED:
         # The charge's time; for a bank debit the time it was made (Stripe states no
         # separate time of settling; the ledger dates bank gifts by created_at anyway).
+        # VERIFY-WITH-STRIPE: 25 - a bank debit's charge time stands in for its settling.
         succeeded_at = created if charge is None else j.instant(charge, "created")
     return PaymentState(
         payment_ref=j.text(intent, "id"),

@@ -1286,3 +1286,25 @@ def test_a_payment_method_is_read_on_its_own(stripe: tuple[StripeProvider, StubH
     http.on("get /v1/payment_methods/pm_FAKE001", fx.card_payment_method())
     state = provider.fetch_payment_method("pm_FAKE001")
     assert (state.payment_method_ref, state.kind) == ("pm_FAKE001", MethodKind.CARD)
+
+
+def test_a_givers_customer_is_made_with_our_reference_only_and_their_key(
+    stripe: tuple[StripeProvider, StubHttp],
+) -> None:
+    """Decision 5: one customer per giver, made before any page, no name, no email."""
+    provider, http = stripe
+    http.on("post /v1/customers", {"id": "cus_FAKE010", "object": "customer"})
+    made = provider.create_customer(reference="giver-1", idempotency_key="giver-1-customer")
+    sent = http.last("post /v1/customers")
+    assert made == "cus_FAKE010"
+    assert sent.params == {"metadata[giving_reference]": "giver-1"}
+    assert sent.headers["Idempotency-Key"] == "giver-1-customer"
+
+
+def test_a_customer_answer_without_an_id_is_refused(
+    stripe: tuple[StripeProvider, StubHttp],
+) -> None:
+    provider, http = stripe
+    http.on("post /v1/customers", {"object": "customer"})
+    with pytest.raises(ProviderError):
+        provider.create_customer(reference="giver-1", idempotency_key="giver-1-customer")
