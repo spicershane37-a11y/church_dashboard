@@ -4,6 +4,11 @@ Written 2026-12-05. A plan for Shane to present to church leadership. Nothing he
 decided. This is not legal or tax advice. Before any of it goes live, a CPA or attorney who works with churches
 and the district office should look it over.
 
+**Update, later on 2026-12-05:** the researched plan is now `docs/giving/PLAN.md`, with the law behind it in
+`docs/giving/LEGAL-RESEARCH.md`. Where they differ from this page, they win. Main changes: recurring gifts
+use our own scheduler (Stripe's subscription tool adds 0.7%), Shane holds no live Stripe login, and each
+church runs its own copy.
+
 **Decision today (Shane, 2026-12-05):** keep Breeze and the Tithely giving page for now. Plan a move to the
 church's own Stripe account, with our own giving tools, and present it to the church.
 
