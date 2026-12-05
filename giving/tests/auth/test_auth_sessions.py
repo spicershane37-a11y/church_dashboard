@@ -8,6 +8,7 @@ from datetime import timedelta
 
 import pytest
 
+from giving.auth import repo
 from giving.auth.tokens import new_token, token_hash
 from giving.contracts.auth import (
     GIVER_SESSION_LIFETIME,
@@ -15,10 +16,12 @@ from giving.contracts.auth import (
     USER_SESSION_LIFETIME,
 )
 from giving.contracts.authz import Principal, PrincipalKind, Role
+from giving.contracts.ratelimit import LimitPurpose
+from giving.contracts.states import SubjectKind
 from giving.core.errors import Conflict, InvalidInput, NotFound, PermissionDenied
 from giving.db.tx import tenant_tx
 from tests.auth.conftest import Kit
-from tests.fixtures.factories import grant_role_row, insert_user
+from tests.fixtures.factories import grant_role_row, insert_user, make_church
 
 
 def test_only_the_hash_of_a_session_token_is_stored(kit: Kit) -> None:
@@ -84,13 +87,13 @@ def test_each_sign_in_makes_a_new_session_and_retires_the_browsers_old_one(kit: 
     _, email = kit.add_giver(church)
     old = kit.giver_session(church, email)
     kit.request_giver_link(church, email)
-    new = kit.redeem(church, kit.outbox.last_token(), previous=old.token)
+    new = kit.redeem(church, kit.last_token(), previous=old.token)
     assert new.token != old.token
     assert new.session_id != old.session_id
     assert kit.principal(church, old.token) is None
     assert kit.principal(church, new.token) is not None
     kit.request_giver_link(church, email)
-    kit.redeem(church, kit.outbox.last_token(), previous="garbage")  # ignored
+    kit.redeem(church, kit.last_token(), previous="garbage")  # ignored
 
 
 def test_a_session_of_one_church_is_nothing_at_another(kit: Kit) -> None:
@@ -171,7 +174,26 @@ def test_sign_out_everywhere_for_a_church_user(kit: Kit) -> None:
     with tenant_tx(kit.pool, church.tenant_id) as conn:
         assert kit.auth.sign_out_everywhere(conn, principal, at=kit.now()) == 2
     assert kit.principal(church, user.session.token) is None
-    assert not kit.confirm(church, second.token, kit.code(user.secret, offset=1))
+    assert kit.confirm(church, second.token, kit.code(user.secret, offset=1)) is None
+
+
+def test_sign_out_everywhere_also_ends_unused_links(kit: Kit) -> None:
+    """Review auth L1: after a suspected compromise, a link already sent stops working."""
+    church = kit.church()
+    _, email = kit.add_giver(church)
+    _, other_email = kit.add_giver(church)
+    session = kit.giver_session(church, email)
+    kit.request_giver_link(church, email)
+    unused = kit.last_token()
+    kit.request_giver_link(church, other_email)
+    theirs = kit.last_token()
+    principal = kit.principal(church, session.token)
+    assert principal is not None
+    with tenant_tx(kit.pool, church.tenant_id) as conn:
+        kit.auth.sign_out_everywhere(conn, principal, at=kit.now())
+    with pytest.raises(NotFound):
+        kit.redeem(church, unused)
+    kit.redeem(church, theirs)  # another giver's link is untouched
 
 
 def test_sign_out_everywhere_refuses_another_churchs_principal_and_non_people(
@@ -190,16 +212,16 @@ def test_sign_out_everywhere_refuses_another_churchs_principal_and_non_people(
     assert kit.principal(church_a, session.token) is not None
 
 
-def test_a_disabled_user_loses_every_session_and_cannot_sign_in(kit: Kit) -> None:
+def test_a_disabled_user_loses_every_session_and_link_and_cannot_sign_in(kit: Kit) -> None:
     church = kit.church()
     user = kit.signed_in_user(church)
     kit.request_user_link(church, user.email)
-    unused_link = kit.outbox.last_token()
+    unused_link = kit.last_token()
     with tenant_tx(kit.pool, church.tenant_id) as conn:
-        assert kit.auth.disable_user(conn, user.user_id, at=kit.now()) == 1
+        kit.auth.disable_user(conn, user.user_id, at=kit.now())
     assert kit.principal(church, user.session.token) is None
-    # The session itself is revoked, not merely refused while the user is disabled: it
-    # stays dead if the user is made active again.
+    # The session and the link are revoked, not merely refused while the user is disabled:
+    # they stay dead if the user is made active again.
     with tenant_tx(kit.pool, church.tenant_id) as conn:
         conn.execute("update users set status = 'active' where id = %s", (user.user_id,))
         assert conn.execute(
@@ -207,13 +229,13 @@ def test_a_disabled_user_loses_every_session_and_cannot_sign_in(kit: Kit) -> Non
             (user.user_id,),
         ).fetchone() == (0,)
     assert kit.principal(church, user.session.token) is None
+    with pytest.raises(NotFound):
+        kit.redeem(church, unused_link, expect=SubjectKind.USER)
     with tenant_tx(kit.pool, church.tenant_id) as conn:
         conn.execute("update users set status = 'disabled' where id = %s", (user.user_id,))
-    with pytest.raises(NotFound):
-        kit.redeem(church, unused_link)
-    sent = len(kit.outbox.queued)
+    sent = len(kit.sent)
     kit.request_user_link(church, user.email)
-    assert len(kit.outbox.queued) == sent
+    assert len(kit.sent) == sent
     with tenant_tx(kit.pool, church.tenant_id) as conn, pytest.raises(NotFound):
         kit.auth.disable_user(conn, kit.invite(kit.church())[0], at=kit.now())
 
@@ -224,7 +246,49 @@ def test_a_disabled_user_with_a_live_session_row_is_still_refused(kit: Kit) -> N
     with tenant_tx(kit.pool, church.tenant_id) as conn:
         conn.execute("update users set status = 'disabled' where id = %s", (user.user_id,))
     assert kit.principal(church, user.session.token) is None
-    assert not kit.confirm(church, user.session.token, kit.code(user.secret, offset=1))
+    assert kit.confirm(church, user.session.token, kit.code(user.secret, offset=1)) is None
+
+
+def test_only_an_active_user_is_a_principal(kit: Kit) -> None:
+    """Review auth R12: a confirmed session of a user who is not ``active`` (here put back
+    to ``invited`` behind the package's back) gives no principal."""
+    church = kit.church()
+    user = kit.signed_in_user(church)
+    with tenant_tx(kit.pool, church.tenant_id) as conn:
+        conn.execute("update users set status = 'invited' where id = %s", (user.user_id,))
+    assert kit.principal(church, user.session.token) is None
+
+
+def test_a_session_is_nothing_before_it_was_made(kit: Kit) -> None:
+    """Review auth R9: ``created_at <= at`` in the session look-up."""
+    church = kit.church()
+    _, email = kit.add_giver(church)
+    session = kit.giver_session(church, email)
+    with tenant_tx(kit.pool, church.tenant_id) as conn:
+        earlier = kit.now() - timedelta(seconds=1)
+        assert kit.auth.principal_for(conn, church.tenant_id, session.token, at=earlier) is None
+    assert kit.principal(church, session.token) is not None
+
+
+def test_a_role_counts_only_from_when_it_takes_effect(kit: Kit) -> None:
+    """Decision 16: a steward grant waits a day before ``principal_for`` shows it."""
+    church = kit.church()
+    officer = kit.signed_in_user(church)
+    user = kit.signed_in_user(church, roles=("bookkeeper",))
+    with tenant_tx(kit.pool, church.tenant_id) as conn:
+        grant_role_row(
+            conn, user.user_id, "steward", kit.clock, by=officer.user_id, effective_now=False
+        )
+    principal = kit.principal(church, user.session.token)
+    assert principal is not None
+    assert principal.roles == {Role.BOOKKEEPER}
+    kit.clock.advance(timedelta(days=1))
+    fresh = kit.user_link_session(church, user.email)
+    confirmed = kit.confirm(church, fresh.token, kit.code(user.secret))
+    assert confirmed is not None
+    principal = kit.principal(church, confirmed.token)
+    assert principal is not None
+    assert principal.roles == {Role.BOOKKEEPER, Role.STEWARD}
 
 
 def test_inviting_a_user_seals_their_identity_and_refuses_a_second_with_the_same_email(
@@ -257,17 +321,16 @@ def test_inviting_a_user_seals_their_identity_and_refuses_a_second_with_the_same
 
 
 def test_a_user_cannot_be_invited_before_the_church_has_an_index_key(kit: Kit) -> None:
-    from tests.fixtures.factories import make_church
-
     church = make_church(kit.pool, kit.clock)
-    with tenant_tx(kit.pool, church.tenant_id) as conn, pytest.raises(Conflict):
+    with tenant_tx(kit.pool, church.tenant_id) as conn, pytest.raises(NotFound):
         kit.auth.invite_user(
             conn, email="officer778@example.test", name="Test Officer 778", vault=kit.vault,
             at=kit.now(),
         )  # fmt: skip
 
 
-def test_old_links_and_finished_sessions_are_purged(kit: Kit) -> None:
+def test_old_links_sessions_requests_and_buckets_are_purged(kit: Kit) -> None:
+    """Review auth L2: buckets keyed on values an attacker chose are cleared too."""
     church = kit.church()
     _, email = kit.add_giver(church)
     ended = kit.giver_session(church, email)
@@ -275,9 +338,25 @@ def test_old_links_and_finished_sessions_are_purged(kit: Kit) -> None:
     with tenant_tx(kit.pool, church.tenant_id) as conn:
         kit.auth.sign_out(conn, ended.token, at=kit.now())
     kit.request_giver_link(church, email)  # an unused link
+    kit.ask(church, "giver9600@example.test", SubjectKind.GIVER)  # queued, never processed
+    with tenant_tx(kit.pool, church.tenant_id) as conn:
+        for n in range(3):
+            kit.stack.limiter.hit(
+                conn, LimitPurpose.SIGN_IN_ATTEMPT_PER_ADDRESS, f"198.51.100.{n}",
+                now=kit.now(), vault=kit.vault,
+            )  # fmt: skip
+        buckets = conn.execute("select count(*) from rate_buckets").fetchone()
+    # 3 attempts, the giver's email, the other email and the one address.
+    assert buckets == (6,)
+    kit.clock.advance(timedelta(hours=1, minutes=59))
+    with tenant_tx(kit.pool, church.tenant_id) as conn:
+        # Three used or expired links; nothing else is old enough yet.
+        assert kit.auth.purge_expired(conn, at=kit.now()) == 3
     kit.clock.advance(timedelta(days=1))
     with tenant_tx(kit.pool, church.tenant_id) as conn:
-        # Three used or expired links, and the session signed out a day ago.
-        assert kit.auth.purge_expired(conn, at=kit.now()) == 4
+        # The session signed out a day ago, the four requests and the six buckets.
+        assert kit.auth.purge_expired(conn, at=kit.now()) == 1 + 4 + 6
         assert conn.execute("select count(*) from sessions").fetchone() == (1,)
-    assert kit.principal(church, live.token) is not None
+        assert conn.execute("select count(*) from sign_in_requests").fetchone() == (0,)
+        assert conn.execute("select count(*) from rate_buckets").fetchone() == (0,)
+        assert repo.live_session(conn, church.tenant_id, token_hash(live.token), kit.now())

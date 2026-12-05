@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Church users: a link alone is never enough (S11); an authenticator code works once
-(review H1); sensitive actions need a fresh code (S13)."""
+(review H1); the session is replaced when a code is confirmed (decision 20); sensitive
+actions need a fresh step-up code (S13, review M6); wrong codes lock the user (decision 21)."""
 
 from __future__ import annotations
 
@@ -10,16 +11,24 @@ from datetime import timedelta
 import pytest
 
 from giving.auth import repo, totp
-from giving.contracts.auth import LOGIN_LINK_LIFETIME, STEP_UP_MAX_AGE, TOTP_STEP_SECONDS
+from giving.auth.tokens import token_hash
+from giving.contracts.auth import (
+    LOGIN_LINK_LIFETIME,
+    SESSION_IDLE_LIMIT,
+    STEP_UP_MAX_AGE,
+    TOTP_FAILURES_BEFORE_LOCK,
+    TOTP_LOCKOUT,
+    TOTP_STEP_SECONDS,
+)
 from giving.contracts.authz import PrincipalKind, Role
-from giving.contracts.email import RecipientKind, TemplateKind
 from giving.contracts.ratelimit import RATE_LIMITS, LimitPurpose
 from giving.contracts.states import SubjectKind
 from giving.contracts.vault import Sealed, SealPurpose
 from giving.core.errors import Conflict, InvalidInput, NotFound
 from giving.db.tx import tenant_tx
-from tests.auth.conftest import Kit, fake_open
-from tests.auth.test_auth_links import _wait_until_blocked
+from giving.vault import open_sealed
+from tests.auth.conftest import Kit
+from tests.auth.test_auth_links import wait_until_blocked
 
 STEP = timedelta(seconds=TOTP_STEP_SECONDS)
 
@@ -28,12 +37,11 @@ def test_a_link_alone_never_signs_a_church_user_in(kit: Kit) -> None:
     church = kit.church()
     user_id, email = kit.invite(church)
     kit.request_user_link(church, email)
-    sent = kit.outbox.queued[-1]
-    assert sent.kind is TemplateKind.USER_SIGN_IN_LINK
-    assert sent.recipient.kind is RecipientKind.USER
-    assert sent.recipient.user_id == user_id
+    sent = kit.sent[-1]
+    assert sent.kind == "user_sign_in_link"
+    assert sent.address == email
 
-    session = kit.redeem(church, kit.outbox.last_token())
+    session = kit.redeem(church, kit.last_token(), expect=SubjectKind.USER)
     assert session.subject_kind is SubjectKind.USER
     assert kit.principal(church, session.token) is None
     with tenant_tx(kit.pool, church.tenant_id) as conn:
@@ -43,10 +51,45 @@ def test_a_link_alone_never_signs_a_church_user_in(kit: Kit) -> None:
 def test_a_link_alone_is_not_enough_even_for_an_enrolled_active_user(kit: Kit) -> None:
     church = kit.church()
     user = kit.signed_in_user(church)  # active, with a working authenticator
-    session = kit.user_link_session(church, user.email)
-    assert kit.principal(church, session.token) is None
-    assert kit.confirm(church, session.token, kit.code(user.secret, offset=1))
-    assert kit.principal(church, session.token) is not None
+    pending = kit.user_link_session(church, user.email)
+    assert kit.principal(church, pending.token) is None
+    confirmed = kit.confirm(church, pending.token, kit.code(user.secret, offset=1))
+    assert confirmed is not None
+    assert kit.principal(church, confirmed.token) is not None
+
+
+def test_confirming_a_code_replaces_the_session_token(kit: Kit) -> None:
+    """Decision 20, review auth M2: the token issued at the link (which an attacker may have
+    planted) never becomes a signed-in session; the new one keeps the old one's end."""
+    church = kit.church()
+    user_id, email = kit.invite(church)
+    pending = kit.user_link_session(church, email)
+    secret = kit.enrol(church, pending.token)
+    kit.clock.advance(timedelta(minutes=1))
+    confirmed = kit.confirm(church, pending.token, kit.code(secret))
+    assert confirmed is not None
+    assert confirmed.token != pending.token
+    assert confirmed.session_id != pending.session_id
+    assert confirmed.subject_kind is SubjectKind.USER
+    assert confirmed.expires_at == pending.expires_at
+    assert kit.principal(church, pending.token) is None
+    principal = kit.principal(church, confirmed.token)
+    assert principal is not None
+    assert principal.user_id == user_id
+    with tenant_tx(kit.pool, church.tenant_id) as conn:
+        old = conn.execute(
+            "select revoked_at, code_confirmed_at from sessions where id = %s",
+            (pending.session_id,),
+        ).fetchone()
+        new = conn.execute(
+            "select token_hash, code_confirmed_at, stepped_up_at, created_at from sessions"
+            " where id = %s",
+            (confirmed.session_id,),
+        ).fetchone()
+    assert old == (kit.now(), None)
+    assert new is not None
+    assert bytes(new[0]) == token_hash(confirmed.token)
+    assert new[1:] == (kit.now(), None, kit.now())
 
 
 def test_the_database_update_accepts_only_a_greater_step(kit: Kit) -> None:
@@ -66,45 +109,59 @@ def test_the_database_update_accepts_only_a_greater_step(kit: Kit) -> None:
         assert repo.advance_totp_step(conn, church.tenant_id, user.user_id, last + 1, kit.now())
 
 
+def test_the_step_update_refuses_a_disabled_user(kit: Kit) -> None:
+    """Review auth R4: if ``disable_user`` commits while a code is being checked, the step
+    update finds the user disabled and the code is refused."""
+    church = kit.church()
+    user = kit.signed_in_user(church)
+    with tenant_tx(kit.pool, church.tenant_id) as conn:
+        kit.auth.disable_user(conn, user.user_id, at=kit.now())
+        step = totp.step_at(kit.now()) + 1
+        assert not repo.advance_totp_step(conn, church.tenant_id, user.user_id, step, kit.now())
+
+
 def test_the_first_code_enrols_the_user_and_makes_the_session_usable(kit: Kit) -> None:
     church = kit.church()
     user_id, email = kit.invite(church)
-    session = kit.user_link_session(church, email)
+    pending = kit.user_link_session(church, email)
     # No authenticator yet: no code can work.
-    assert not kit.confirm(church, session.token, "123456")
-    secret = kit.enrol(church, user_id)
-    assert not kit.confirm(church, session.token, _wrong(kit, secret))
-    assert kit.confirm(church, session.token, kit.code(secret))
+    assert kit.confirm(church, pending.token, "123456") is None
+    secret = kit.enrol(church, pending.token)
+    assert kit.confirm(church, pending.token, _wrong(kit, secret)) is None
+    confirmed = kit.confirm(church, pending.token, kit.code(secret))
+    assert confirmed is not None
 
-    principal = kit.principal(church, session.token)
+    principal = kit.principal(church, confirmed.token)
     assert principal is not None
     assert principal.kind is PrincipalKind.USER
     assert principal.user_id == user_id
     assert principal.roles == frozenset()
-    assert principal.stepped_up  # a code was just confirmed
+    assert not principal.stepped_up  # the sign-in code is not a step-up (review M6)
     with tenant_tx(kit.pool, church.tenant_id) as conn:
         row = conn.execute(
             "select status, totp_last_step, totp_secret_sealed from users where id = %s",
             (user_id,),
         ).fetchone()
-        assert kit.auth.pending_user_for(conn, session.token, at=kit.now()) is None
+        assert kit.auth.pending_user_for(conn, pending.token, at=kit.now()) is None
+        assert kit.auth.pending_user_for(conn, confirmed.token, at=kit.now()) is None
     assert row is not None
     assert row[0] == "active"
     assert row[1] == totp.step_at(kit.now())
     assert secret.encode() not in bytes(row[2])
+    assert ("sign_in.code_confirmed", str(user_id), {}) in kit.audit_actions(church)
 
 
 def test_the_secret_is_sealed_for_this_church_and_this_purpose_only(kit: Kit) -> None:
     church, other = kit.church(), kit.church()
-    user_id, _ = kit.invite(church)
-    secret = kit.enrol(church, user_id)
+    user_id, email = kit.invite(church)
+    secret = kit.enrol(church, kit.user_link_session(church, email).token)
     with tenant_tx(kit.pool, church.tenant_id) as conn:
         row = conn.execute(
             "select totp_secret_sealed from users where id = %s", (user_id,)
         ).fetchone()
         assert row is not None
         sealed = Sealed.decode(bytes(row[0]))
-        opened = fake_open(
+        opened = open_sealed(
             sealed,
             tenant_id=church.tenant_id,
             purpose=SealPurpose.USER_TOTP_SEED,
@@ -112,41 +169,51 @@ def test_the_secret_is_sealed_for_this_church_and_this_purpose_only(kit: Kit) ->
             conn=conn,
         )
         assert opened == secret.encode()
-        for tenant, purpose in (
-            (other.tenant_id, SealPurpose.USER_TOTP_SEED),
-            (church.tenant_id, SealPurpose.USER_IDENTITY),
-        ):
-            with pytest.raises(InvalidInput):
-                fake_open(sealed, tenant_id=tenant, purpose=purpose, vault=kit.vault, conn=conn)
+        with pytest.raises(InvalidInput):
+            open_sealed(
+                sealed,
+                tenant_id=church.tenant_id,
+                purpose=SealPurpose.USER_IDENTITY,
+                vault=kit.vault,
+                conn=conn,
+            )
+    with tenant_tx(kit.pool, other.tenant_id) as conn, pytest.raises((InvalidInput, NotFound)):
+        open_sealed(
+            sealed,
+            tenant_id=other.tenant_id,
+            purpose=SealPurpose.USER_TOTP_SEED,
+            vault=kit.vault,
+            conn=conn,
+        )
 
 
 def test_a_code_works_once(kit: Kit) -> None:
     church = kit.church()
     user = kit.signed_in_user(church)
     code = kit.code(user.secret)  # the code that just signed them in
-    assert not kit.confirm(church, user.session.token, code, step_up=True)
+    assert kit.confirm(church, user.session.token, code, step_up=True) is None
     # The same code from another sign-in fails too: the step is the user's, not the session's.
     other = kit.user_link_session(church, user.email)
-    assert not kit.confirm(church, other.token, code)
+    assert kit.confirm(church, other.token, code) is None
     # An earlier step's code, still inside the drift window, fails once a later one was used.
-    assert not kit.confirm(church, other.token, kit.code(user.secret, offset=-1))
+    assert kit.confirm(church, other.token, kit.code(user.secret, offset=-1)) is None
     # The next step's code works, once.
     later = kit.code(user.secret, offset=1)
-    assert kit.confirm(church, other.token, later)
-    assert not kit.confirm(church, user.session.token, later, step_up=True)
+    assert kit.confirm(church, other.token, later) is not None
+    assert kit.confirm(church, user.session.token, later, step_up=True) is None
 
 
 def test_a_code_from_just_before_or_after_is_accepted_and_none_further(kit: Kit) -> None:
     church = kit.church()
-    user_id, email = kit.invite(church)
-    session = kit.user_link_session(church, email)
-    secret = kit.enrol(church, user_id)
+    _, email = kit.invite(church)
+    pending = kit.user_link_session(church, email)
+    secret = kit.enrol(church, pending.token)
     far = [kit.code(secret, offset=o) for o in (-2, 2)]
     near = {kit.code(secret, offset=o) for o in (-1, 0, 1)}
     for code in far:
         if code not in near:  # a one-in-a-million collision would be accepted, rightly
-            assert not kit.confirm(church, session.token, code)
-    assert kit.confirm(church, session.token, kit.code(secret, offset=-1))
+            assert kit.confirm(church, pending.token, code) is None
+    assert kit.confirm(church, pending.token, kit.code(secret, offset=-1)) is not None
 
 
 def test_two_requests_with_the_same_code_at_once_succeed_only_once(kit: Kit) -> None:
@@ -154,7 +221,7 @@ def test_two_requests_with_the_same_code_at_once_succeed_only_once(kit: Kit) -> 
     user = kit.signed_in_user(church)
     second_session = kit.user_link_session(church, user.email)
     code = kit.code(user.secret, offset=1)
-    outcome: list[bool] = []
+    outcome: list[object] = []
 
     def second() -> None:
         outcome.append(kit.confirm(church, second_session.token, code))
@@ -165,65 +232,203 @@ def test_two_requests_with_the_same_code_at_once_succeed_only_once(kit: Kit) -> 
         )
         thread = threading.Thread(target=second)
         thread.start()
-        _wait_until_blocked(kit)
+        wait_until_blocked(kit)
     thread.join(timeout=10)
-    assert outcome == [False]
+    assert outcome == [None]
+
+
+def test_one_session_confirmed_twice_at_once_is_replaced_once(kit: Kit) -> None:
+    """Two right codes (consecutive steps) submitted on one session at the same moment: the
+    second waits for the first, which has replaced the session, so it gets nothing; only
+    one new token exists."""
+    church = kit.church()
+    user = kit.signed_in_user(church)
+    pending = kit.user_link_session(church, user.email)
+    outcome: list[object] = []
+
+    def second() -> None:
+        outcome.append(kit.confirm(church, pending.token, kit.code(user.secret, offset=1)))
+
+    with tenant_tx(kit.pool, church.tenant_id) as conn:
+        first = kit.auth.confirm_totp(
+            conn, pending.token, kit.code(user.secret, offset=0), vault=kit.vault, at=kit.now()
+        )
+        assert first is None  # the step was used by the sign-in: a replay
+        first = kit.auth.confirm_totp(
+            conn, pending.token, kit.code(user.secret, offset=-1), vault=kit.vault, at=kit.now()
+        )
+        assert first is None
+    kit.clock.advance(STEP)
+    with tenant_tx(kit.pool, church.tenant_id) as conn:
+        first = kit.auth.confirm_totp(
+            conn, pending.token, kit.code(user.secret), vault=kit.vault, at=kit.now()
+        )
+        assert first is not None
+        thread = threading.Thread(target=second)
+        thread.start()
+        wait_until_blocked(kit)
+    thread.join(timeout=10)
+    assert outcome == [None]
+    with tenant_tx(kit.pool, church.tenant_id) as conn:
+        made = conn.execute(
+            "select count(*) from sessions where user_id = %s and revoked_at is null",
+            (user.user_id,),
+        ).fetchone()
+    assert made == (2,)  # the first sign-in's and the one replacement
+
+
+def test_a_link_of_a_user_disabled_since_it_was_sent_signs_nobody_in(kit: Kit) -> None:
+    church = kit.church()
+    _, email = kit.invite(church)
+    kit.request_user_link(church, email)
+    with tenant_tx(kit.pool, church.tenant_id) as conn:
+        conn.execute("update users set status = 'disabled' where email_bidx is not null")
+    with pytest.raises(NotFound):
+        kit.redeem(church, kit.last_token(), expect=SubjectKind.USER)
 
 
 def test_a_code_must_come_soon_after_the_link(kit: Kit) -> None:
     church = kit.church()
     user = kit.signed_in_user(church)
-    session = kit.user_link_session(church, user.email)
+    pending = kit.user_link_session(church, user.email)
     kit.clock.advance(LOGIN_LINK_LIFETIME)
-    assert not kit.confirm(church, session.token, kit.code(user.secret))
+    assert kit.confirm(church, pending.token, kit.code(user.secret)) is None
     with tenant_tx(kit.pool, church.tenant_id) as conn:
-        assert kit.auth.pending_user_for(conn, session.token, at=kit.now()) is None
+        assert kit.auth.pending_user_for(conn, pending.token, at=kit.now()) is None
 
 
-def test_codes_are_rate_limited_per_user_even_when_right(kit: Kit) -> None:
+def test_codes_are_rate_limited_per_user_across_sessions_even_when_right(kit: Kit) -> None:
+    """Review auth M4/R6: the limit is the user's, not the session's. The tries are spread
+    over two sign-in sessions, so a limit kept per session would let the right code in."""
     church = kit.church()
     user = kit.signed_in_user(church)  # one try used
+    first = kit.user_link_session(church, user.email)
+    second = kit.user_link_session(church, user.email)
     limit = RATE_LIMITS[LimitPurpose.TOTP_PER_USER]
-    for _ in range(limit.max_hits - 1):
-        assert not kit.confirm(church, user.session.token, _wrong(kit, user.secret, offset=1))
+    tries = [first, second]
+    for n in range(limit.max_hits - 1):
+        wrong = _wrong(kit, user.secret, offset=1)
+        assert kit.confirm(church, tries[n % 2].token, wrong) is None
     right = kit.code(user.secret, offset=1)
-    assert not kit.confirm(church, user.session.token, right, step_up=True)
+    assert kit.confirm(church, second.token, right) is None
     kit.clock.advance(limit.window)
-    assert kit.confirm(church, user.session.token, kit.code(user.secret), step_up=True)
+    fresh = kit.user_link_session(church, user.email)
+    assert kit.confirm(church, fresh.token, kit.code(user.secret)) is not None
 
 
-def test_step_up_lasts_its_time_and_a_new_code_renews_it(kit: Kit) -> None:
+def test_five_wrong_codes_in_a_row_lock_the_user_and_tell_the_officers(kit: Kit) -> None:
+    """Decision 21, review auth M1. The wrong codes come just before the rate limit's window
+    turns, so the codes after it are refused by the lock alone."""
+    church = kit.church()
+    officer = kit.signed_in_user(church)  # an officer to be told
+    user = kit.signed_in_user(church, roles=("bookkeeper",))
+    limit = RATE_LIMITS[LimitPurpose.TOTP_PER_USER]
+    kit.clock.set(kit.now() + 2 * limit.window - timedelta(seconds=10))
+    pending = kit.user_link_session(church, user.email)
+    for _ in range(TOTP_FAILURES_BEFORE_LOCK):
+        assert kit.confirm(church, pending.token, _wrong(kit, user.secret, offset=1)) is None
+    locked_at = kit.now()
+
+    entries = [e for e in kit.audit_actions(church) if e[1] == str(user.user_id)]
+    refused = [e[2] for e in entries if e[0] == "sign_in.code_refused"]
+    assert refused == [{"failures": n} for n in range(1, TOTP_FAILURES_BEFORE_LOCK + 1)]
+    until = (locked_at + TOTP_LOCKOUT).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    assert ("sign_in.locked", str(user.user_id), {"failures": 5, "until": until}) in entries
+    day = locked_at.date().isoformat()
+    assert kit.alerts(church) == [
+        f"officer_alert:sign_in_locked:{user.user_id}:{day}:{officer.user_id}"
+    ]
+    with tenant_tx(kit.pool, church.tenant_id) as conn:
+        row = conn.execute(
+            "select totp_failures, totp_locked_until from users where id = %s", (user.user_id,)
+        ).fetchone()
+    assert row == (0, locked_at + TOTP_LOCKOUT)
+
+    # Still locked one second before the end (a new rate-limit window); then the right
+    # code works.
+    kit.clock.set(locked_at + TOTP_LOCKOUT - timedelta(seconds=1))
+    pending = kit.user_link_session(church, user.email)
+    assert kit.confirm(church, pending.token, kit.code(user.secret)) is None
+    kit.clock.advance(timedelta(seconds=1))
+    assert kit.confirm(church, pending.token, kit.code(user.secret)) is not None
+
+
+def test_a_right_code_starts_the_count_again(kit: Kit) -> None:
     church = kit.church()
     user = kit.signed_in_user(church)
-    token = user.session.token
-    kit.clock.advance(STEP_UP_MAX_AGE - timedelta(seconds=1))
-    principal = kit.principal(church, token)
-    assert principal is not None
-    assert principal.stepped_up
-    kit.clock.advance(timedelta(seconds=1))
-    principal = kit.principal(church, token)
-    assert principal is not None
-    assert not principal.stepped_up
+    limit = RATE_LIMITS[LimitPurpose.TOTP_PER_USER]
+    pending = kit.user_link_session(church, user.email)
+    for _ in range(TOTP_FAILURES_BEFORE_LOCK - 1):
+        assert kit.confirm(church, pending.token, _wrong(kit, user.secret, offset=1)) is None
+    kit.clock.advance(limit.window)
+    pending = kit.user_link_session(church, user.email)
+    assert kit.confirm(church, pending.token, kit.code(user.secret)) is not None
+    pending = kit.user_link_session(church, user.email)
+    assert kit.confirm(church, pending.token, _wrong(kit, user.secret, offset=1)) is None
+    with tenant_tx(kit.pool, church.tenant_id) as conn:
+        row = conn.execute(
+            "select totp_failures, totp_locked_until from users where id = %s", (user.user_id,)
+        ).fetchone()
+    assert row == (1, None)
 
-    # A code checked without step_up proves the person is there but does not renew it.
-    assert kit.confirm(church, token, kit.code(user.secret))
-    principal = kit.principal(church, token)
+
+def test_only_one_of_two_requests_reaching_the_limit_locks(kit: Kit) -> None:
+    church = kit.church()
+    user = kit.signed_in_user(church)
+    with tenant_tx(kit.pool, church.tenant_id) as conn:
+        conn.execute("update users set totp_failures = 5 where id = %s", (user.user_id,))
+        until = kit.now() + TOTP_LOCKOUT
+        args = {"threshold": TOTP_FAILURES_BEFORE_LOCK, "until": until, "at": kit.now()}
+        assert repo.lock_user(conn, church.tenant_id, user.user_id, **args)  # type: ignore[arg-type]
+        assert not repo.lock_user(conn, church.tenant_id, user.user_id, **args)  # type: ignore[arg-type]
+
+
+def test_step_up_needs_its_own_code_and_lasts_its_time(kit: Kit) -> None:
+    """Review auth M6: the sign-in code does not step up; ``step_up=True`` does, for
+    ``STEP_UP_MAX_AGE``, and replaces the token too."""
+    church = kit.church()
+    user = kit.signed_in_user(church)
+    principal = kit.principal(church, user.session.token)
     assert principal is not None
     assert not principal.stepped_up
 
     kit.clock.advance(STEP)
-    assert kit.confirm(church, token, kit.code(user.secret), step_up=True)
-    principal = kit.principal(church, token)
+    stepped = kit.confirm(church, user.session.token, kit.code(user.secret), step_up=True)
+    assert stepped is not None
+    assert stepped.token != user.session.token
+    assert kit.principal(church, user.session.token) is None
+    kit.clock.advance(STEP_UP_MAX_AGE - timedelta(seconds=1))
+    principal = kit.principal(church, stepped.token)
     assert principal is not None
     assert principal.stepped_up
     assert principal.roles == {Role.OFFICER}
+    kit.clock.advance(timedelta(seconds=1))
+    principal = kit.principal(church, stepped.token)
+    assert principal is not None
+    assert not principal.stepped_up
+
+    # A code checked without step_up proves the person is there; it neither renews the
+    # step-up nor takes away one still running.
+    kit.clock.advance(STEP)
+    again = kit.confirm(church, stepped.token, kit.code(user.secret), step_up=True)
+    assert again is not None
+    kit.clock.advance(STEP)
+    plain = kit.confirm(church, again.token, kit.code(user.secret))
+    assert plain is not None
+    principal = kit.principal(church, plain.token)
+    assert principal is not None
+    assert principal.stepped_up
+    kit.clock.advance(STEP_UP_MAX_AGE - STEP)
+    principal = kit.principal(church, plain.token)
+    assert principal is not None
+    assert not principal.stepped_up
 
 
 def test_a_giver_session_takes_no_code(kit: Kit) -> None:
     church = kit.church()
     _, email = kit.add_giver(church)
     session = kit.giver_session(church, email)
-    assert not kit.confirm(church, session.token, "123456", step_up=True)
+    assert kit.confirm(church, session.token, "123456", step_up=True) is None
     with tenant_tx(kit.pool, church.tenant_id) as conn:
         assert kit.auth.pending_user_for(conn, session.token, at=kit.now()) is None
         assert kit.auth.pending_user_for(conn, "nope", at=kit.now()) is None
@@ -232,50 +437,63 @@ def test_a_giver_session_takes_no_code(kit: Kit) -> None:
 @pytest.mark.parametrize("token", ["", "nope", "a" * 43])
 def test_a_code_on_no_session_is_refused(kit: Kit, token: str) -> None:
     church = kit.church()
-    assert not kit.confirm(church, token, "123456")
+    assert kit.confirm(church, token, "123456") is None
 
 
 def test_a_code_on_an_idle_session_is_refused(kit: Kit) -> None:
-    from giving.contracts.auth import SESSION_IDLE_LIMIT
-
     church = kit.church()
     user = kit.signed_in_user(church)
     kit.clock.advance(SESSION_IDLE_LIMIT)
-    assert not kit.confirm(church, user.session.token, kit.code(user.secret), step_up=True)
+    assert kit.confirm(church, user.session.token, kit.code(user.secret), step_up=True) is None
 
 
-def test_a_working_authenticator_cannot_be_replaced_through_enrolment(kit: Kit) -> None:
+def test_enrolment_is_only_for_the_pending_sessions_own_invited_user(kit: Kit) -> None:
+    """Review auth M3: ``enrol_totp`` takes the session token, never a user id."""
     church = kit.church()
     user = kit.signed_in_user(church)
+    pending = kit.user_link_session(church, user.email)
     with tenant_tx(kit.pool, church.tenant_id) as conn, pytest.raises(Conflict):
-        kit.auth.enrol_totp(conn, user.user_id, vault=kit.vault, at=kit.now())
+        kit.auth.enrol_totp(conn, pending.token, vault=kit.vault, at=kit.now())
+    # A confirmed session, a giver's, another church's, an expired one, or nothing: refused.
+    _, giver_email_address = kit.add_giver(church)
+    giver = kit.giver_session(church, giver_email_address)
+    other = kit.church()
+    _, invited_email = kit.invite(church)
+    invited = kit.user_link_session(church, invited_email)
+    for token in (user.session.token, giver.token, "a" * 43, "nope"):
+        with tenant_tx(kit.pool, church.tenant_id) as conn, pytest.raises(NotFound):
+            kit.auth.enrol_totp(conn, token, vault=kit.vault, at=kit.now())
+    with tenant_tx(kit.pool, other.tenant_id) as conn, pytest.raises(NotFound):
+        kit.auth.enrol_totp(conn, invited.token, vault=kit.vault, at=kit.now())
+    kit.clock.advance(LOGIN_LINK_LIFETIME)
     with tenant_tx(kit.pool, church.tenant_id) as conn, pytest.raises(NotFound):
-        kit.auth.enrol_totp(conn, kit.invite(kit.church())[0], vault=kit.vault, at=kit.now())
+        kit.auth.enrol_totp(conn, invited.token, vault=kit.vault, at=kit.now())
 
 
 def test_enrolling_again_before_the_first_code_replaces_the_secret(kit: Kit) -> None:
     church = kit.church()
-    user_id, email = kit.invite(church)
-    session = kit.user_link_session(church, email)
-    first = kit.enrol(church, user_id)
-    second = kit.enrol(church, user_id)
+    _, email = kit.invite(church)
+    pending = kit.user_link_session(church, email)
+    first = kit.enrol(church, pending.token)
+    second = kit.enrol(church, pending.token)
     assert first != second
     if kit.code(first) != kit.code(second):
-        assert not kit.confirm(church, session.token, kit.code(first))
-    assert kit.confirm(church, session.token, kit.code(second))
+        assert kit.confirm(church, pending.token, kit.code(first)) is None
+    assert kit.confirm(church, pending.token, kit.code(second)) is not None
 
 
 def test_the_provisioning_address_names_the_church(kit: Kit) -> None:
     church = kit.church()
-    user_id, _ = kit.invite(church)
+    _, email = kit.invite(church)
+    pending = kit.user_link_session(church, email)
     with tenant_tx(kit.pool, church.tenant_id) as conn:
-        uri = kit.auth.enrol_totp(conn, user_id, vault=kit.vault, at=kit.now())
+        uri = kit.auth.enrol_totp(conn, pending.token, vault=kit.vault, at=kit.now())
     assert f"Giving:{church.slug}?" in uri
 
 
 def _wrong(kit: Kit, secret: str, *, offset: int = 0) -> str:
     """A six-digit code that is none of the accepted ones."""
-    accepted = {kit.code(secret, offset=o) for o in (-1, 0, 1)}
+    accepted = {kit.code(secret, offset=o) for o in (-1, 0, 1, 2)}
     right = kit.code(secret, offset=offset)
     candidate = f"{(int(right) + 1) % 1_000_000:06d}"
     while candidate in accepted:

@@ -9,6 +9,10 @@ until the window turns. Bucket keys are never the raw value:
 * global scope: ``vault.service_mac(b"giving-ratelimit-v1|<purpose>|<value>")``, in a
   ``service_tx``.
 
+``purge`` deletes every bucket older than two of the longest windows of its scope, whatever
+its key (review auth L2): ``AuthService.purge_expired`` does the church's daily; I1 runs it
+in a ``service_tx`` daily for the buckets across churches.
+
 A church-scope limit asked for outside a church's transaction, or a global one outside a
 ``service_tx``, is a programming error and raises ``InvalidInput``; it never silently
 counts nothing.
@@ -16,8 +20,8 @@ counts nothing.
 
 from __future__ import annotations
 
-from datetime import datetime
-from typing import TYPE_CHECKING
+from datetime import datetime, timedelta
+from typing import TYPE_CHECKING, Final
 
 from giving.auth import repo
 from giving.contracts.ratelimit import RATE_LIMITS, LimitPurpose, LimitScope, window_start
@@ -29,6 +33,14 @@ if TYPE_CHECKING:
     from giving.db.pool import Conn
 
 GLOBAL_KEY_PREFIX = b"giving-ratelimit-v1|"
+
+
+def _longest(scope: LimitScope) -> timedelta:
+    return max(limit.window for limit in RATE_LIMITS.values() if limit.scope is scope)
+
+
+KEEP_CHURCH_BUCKETS: Final = 2 * _longest(LimitScope.CHURCH)
+KEEP_GLOBAL_BUCKETS: Final = 2 * _longest(LimitScope.GLOBAL)
 
 
 def global_bucket_key(purpose: LimitPurpose, value: str, vault: KeyVault) -> bytes:
@@ -72,3 +84,13 @@ class DbRateLimiter:
             key = global_bucket_key(purpose, value, vault)
             hits = repo.hit_global_bucket(conn, key, start, expired_before)
         return hits <= limit.max_hits
+
+    def purge(self, conn: Conn, *, at: datetime) -> int:
+        """Delete old buckets of the transaction's scope (the church's in its ``tenant_tx``,
+        those across churches in a ``service_tx``); returns how many."""
+        tenant_id = repo.transaction_church(conn)
+        if tenant_id is not None:
+            return repo.delete_old_church_buckets(conn, tenant_id, at - KEEP_CHURCH_BUCKETS)
+        if not repo.is_service_transaction(conn):
+            raise InvalidInput("purging buckets needs a church's or a service transaction")
+        return repo.delete_old_global_buckets(conn, at - KEEP_GLOBAL_BUCKETS)

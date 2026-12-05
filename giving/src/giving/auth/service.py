@@ -1,69 +1,109 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """``contracts.auth.AuthApi``: sign-in links, sessions, authenticator codes and step-up
-(P09; decision D16; ENGINEERING-STANDARDS S11 to S13).
+(P09; decisions 20 to 25; ENGINEERING-STANDARDS S11 to S13).
 
 How a sign-in goes:
 
-* **Giver.** ``request_giver_link`` -> email with a single-use link -> the page shows a
-  button (opening it changes nothing) -> submitting calls ``redeem_link`` -> a giver
-  session.
-* **Church user.** ``request_user_link`` -> ``redeem_link`` gives a session that is **not
-  yet usable**: ``principal_for`` returns ``None`` for it until ``confirm_totp`` accepts an
-  authenticator code on it, within ``LOGIN_LINK_LIFETIME`` of the link being used. A user
-  who has never enrolled (``invited``) first calls ``enrol_totp`` (I1 finds their id with
-  ``pending_user_for``); their first accepted code makes them ``active``.
+* **Asking for a link** (decision 22). ``request_link`` counts the rate limits, computes the
+  email's blind index and writes one ``sign_in_requests`` row: exactly the same statements
+  whether or not anyone has that email, and nothing else. It looks nobody up and returns
+  nothing. ``process_sign_in_requests`` (a job, every minute) then finds the giver or user by
+  the index and, if they may sign in, makes the single-use link and queues its email.
+* **Giver.** Submitting the link's page calls ``redeem_link(expect=GIVER)``: a giver session.
+* **Church user.** ``redeem_link(expect=USER)`` gives a session that is **not yet usable**:
+  ``principal_for`` returns ``None`` for it until ``confirm_totp`` accepts an authenticator
+  code on it, within ``LOGIN_LINK_LIFETIME`` of the link being used. An ``invited`` user first
+  calls ``enrol_totp`` with that session's token. An accepted code **replaces the session**
+  (a new token, ``code_confirmed_at`` set; decision 20) and the caller sets the new cookie.
+  ``stepped_up_at`` is set only for ``step_up=True`` (review M6): the sign-in code alone is
+  not a step-up.
+* **Wrong codes** (decision 21). Each is counted (``users.totp_failures``) and audited
+  (``sign_in.code_refused``); the fifth in a row locks the user for ``TOTP_LOCKOUT``, audited
+  (``sign_in.locked``) with every officer alerted (``SIGN_IN_LOCKED``). A wrong code returns
+  ``None`` and the caller **commits**, so the count stands.
 
-The session row has no "code confirmed" column, so a user session counts as confirmed once
-``sessions.stepped_up_at`` is set: the first accepted code always sets it, because it *is*
-a freshly confirmed code; later codes set it only with ``step_up=True``. ``Principal.stepped_up``
-is then "a code was confirmed within ``STEP_UP_MAX_AGE``", exactly as ``contracts.auth``
-defines it.
-
-Every answer that could tell an outsider whether an email is known is the same either way
-(S12): ``request_*_link`` returns ``None``, counts the same rate-limit hits and raises the
-same errors whether or not the email matches anyone. Every failed redemption raises the same
-``NotFound``, whatever the reason (unknown, used, expired, another church's).
+Every failed redemption raises the same ``NotFound``, whatever the reason (unknown, used,
+expired, another church's, another purpose's).
 """
 
 from __future__ import annotations
 
+import ipaddress
 import json
+import logging
 import re
-from datetime import datetime, timedelta
+from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Final
 
 from giving.auth import repo
 from giving.auth import totp as totp_codes
+from giving.auth.ratelimit import KEEP_CHURCH_BUCKETS
+from giving.auth.rotation import SignInRequestReindexer, UserColumnResealer, UserEmailReindexer
 from giving.auth.tokens import is_token_shaped, new_token, token_hash
+from giving.contracts.audit import SubjectRef, format_instant
 from giving.contracts.auth import (
     GIVER_SESSION_LIFETIME,
     LOGIN_LINK_LIFETIME,
     SESSION_IDLE_LIMIT,
+    SIGN_IN_REQUEST_LIFETIME,
     STEP_UP_MAX_AGE,
+    TOTP_FAILURES_BEFORE_LOCK,
+    TOTP_LOCKOUT,
     USER_SESSION_LIFETIME,
     NewSession,
 )
 from giving.contracts.authz import Principal, PrincipalKind, Role
-from giving.contracts.email import Recipient, RecipientKind, TemplateKind
+from giving.contracts.email import AlertCode, Recipient, RecipientKind, TemplateKind
 from giving.contracts.ledger import GiverStatus
-from giving.contracts.ratelimit import LimitPurpose
-from giving.contracts.states import LoginPurpose, SubjectKind, UserStatus
-from giving.contracts.vault import IndexPurpose, Sealed, SealPurpose
+from giving.contracts.ratelimit import LimitPurpose, address_key
+from giving.contracts.scheduler import ADVISORY_TRY_LOCK, ADVISORY_UNLOCK, LockName, lock_text
+from giving.contracts.states import LoginPurpose, SignInRequestStatus, SubjectKind, UserStatus
+from giving.contracts.stuck import StuckKind
+from giving.contracts.vault import IndexPurpose, Sealed, SealPurpose, normalize_for_index
 from giving.core.errors import Conflict, InvalidInput, NotFound, PermissionDenied
 from giving.core.ids import GiverId, UserId
 
 if TYPE_CHECKING:
+    import uuid
+
+    from giving.contracts.audit import AuditFunction
+    from giving.contracts.auth import AuthApi
     from giving.contracts.email import EnqueueEmail
     from giving.contracts.givers import GiversApi
     from giving.contracts.ratelimit import RateLimiter
-    from giving.contracts.vault import BlindIndexFunction, KeyVault, OpenFunction, SealFunction
+    from giving.contracts.stuck import StuckItemsApi
+    from giving.contracts.vault import (
+        BlindIndexFunction,
+        BlindIndexVersionedFunction,
+        KeyVault,
+        OpenFunction,
+        Reindexer,
+        Resealer,
+        SealFunction,
+    )
     from giving.core.ids import TenantId
     from giving.db.pool import Conn
 
+log = logging.getLogger(__name__)
+
 MAX_EMAIL_LENGTH: Final = 254
 MAX_NAME_LENGTH: Final = 200
+QUEUE_BATCH: Final = 200
+"""Requests one run of ``process_sign_in_requests`` handles; the rest wait a minute."""
 _EMAIL_SHAPE: Final = re.compile(r"^[^@\s]+@[^@\s]+$")
 _CONTROL: Final = re.compile(r"[\x00-\x1f\x7f]")
+_PURGE_GRACE: Final = timedelta(days=1)
+_PURPOSE_OF: Final = {
+    SubjectKind.GIVER: LoginPurpose.GIVER_SIGN_IN,
+    SubjectKind.USER: LoginPurpose.USER_SIGN_IN,
+}
+_INDEX_OF: Final = {
+    SubjectKind.GIVER: IndexPurpose.GIVER_EMAIL,
+    SubjectKind.USER: IndexPurpose.USER_EMAIL,
+}
+
+type ShareChurchKeys = Callable[[Conn, TenantId], None]
 
 
 def check_email(email: str) -> str:
@@ -86,18 +126,83 @@ def _check_name(name: str) -> str:
     return trimmed
 
 
-# FIX-PHASE(auth): implement AuthApi.request_link, process_sign_in_requests (decision 22),
-#   reset_authenticator (23), reindexers/resealers (24); enrol_totp takes the session token;
-#   redeem_link takes expect; confirm_totp returns NewSession | None (20, 21).
+def client_address_key(address: str) -> str:
+    """What the per-address limit counts (``contracts.ratelimit.address_key``): an IPv4
+    address, or an IPv6 address's /64 (review auth L2). A value that is already a /64, as
+    ``address_key`` gives, is accepted as it is, so a caller that keyed it first counts the
+    same bucket. Anything else is ``InvalidInput``."""
+    try:
+        return address_key(address)
+    except InvalidInput:
+        try:
+            network = ipaddress.ip_network(address, strict=True)
+        except ValueError as exc:
+            raise InvalidInput("not a network address") from exc
+        if network.version != 6 or network.prefixlen != 64:
+            raise InvalidInput("not a network address") from None
+        return str(network)
+
+
+def error_code(exc: BaseException) -> str:
+    """A stuck item's error code: the exception's class name in lower case words."""
+    words = re.sub(r"(?<!^)(?=[A-Z])", "_", type(exc).__name__).lower()
+    return re.sub(r"[^a-z0-9_]", "", words).lstrip("_0123456789")[:100] or "error"
+
+
+def _vault_blind_index_versioned(
+    value: str, *, tenant_id: TenantId, purpose: IndexPurpose, vault: KeyVault, conn: Conn
+) -> tuple[bytes, int]:
+    """P02's ``blind_index_versioned`` in the contract's shape, ``(index, version)``. P02's
+    function today returns ``(version, index)`` (hand-back, shared problems); either order is
+    taken, by type, so this keeps working when P02 matches the contract."""
+    from giving.vault import blind_index_versioned
+
+    first, second = blind_index_versioned(
+        value, tenant_id=tenant_id, purpose=purpose, vault=vault, conn=conn
+    )
+    return _index_and_version(first, second)
+
+
+def _index_and_version(first: object, second: object) -> tuple[bytes, int]:
+    if isinstance(first, bytes) and isinstance(second, int):
+        return first, second
+    if isinstance(first, int) and isinstance(second, bytes):
+        return second, first
+    raise InvalidInput("a blind index comes with its key version")
+
+
+def _vault_share_church_keys(conn: Conn, tenant_id: TenantId) -> None:
+    from giving.vault.keys import share_church_keys
+
+    share_church_keys(conn, tenant_id)
+
+
+def _system(tenant_id: TenantId) -> Principal:
+    """The actor of entries the sign-in code writes itself (no person is signed in yet)."""
+    return Principal(kind=PrincipalKind.SYSTEM, tenant_id=tenant_id, label="sign-in")
+
+
+def _day(at: datetime) -> str:
+    return at.astimezone(UTC).date().isoformat()
+
+
 class AuthService:
     """Implements ``contracts.auth.AuthApi``. Every method takes the church's ``tenant_tx``
     (the church is read from the transaction itself, never from an argument that could
     disagree with it). Collaborators are the other packages' contracts:
 
-    * ``givers``: P02's ``GiversApi`` (``find_by_email``);
-    * ``enqueue_email``: P11's ``notify.enqueue_email``;
+    * ``givers``: P02's ``GiversApi`` (``get_giver``);
+    * ``enqueue_email``: P11's ``notify.Outbox``;
     * ``seal``, ``open_sealed``, ``blind_index``: P02's ``vault`` functions;
-    * ``rate_limiter``: a ``RateLimiter`` (normally ``auth.DbRateLimiter``).
+    * ``rate_limiter``: a ``RateLimiter`` (normally ``auth.DbRateLimiter``);
+    * ``audit``: P10's ``AuditWriter`` (default: ``AuditWriter(seal=seal)``);
+    * ``blind_index_versioned``, ``share_church_keys``: P02's (default: ``giving.vault``'s);
+    * ``stuck``: the shared ``StuckItemsApi`` (default: ``giving.db.stuck.stuck_items``);
+    * ``vault``: the ``KeyVault``, used only by ``reset_authenticator`` (whose contract
+      signature has none).
+
+    The last five are optional so the wiring in ``docs/dev/package-contracts.md`` keeps
+    working; the integrator should pass the shared ``audit`` instance.
     """
 
     def __init__(
@@ -109,84 +214,163 @@ class AuthService:
         open_sealed: OpenFunction,
         blind_index: BlindIndexFunction,
         rate_limiter: RateLimiter,
+        audit: AuditFunction | None = None,
+        blind_index_versioned: BlindIndexVersionedFunction | None = None,
+        share_church_keys: ShareChurchKeys | None = None,
+        stuck: StuckItemsApi | None = None,
+        vault: KeyVault | None = None,
     ) -> None:
+        if audit is None:
+            from giving.audit import AuditWriter
+
+            audit = AuditWriter(seal=seal)
+        if stuck is None:
+            from giving.db.stuck import stuck_items
+
+            stuck = stuck_items
         self._givers = givers
         self._enqueue_email = enqueue_email
         self._seal = seal
         self._open = open_sealed
         self._blind_index = blind_index
         self._limits = rate_limiter
+        self._audit = audit
+        self._index_versioned = blind_index_versioned or _vault_blind_index_versioned
+        self._share_keys = share_church_keys or _vault_share_church_keys
+        self._stuck = stuck
+        self._vault = vault
 
-    # --- Sign-in links ---------------------------------------------------------------------
+    # --- Asking for a link (decision 22) ---------------------------------------------------
 
-    def request_giver_link(
-        self, conn: Conn, *, email: str, client_address: str, vault: KeyVault, at: datetime
+    def request_link(
+        self,
+        conn: Conn,
+        *,
+        email: str,
+        kind: SubjectKind,
+        client_address: str,
+        vault: KeyVault,
+        at: datetime,
     ) -> None:
         tenant_id = _church(conn)
-        address = check_email(email)
-        if not self._link_allowed(conn, address, client_address, vault=vault, at=at):
-            return
-        giver = self._givers.find_by_email(conn, email=address, vault=vault)
-        if giver is None or giver.status is not GiverStatus.ACTIVE:
-            return
-        self._send_link(
-            conn,
-            tenant_id,
-            purpose=LoginPurpose.GIVER_SIGN_IN,
-            giver_id=giver.id,
-            user_id=None,
-            vault=vault,
-            at=at,
-        )
-
-    def request_user_link(
-        self, conn: Conn, *, email: str, client_address: str, vault: KeyVault, at: datetime
-    ) -> None:
-        tenant_id = _church(conn)
-        address = check_email(email)
-        if not self._link_allowed(conn, address, client_address, vault=vault, at=at):
-            return
-        bidx = self._blind_index(
-            address, tenant_id=tenant_id, purpose=IndexPurpose.USER_EMAIL, vault=vault, conn=conn
-        )
-        user = repo.user_by_email_index(conn, tenant_id, bidx)
-        if user is None or user.status is UserStatus.DISABLED:
-            return
-        self._send_link(
-            conn,
-            tenant_id,
-            purpose=LoginPurpose.USER_SIGN_IN,
-            giver_id=None,
-            user_id=user.id,
-            vault=vault,
-            at=at,
-        )
-
-    def _link_allowed(
-        self, conn: Conn, email: str, client_address: str, *, vault: KeyVault, at: datetime
-    ) -> bool:
+        address = normalize_for_index(check_email(email))
         # Both limits are always counted (no short-circuit), so the counts never depend on
         # which one is full, and never on whether the email is known.
         per_email = self._limits.hit(
-            conn, LimitPurpose.SIGN_IN_LINK_PER_EMAIL, email, now=at, vault=vault
+            conn, LimitPurpose.SIGN_IN_LINK_PER_EMAIL, address, now=at, vault=vault
         )
         per_address = self._limits.hit(
-            conn, LimitPurpose.SIGN_IN_LINK_PER_ADDRESS, client_address, now=at, vault=vault
+            conn,
+            LimitPurpose.SIGN_IN_LINK_PER_ADDRESS,
+            client_address_key(client_address),
+            now=at,
+            vault=vault,
         )
-        return per_email and per_address
+        if not (per_email and per_address):
+            return
+        self._share_keys(conn, tenant_id)
+        bidx, version = self._index_versioned(
+            address, tenant_id=tenant_id, purpose=_INDEX_OF[kind], vault=vault, conn=conn
+        )
+        repo.insert_sign_in_request(
+            conn, tenant_id, kind=kind, email_bidx=bidx, email_bidx_key_version=version, at=at
+        )
+
+    def link_allowed_across_churches(
+        self, conn: Conn, *, email: str, vault: KeyVault, at: datetime
+    ) -> bool:
+        """``SIGN_IN_LINK_PER_EMAIL_ALL_CHURCHES`` (review auth L5), counted in a
+        ``service_tx`` that I1 commits **before** ``request_link``; ``False``: do not call it.
+        The email is normalized as for the index, so ``A@x`` and ``a@x`` count together.
+        (Not on ``AuthApi``: hand-back.)"""
+        address = normalize_for_index(check_email(email))
+        return self._limits.hit(
+            conn, LimitPurpose.SIGN_IN_LINK_PER_EMAIL_ALL_CHURCHES, address, now=at, vault=vault
+        )
+
+    def process_sign_in_requests(self, conn: Conn, *, vault: KeyVault, at: datetime) -> int:
+        tenant_id = _church(conn)
+        key = lock_text(LockName.SIGN_IN_QUEUE, tenant_id)
+        got = conn.execute(ADVISORY_TRY_LOCK, (key,)).fetchone()
+        if not (got and got[0]):
+            return 0  # another worker is on this church's queue
+        try:
+            done = 0
+            for request in repo.queued_sign_in_requests(conn, tenant_id, at=at, limit=QUEUE_BATCH):
+                try:
+                    with conn.transaction():
+                        self._process_request(conn, tenant_id, request, vault=vault, at=at)
+                except Exception as exc:  # noqa: BLE001 - R2: one request never blocks the rest
+                    self._request_failed(conn, tenant_id, request.id, exc, vault=vault, at=at)
+                    continue
+                done += 1
+            return done
+        finally:
+            conn.execute(ADVISORY_UNLOCK, (key,))
+
+    def _process_request(
+        self,
+        conn: Conn,
+        tenant_id: TenantId,
+        request: repo.QueuedRequest,
+        *,
+        vault: KeyVault,
+        at: datetime,
+    ) -> None:
+        if at - request.requested_at < SIGN_IN_REQUEST_LIFETIME:
+            if request.kind is SubjectKind.GIVER:
+                giver_id = repo.giver_by_email_index(conn, tenant_id, request.email_bidx)
+                if (
+                    giver_id is not None
+                    and self._givers.get_giver(conn, giver_id).status is GiverStatus.ACTIVE
+                ):
+                    self._send_link(
+                        conn, tenant_id, giver_id=giver_id, user_id=None, vault=vault, at=at
+                    )
+            else:
+                user = repo.user_by_email_index(conn, tenant_id, request.email_bidx)
+                if user is not None and user.status is not UserStatus.DISABLED:
+                    self._send_link(
+                        conn, tenant_id, giver_id=None, user_id=user.id, vault=vault, at=at
+                    )
+        repo.finish_sign_in_request(conn, tenant_id, request.id, SignInRequestStatus.PROCESSED, at)
+
+    def _request_failed(
+        self,
+        conn: Conn,
+        tenant_id: TenantId,
+        request_id: uuid.UUID,
+        exc: Exception,
+        *,
+        vault: KeyVault,
+        at: datetime,
+    ) -> None:
+        log.warning("sign-in request %s failed: %s", request_id, type(exc).__name__)
+        state = self._stuck.record_failure(
+            conn,
+            kind=StuckKind.SIGN_IN_REQUEST,
+            subject_id=str(request_id),
+            error_code=error_code(exc),
+            at=at,
+        )
+        if state.newly_set_aside:
+            repo.finish_sign_in_request(
+                conn, tenant_id, request_id, SignInRequestStatus.SET_ASIDE, at
+            )
+            self._alert(conn, AlertCode.ITEM_SET_ASIDE, str(request_id), vault=vault, at=at)
 
     def _send_link(
         self,
         conn: Conn,
         tenant_id: TenantId,
         *,
-        purpose: LoginPurpose,
         giver_id: GiverId | None,
         user_id: UserId | None,
         vault: KeyVault,
         at: datetime,
     ) -> None:
         token = new_token()
+        purpose = LoginPurpose.GIVER_SIGN_IN if giver_id is not None else LoginPurpose.USER_SIGN_IN
         token_id = repo.insert_login_token(
             conn,
             tenant_id,
@@ -214,16 +398,33 @@ class AuthService:
             at=at,
         )
 
+    def _alert(
+        self, conn: Conn, alert: AlertCode, subject_id: str, *, vault: KeyVault, at: datetime
+    ) -> None:
+        self._enqueue_email(
+            conn,
+            kind=TemplateKind.OFFICER_ALERT,
+            recipient=Recipient(RecipientKind.OFFICERS),
+            params={"alert": alert.value, "subject_id": subject_id, "day": _day(at)},
+            vault=vault,
+            at=at,
+        )
+
+    # --- Using a link ----------------------------------------------------------------------
+
     def redeem_link(
-        self, conn: Conn, *, token: str, at: datetime, previous_token: str | None = None
+        self,
+        conn: Conn,
+        *,
+        token: str,
+        expect: SubjectKind,
+        at: datetime,
+        previous_token: str | None = None,
     ) -> NewSession:
-        """Use a link once and start a new session (a new token every sign-in: sessions are
-        rotated). ``previous_token``, the cookie the browser already held, if any, is
-        revoked in the same transaction (an extension of the contract; optional)."""
         tenant_id = _church(conn)
         if not is_token_shaped(token):
             raise NotFound("this sign-in link is not valid")
-        link = repo.use_login_token(conn, tenant_id, token_hash(token), at)
+        link = repo.use_login_token(conn, tenant_id, token_hash(token), _PURPOSE_OF[expect], at)
         if link is None:
             raise NotFound("this sign-in link is not valid")
         giver_id: GiverId | None = None
@@ -260,18 +461,40 @@ class AuthService:
             token=session_token,
         )
 
+    def pending_user_for(self, conn: Conn, session_token: str, *, at: datetime) -> UserId | None:
+        tenant_id = _church(conn)
+        session = self._pending_session(conn, tenant_id, session_token, at)
+        return None if session is None else UserId(session.subject_id)
+
+    def _pending_session(
+        self, conn: Conn, tenant_id: TenantId, token: str, at: datetime
+    ) -> repo.SessionRow | None:
+        if not is_token_shaped(token):
+            return None
+        session = repo.live_session(conn, tenant_id, token_hash(token), at)
+        if (
+            session is None
+            or session.subject_kind is not SubjectKind.USER
+            or session.code_confirmed_at is not None
+            or at - session.created_at >= LOGIN_LINK_LIFETIME
+        ):
+            return None
+        return session
+
     # --- Authenticator codes ---------------------------------------------------------------
 
-    def enrol_totp(self, conn: Conn, user_id: UserId, *, vault: KeyVault, at: datetime) -> str:
-        """Make and seal a new secret for an ``invited`` user. A user who has already
-        confirmed a code (``active``) or is ``disabled`` cannot be re-enrolled here
-        (``Conflict``): replacing a working authenticator would let whoever holds the email
-        take over the account. Calling it again before the first code replaces the secret."""
+    def enrol_totp(self, conn: Conn, session_token: str, *, vault: KeyVault, at: datetime) -> str:
+        """Make and seal a new secret for the pending session's own ``invited`` user (review
+        M3). ``NotFound`` without such a session; ``Conflict`` for a user who already has a
+        working authenticator (replacing it would let whoever holds the email take the
+        account: a lost one is reset by another officer). Again before the first code
+        replaces the secret."""
         tenant_id = _church(conn)
+        user_id = self.pending_user_for(conn, session_token, at=at)
+        if user_id is None:
+            raise NotFound("no sign-in in progress")
         user = repo.user_by_id(conn, tenant_id, user_id)
-        if user is None:
-            raise NotFound("no such user")
-        if user.status is not UserStatus.INVITED:
+        if user is None or user.status is not UserStatus.INVITED:
             raise Conflict("this user already has an authenticator or is disabled")
         secret = totp_codes.new_secret()
         sealed = self._seal(
@@ -293,28 +516,29 @@ class AuthService:
         vault: KeyVault,
         at: datetime,
         step_up: bool = False,
-    ) -> bool:
+    ) -> NewSession | None:
         tenant_id = _church(conn)
         if not is_token_shaped(session_token):
-            return False
+            return None
         session = repo.live_session(conn, tenant_id, token_hash(session_token), at)
         if session is None or session.subject_kind is not SubjectKind.USER:
-            return False
+            return None
         user_id = UserId(session.subject_id)
-        confirmed = session.stepped_up_at is not None
+        confirmed = session.code_confirmed_at is not None
         if confirmed and at - session.last_seen_at >= SESSION_IDLE_LIMIT:
-            return False
+            return None
         if not confirmed and at - session.created_at >= LOGIN_LINK_LIFETIME:
-            return False
-        # Counted before the code is looked at, and committed with the answer (a wrong code
-        # returns False; it does not raise and roll the count back).
+            return None
+        # Counted before the code is looked at, and committed with the answer.
         if not self._limits.hit(
             conn, LimitPurpose.TOTP_PER_USER, str(user_id), now=at, vault=vault
         ):
-            return False
+            return None
         user = repo.user_by_id(conn, tenant_id, user_id)
         if user is None or user.status is UserStatus.DISABLED or user.totp_secret_sealed is None:
-            return False
+            return None
+        if user.totp_locked_until is not None and at < user.totp_locked_until:
+            return None
         secret = self._open(
             Sealed.decode(user.totp_secret_sealed),
             tenant_id=tenant_id,
@@ -324,14 +548,66 @@ class AuthService:
         ).decode("ascii")
         step = totp_codes.match_step(secret, code, at=at, last_step=user.totp_last_step)
         if step is None or not repo.advance_totp_step(conn, tenant_id, user.id, step, at):
-            return False
+            self._code_refused(conn, tenant_id, user.id, vault=vault, at=at)
+            return None
         if user.status is UserStatus.INVITED:
             repo.activate_user(conn, tenant_id, user.id, at)
-        if step_up or not confirmed:
-            repo.mark_stepped_up(conn, tenant_id, session.id, at)
-        else:
-            repo.touch_session(conn, tenant_id, session.id, at)
-        return True
+        if not repo.revoke_session_by_id(conn, tenant_id, session.id, at):
+            return None  # another request replaced this session first, with its own code
+        new_token_text = new_token()
+        new_id = repo.insert_confirmed_session(
+            conn,
+            tenant_id,
+            token_hash=token_hash(new_token_text),
+            user_id=user.id,
+            at=at,
+            expires_at=session.expires_at,
+            stepped_up_at=at if step_up else session.stepped_up_at,
+        )
+        self._audit(
+            conn,
+            actor=_system(tenant_id),
+            action="sign_in.code_confirmed",
+            subject=SubjectRef("user", str(user.id)),
+            data={},
+            occurred_at=at,
+            vault=vault,
+        )
+        return NewSession(
+            session_id=new_id,
+            subject_kind=SubjectKind.USER,
+            expires_at=session.expires_at,
+            token=new_token_text,
+        )
+
+    def _code_refused(
+        self, conn: Conn, tenant_id: TenantId, user_id: UserId, *, vault: KeyVault, at: datetime
+    ) -> None:
+        failures = repo.count_totp_failure(conn, tenant_id, user_id, at)
+        subject = SubjectRef("user", str(user_id))
+        self._audit(
+            conn,
+            actor=_system(tenant_id),
+            action="sign_in.code_refused",
+            subject=subject,
+            data={"failures": failures},
+            occurred_at=at,
+            vault=vault,
+        )
+        until = at + TOTP_LOCKOUT
+        if failures >= TOTP_FAILURES_BEFORE_LOCK and repo.lock_user(
+            conn, tenant_id, user_id, threshold=TOTP_FAILURES_BEFORE_LOCK, until=until, at=at
+        ):
+            self._audit(
+                conn,
+                actor=_system(tenant_id),
+                action="sign_in.locked",
+                subject=subject,
+                data={"until": format_instant(until), "failures": failures},
+                occurred_at=at,
+                vault=vault,
+            )
+            self._alert(conn, AlertCode.SIGN_IN_LOCKED, str(user_id), vault=vault, at=at)
 
     # --- Sessions --------------------------------------------------------------------------
 
@@ -354,37 +630,21 @@ class AuthService:
                 giver_id=giver_id,
                 roles=frozenset({Role.GIVER}),
             )
-        if session.stepped_up_at is None or at - session.last_seen_at >= SESSION_IDLE_LIMIT:
+        if session.code_confirmed_at is None or at - session.last_seen_at >= SESSION_IDLE_LIMIT:
             return None
         user = repo.user_by_id(conn, tenant_id, UserId(session.subject_id))
         if user is None or user.status is not UserStatus.ACTIVE:
             return None
-        roles = frozenset(Role(r) for r in repo.user_roles(conn, tenant_id, user.id))
+        roles = frozenset(Role(r) for r in repo.user_roles(conn, tenant_id, user.id, at))
         repo.touch_session(conn, tenant_id, session.id, at)
+        stepped = session.stepped_up_at
         return Principal(
             kind=PrincipalKind.USER,
             tenant_id=tenant_id,
             user_id=user.id,
             roles=roles,
-            stepped_up=session.stepped_up_at <= at < session.stepped_up_at + STEP_UP_MAX_AGE,
+            stepped_up=stepped is not None and stepped <= at < stepped + STEP_UP_MAX_AGE,
         )
-
-    def pending_user_for(self, conn: Conn, token: str, *, at: datetime) -> UserId | None:
-        """The user of a session that has not yet confirmed a code and may still do so
-        (within ``LOGIN_LINK_LIFETIME`` of the link). I1 needs it to call ``enrol_totp`` and
-        to show the code form; it is never a principal. (Extension of the contract.)"""
-        tenant_id = _church(conn)
-        if not is_token_shaped(token):
-            return None
-        session = repo.live_session(conn, tenant_id, token_hash(token), at)
-        if (
-            session is None
-            or session.subject_kind is not SubjectKind.USER
-            or session.stepped_up_at is not None
-            or at - session.created_at >= LOGIN_LINK_LIFETIME
-        ):
-            return None
-        return UserId(session.subject_id)
 
     def sign_out(self, conn: Conn, token: str, *, at: datetime) -> None:
         tenant_id = _church(conn)
@@ -395,34 +655,37 @@ class AuthService:
         tenant_id = _church(conn)
         if principal.tenant_id != tenant_id:
             raise PermissionDenied("not this church's principal")
-        if principal.kind is PrincipalKind.GIVER:
-            return repo.revoke_sessions_of(
-                conn, tenant_id, giver_id=principal.giver_id, user_id=None, at=at
-            )
-        if principal.kind is PrincipalKind.USER:
-            return repo.revoke_sessions_of(
-                conn, tenant_id, giver_id=None, user_id=principal.user_id, at=at
-            )
-        raise InvalidInput("only givers and church users have sessions")
+        if principal.kind not in {PrincipalKind.GIVER, PrincipalKind.USER}:
+            raise InvalidInput("only givers and church users have sessions")
+        return self._end_everything(
+            conn, tenant_id, giver_id=principal.giver_id, user_id=principal.user_id, at=at
+        )
+
+    def _end_everything(
+        self,
+        conn: Conn,
+        tenant_id: TenantId,
+        *,
+        giver_id: GiverId | None,
+        user_id: UserId | None,
+        at: datetime,
+    ) -> int:
+        """Revoke every session and use up every unused link of one person (review L1)."""
+        repo.use_up_links_of(conn, tenant_id, giver_id=giver_id, user_id=user_id, at=at)
+        return repo.revoke_sessions_of(conn, tenant_id, giver_id=giver_id, user_id=user_id, at=at)
 
     # --- Church users (P09 is the only writer of ``users``) --------------------------------
 
     def invite_user(
-        self, conn: Conn, *, email: str, name: str, vault: KeyVault, at: datetime
+        self, conn: Conn, *, name: str, email: str, vault: KeyVault, at: datetime
     ) -> UserId:
-        """Record a new church user as ``invited`` with their name and email sealed and the
-        email's blind index; they then sign in with ``request_user_link`` and enrol. The
-        caller has already had ``MANAGE_USERS`` allowed by ``authz.decide`` and writes the
-        audit entry; roles are granted separately through P10's ``RolesApi``. ``Conflict`` if
-        the church already has a user with this email. (Extension: ``AuthApi`` has no way to
-        create a user although P09 is the only writer of ``users``.)"""
         tenant_id = _church(conn)
         address = check_email(email)
         person = _check_name(name)
-        version = repo.current_index_key_version(conn, tenant_id)
-        if version is None:
-            raise Conflict("the church has no index key yet")
-        bidx = self._blind_index(
+        # The index and its key version come from one call, under the shared key lock, so a
+        # rotation cannot commit in between (review auth M5).
+        self._share_keys(conn, tenant_id)
+        bidx, version = self._index_versioned(
             address, tenant_id=tenant_id, purpose=IndexPurpose.USER_EMAIL, vault=vault, conn=conn
         )
         identity = self._seal(
@@ -444,24 +707,109 @@ class AuthService:
             raise Conflict("the church already has a user with this email")
         return user_id
 
-    def disable_user(self, conn: Conn, user_id: UserId, *, at: datetime) -> int:
-        """Disable a church user and revoke every session they have; returns how many.
-        ``NotFound`` for an unknown user. The caller has had ``MANAGE_USERS`` allowed and
-        writes the audit entry. (Extension of the contract.)"""
+    def disable_user(self, conn: Conn, user_id: UserId, *, at: datetime) -> None:
         tenant_id = _church(conn)
         if not repo.disable_user(conn, tenant_id, user_id, at):
             raise NotFound("no such user")
-        return repo.revoke_sessions_of(conn, tenant_id, giver_id=None, user_id=user_id, at=at)
+        self._end_everything(conn, tenant_id, giver_id=None, user_id=user_id, at=at)
+
+    def reset_authenticator(
+        self,
+        conn: Conn,
+        user_id: UserId,
+        *,
+        by: Principal,
+        at: datetime,
+        vault: KeyVault | None = None,
+    ) -> None:
+        """As the contract says. The audit entry and the emails need the key vault, which the
+        contract's signature leaves out (hand-back, shared problems): pass ``vault=`` here or
+        give ``AuthService`` one; without either it is ``InvalidInput`` before any change."""
+        keys = vault or self._vault
+        if keys is None:
+            raise InvalidInput("resetting an authenticator needs the key vault")
+        tenant_id = _church(conn)
+        if by.tenant_id != tenant_id:
+            raise PermissionDenied("not this church's principal")
+        user = repo.user_by_id(conn, tenant_id, user_id)
+        if user is None:
+            raise NotFound("no such user")
+        officers = repo.active_officers(conn, tenant_id, at)
+        if by.kind is PrincipalKind.USER:
+            if by.user_id == user_id:
+                raise PermissionDenied("another officer resets your authenticator")
+            if by.user_id not in officers or not by.stepped_up:
+                raise PermissionDenied("an officer with a fresh code resets an authenticator")
+        elif by.kind is PrincipalKind.OPERATOR:
+            if officers != {user_id}:
+                raise PermissionDenied("the operator resets only a church's only officer")
+        else:
+            raise PermissionDenied("an officer or the operator resets an authenticator")
+        if user.status is UserStatus.DISABLED:
+            raise Conflict("a disabled user is not reset")
+        repo.reset_user(conn, tenant_id, user_id, at)
+        self._end_everything(conn, tenant_id, giver_id=None, user_id=user_id, at=at)
+        by_operator = by.kind is PrincipalKind.OPERATOR
+        seq = self._audit(
+            conn,
+            actor=by,
+            action="user.authenticator_reset",
+            subject=SubjectRef("user", str(user_id)),
+            data={"by_operator": by_operator},
+            occurred_at=at,
+            vault=keys,
+        )
+        self._alert(conn, AlertCode.AUTHENTICATOR_RESET, str(user_id), vault=keys, at=at)
+        if by_operator:
+            self._enqueue_email(
+                conn,
+                kind=TemplateKind.OPERATOR_ACCESS_NOTICE,
+                recipient=Recipient(RecipientKind.OFFICERS),
+                params={"audit_seq": seq},
+                vault=keys,
+                at=at,
+            )
 
     def purge_expired(self, conn: Conn, *, at: datetime) -> int:
-        """Delete links that have expired and sessions that ended (expired or revoked) more
-        than a day before ``at``; returns how many rows went. For a periodic job."""
+        """Delete expired links, sessions that ended more than a day ago, sign-in requests
+        finished more than a day ago (or never processed and long stale), and rate-limit
+        buckets older than two of the longest windows, whatever their key (review L2)."""
         tenant_id = _church(conn)
-        removed = repo.delete_expired_login_tokens(conn, tenant_id, at)
-        return removed + repo.delete_finished_sessions(conn, tenant_id, at - _PURGE_GRACE)
+        return (
+            repo.delete_expired_login_tokens(conn, tenant_id, at)
+            + repo.delete_finished_sessions(conn, tenant_id, at - _PURGE_GRACE)
+            + repo.delete_old_sign_in_requests(
+                conn,
+                tenant_id,
+                finished_before=at - _PURGE_GRACE,
+                queued_before=at - SIGN_IN_REQUEST_LIFETIME - _PURGE_GRACE,
+            )
+            + repo.delete_old_church_buckets(conn, tenant_id, at - KEEP_CHURCH_BUCKETS)
+        )
 
+    # --- Key rotation (decision 24) --------------------------------------------------------
 
-_PURGE_GRACE: Final = timedelta(days=1)
+    def reindexers(self) -> list[Reindexer]:
+        return [
+            UserEmailReindexer(open_sealed=self._open, blind_index_versioned=self._index_versioned),
+            SignInRequestReindexer(),
+        ]
+
+    def resealers(self) -> list[Resealer]:
+        return [
+            UserColumnResealer(
+                "identity_sealed",
+                SealPurpose.USER_IDENTITY,
+                seal=self._seal,
+                open_sealed=self._open,
+            ),
+            UserColumnResealer(
+                "totp_secret_sealed",
+                SealPurpose.USER_TOTP_SEED,
+                seal=self._seal,
+                open_sealed=self._open,
+            ),
+        ]
 
 
 def _church(conn: Conn) -> TenantId:
@@ -469,3 +817,10 @@ def _church(conn: Conn) -> TenantId:
     if tenant_id is None:
         raise InvalidInput("sign-in works only inside a church's transaction")
     return tenant_id
+
+
+if TYPE_CHECKING:
+
+    def _implements_the_contract(service: AuthService) -> AuthApi:
+        """mypy checks here that ``AuthService`` is an ``AuthApi``."""
+        return service

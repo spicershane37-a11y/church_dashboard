@@ -16,14 +16,15 @@ from giving.contracts.ratelimit import RATE_LIMITS, LimitPurpose, LimitScope, wi
 from giving.contracts.vault import IndexPurpose
 from giving.core.errors import InvalidInput
 from giving.db.tx import service_tx, tenant_tx
-from tests.auth.conftest import Kit, fake_blind_index
+from giving.vault import blind_index
+from tests.auth.conftest import Kit
 
 CHURCH_PURPOSES = [p for p, lim in RATE_LIMITS.items() if lim.scope is LimitScope.CHURCH]
 GLOBAL_PURPOSES = [p for p, lim in RATE_LIMITS.items() if lim.scope is LimitScope.GLOBAL]
 
 
 def _limiter() -> DbRateLimiter:
-    return DbRateLimiter(blind_index=fake_blind_index)
+    return DbRateLimiter(blind_index=blind_index)
 
 
 @pytest.mark.parametrize("purpose", CHURCH_PURPOSES)
@@ -46,7 +47,7 @@ def test_a_church_limit_allows_exactly_its_hits_per_window(kit: Kit, purpose: Li
     assert sorted(int(r[1]) for r in rows) == [1, limit.max_hits + 3]
     # The key is the church's blind index of "<purpose>|<value>", never the value.
     with tenant_tx(kit.pool, church.tenant_id) as conn:
-        expected = fake_blind_index(
+        expected = blind_index(
             f"{purpose.value}|192.0.2.44",
             tenant_id=church.tenant_id,
             purpose=IndexPurpose.RATE_LIMIT,
@@ -156,3 +157,38 @@ def test_the_window_turns_on_the_clock_not_on_the_first_hit(kit: Kit) -> None:
     kit.clock.advance(timedelta(seconds=1))
     with tenant_tx(kit.pool, church.tenant_id) as conn:
         assert limiter.hit(conn, purpose, "u", now=kit.now(), vault=kit.vault)
+
+
+def test_purge_clears_old_buckets_of_its_own_scope_whatever_their_key(kit: Kit) -> None:
+    """Review auth L2: buckets whose key is never hit again are still cleared."""
+    church = kit.church()
+    limiter = _limiter()
+    value = "198.51.100.250"
+    with tenant_tx(kit.pool, church.tenant_id) as conn:
+        limiter.hit(conn, LimitPurpose.SIGN_IN_ATTEMPT_PER_ADDRESS, value, now=kit.now(),
+                    vault=kit.vault)  # fmt: skip
+    with service_tx(kit.pool) as conn:
+        limiter.hit(conn, LimitPurpose.WEBHOOK_PER_ADDRESS, value, now=kit.now(), vault=kit.vault)
+    key = global_bucket_key(LimitPurpose.WEBHOOK_PER_ADDRESS, value, kit.vault)
+    kit.clock.advance(timedelta(hours=1, minutes=59))
+    with tenant_tx(kit.pool, church.tenant_id) as conn:
+        assert limiter.purge(conn, at=kit.now()) == 0  # two hours not yet passed
+    with service_tx(kit.pool) as conn:
+        limiter.purge(conn, at=kit.now())
+        assert conn.execute(
+            "select count(*) from rate_buckets_global where bucket_key = %s", (key,)
+        ).fetchone() == (1,)
+    kit.clock.advance(timedelta(minutes=1, seconds=1))
+    with tenant_tx(kit.pool, church.tenant_id) as conn:
+        assert limiter.purge(conn, at=kit.now()) == 1
+        assert conn.execute("select count(*) from rate_buckets").fetchone() == (0,)
+    with service_tx(kit.pool) as conn:
+        assert limiter.purge(conn, at=kit.now()) >= 1
+        assert conn.execute(
+            "select count(*) from rate_buckets_global where bucket_key = %s", (key,)
+        ).fetchone() == (0,)
+
+
+def test_purge_needs_a_church_or_service_transaction(kit: Kit) -> None:
+    with kit.pool.connection() as conn, conn.transaction(), pytest.raises(InvalidInput):
+        _limiter().purge(conn, at=kit.now())

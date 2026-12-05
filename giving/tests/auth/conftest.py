@@ -1,255 +1,218 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Small in-test fakes of the packages P09 calls (P02's vault functions and ``GiversApi``,
-P11's ``enqueue_email``), and helpers that sign people in.
+"""Sign-in tests run against the real neighbouring packages (DECISIONS-AFTER-REVIEW R6):
+P02's vault, sealing, blind index and ``Givers``, P11's ``Outbox``, P10's audit writer and
+roles, through ``tests/fixtures/real_stack.py``. Nothing here accepts what a real neighbour
+would refuse.
 
-The fakes are faithful where it matters to sign-in: sealing is real AES-GCM bound to the
-church and purpose (so a value sealed for one church does not open for another), the blind
-index is a keyed hash bound to the church, and ``enqueue_email`` records what it was asked
-to send so a test can read the link's token as the email would carry it. All keys are
-obviously fake constants.
+A test reads a sign-in link the way the email would carry it: the outbox row's sealed
+parameters, opened with the church's key. ``Kit.process`` runs the sign-in queue worker and
+remembers, in order, every sign-in email it caused.
 """
 
 from __future__ import annotations
 
-import hashlib
-import hmac
 import itertools
-import secrets
-from collections.abc import Mapping
+import json
 from dataclasses import dataclass, field
 from datetime import datetime
 from urllib.parse import parse_qs, urlparse
 
 import pytest
-from cryptography.exceptions import InvalidTag
-from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from giving.auth import AuthService, DbRateLimiter, totp
+from giving.auth import AuthService, totp
 from giving.contracts.auth import NewSession
 from giving.contracts.authz import Principal
-from giving.contracts.email import Recipient, TemplateKind
-from giving.contracts.givers import GiverRecord
-from giving.contracts.ledger import GiverStatus
-from giving.contracts.vault import (
-    IndexPurpose,
-    KeyVault,
-    Sealed,
-    SealPurpose,
-    WrappedKey,
-    aad_for,
-    index_message,
-)
+from giving.contracts.states import SubjectKind
+from giving.contracts.vault import Sealed, SealPurpose
 from giving.core.clock import FakeClock
-from giving.core.errors import InvalidInput
-from giving.core.ids import GiverId, OutboxEmailId, TenantId, UserId, new_uuid
-from giving.db.pool import Conn, Pool
-from giving.db.tx import tenant_tx
+from giving.core.ids import GiverId, TenantId, UserId
+from giving.db.pool import Pool
+from giving.db.tx import service_tx, tenant_tx
+from giving.vault import LocalKeyVault, ensure_church_keys, open_sealed
 from tests.fixtures.factories import (
     Church,
-    fake_bidx,
+    church_name,
+    church_profile,
     giver_email,
     grant_role_row,
-    make_church,
+    next_church_number,
     user_email,
 )
-
-FAKE_SEAL_ROOT = b"FAKE-test-seal-root-not-a-secret"
-FAKE_INDEX_ROOT = b"FAKE-test-index-root-not-a-secret"
-FAKE_SERVICE_MAC_KEY = b"FAKE-test-service-mac-not-a-secret"
+from tests.fixtures.real_stack import RealStack
 
 _numbers = itertools.count(500)
 
 
-# --- P02 fakes ------------------------------------------------------------------------------
+@dataclass(frozen=True)
+class SentLink:
+    """One sign-in email as the outbox holds it."""
 
-
-class FakeVault:
-    """``KeyVault``: only ``service_mac`` is used by P09."""
-
-    def wrap(self, data_key: bytes, tenant_id: TenantId) -> WrappedKey:  # pragma: no cover
-        raise NotImplementedError
-
-    def unwrap(self, wrapped: WrappedKey, tenant_id: TenantId) -> bytes:  # pragma: no cover
-        raise NotImplementedError
-
-    def service_mac(self, message: bytes) -> bytes:
-        return hmac.new(FAKE_SERVICE_MAC_KEY, message, hashlib.sha256).digest()
-
-
-def _seal_key(tenant_id: TenantId) -> bytes:
-    return hashlib.sha256(FAKE_SEAL_ROOT + tenant_id.bytes).digest()
-
-
-def fake_seal(
-    plaintext: bytes, *, tenant_id: TenantId, purpose: SealPurpose, vault: KeyVault, conn: Conn
-) -> Sealed:
-    nonce = secrets.token_bytes(12)
-    ct = AESGCM(_seal_key(tenant_id)).encrypt(nonce, plaintext, aad_for(tenant_id, purpose, 1))
-    return Sealed(key_version=1, nonce=nonce, ciphertext=ct)
-
-
-def fake_open(
-    sealed: Sealed, *, tenant_id: TenantId, purpose: SealPurpose, vault: KeyVault, conn: Conn
-) -> bytes:
-    try:
-        return AESGCM(_seal_key(tenant_id)).decrypt(
-            sealed.nonce, sealed.ciphertext, aad_for(tenant_id, purpose, sealed.key_version)
-        )
-    except InvalidTag as exc:
-        raise InvalidInput("the sealed value does not open here") from exc
-
-
-def fake_blind_index(
-    value: str, *, tenant_id: TenantId, purpose: IndexPurpose, vault: KeyVault, conn: Conn
-) -> bytes:
-    key = hashlib.sha256(FAKE_INDEX_ROOT + tenant_id.bytes).digest()
-    return hmac.new(key, index_message(purpose, value), hashlib.sha256).digest()
-
-
-class FakeGivers:
-    """``GiversApi.find_by_email`` over the givers rows the tests insert (``add_giver``)."""
-
-    def __init__(self) -> None:
-        self.lookups = 0
-
-    def find_by_email(self, conn: Conn, *, email: str, vault: KeyVault) -> GiverRecord | None:
-        self.lookups += 1
-        row = conn.execute(
-            "select id, status, processor_customer_ref, created_at from givers"
-            " where email_bidx = %s",
-            (fake_bidx(IndexPurpose.GIVER_EMAIL, email),),
-        ).fetchone()
-        if row is None:
-            return None
-        return GiverRecord(GiverId(row[0]), GiverStatus(row[1]), row[2], row[3])
-
-
-# --- P11 fake -------------------------------------------------------------------------------
-
-
-@dataclass
-class QueuedEmail:
     tenant_id: TenantId
-    kind: TemplateKind
-    recipient: Recipient
-    params: Mapping[str, object]
-    at: datetime
-
-
-@dataclass
-class FakeOutbox:
-    """``EnqueueEmail``: records each request, as the email would carry it."""
-
-    queued: list[QueuedEmail] = field(default_factory=list)
-
-    def __call__(
-        self,
-        conn: Conn,
-        *,
-        kind: TemplateKind,
-        recipient: Recipient,
-        params: Mapping[str, object],
-        vault: KeyVault,
-        at: datetime,
-        send_after: datetime | None = None,
-    ) -> OutboxEmailId | None:
-        row = conn.execute("select app_tenant_id()").fetchone()
-        assert row is not None
-        self.queued.append(QueuedEmail(TenantId(row[0]), kind, recipient, dict(params), at))
-        return OutboxEmailId(new_uuid())
-
-    def last_token(self) -> str:
-        token = self.queued[-1].params["token"]
-        assert isinstance(token, str)
-        return token
-
-
-# --- Fixtures -------------------------------------------------------------------------------
+    kind: str
+    address: str
+    login_token_id: str
+    token: str
 
 
 @dataclass
 class Kit:
-    """Everything a sign-in test needs."""
+    """Everything a sign-in test needs, on the real stack."""
 
-    pool: Pool
-    clock: FakeClock
-    auth: AuthService
-    outbox: FakeOutbox
-    givers: FakeGivers
-    vault: FakeVault
+    stack: RealStack
+    sent: list[SentLink] = field(default_factory=list)
+
+    @property
+    def pool(self) -> Pool:
+        return self.stack.pool
+
+    @property
+    def clock(self) -> FakeClock:
+        return self.stack.clock
+
+    @property
+    def auth(self) -> AuthService:
+        return self.stack.auth
+
+    @property
+    def vault(self) -> LocalKeyVault:
+        return self.stack.vault
 
     def now(self) -> datetime:
         return self.clock.now()
 
+    # --- Churches and people -------------------------------------------------------------
+
     def church(self) -> Church:
-        church = make_church(self.pool, self.clock)
-        with tenant_tx(self.pool, church.tenant_id) as conn:
-            conn.execute(
-                "insert into tenant_keys (tenant_id, kind, version, kek_id, kek_version,"
-                " wrapped_key, created_at) values (%s, 'index', 1, 'local-test', 1, %s, %s)",
-                (church.tenant_id, b"FAKE-wrapped", self.now()),
+        """A pending church with its first data keys, made through P01 and P02."""
+        n = next_church_number()
+        slug = f"test-church-{n:03d}"
+        with service_tx(self.pool) as conn:
+            tenant_id = self.stack.tenancy.create_church(
+                conn,
+                slug=slug,
+                display_name=church_name(n),
+                time_zone="America/New_York",
+                at=self.now(),
+                profile=church_profile(n),
             )
-        return church
+        with tenant_tx(self.pool, tenant_id) as conn:
+            ensure_church_keys(conn, tenant_id, vault=self.vault, at=self.now())
+        return Church(tenant_id=tenant_id, number=n, slug=slug)
 
     def add_giver(self, church: Church, *, status: str = "active") -> tuple[GiverId, str]:
-        n = next(_numbers)
-        email = giver_email(n)
-        now = self.now()
+        """A giver made by P02; ``status`` other than active is set as P02's own rows hold
+        it (P02 has no call that disables a giver)."""
+        email = giver_email(next(_numbers))
         with tenant_tx(self.pool, church.tenant_id) as conn:
-            row = conn.execute(
-                "insert into givers (tenant_id, email_bidx, email_bidx_key_version,"
-                " identity_sealed, status, created_at, updated_at)"
-                " values (%s, %s, 1, %s, %s, %s, %s) returning id",
-                (
-                    church.tenant_id,
-                    fake_bidx(IndexPurpose.GIVER_EMAIL, email),
-                    b"FAKE-sealed-identity",
-                    status,
-                    now,
-                    now,
-                ),
-            ).fetchone()
-        assert row is not None
-        return GiverId(row[0]), email
+            giver = self.stack.givers.find_or_create_by_email(
+                conn, email=email, name="Test Giver 500", vault=self.vault, at=self.now()
+            )
+            if status != "active":
+                conn.execute("update givers set status = %s where id = %s", (status, giver.id))
+        return giver.id, email
+
+    def invite(self, church: Church, *, email: str | None = None) -> tuple[UserId, str]:
+        address = email or user_email(next(_numbers))
+        with tenant_tx(self.pool, church.tenant_id) as conn:
+            user_id = self.auth.invite_user(
+                conn, email=address, name="Test Officer 500", vault=self.vault, at=self.now()
+            )
+        return user_id, address
+
+    # --- Links ---------------------------------------------------------------------------
+
+    def ask(
+        self, church: Church, email: str, kind: SubjectKind, *, address: str = "192.0.2.1"
+    ) -> None:
+        """``request_link`` only (the queue is not run)."""
+        with tenant_tx(self.pool, church.tenant_id) as conn:
+            self.auth.request_link(
+                conn, email=email, kind=kind, client_address=address, vault=self.vault,
+                at=self.now(),
+            )  # fmt: skip
+
+    def process(self, church: Church, *, at: datetime | None = None) -> int:
+        """Run the queue worker once and remember the sign-in emails it queued."""
+        with tenant_tx(self.pool, church.tenant_id) as conn:
+            before = {r[0] for r in conn.execute("select id from outbox_emails").fetchall()}
+            done = self.auth.process_sign_in_requests(conn, vault=self.vault, at=at or self.now())
+            rows = conn.execute(
+                "select id, kind, recipient_sealed, params_sealed from outbox_emails"
+                " where kind in ('giver_sign_in_link', 'user_sign_in_link')"
+                " order by created_at, dedupe_key"
+            ).fetchall()
+            for row_id, kind, recipient, params in rows:
+                if row_id in before:
+                    continue
+                opened = json.loads(self._open(conn, church, params, SealPurpose.OUTBOX_PARAMS))
+                self.sent.append(
+                    SentLink(
+                        tenant_id=church.tenant_id,
+                        kind=str(kind),
+                        address=self._open(conn, church, recipient, SealPurpose.OUTBOX_RECIPIENT),
+                        login_token_id=opened["login_token_id"],
+                        token=opened["token"],
+                    )
+                )
+        return done
+
+    def _open(self, conn: object, church: Church, sealed: bytes, purpose: SealPurpose) -> str:
+        return open_sealed(
+            Sealed.decode(bytes(sealed)),
+            tenant_id=church.tenant_id,
+            purpose=purpose,
+            vault=self.vault,
+            conn=conn,  # type: ignore[arg-type]
+        ).decode()
 
     def request_giver_link(self, church: Church, email: str, *, address: str = "192.0.2.1") -> None:
-        with tenant_tx(self.pool, church.tenant_id) as conn:
-            self.auth.request_giver_link(
-                conn, email=email, client_address=address, vault=self.vault, at=self.now()
-            )
+        self.ask(church, email, SubjectKind.GIVER, address=address)
+        self.process(church)
 
     def request_user_link(self, church: Church, email: str, *, address: str = "192.0.2.1") -> None:
-        with tenant_tx(self.pool, church.tenant_id) as conn:
-            self.auth.request_user_link(
-                conn, email=email, client_address=address, vault=self.vault, at=self.now()
-            )
+        self.ask(church, email, SubjectKind.USER, address=address)
+        self.process(church)
 
-    def redeem(self, church: Church, token: str, *, previous: str | None = None) -> NewSession:
+    def last_token(self) -> str:
+        return self.sent[-1].token
+
+    def redeem(
+        self,
+        church: Church,
+        token: str,
+        *,
+        expect: SubjectKind = SubjectKind.GIVER,
+        previous: str | None = None,
+        at: datetime | None = None,
+    ) -> NewSession:
         with tenant_tx(self.pool, church.tenant_id) as conn:
-            return self.auth.redeem_link(conn, token=token, at=self.now(), previous_token=previous)
+            return self.auth.redeem_link(
+                conn, token=token, expect=expect, at=at or self.now(), previous_token=previous
+            )
 
     def giver_session(self, church: Church, email: str) -> NewSession:
         self.request_giver_link(church, email)
-        return self.redeem(church, self.outbox.last_token())
+        return self.redeem(church, self.last_token())
 
-    def invite(self, church: Church) -> tuple[UserId, str]:
-        email = user_email(next(_numbers))
-        with tenant_tx(self.pool, church.tenant_id) as conn:
-            user_id = self.auth.invite_user(
-                conn, email=email, name="Test Officer 500", vault=self.vault, at=self.now()
-            )
-        return user_id, email
+    def user_link_session(self, church: Church, email: str) -> NewSession:
+        self.request_user_link(church, email)
+        return self.redeem(church, self.last_token(), expect=SubjectKind.USER)
 
-    def enrol(self, church: Church, user_id: UserId) -> str:
-        """Enrol and return the secret, read from the provisioning address."""
+    # --- Codes ---------------------------------------------------------------------------
+
+    def enrol(self, church: Church, session_token: str) -> str:
+        """Enrol through the pending session and return the secret, read from the
+        provisioning address."""
         with tenant_tx(self.pool, church.tenant_id) as conn:
-            uri = self.auth.enrol_totp(conn, user_id, vault=self.vault, at=self.now())
+            uri = self.auth.enrol_totp(conn, session_token, vault=self.vault, at=self.now())
         return parse_qs(urlparse(uri).query)["secret"][0]
 
     def code(self, secret: str, *, offset: int = 0) -> str:
         return totp.code_for(secret, totp.step_at(self.now()) + offset)
 
-    def confirm(self, church: Church, token: str, code: str, *, step_up: bool = False) -> bool:
+    def confirm(
+        self, church: Church, token: str, code: str, *, step_up: bool = False
+    ) -> NewSession | None:
         with tenant_tx(self.pool, church.tenant_id) as conn:
             return self.auth.confirm_totp(
                 conn, token, code, vault=self.vault, at=self.now(), step_up=step_up
@@ -261,10 +224,6 @@ class Kit:
         with tenant_tx(self.pool, church.tenant_id) as conn:
             return self.auth.principal_for(conn, tenant or church.tenant_id, token, at=self.now())
 
-    def user_link_session(self, church: Church, email: str) -> NewSession:
-        self.request_user_link(church, email)
-        return self.redeem(church, self.outbox.last_token())
-
     def signed_in_user(
         self, church: Church, *, roles: tuple[str, ...] = ("officer",)
     ) -> SignedInUser:
@@ -272,10 +231,30 @@ class Kit:
         with tenant_tx(self.pool, church.tenant_id) as conn:
             for role in roles:
                 grant_role_row(conn, user_id, role, self.clock)
-        session = self.user_link_session(church, email)
-        secret = self.enrol(church, user_id)
-        assert self.confirm(church, session.token, self.code(secret))
+        pending = self.user_link_session(church, email)
+        secret = self.enrol(church, pending.token)
+        session = self.confirm(church, pending.token, self.code(secret))
+        assert session is not None
         return SignedInUser(user_id, email, secret, session)
+
+    # --- Reading rows --------------------------------------------------------------------
+
+    def audit_actions(self, church: Church) -> list[tuple[str, str, dict[str, object]]]:
+        """``(action, subject id, data)`` of every audit entry, in order."""
+        with tenant_tx(self.pool, church.tenant_id) as conn:
+            rows = conn.execute("select action, subject_id, data from audit_log order by seq")
+            return [
+                (str(a), str(s), json.loads(d) if isinstance(d, str) else d) for a, s, d in rows
+            ]
+
+    def alerts(self, church: Church) -> list[str]:
+        """The de-duplication keys of every officer alert and notice queued."""
+        with tenant_tx(self.pool, church.tenant_id) as conn:
+            rows = conn.execute(
+                "select dedupe_key from outbox_emails"
+                " where kind in ('officer_alert', 'operator_access_notice') order by dedupe_key"
+            ).fetchall()
+        return [str(r[0]) for r in rows]
 
 
 @dataclass
@@ -287,15 +266,5 @@ class SignedInUser:
 
 
 @pytest.fixture
-def kit(app_pool: Pool, clock: FakeClock) -> Kit:
-    outbox = FakeOutbox()
-    givers = FakeGivers()
-    auth = AuthService(
-        givers=givers,
-        enqueue_email=outbox,
-        seal=fake_seal,
-        open_sealed=fake_open,
-        blind_index=fake_blind_index,
-        rate_limiter=DbRateLimiter(blind_index=fake_blind_index),
-    )
-    return Kit(app_pool, clock, auth, outbox, givers, FakeVault())
+def kit(real_stack: RealStack) -> Kit:
+    return Kit(real_stack)
