@@ -56,7 +56,7 @@ def test_the_processor_interface_has_no_method_that_can_move_money() -> None:
         "fetch_checkout",
         "charge_saved",
         "fetch_payment",
-        "find_payment_by_idempotency_key",
+        "find_payment_for_attempt",
         "verify_webhook",
         "fetch_event_object",
         "list_events_since",
@@ -116,6 +116,7 @@ def checkout(**changes: object) -> CheckoutRequest:
         "amount_cents": Cents(5000),
         "method_kinds": (MethodKind.BANK, MethodKind.CARD),
         "reference": "gift-1",
+        "attempt_reference": "attempt-1",
         "customer_ref": None,
         "success_url": "https://church.example.org/give/done",
         "cancel_url": "https://church.example.org/give",
@@ -128,8 +129,11 @@ def checkout(**changes: object) -> CheckoutRequest:
 
 def test_a_valid_checkout_request_is_accepted() -> None:
     assert checkout().amount_cents == 5000
-    assert checkout(mode=CheckoutMode.SETUP, amount_cents=None).amount_cents is None
+    setup = checkout(mode=CheckoutMode.SETUP, amount_cents=None, attempt_reference=None)
+    assert setup.amount_cents is None
     assert checkout(expires_at=NOW).expires_at == NOW
+    covered = checkout(covers_fee=True, method_kinds=(MethodKind.BANK,))
+    assert covered.covers_fee
 
 
 @pytest.mark.parametrize(
@@ -140,6 +144,17 @@ def test_a_valid_checkout_request_is_accepted() -> None:
         {"amount_cents": -5},
         {"amount_cents": True},
         {"mode": CheckoutMode.SETUP},
+        {"mode": CheckoutMode.SETUP, "amount_cents": None},
+        {
+            "mode": CheckoutMode.SETUP,
+            "amount_cents": None,
+            "attempt_reference": None,
+            "covers_fee": True,
+            "method_kinds": (MethodKind.CARD,),
+        },
+        {"attempt_reference": None},
+        {"attempt_reference": " a"},
+        {"covers_fee": True},
         {"method_kinds": ()},
         {"method_kinds": (MethodKind.CARD, MethodKind.CARD)},
         {"reference": ""},
@@ -203,7 +218,7 @@ def payment(**changes: object) -> PaymentState:
         "status": PaymentStatus.SUCCEEDED,
         "amount_cents": Cents(5000),
         "reference": "gift-1",
-        "idempotency_key": "gift-1-attempt-1",
+        "attempt_reference": "attempt-1",
         "customer_ref": "cus_FAKE1",
         "payment_method_ref": "pm_FAKE1",
         "method_kind": MethodKind.CARD,

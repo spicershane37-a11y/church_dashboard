@@ -14,12 +14,16 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from datetime import datetime
 from enum import StrEnum
-from typing import Final, Protocol
+from typing import TYPE_CHECKING, Final, Protocol
 
 from giving.contracts.reasons import AccessReason
 from giving.core.errors import InvalidInput
 from giving.core.ids import GiverId, TenantId, UserId
+
+if TYPE_CHECKING:
+    from giving.db.pool import Conn
 
 _LABEL = re.compile(r"^[a-z][a-z0-9_.-]{0,63}$")
 
@@ -62,6 +66,8 @@ class Action(StrEnum):
     OPERATE_SWITCHES = "operate_switches"  # the church's off switch, pause all recurring
     EXPORT_CHURCH_DATA = "export_church_data"  # everything, names included: granted to nobody
     #                                            by default; the church's policy must add it
+    # The program itself.
+    SEND_MESSAGE = "send_message"  # open a giver's or user's address to send them an email
 
 
 OWN_RECORD_ACTIONS: Final[frozenset[Action]] = frozenset(
@@ -102,7 +108,11 @@ MIN_REASON_LENGTH: Final = 10
 MIN_SMALL_GROUP_THRESHOLD: Final = 3
 """A total from fewer givers than this is always hidden; no church policy can lower it."""
 
-AUDITED: Final[frozenset[Action]] = frozenset(Action) - OWN_RECORD_ACTIONS
+SYSTEM_ACTIONS: Final[frozenset[Action]] = frozenset({Action.SEND_MESSAGE})
+"""The only actions a ``SYSTEM`` principal is ever allowed, and only a system principal:
+P11 opening a recipient's address to send them a message. No role holds them."""
+
+AUDITED: Final[frozenset[Action]] = frozenset(Action) - OWN_RECORD_ACTIONS - SYSTEM_ACTIONS
 """Every allowed action by a church user is written to the church's audit log."""
 
 
@@ -162,7 +172,7 @@ class Principal:
     from ``repr`` and only ever stored sealed). ``label`` names an operator or system actor
     (for example ``"scheduler"``): lower-case letters, digits, ``_ . -``.
 
-    How a request gets its principal is ``contracts.auth.SessionLookup``: the session row
+    How a request gets its principal is ``contracts.auth.AuthApi.principal_for``: the session row
     names a giver or a user; a user's roles are read from ``user_roles`` on every request,
     never kept in the session.
     """
@@ -374,6 +384,8 @@ class DecideFunction(Protocol):
     """The signature of ``authz.decide``. Pure: no database, no clock, no input or output.
 
     Rules it must apply, in order: a resource of another church is denied (``wrong_church``);
+    a ``SYSTEM`` principal is allowed exactly ``SYSTEM_ACTIONS`` (with no redaction and no
+    audit) and nothing else, and no other principal is ever allowed them;
     a reviewer is denied while ``reviewer_enabled`` is false; the action must be in the
     effective permissions of one of the principal's roles; own-record actions need
     ``resource.owner_giver_id == principal.giver_id``; ``REASON_REQUIRED`` actions need a
@@ -387,3 +399,19 @@ class DecideFunction(Protocol):
     def __call__(
         self, principal: Principal, action: Action, resource: Resource, policy: ChurchPolicy
     ) -> Decision: ...
+
+
+class RolesApi(Protocol):
+    """Granting and removing church roles (``user_roles``): P10, after ``decide`` allowed
+    ``MANAGE_USERS`` for ``by``. The only writer of ``user_roles``."""
+
+    def grant_role(
+        self, conn: Conn, user_id: UserId, role: Role, *, by: Principal, at: datetime
+    ) -> None:
+        """Grant ``role`` (never ``giver``). Refuses (``PermissionDenied``) ``steward`` for
+        ``by``'s own user id (decision D34; the database refuses it too). Audited."""
+        ...
+
+    def remove_role(
+        self, conn: Conn, user_id: UserId, role: Role, *, by: Principal, at: datetime
+    ) -> None: ...

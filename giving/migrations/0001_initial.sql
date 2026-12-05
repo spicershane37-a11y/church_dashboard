@@ -679,6 +679,14 @@ create function gifts_guard() returns trigger
           old.id
           using errcode = 'P0001';
       end if;
+      -- Decision D32: while a charge may still be in flight, the resolver rebuilds the
+      -- identical request from this row, so the method it names cannot change.
+      if old.status in ('processing', 'unknown')
+         and new.payment_method_id is distinct from old.payment_method_id then
+        raise exception 'gift % has a charge in flight; its payment method cannot change',
+          old.id
+          using errcode = 'P0001';
+      end if;
       -- M2, M3, M13: once succeeded, nothing about how it was paid changes.
       if old.succeeded_at is not null and (
            new.succeeded_at is distinct from old.succeeded_at

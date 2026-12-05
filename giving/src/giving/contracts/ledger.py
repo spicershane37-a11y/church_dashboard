@@ -10,11 +10,40 @@ allowed moves is generated from ``GIFT_TRANSITIONS`` and compared by a test.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import date, datetime
 from enum import StrEnum
-from typing import Final
+from typing import TYPE_CHECKING, Final, Protocol
 
+from giving.contracts.common import Page, PageRequest
+from giving.contracts.provider import CardBrand, FailureCode, Funding, MethodKind
+from giving.contracts.reasons import (
+    GiftEventReason,
+    RevocationReason,
+    UnmatchedReason,
+    UnmatchedResolution,
+)
+from giving.core.clock import local_date
 from giving.core.errors import InvalidInput
-from giving.core.ids import GiftId
+from giving.core.ids import (
+    AdjustmentId,
+    AttemptId,
+    AuthorizationId,
+    FundId,
+    GiftId,
+    GiverId,
+    PaymentMethodId,
+    ProviderAccountId,
+    ScheduleId,
+    UserId,
+)
+from giving.core.money import Cents, SignedCents
+
+if TYPE_CHECKING:
+    from giving.contracts.settings import FeeRate
+    from giving.contracts.vault import KeyVault
+    from giving.db.pool import Conn
 
 
 class GiftStatus(StrEnum):
@@ -258,3 +287,340 @@ id) are two rows, and the same processor event recorded twice is refused. An adj
 needs a ``succeeded`` gift and is never larger than the gift's total; the sum over a gift
 is checked by the reconcile self-check (P08), not by the database, because the processor
 can report overlapping corrections in either order."""
+
+
+# --- The date a gift counts on (review H6) --------------------------------------------------
+
+
+def effective_date_for(
+    method_kind: MethodKind, initiated_at: datetime, succeeded_at: datetime, zone: str
+) -> date:
+    """The date a succeeded gift is shown on under (``gifts.effective_date``), in the
+    church's time zone ``zone`` (PLAN 4.5). **The only rule**; P03 calls it when a gift
+    moves to ``succeeded`` and nobody else decides a gift's date.
+
+    * Card: the date it succeeded (PLAN 4.5 "card gifts by charge date").
+    * Bank: the date the debit was **initiated** (``PaymentState.created_at``): the giver
+      gave on that day though the money arrives days later. **Placeholder pending the
+      church's CPA** (PLAN 4.5 "bank gifts by the rule the CPA sets"); changing it changes
+      this one function.
+    """
+    when = succeeded_at if method_kind is MethodKind.CARD else initiated_at
+    return local_date(when, zone)
+
+
+# --- The ledger's own records ---------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class FundRecord:
+    id: FundId
+    name: str
+    description: str | None
+    status: FundStatus
+    created_at: datetime
+
+
+NO_CENTS: Final = Cents(0)
+
+
+@dataclass(frozen=True, slots=True)
+class NewGift:
+    """What ``create_gift`` needs. ``fee_rate`` and ``method_kind`` are required when
+    ``fee_cover_cents`` is above zero (the rate it was worked out with, for the books; one
+    method chosen before the hosted page). ``schedule_id`` and ``due_date`` go together; the
+    first gift of a schedule being set up has ``due_date == schedule.start_date``."""
+
+    giver_id: GiverId
+    fund_id: FundId
+    provider_account_id: ProviderAccountId
+    amount_cents: Cents
+    fee_cover_cents: Cents = NO_CENTS
+    fee_rate: FeeRate | None = None
+    method_kind: MethodKind | None = None
+    payment_method_id: PaymentMethodId | None = None
+    schedule_id: ScheduleId | None = None
+    due_date: date | None = None
+
+    def __post_init__(self) -> None:
+        if self.amount_cents <= 0 or not 0 <= self.fee_cover_cents <= self.amount_cents:
+            raise InvalidInput("a gift is above zero and its covered fee is at most the gift")
+        if (self.schedule_id is None) != (self.due_date is None):
+            raise InvalidInput("schedule_id and due_date go together")
+        if self.fee_cover_cents and (self.fee_rate is None or self.method_kind is None):
+            raise InvalidInput("a covered fee needs the rate and the one method it was for")
+
+
+@dataclass(frozen=True, slots=True)
+class GiftRecord:
+    """A gift row as the ledger returns it."""
+
+    id: GiftId
+    giver_id: GiverId
+    fund_id: FundId
+    schedule_id: ScheduleId | None
+    due_date: date | None
+    provider_account_id: ProviderAccountId
+    amount_cents: Cents
+    fee_cover_cents: Cents
+    total_cents: Cents
+    method_kind: MethodKind | None
+    payment_method_id: PaymentMethodId | None
+    status: GiftStatus
+    checkout_ref: str | None
+    payment_ref: str | None
+    next_attempt_on: date | None
+    effective_date: date | None
+    created_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class AttemptRecord:
+    id: AttemptId
+    gift_id: GiftId
+    attempt_no: int
+    kind: AttemptKind
+    provider_account_id: ProviderAccountId
+    amount_cents: Cents
+    idempotency_key: str
+    status: AttemptStatus
+    checkout_ref: str | None
+    payment_ref: str | None
+    failure_code: FailureCode | None
+    started_at: datetime
+    finished_at: datetime | None
+    next_check_at: datetime | None
+    check_count: int
+    needs_person: bool
+
+
+@dataclass(frozen=True, slots=True)
+class AttemptOutcome:
+    """What became of an attempt. ``failure_code`` is set exactly for ``failed`` and
+    ``requires_action``; ``payment_ref`` once the processor made a payment."""
+
+    status: AttemptStatus
+    payment_ref: str | None = None
+    failure_code: FailureCode | None = None
+    processor_code: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.status is AttemptStatus.STARTED:
+            raise InvalidInput("an outcome is not 'started'")
+        failed = self.status in {AttemptStatus.FAILED, AttemptStatus.REQUIRES_ACTION}
+        if failed != (self.failure_code is not None):
+            raise InvalidInput("failure_code is set exactly for failed and requires_action")
+
+
+@dataclass(frozen=True, slots=True)
+class PaymentFacts:
+    """What the processor reported about the payment that moved a gift (taken from
+    ``PaymentState``/``CheckoutResult``). ``payment_created_at`` feeds
+    ``effective_date_for``."""
+
+    payment_ref: str
+    method_kind: MethodKind
+    payment_created_at: datetime
+    payment_method_id: PaymentMethodId | None = None
+    funding: Funding | None = None
+    card_brand: CardBrand | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class FundTotal:
+    """Money for one fund in a period: gifts that succeeded with an ``effective_date`` in the
+    period, and adjustments with an ``effective_date`` in the period. ``giver_count`` is
+    the number of distinct givers behind the figures, for small-group hiding (P10 decides
+    what is shown; never this function)."""
+
+    fund_id: FundId
+    gifts_cents: Cents
+    adjustments_cents: SignedCents
+    net_cents: SignedCents
+    gift_count: int
+    giver_count: int
+
+
+@dataclass(frozen=True, slots=True)
+class StatementLine:
+    """One gift on a giver's statement: succeeded, not wholly refunded or returned."""
+
+    gift_id: GiftId
+    effective_date: date
+    amount_cents: Cents  # the gift itself, after adjustments; the covered fee is included
+    fund_id: FundId
+
+
+class LedgerApi(Protocol):
+    """The ledger (P03, ``giving.ledger``): funds, gifts, attempts, events, adjustments,
+    authorizations, unmatched payments and totals. Every function takes the caller's
+    ``tenant_tx`` connection and writes nothing outside it. Times come from the caller's
+    ``Clock`` (``at``). Errors: ``NotFound`` (no such row in this church), ``Conflict``
+    (the status machine or a uniqueness rule says no), ``InvalidInput``.
+
+    **The ledger is the only writer of ``gifts``, ``gift_attempts``, ``gift_events``,
+    ``adjustments``, ``authorizations``, ``funds`` and ``unmatched_payments``.** Other
+    packages call these functions; they never write those tables themselves.
+    """
+
+    # Funds (P01's settings screen and I1 call these).
+    def create_fund(
+        self, conn: Conn, *, name: str, description: str | None, at: datetime
+    ) -> FundId: ...
+    def archive_fund(self, conn: Conn, fund_id: FundId, *, at: datetime) -> None: ...
+    def list_funds(self, conn: Conn, *, include_archived: bool = False) -> list[FundRecord]: ...
+
+    # Gifts.
+    def create_gift(self, conn: Conn, gift: NewGift, *, at: datetime) -> GiftRecord:
+        """Write the gift as ``created`` with its first event (``gift_created``)."""
+        ...
+
+    def get_gift(self, conn: Conn, gift_id: GiftId) -> GiftRecord: ...
+    def gift_by_payment_ref(self, conn: Conn, payment_ref: str) -> GiftRecord | None: ...
+    def gift_by_checkout_ref(self, conn: Conn, checkout_ref: str) -> GiftRecord | None: ...
+    def set_checkout_ref(self, conn: Conn, gift_id: GiftId, checkout_ref: str) -> None: ...
+    def gifts_for_giver(
+        self, conn: Conn, giver_id: GiverId, page: PageRequest
+    ) -> Page[GiftRecord]: ...
+
+    def move_gift(
+        self,
+        conn: Conn,
+        gift_id: GiftId,
+        to: GiftStatus,
+        *,
+        reason: GiftEventReason,
+        at: datetime,
+        zone: str,
+        attempt_id: AttemptId | None = None,
+        provider_event_id: str | None = None,
+        payment: PaymentFacts | None = None,
+    ) -> GiftRecord:
+        """**The one function that changes a gift's status** (BUILD P03). In one
+        transaction it locks the gift, checks ``GIFT_TRANSITIONS``, writes the
+        ``gift_events`` row and updates the gift. Moving to ``succeeded`` needs ``payment``
+        and sets ``succeeded_at = at`` and ``effective_date = effective_date_for(
+        payment.method_kind, payment.payment_created_at, at, zone)``; ``zone`` is the
+        church's ``tenant_settings.time_zone``. A move to the status the gift already has
+        returns the gift unchanged (so a repeated webhook is harmless)."""
+        ...
+
+    def set_next_attempt(self, conn: Conn, gift_id: GiftId, on: date | None) -> None:
+        """The date of the next retry of a ``failed`` gift, or ``None`` for no more."""
+        ...
+
+    # Attempts.
+    def start_attempt(
+        self, conn: Conn, gift_id: GiftId, *, kind: AttemptKind, at: datetime
+    ) -> AttemptRecord:
+        """Write the next attempt (number, idempotency key and amount derived from the gift)
+        **before** the processor is asked. ``Conflict`` if one is already open."""
+        ...
+
+    def finish_attempt(
+        self, conn: Conn, attempt_id: AttemptId, outcome: AttemptOutcome, *, at: datetime
+    ) -> AttemptRecord: ...
+
+    def record_unknown_check(
+        self,
+        conn: Conn,
+        attempt_id: AttemptId,
+        *,
+        next_check_at: datetime | None,
+        needs_person: bool,
+    ) -> AttemptRecord:
+        """The resolver's bookkeeping: count a check of an ``unknown`` attempt."""
+        ...
+
+    def unknown_attempts_due(self, conn: Conn, *, now: datetime) -> list[AttemptRecord]: ...
+
+    # Corrections learned from the processor (decision D20).
+    def record_adjustment(
+        self,
+        conn: Conn,
+        gift_id: GiftId,
+        *,
+        kind: AdjustmentKind,
+        amount_cents: SignedCents,
+        processor_ref: str,
+        occurred_at: datetime,
+        zone: str,
+        at: datetime,
+    ) -> AdjustmentId | None:
+        """Record one correction; ``None`` if this ``(kind, processor_ref)`` is already
+        recorded (a repeated event). ``effective_date`` is ``local_date(occurred_at,
+        zone)``. Never changes the gift."""
+        ...
+
+    def record_unmatched_payment(
+        self,
+        conn: Conn,
+        *,
+        provider_account_id: ProviderAccountId,
+        payment_ref: str,
+        amount_cents: Cents,
+        claimed_gift_id: GiftId | None,
+        reason: UnmatchedReason,
+        at: datetime,
+    ) -> bool:
+        """Record a payment that can be no gift's (False if already recorded). The caller
+        then enqueues an ``officer_alert`` (``AlertCode.UNMATCHED_PAYMENT``)."""
+        ...
+
+    def resolve_unmatched_payment(
+        self,
+        conn: Conn,
+        payment_ref: str,
+        *,
+        resolution: UnmatchedResolution,
+        by: UserId,
+        at: datetime,
+    ) -> None: ...
+
+    # Authorizations: what a giver agreed to (P05 records, P06 revokes, P11 copies).
+    def record_authorization(
+        self,
+        conn: Conn,
+        giver_id: GiverId,
+        *,
+        kind: AuthorizationKind,
+        wording_version: str,
+        text: str,
+        schedule_id: ScheduleId | None,
+        payment_method_id: PaymentMethodId | None,
+        accepted_at: datetime,
+        vault: KeyVault,
+    ) -> AuthorizationId:
+        """Seal ``text`` (exactly what was rendered and shown, UTF-8) with
+        ``SealPurpose.AUTHORIZATION_TEXT`` and store it with its SHA-256 and key version."""
+        ...
+
+    def attach_authorization_method(
+        self, conn: Conn, authorization_id: AuthorizationId, payment_method_id: PaymentMethodId
+    ) -> None:
+        """Name the method once, when it became known after the giver accepted."""
+        ...
+
+    def revoke_authorization(
+        self,
+        conn: Conn,
+        authorization_id: AuthorizationId,
+        *,
+        reason: RevocationReason,
+        at: datetime,
+    ) -> None: ...
+
+    def authorization_text(
+        self, conn: Conn, authorization_id: AuthorizationId, *, vault: KeyVault
+    ) -> str:
+        """The exact wording accepted (for the confirmation email and a printed copy)."""
+        ...
+
+    # Totals (P10 decides what may be shown; I1 shows it).
+    def totals_by_fund(self, conn: Conn, *, start: date, end: date) -> Sequence[FundTotal]:
+        """Totals for ``start <= effective_date < end``, one row per fund with money."""
+        ...
+
+    def statement_lines(self, conn: Conn, giver_id: GiverId, year: int) -> list[StatementLine]:
+        """A giver's gifts for a calendar year (by ``effective_date``) for P11's statement."""
+        ...

@@ -55,6 +55,7 @@ class SealPurpose(StrEnum):
 class IndexPurpose(StrEnum):
     GIVER_EMAIL = "giver.email"
     USER_EMAIL = "user.email"
+    RATE_LIMIT = "ratelimit"  # a church's rate-limit bucket keys (contracts.ratelimit)
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,6 +81,13 @@ class KeyVault(Protocol):
 
     def unwrap(self, wrapped: WrappedKey, tenant_id: TenantId) -> bytes:
         """Decrypt a data key. Raises if it was wrapped for another church or tampered with."""
+        ...
+
+    def service_mac(self, message: bytes) -> bytes:
+        """HMAC-SHA256 (32 bytes) under a service-wide key the vault derives from its master
+        key and never returns. Used **only** for ``rate_buckets_global`` keys, which belong
+        to no church (``contracts.ratelimit``). ``LocalKeyVault`` derives it with HKDF;
+        a cloud key service uses its own MAC key."""
         ...
 
 

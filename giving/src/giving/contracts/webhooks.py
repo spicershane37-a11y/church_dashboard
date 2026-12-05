@@ -1,0 +1,66 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Processor events: what P07 (``giving.webhooks``) provides (decision D15; review B1, M8).
+
+**The address names the church and the account (review M8):**
+``POST /hooks/<tenant uuid>/<provider_account uuid>``. The handler opens a ``tenant_tx`` for
+that church **directly** (no slug lookup and no service scope) and gets the account with
+``ProviderFactory.provider_for_account``, whatever its status, so events for a disabled or
+replaced account are still verified with that account's own secret. An unknown church or
+account answers 404 with the same body and timing as a bad signature answers 400. An event
+whose ``livemode`` differs from the account's mode is refused.
+
+**Applying an event.** Insert the ``provider_events`` row first (``(tenant_id, event_id)`` is
+unique: a repeat stops here), fetch the object, then apply it through the owners' APIs in
+the same transaction: checkout objects through ``CheckoutApi.complete_checkout``; payments
+through ``LedgerApi.move_gift`` / ``finish_attempt`` (a payment for no gift of ours or for a
+gift that already has a payment through ``record_unmatched_payment``); refunds, disputes and
+returns through ``LedgerApi.record_adjustment``; fees (``charge.updated``) through
+``ReconcileApi.observe_payment_fee``; payment methods through ``GiversApi``. If our own row is
+not ready yet, the outcome is ``retry_later`` and the handler answers 503 so the processor
+tries again.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Final, Protocol
+
+from giving.contracts.states import ProviderEventOutcome
+
+if TYPE_CHECKING:
+    from giving.core.ids import ProviderAccountId, TenantId
+
+WEBHOOK_PATH: Final = "/hooks/{tenant_id}/{provider_account_id}"
+
+
+@dataclass(frozen=True, slots=True)
+class WebhookReply:
+    """What to answer the processor: 200 (applied, ignored, or a repeat), 400 (refused),
+    404 (unknown church or account), 503 (try later)."""
+
+    status_code: int
+    outcome: ProviderEventOutcome | None
+
+
+class WebhookApi(Protocol):
+    """P07. Built with the pool, ``ProviderFactory``, ``Clock``, ``KeyVault`` and the other
+    packages' APIs."""
+
+    def receive(
+        self,
+        tenant_id: TenantId,
+        account_id: ProviderAccountId,
+        raw_body: bytes,
+        headers: Mapping[str, str],
+    ) -> WebhookReply:
+        """Verify on the exact raw body, record, fetch, apply (module docstring). The body
+        is never stored or logged."""
+        ...
+
+    def catch_up(self, tenant_id: TenantId) -> int:
+        """Under ``LockName.EVENTS_CATCH_UP``: read ``list_events_since(events_cursor)`` for
+        each of the church's accounts, apply any event not yet recorded, and move
+        ``provider_accounts.events_cursor`` and ``events_caught_up_at``. Returns how many
+        events it applied."""
+        ...

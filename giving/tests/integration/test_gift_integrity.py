@@ -698,3 +698,19 @@ def test_an_unmatched_payment_is_resolved_completely(
             " resolution_code = 'refunded_by_church', resolved_by = %s",
             (clock.now() + timedelta(days=1), church.user_id),
         )
+
+
+@pytest.mark.parametrize("status", ["processing", "unknown"])
+def test_the_method_of_a_charge_in_flight_never_changes(
+    app_pool: Pool, church: PopulatedChurch, clock: FakeClock, status: str
+) -> None:
+    """Decision D32: the resolver rebuilds the identical request from the gift row."""
+    tid = church.church.tenant_id
+    gift = new_gift(app_pool, church, clock)
+    with tenant_tx(app_pool, tid) as conn:
+        first = insert_payment_method(conn, tid, church.giver_id, clock)
+        second = insert_payment_method(conn, tid, church.giver_id, clock)
+        conn.execute("update gifts set payment_method_id = %s where id = %s", (first, gift))
+        move_gift(conn, gift, status, clock, reason="outcome_unknown")
+    with pytest.raises(P0001, match="charge in flight"), tenant_tx(app_pool, tid) as conn:
+        conn.execute("update gifts set payment_method_id = %s where id = %s", (second, gift))

@@ -1,0 +1,170 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Churches, their settings and the off switches: what P01 (``giving.tenancy``) provides to
+every other package (decisions D25, D26, D31; review B1, B8).
+
+**Scopes.** A church's own transaction (``tenant_tx``) can read its own ``tenants`` row,
+its settings and both global switches, so ``require_giving_enabled`` and every M9 re-check
+happen in the same transaction as the work they guard. Functions marked *service* take a
+``service_tx`` connection: they are for the operator's command line (I1) and the jobs that
+loop over churches.
+
+**Ownership.** P01 is the only writer of ``tenant_settings`` and ``service_switches``, and
+the only caller of the database functions ``create_tenant`` and ``set_tenant_status``.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime
+from typing import TYPE_CHECKING, Protocol
+
+from giving.contracts.authz import ChurchPolicy
+from giving.contracts.settings import ChurchProfile, Features, FeeRates, Limits
+from giving.contracts.states import GlobalSwitch, TenantStatus
+
+if TYPE_CHECKING:
+    from giving.contracts.reasons import SwitchReason
+    from giving.core.ids import TenantId
+    from giving.db.pool import Conn
+
+
+@dataclass(frozen=True, slots=True)
+class TenantRecord:
+    """One church (``tenants``). ``slug`` is its address (``/c/<slug>/...``)."""
+
+    id: TenantId
+    slug: str
+    display_name: str
+    status: TenantStatus
+    created_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class TenantSettings:
+    """One church's settings (``tenant_settings``), every JSON column already typed.
+    ``time_zone`` is the IANA zone in which every "which day" and "which year" of this
+    church is worked out (``core.clock.local_date``)."""
+
+    tenant_id: TenantId
+    time_zone: str
+    profile: ChurchProfile
+    policy: ChurchPolicy
+    features: Features
+    fee_rates: FeeRates
+    limits: Limits
+    giving_enabled: bool  # the church's own off switch for all new gifts
+    recurring_paused: bool  # the church's "pause all recurring" switch
+    updated_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class Switches:
+    """The two service-wide switches (``service_switches``), read in any transaction."""
+
+    all_giving_off: bool
+    recurring_runs_off: bool
+
+    def is_off(self, switch: GlobalSwitch) -> bool:
+        return {
+            GlobalSwitch.ALL_GIVING: self.all_giving_off,
+            GlobalSwitch.RECURRING_RUNS: self.recurring_runs_off,
+        }[switch]
+
+
+class TenancyApi(Protocol):
+    """P01. Errors: ``NotFound``, ``SwitchedOff``, ``Conflict``, ``InvalidInput``."""
+
+    def get_tenant(self, conn: Conn) -> TenantRecord:
+        """The church of this ``tenant_tx``."""
+        ...
+
+    def get_settings(self, conn: Conn) -> TenantSettings:
+        """This church's settings, each JSON column read with its ``from_json``."""
+        ...
+
+    def get_policy(self, conn: Conn) -> ChurchPolicy: ...
+    def get_profile(self, conn: Conn) -> ChurchProfile: ...
+    def switches(self, conn: Conn) -> Switches: ...
+
+    def require_giving_enabled(self, conn: Conn, *, recurring: bool = False) -> TenantSettings:
+        """**Every package calls this** before starting anything that can take money, in
+        the same ``tenant_tx`` as the work (the M9 re-check). Raises ``SwitchedOff`` unless:
+        the global ``all_giving`` switch is on; the church is ``active``; its
+        ``giving_enabled`` is true; and, with ``recurring=True`` (the scheduler and the
+        resolver's replays), also the global ``recurring_runs`` switch is on and the
+        church's ``recurring_paused`` is false. Returns the settings it read."""
+        ...
+
+    def update_settings(
+        self,
+        conn: Conn,
+        *,
+        at: datetime,
+        time_zone: str | None = None,
+        profile: ChurchProfile | None = None,
+        policy: ChurchPolicy | None = None,
+        features: Features | None = None,
+        fee_rates: FeeRates | None = None,
+        limits: Limits | None = None,
+    ) -> TenantSettings:
+        """Change the given settings (``None`` keeps a setting). The caller has an allowed
+        ``MANAGE_SETTINGS`` decision and writes the audit entry."""
+        ...
+
+    def set_church_switches(
+        self,
+        conn: Conn,
+        *,
+        at: datetime,
+        giving_enabled: bool | None = None,
+        recurring_paused: bool | None = None,
+    ) -> TenantSettings: ...
+
+    def set_status(
+        self, conn: Conn, tenant_id: TenantId, status: TenantStatus, *, at: datetime
+    ) -> None:
+        """Through ``set_tenant_status``: in a ``tenant_tx`` only for that church; in a
+        ``service_tx`` for any. ``active`` needs an active processor account and a complete
+        profile (the database refuses otherwise)."""
+        ...
+
+    # Service scope.
+    def create_church(
+        self,
+        conn: Conn,
+        *,
+        slug: str,
+        display_name: str,
+        time_zone: str,
+        at: datetime,
+        profile: ChurchProfile | None = None,
+        policy: ChurchPolicy | None = None,
+        features: Features | None = None,
+        fee_rates: FeeRates | None = None,
+        limits: Limits | None = None,
+    ) -> TenantId:
+        """*Service.* A new ``pending`` church with its settings (defaults where ``None``)
+        and rate-check row, atomically, through ``create_tenant``."""
+        ...
+
+    def tenant_by_slug(self, conn: Conn, slug: str) -> TenantRecord | None:
+        """*Service.* How I1 resolves the church from a page address. Webhooks do not use
+        it: their address carries the church's id (``contracts.webhooks``)."""
+        ...
+
+    def active_tenants(self, conn: Conn) -> list[TenantId]:
+        """*Service.* Churches the jobs (scheduler, resolver, catch-up, payouts) visit."""
+        ...
+
+    def set_global_switch(
+        self,
+        conn: Conn,
+        switch: GlobalSwitch,
+        *,
+        off: bool,
+        reason: SwitchReason,
+        changed_by: str,
+        at: datetime,
+    ) -> None:
+        """*Service.* The operator's off switch. ``changed_by`` is an operator label."""
+        ...

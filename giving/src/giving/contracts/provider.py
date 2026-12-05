@@ -23,6 +23,10 @@ Conventions for every type here:
 * ``reference`` is **our** id, given to the processor when we create something (Stripe:
   ``client_reference_id`` and ``metadata["giving_reference"]``) and read back. For a gift it
   is the gift id; for a set-up-only checkout it is the schedule id.
+* ``attempt_reference`` is our attempt id (``gift_attempts.id``). **Every payment we cause
+  carries it** (Stripe: ``metadata["giving_attempt"]`` on the PaymentIntent, set through
+  ``payment_intent_data.metadata`` for a hosted checkout), so a payment can be found by it
+  after the idempotency window has passed (decision D32, ``find_payment_for_attempt``).
 * Times are aware UTC ``datetime`` values.
 * Nothing here carries a giver's name, email or address. A ``StripeProvider`` must not copy
   them out of processor objects.
@@ -31,13 +35,18 @@ Conventions for every type here:
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
-from datetime import date, datetime
+from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta
 from enum import StrEnum
-from typing import Literal, Protocol
+from typing import TYPE_CHECKING, Final, Literal, Protocol
 
+from giving.contracts.states import ProcessorName, ProviderMode
 from giving.core.errors import GivingError, InvalidInput
+from giving.core.ids import ProviderAccountId, TenantId
 from giving.core.money import Cents, SignedCents
+
+if TYPE_CHECKING:
+    from giving.db.pool import Conn
 
 Currency = Literal["usd"]
 
@@ -84,7 +93,7 @@ class OutcomeUnknown(ProviderError):  # noqa: N818
     Raised when a request was sent but no trustworthy answer came back: a timeout after
     sending, a dropped connection, a server error that does not promise nothing happened.
     The caller marks the attempt and the gift ``unknown`` and **never retries blindly**: the
-    resolver job asks ``find_payment_by_idempotency_key`` until it learns the truth.
+    resolver follows ``resolver_action`` and ``resolve_lookup`` below (decision D32).
     """
 
     def __init__(self, idempotency_key: str, detail: str) -> None:
@@ -206,7 +215,8 @@ class CardBrand(StrEnum):
 
 
 class Funding(StrEnum):
-    """Card funding type. Stripe's ``prepaid`` and anything else are recorded as ``unknown``.
+    """Card funding type (``gifts.funding``, ``payment_methods.funding``). Stripe's
+    ``prepaid`` and anything else are recorded as ``unknown``.
     Bank accounts are always ``unknown``."""
 
     DEBIT = "debit"
@@ -222,21 +232,36 @@ class CheckoutRequest:
     ``payment`` mode and must be ``None`` in ``setup`` mode. ``save_method`` asks the processor
     to keep the payment method for later off-session charges (payment mode only; set-up mode
     always saves). ``method_kinds`` lists what the giver may use, in display order (bank
-    first, PLAN 4.1). ``description`` is the line shown on the hosted page, for example
-    ``"Gift to General Fund"``; never a person's name. ``customer_ref`` is the processor
-    customer to attach to, or ``None`` to let the processor create one. ``expires_at``: when
-    an unpaid page stops working (``None``: the processor's default).
+    first, PLAN 4.1). **A checkout that covers the fee (``covers_fee``) offers exactly one
+    method kind**, chosen by the giver on our page first, because the covered amount is
+    worked out with that method's rate (review H7). ``description`` is the line shown on the
+    hosted page, for example ``"Gift to General Fund"``; never a person's name.
+    ``expires_at``: when an unpaid page stops working (``None``: the processor's default).
+
+    ``reference`` is the gift id (payment mode) or the schedule id (set-up mode);
+    ``attempt_reference`` is the attempt id (payment mode; ``None`` in set-up mode, where no
+    money moves). A payment-mode checkout is always attempt ``n`` of its gift: P05 writes the
+    attempt row (kind ``checkout``) before calling ``create_checkout``.
+
+    **Who creates the processor customer (review M9): the provider does.** ``customer_ref``
+    is the giver's existing processor customer (``givers.processor_customer_ref``), or
+    ``None``; with ``None`` the provider makes one as part of the checkout (Stripe: payment
+    mode with ``customer_creation="always"``; set-up mode creates the customer first), and
+    ``CheckoutResult.customer_ref`` is always set once the checkout is complete. P05 then
+    stores it on the giver with ``GiversApi.set_customer_ref`` (set once).
     """
 
     mode: CheckoutMode
     amount_cents: Cents | None
     method_kinds: tuple[MethodKind, ...]
     reference: str
+    attempt_reference: str | None
     customer_ref: str | None
     success_url: str
     cancel_url: str
     description: str
     save_method: bool
+    covers_fee: bool = False
     expires_at: datetime | None = None
     currency: Currency = "usd"
 
@@ -245,10 +270,18 @@ class CheckoutRequest:
             if self.amount_cents is None:
                 raise InvalidInput("a payment checkout needs an amount")
             _require_positive(self.amount_cents, "amount_cents")
-        elif self.amount_cents is not None:
-            raise InvalidInput("a set-up checkout takes no amount")
+            if self.attempt_reference is None:
+                raise InvalidInput("a payment checkout is an attempt and names it")
+            _require_text(self.attempt_reference, "attempt_reference")
+        else:
+            if self.amount_cents is not None or self.attempt_reference is not None:
+                raise InvalidInput("a set-up checkout takes no amount and is no attempt")
+            if self.covers_fee:
+                raise InvalidInput("a set-up checkout takes no money, so covers no fee")
         if not self.method_kinds or len(set(self.method_kinds)) != len(self.method_kinds):
             raise InvalidInput("method_kinds must list at least one kind, each once")
+        if self.covers_fee and len(self.method_kinds) != 1:
+            raise InvalidInput("a checkout that covers the fee offers exactly one method kind")
         _require_text(self.reference, "reference")
         _require_text(self.description, "description")
         for name, url in (("success_url", self.success_url), ("cancel_url", self.cancel_url)):
@@ -281,8 +314,10 @@ class CheckoutResult:
 
     When ``status`` is ``complete``: in payment mode ``payment_ref`` is set (the payment may
     still be ``processing``, as bank debits are for days); in set-up mode
-    ``payment_method_ref`` is set and ``payment_ref`` is ``None``. ``method_kind`` is what the
-    giver actually chose. ``mandate_ref`` is the bank debit mandate, when one was made.
+    ``payment_method_ref`` is set and ``payment_ref`` is ``None``. ``customer_ref`` is always
+    set when complete. ``method_kind`` is what the giver actually chose. ``mandate_ref`` is
+    the bank debit mandate, when one was made. Card brand and funding come from the payment
+    (``fetch_payment``) or the saved method (``PaymentMethodState``), not from here.
     """
 
     checkout_ref: str
@@ -340,6 +375,11 @@ class SavedChargeRequest:
     with the payment (Stripe metadata). The idempotency key is passed separately to
     ``charge_saved`` and is always ``contracts.ledger.idempotency_key_for(gift, attempt_no)``.
     ``mandate_ref`` is required for bank debits.
+
+    **Rebuilt identically on replay** (decision D32): every field comes from the attempt and
+    gift rows, which cannot change while the attempt is open; ``description`` is
+    ``saved_charge_description(gift_id)``. A processor compares a replayed request with the
+    first one and refuses a different one.
     """
 
     customer_ref: str
@@ -397,27 +437,34 @@ class PaymentStatus(StrEnum):
     CANCELED = "canceled"
 
 
+def saved_charge_description(gift_id: object) -> str:
+    """The ``description`` of every off-session charge of a gift: fixed, so a replay is
+    identical. Carries no name and no amount."""
+    return f"Gift {gift_id}"
+
+
 @dataclass(frozen=True, slots=True)
 class PaymentState:
     """A payment as the processor sees it now.
 
-    ``reference`` and ``idempotency_key`` are what we gave when creating it (``None`` for a
-    payment we did not create). ``returned_after_success``: a bank debit that succeeded and
-    later came back; the ledger records an adjustment and never changes the gift.
+    ``reference`` and ``attempt_reference`` are the gift and attempt ids we gave when
+    creating it (``None`` for a payment we did not create). ``returned_after_success``: a
+    bank debit that succeeded and later came back; the ledger records an adjustment and
+    never changes the gift.
 
     Fee fields, for the deposit check and the nonprofit rate check (PLAN part 3):
     ``fee_cents`` is ``None`` until the processor has set the fee (it can arrive late);
     ``fee_billed_separately`` means the processor shows zero here and bills fees in a lump
-    (never read that zero as "free"). ``card_brand`` (``visa``, ``mastercard``, ``amex``,
-    ``discover`` ...), ``card_country`` (ISO 3166 two letters) and ``funding`` are ``None``
-    for bank payments.
+    (never read that zero as "free"). ``card_brand``, ``card_country`` (ISO 3166 two
+    letters) and ``funding`` are ``None`` for bank payments. ``created_at`` is when the
+    processor created the payment: the "initiated" time ``effective_date_for`` uses.
     """
 
     payment_ref: str
     status: PaymentStatus
     amount_cents: Cents
     reference: str | None
-    idempotency_key: str | None
+    attempt_reference: str | None
     customer_ref: str | None
     payment_method_ref: str | None
     method_kind: MethodKind | None
@@ -427,7 +474,7 @@ class PaymentState:
     returned_after_success: bool = False
     fee_cents: Cents | None = None
     fee_billed_separately: bool = False
-    card_brand: str | None = None
+    card_brand: CardBrand | None = None
     card_country: str | None = None
     funding: Funding | None = None
     currency: Currency = "usd"
@@ -509,16 +556,22 @@ class DisputeState:
 
 @dataclass(frozen=True, slots=True)
 class PaymentMethodState:
-    """A saved payment method: never the number, only what PLAN 5.2 allows us to keep."""
+    """A saved payment method: never the number, only what PLAN 5.2 allows us to keep.
+
+    ``bank_name`` is stored only sealed (``SealPurpose.BANK_NAME``) and is hidden from
+    ``repr``. ``verified`` is false for a bank account still awaiting micro-deposits
+    (stored as ``pending_verification``)."""
 
     payment_method_ref: str
     customer_ref: str | None
     kind: MethodKind
-    brand: str | None  # card brand, or the bank's name for a bank account
+    card_brand: CardBrand | None
+    bank_name: str | None = field(repr=False)
     last4: str | None
     funding: Funding
     mandate_ref: str | None
     usable: bool  # false once detached, expired or blocked
+    verified: bool = True
 
 
 class PayoutStatus(StrEnum):
@@ -613,6 +666,122 @@ class ProviderObject:
             raise InvalidInput("exactly the payload matching kind must be set")
 
 
+# --- Finding out what happened to an unknown charge (decision D32; review B9) ------------
+
+
+class LookupResult(StrEnum):
+    FOUND = "found"  # the processor has a payment carrying this attempt reference
+    NOT_FOUND = "not_found"  # it searched and has none
+    CANNOT_TELL = "cannot_tell"  # it could not answer reliably (error, partial results)
+
+
+@dataclass(frozen=True, slots=True)
+class PaymentLookup:
+    """The answer of ``find_payment_for_attempt``: ``payment`` is set exactly when
+    ``result`` is ``found``."""
+
+    result: LookupResult
+    payment: PaymentState | None = None
+
+    def __post_init__(self) -> None:
+        if (self.result is LookupResult.FOUND) != (self.payment is not None):
+            raise InvalidInput("a payment goes with exactly the found result")
+
+
+DEFAULT_REPLAY_WINDOW: Final = timedelta(hours=20)
+"""How long after an attempt started the resolver may replay it with the same idempotency
+key. Stripe keeps idempotency keys for at least 24 hours (documented, **not yet verified**
+against Stripe's test mode); 20 hours leaves a safety margin. Configurable per call, never
+above ``MAX_REPLAY_WINDOW``."""
+
+MAX_REPLAY_WINDOW: Final = timedelta(hours=23)
+
+NEEDS_PERSON_AFTER: Final = timedelta(days=3)
+"""An attempt still unknown this long after it started is flagged ``needs_person`` and the
+officers are alerted (ENGINEERING-STANDARDS M5: "if it still cannot tell, a person
+decides")."""
+
+
+class ResolverAction(StrEnum):
+    REPLAY = "replay"  # call charge_saved again with the identical request and key
+    LOOK_UP = "look_up"  # call find_payment_for_attempt
+    WAIT = "wait"  # do nothing yet; ask again later
+
+
+class Resolution(StrEnum):
+    PAYMENT_FOUND = "payment_found"  # apply the payment's state to the attempt and gift
+    NOT_SENT = "not_sent"  # proved never received: attempt not_sent, gift failed
+    STILL_UNKNOWN = "still_unknown"  # count the check, set next_check_at, try later
+    NEEDS_PERSON = "needs_person"  # flag the attempt, alert the officers; never guess
+
+
+def _check_window(window: timedelta) -> None:
+    if not timedelta(0) < window <= MAX_REPLAY_WINDOW:
+        raise InvalidInput("the replay window must be above zero and at most 23 hours")
+
+
+def resolver_action(
+    *,
+    now: datetime,
+    started_at: datetime,
+    still_wanted: bool,
+    replay_window: timedelta = DEFAULT_REPLAY_WINDOW,
+) -> ResolverAction:
+    """What the resolver (P06) does next for an ``unknown`` saved-charge attempt.
+
+    **The rule (decision D32).** Within ``replay_window`` of ``started_at`` the resolver
+    **replays** the identical request (``SavedChargeRequest`` rebuilt from the rows) with
+    the same idempotency key. The processor then either returns the stored result of the
+    first request or, if the first never reached it, performs it now, exactly once. The
+    replay is made only while the gift is ``still_wanted`` (the M9 re-check at charge
+    time); otherwise the resolver waits for the window to pass. After the window, the key
+    may have expired, so a replay could charge a second time: the resolver **looks up** the
+    payment by its attempt reference instead.
+
+    How each replay answer is used: a ``ChargeResult`` is applied like a first answer;
+    ``OutcomeUnknown``, ``ProviderUnavailable`` or ``ProviderError`` leave the attempt
+    ``unknown`` (the replay may have been lost too) for the next check.
+
+    **This rests on Stripe's documented behaviour (idempotency keys kept at least 24 hours;
+    a replay with the same key and parameters returns the first result, including errors)
+    and must be verified against Stripe's real test mode before any real money.**
+    """
+    _check_window(replay_window)
+    _require_aware(now, "now")
+    _require_aware(started_at, "started_at")
+    if now - started_at < replay_window:
+        return ResolverAction.REPLAY if still_wanted else ResolverAction.WAIT
+    return ResolverAction.LOOK_UP
+
+
+def resolve_lookup(
+    lookup: PaymentLookup,
+    *,
+    now: datetime,
+    started_at: datetime,
+    replay_window: timedelta = DEFAULT_REPLAY_WINDOW,
+) -> Resolution:
+    """What a lookup by attempt reference proves (decision D32).
+
+    ``found``: the payment exists; apply its state. ``not_found`` proves "never sent" **only
+    after the replay window has passed** (so no replay or late request can still create
+    the payment, and search indexes have long caught up); then the attempt is ``not_sent``
+    and the gift may be retried with a new attempt and key. Anything else stays unknown;
+    after ``NEEDS_PERSON_AFTER`` a person decides. Never "not found, so charge again".
+    """
+    _check_window(replay_window)
+    _require_aware(now, "now")
+    _require_aware(started_at, "started_at")
+    age = now - started_at
+    if lookup.result is LookupResult.FOUND:
+        return Resolution.PAYMENT_FOUND
+    if lookup.result is LookupResult.NOT_FOUND and age >= replay_window:
+        return Resolution.NOT_SENT
+    if age >= NEEDS_PERSON_AFTER:
+        return Resolution.NEEDS_PERSON
+    return Resolution.STILL_UNKNOWN
+
+
 # --- The interface -----------------------------------------------------------------------
 
 
@@ -632,9 +801,13 @@ class PaymentProvider(Protocol):
         can). Also reports the key kind and mode."""
         ...
 
-    def create_checkout(self, req: CheckoutRequest) -> CheckoutRedirect:
-        """Create a hosted checkout page. Safe to repeat: the processor keys it on
-        ``req.reference``, so a retry returns the same page while it is open."""
+    def create_checkout(self, req: CheckoutRequest, *, idempotency_key: str) -> CheckoutRedirect:
+        """Create a hosted checkout page. In payment mode ``idempotency_key`` is the
+        attempt's key (``idempotency_key_for(gift, attempt_no)``); in set-up mode it is
+        ``setup_idempotency_key_for(schedule_id)``. Repeating the identical call within the
+        processor's idempotency window returns the same page. It does **not** stop a giver
+        who opens two pages from paying twice: a second payment for one gift is recorded in
+        ``unmatched_payments`` (review H8)."""
         ...
 
     def fetch_checkout(self, ref: str) -> CheckoutResult:
@@ -651,9 +824,15 @@ class PaymentProvider(Protocol):
         """The current state of a payment, by ``payment_ref``."""
         ...
 
-    def find_payment_by_idempotency_key(self, key: str) -> PaymentState | None:
-        """The payment created with this idempotency key, or ``None`` if the processor has
-        none. Used by the resolver for ``unknown`` attempts."""
+    def find_payment_for_attempt(
+        self, attempt_reference: str, *, customer_ref: str | None, created_after: datetime
+    ) -> PaymentLookup:
+        """Look for a payment carrying ``attempt_reference`` in its metadata, created at or
+        after ``created_after`` (the attempt's ``started_at`` minus a minute), for
+        ``customer_ref`` when known. ``not_found`` only when the processor searched
+        completely; any doubt is ``cannot_tell``. Read ``resolve_lookup`` for what each
+        answer proves. (Stripe: list or search PaymentIntents by metadata; search can lag
+        new objects by about a minute; to be verified in test mode.)"""
         ...
 
     def verify_webhook(self, raw_body: bytes, headers: Mapping[str, str]) -> ProviderEvent:
@@ -668,7 +847,8 @@ class PaymentProvider(Protocol):
 
     def list_events_since(self, cursor: str | None) -> Iterable[ProviderEvent]:
         """Events after the event id ``cursor`` (all retained events if ``None``), oldest
-        first. Used by the catch-up job to fill in missed webhooks."""
+        first. Used by the catch-up job to fill in missed webhooks; the job keeps its place
+        in ``provider_accounts.events_cursor``."""
         ...
 
     def list_payouts(self, since: date) -> Iterable[PayoutSummary]:
@@ -682,4 +862,49 @@ class PaymentProvider(Protocol):
     def detach_payment_method(self, ref: str) -> None:
         """Remove a saved payment method from the customer (the giver removed it). Moves no
         money. Repeating it for an already detached method is not an error."""
+        ...
+
+
+def setup_idempotency_key_for(schedule_id: object) -> str:
+    """The idempotency key of a set-up-only checkout for a schedule."""
+    return f"schedule-{schedule_id}-setup"
+
+
+# --- Getting a church's provider (P04 builds it; P05 to P08 use it) -----------------------
+
+
+@dataclass(frozen=True, slots=True)
+class BoundProvider:
+    """A provider bound to one of the church's processor accounts, with that account's id
+    (``gifts.provider_account_id``, ``gift_attempts.provider_account_id``,
+    ``payouts.provider_account_id``)."""
+
+    account_id: ProviderAccountId
+    processor: ProcessorName
+    mode: ProviderMode
+    provider: PaymentProvider
+
+
+class ProviderFactory(Protocol):
+    """Builds ``PaymentProvider`` objects for a church. Implemented by P04
+    (``providers.factory``), constructed once at start-up with the ``KeyVault``, the
+    ``Clock`` and (in tests) a ``FakeProvider`` registry; every other package receives it.
+
+    It is the only code that opens a church's sealed key and webhook secret (S7); each call
+    writes an audit entry ``provider.key_opened`` in the caller's transaction.
+    """
+
+    def provider_for(self, tenant_id: TenantId, conn: Conn) -> BoundProvider:
+        """The church's **active** account (there is at most one). ``conn`` is that church's
+        ``tenant_tx``. Raises ``SwitchedOff`` if the church has no active account. Use it to
+        start anything new: a checkout, a scheduled charge, a payout pull."""
+        ...
+
+    def provider_for_account(
+        self, tenant_id: TenantId, conn: Conn, account_id: ProviderAccountId
+    ) -> BoundProvider:
+        """A named account of the church, whatever its status: for webhooks (which name the
+        account in their address), for resolving an attempt made on an account since
+        replaced, and for reading an old gift's payment. Raises ``NotFound`` if the church
+        has no such account. Never used to start a new charge."""
         ...
