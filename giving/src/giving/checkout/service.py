@@ -97,7 +97,7 @@ from giving.contracts.settings import fee_cover_cents, fee_rate_for
 from giving.contracts.stuck import StuckKind
 from giving.core.clock import local_date
 from giving.core.errors import ConfigError, Conflict, GivingError, InvalidInput, NotFound
-from giving.core.ids import GiftId, ScheduleId, parse_id
+from giving.core.ids import AttemptId, GiftId, ScheduleId, parse_id
 from giving.db.stuck import stuck_items
 from giving.db.tx import tenant_tx
 
@@ -488,22 +488,26 @@ class CheckoutService:
     def _name_page(
         self, conn: Conn, tenant_id: TenantId, opened: _Opened, checkout_ref: str, at: datetime
     ) -> None:
-        if opened.gift_id is None:
-            if opened.schedule_id is not None:
-                self._scheduler.set_setup_checkout(
-                    conn,
-                    opened.schedule_id,
-                    checkout_ref=checkout_ref,
-                    account_id=opened.bound.account_id,
-                    at=at,
-                )
+        reference = opened.request.reference
+        if opened.request.mode is CheckoutMode.SETUP:
+            self._scheduler.set_setup_checkout(
+                conn,
+                ScheduleId(parse_id(reference)),
+                checkout_ref=checkout_ref,
+                account_id=opened.bound.account_id,
+                at=at,
+            )
             return
-        self._reads.lock_reference(conn, tenant_id, str(opened.gift_id))
-        self._name_gift_page(conn, opened.gift_id, checkout_ref, at)
+        attempt_id = AttemptId(parse_id(opened.request.attempt_reference or ""))
+        self._reads.lock_reference(conn, tenant_id, reference)
+        self._name_gift_page(conn, GiftId(parse_id(reference)), attempt_id, checkout_ref, at)
 
-    def _name_gift_page(self, conn: Conn, gift_id: GiftId, checkout_ref: str, at: datetime) -> None:
+    def _name_gift_page(
+        self, conn: Conn, gift_id: GiftId, attempt_id: AttemptId, checkout_ref: str, at: datetime
+    ) -> None:
+        """Name the page on the gift and its attempt and move the gift to ``pending``
+        (a gift already moved on, say cancelled by the giver meanwhile, keeps its status)."""
         gift = self._ledger.get_gift(conn, gift_id)
-        attempt = self._ledger.latest_attempt(conn, gift_id, kind=AttemptKind.CHECKOUT)
         self._ledger.set_checkout_ref(conn, gift_id, checkout_ref, at=at)
         if gift.status is GiftStatus.CREATED:
             self._ledger.move_gift(
@@ -513,7 +517,7 @@ class CheckoutService:
                 reason=GiftEventReason.CHECKOUT_OPENED,
                 at=at,
                 zone=self._tenancy.get_settings(conn).time_zone,
-                attempt_id=None if attempt is None else attempt.id,
+                attempt_id=attempt_id,
             )
 
     def _abandon(
@@ -1002,7 +1006,7 @@ class CheckoutService:
         with self._tx(tenant_id) as conn:
             if replay is not None:
                 self._reads.lock_reference(conn, tenant_id, str(gift_id))
-                self._name_gift_page(conn, gift_id, checkout_ref, at)
+                self._name_gift_page(conn, gift_id, attempt.id, checkout_ref, at)
             done = self._complete(conn, tenant_id, result, at, fetched)
         expired = result.status is CheckoutStatus.EXPIRED and not done.completed.already
         return int(expired), done.troubled

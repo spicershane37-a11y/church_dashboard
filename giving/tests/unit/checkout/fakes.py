@@ -1196,7 +1196,7 @@ class World:
                 "authorizations",
                 "unmatched",
             ),
-        ),  # fmt: skip
+        ),
         ("scheduler", ("rows",)),
         ("outbox", ("emails",)),
         ("stuck", ("items",)),

@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from datetime import date
+from datetime import date, timedelta
 
 import pytest
 from hypothesis import given
@@ -28,6 +28,7 @@ from giving.contracts.tenancy import TenantRecord
 from giving.core.errors import InvalidInput
 from giving.core.ids import TenantId, new_uuid
 from giving.core.money import Cents
+from giving.scheduler.calendar import due_dates
 from tests.conftest import EPOCH
 
 TERMS = AuthorizationTerms(
@@ -218,6 +219,47 @@ def test_a_schedules_anchors_always_include_its_start_date(start: date, cadence:
         anchor_day_1=anchors.day_1,
         anchor_day_2=anchors.day_2,
     )
+
+
+@given(
+    st.dates(min_value=date(2026, 1, 1), max_value=date(2030, 12, 31)),
+    st.sampled_from([Cadence.MONTHLY, Cadence.SEMIMONTHLY]),
+)
+def test_the_start_date_is_a_due_date_of_the_rule_p06_charges_by(
+    start: date, cadence: Cadence
+) -> None:
+    """Contract-gaps 90, review scheduler L3: P06's own calendar, run from a rule that began
+    long before, falls due on the start date (so no start date is off the rule)."""
+    anchors = schedule_anchors(cadence, start)
+    found = list(
+        due_dates(
+            cadence,
+            start_date=date(2025, 1, 1),
+            anchor_weekday=None,
+            anchor_day_1=anchors.day_1,
+            anchor_day_2=anchors.day_2,
+            first_after=start - timedelta(days=1),
+            through=start,
+        )
+    )
+    assert found == [start]
+
+
+@pytest.mark.parametrize("bad", ["\u0085", "\u2028", "\u2029", "\u202e", "\u200f", "\x9b"])
+def test_wording_refuses_breaks_and_direction_marks_in_any_name(bad: str) -> None:
+    """Review F10: Unicode categories Cc, Cf, Zl and Zp never reach the sealed text."""
+    for label in ("giver_name", "church_name", "fund_name", "church_phone"):
+        with pytest.raises(InvalidInput):
+            render_authorization(replace(TERMS, **{label: f"Test{bad}001"}))  # type: ignore[arg-type]
+
+
+def test_a_change_is_worded_without_a_name() -> None:
+    text = render_authorization(replace(TERMS, giver_name=None))
+    assert "I give Test Church 001 permission" in text
+    card = render_authorization(
+        replace(TERMS, giver_name=None, kind=AuthorizationKind.RECURRING_CARD)
+    )
+    assert "I give Test Church 001, 555-0100, permission" in card
 
 
 def test_each_method_has_its_own_authorization_kind() -> None:

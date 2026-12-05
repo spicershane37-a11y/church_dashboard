@@ -371,3 +371,84 @@ def test_a_ready_schedule_with_a_method_of_another_kind_is_counted_not_activated
     item = world.stuck.items[(StuckKind.CHECKOUT_EXPIRY, str(schedule_id))]
     assert item["status"] == "set_aside"
     assert world.scheduler.rows[schedule_id].status is ScheduleStatus.PENDING_SETUP
+
+
+# --- Smaller cases of the sweep -----------------------------------------------------------------
+
+
+def test_a_first_gift_found_paid_whose_method_cannot_be_read_is_recorded_and_counted(
+    world: World,
+) -> None:
+    """The money is recorded; the method read failed before the transaction (R5), so the
+    schedule waits, the officers are alerted, and the item is counted until a person looks."""
+    schedule_id = monthly(world, TODAY)
+    (gift_id,) = world.ledger.gifts
+    world.provider.pay(page_of(world, gift_id))
+    world.provider.fail_method_fetch = True
+    assert sweep(world) == 0
+    assert world.ledger.gifts[gift_id].status is GiftStatus.SUCCEEDED
+    assert world.scheduler.rows[schedule_id].status is ScheduleStatus.PENDING_SETUP
+    assert [a["alert"] for a in world.outbox.alerts()] == [AlertCode.EVENT_FAILED.value]
+    item = world.stuck.items[(StuckKind.CHECKOUT_EXPIRY, str(gift_id))]
+    assert item["code"] == "after_money_refused"
+
+
+def test_a_checkout_settled_since_the_list_was_read_is_left_alone(world: World) -> None:
+    gift_id = one_time(world)
+    world.provider.pay(page_of(world, gift_id))
+    world.service.complete_checkout(
+        world.conn, world.provider.fetch_checkout(page_of(world, gift_id)), at=EPOCH
+    )
+    world.reads.open_checkouts = lambda conn, started_before: [gift_id]  # type: ignore[method-assign]
+    calls = len(world.provider.calls)
+    assert sweep(world) == 0
+    assert len(world.provider.calls) == calls
+
+
+def test_a_crashed_start_cancelled_meanwhile_keeps_its_status(world: World) -> None:
+    gift_id = orphan(world)
+    world.ledger.move_gift(
+        None, gift_id, GiftStatus.CANCELLED, reason=GiftEventReason.GIVER_CANCELLED, at=EPOCH,
+        zone="America/New_York",
+    )  # fmt: skip
+    world.reads.open_checkouts = lambda conn, started_before: [gift_id]  # type: ignore[method-assign]
+    assert sweep(world) == 0
+    assert world.ledger.gifts[gift_id].status is GiftStatus.CANCELLED
+    assert world.ledger.gifts[gift_id].checkout_ref is not None  # named all the same
+
+
+def test_a_crashed_first_gift_whose_schedule_was_stopped_is_abandoned_alone(
+    world: World,
+) -> None:
+    schedule_id = monthly(world, TODAY)
+    (gift_id,) = world.ledger.gifts
+    world.ledger.gifts[gift_id] = replace(
+        world.ledger.gifts[gift_id], status=GiftStatus.CREATED, checkout_ref=None
+    )
+    world.scheduler.rows[schedule_id].status = ScheduleStatus.CANCELLED
+    world.provider.fail_create = True
+    assert sweep(world) == 1
+    assert world.ledger.gifts[gift_id].status is GiftStatus.CANCELLED
+    assert world.outbox.of(TemplateKind.SCHEDULE_CANCELLED) == []
+
+
+def test_a_crashed_start_replays_with_the_fund_it_was_given(world: World) -> None:
+    world.ledger.add_fund("Another Fund", EPOCH)
+    funds = list(world.ledger.funds.values())
+    world.ledger.funds = {f.id: f for f in reversed(funds)}  # the gift's fund is not first
+    gift_id = orphan(world)
+    assert sweep(world) == 0
+    assert world.provider.only_session().request.description == "Gift to General Fund"
+    assert world.ledger.gifts[gift_id].status is GiftStatus.PENDING
+
+
+def test_a_set_up_finished_with_no_customer_reported_is_still_activated(world: World) -> None:
+    schedule_id = monthly(world, TODAY + timedelta(days=20))
+    world.provider.pay(world.provider.only_session().redirect.checkout_ref, customer_ref=None)
+    world.provider.methods[next(iter(world.provider.methods))] = replace(
+        next(iter(world.provider.methods.values())), customer_ref=None
+    )
+    assert sweep(world) == 0
+    assert world.scheduler.rows[schedule_id].status is ScheduleStatus.ACTIVE
+    (giver,) = world.givers.givers.values()
+    assert giver.processor_customer_ref is None

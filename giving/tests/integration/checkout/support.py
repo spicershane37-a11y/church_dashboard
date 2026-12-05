@@ -18,6 +18,7 @@ integrator un-marks once P03 and P04 are merged.
 from __future__ import annotations
 
 import hashlib
+import json
 from dataclasses import dataclass, replace
 from datetime import date, datetime
 from typing import TYPE_CHECKING, Any
@@ -28,6 +29,7 @@ from giving.checkout import CheckoutService, HttpsReturnUrls, PgCheckoutReads
 from giving.contracts.checkout import GiftRequest
 from giving.contracts.ledger import AttemptKind, AttemptRecord, Cadence
 from giving.contracts.provider import MethodKind, PaymentState, PaymentStatus
+from giving.contracts.vault import SealPurpose
 from giving.core.errors import NotFound
 from giving.core.ids import AttemptId, FundId, GiftId, UnmatchedPaymentId
 from giving.core.money import Cents
@@ -35,8 +37,9 @@ from giving.db import tenant_tx
 from giving.ledger import Ledger
 from giving.ledger.repository import attempt_record
 from giving.providers.fake import FakeProvider
-from tests.fixtures.factories import giver_email, giver_name
-from tests.fixtures.real_stack import BASE_URL, RealStack, ReadyChurch, ready_church
+from giving.vault import seal
+from tests.fixtures.factories import giver_email, giver_name, user_email, user_name
+from tests.fixtures.real_stack import BASE_URL, ReadyChurch, RealStack, ready_church
 
 if TYPE_CHECKING:
     from giving.db.pool import Conn
@@ -183,5 +186,16 @@ def giving_for(stack: RealStack) -> Giving:
     with tenant_tx(stack.pool, church.tenant_id) as conn:
         fund_id = stack.ledger.create_fund(
             conn, name="General Fund", description=None, at=stack.clock.now()
+        )
+        # ``ready_church`` makes the officer with a placeholder sealed identity (its
+        # FIX-PHASE(tenancy) note), which the real outbox cannot open to send an officer alert.
+        # Seal a real one, as ``AuthService.invite_user`` will (a shared problem in the note).
+        identity = json.dumps({"name": user_name(900), "email": user_email(900)}).encode()
+        sealed = seal(
+            identity, tenant_id=church.tenant_id, purpose=SealPurpose.USER_IDENTITY,
+            vault=stack.vault, conn=conn,
+        )  # fmt: skip
+        conn.execute(
+            "update users set identity_sealed = %s where id = %s", (sealed.encode(), church.officer)
         )
     return Giving(stack=stack, church=church, checkout=checkout_for(stack), fund_id=fund_id)

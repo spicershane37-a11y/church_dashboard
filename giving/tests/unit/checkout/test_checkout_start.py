@@ -42,7 +42,7 @@ from giving.contracts.settings import (
     fee_rate_for,
 )
 from giving.contracts.states import RateState
-from giving.core.errors import InvalidInput, SwitchedOff
+from giving.core.errors import Conflict, InvalidInput, SwitchedOff
 from giving.core.ids import FundId, new_uuid
 from giving.core.money import BasisPoints, Cents, fee_for
 from tests.conftest import EPOCH
@@ -561,3 +561,107 @@ def test_a_request_without_a_start_date_is_refused_even_if_built_by_hand(world: 
     with pytest.raises(InvalidInput):
         world.service.start(world.tenant_id, request, at=EPOCH)
     assert world.nothing_written()
+
+
+# --- What was shown is what is stored (review checkout F5) -------------------------------------
+
+
+def test_the_wording_shown_before_midnight_and_sent_after_is_refused(world: World) -> None:
+    """Review F5: the page was shown on December 1st and pressed on December 2nd; the text
+    stored would say another day, so the giver is asked to review it again."""
+    request = monthly(world, start=TODAY + timedelta(days=5))  # hashed at EPOCH (Dec 1)
+    next_day = EPOCH + timedelta(days=1)
+    with pytest.raises(Conflict, match="review it again"):
+        world.service.start(world.tenant_id, request, at=next_day)
+    assert world.nothing_written()
+    shown = world.service.authorization_text(world.conn, request, at=next_day)
+    assert shown is not None
+    again = replace(request, shown_text_sha256=hashlib.sha256(shown.encode()).digest())
+    world.service.start(world.tenant_id, again, at=next_day)
+    (auth,) = world.ledger.authorizations.values()
+    assert auth.text == shown
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"shown_text_sha256": None},
+        {"shown_text_sha256": b"\x00" * 32},
+        {"amount_cents": Cents(5001)},
+    ],
+)
+def test_a_repeating_gift_without_the_hash_of_its_wording_is_refused(
+    world: World, change: dict[str, Any]
+) -> None:
+    request = replace(monthly(world), **change)
+    with pytest.raises(Conflict):
+        world.service.start(world.tenant_id, request, at=EPOCH)
+    assert world.nothing_written()
+
+
+def test_a_settings_change_after_the_page_was_shown_is_caught(world: World) -> None:
+    request = monthly(world)
+    world.tenancy.set(profile=profile_without_phone())
+    with pytest.raises(Conflict):
+        world.service.start(world.tenant_id, request, at=EPOCH)
+
+
+# --- One customer per giver (decision 5) ------------------------------------------------------
+
+
+def test_the_givers_customer_is_read_under_the_givers_lock(world: World) -> None:
+    world.service.start(world.tenant_id, one_time(world), at=EPOCH)
+    (giver_id,) = world.givers.givers
+    assert world.reads.locks == [f"customer:{giver_id}", f"{next(iter(world.ledger.gifts))}"]
+
+
+def test_a_customer_stored_by_another_tab_is_used_for_the_next_page(world: World) -> None:
+    """The customer is read again under the lock, not taken from the first look-up."""
+    seen = []
+    real_lock = world.reads.lock_customer
+
+    def lock_then_other_tab_finishes(conn: object, tenant_id: object, giver_id: Any) -> None:
+        real_lock(conn, tenant_id, giver_id)  # type: ignore[arg-type]
+        world.givers.set_customer_ref(None, giver_id, "cus_FAKE_OTHER_TAB")
+        seen.append(giver_id)
+
+    world.reads.lock_customer = lock_then_other_tab_finishes  # type: ignore[method-assign]
+    world.service.start(world.tenant_id, one_time(world), at=EPOCH)
+    assert seen
+    assert world.provider.only_session().request.customer_ref == "cus_FAKE_OTHER_TAB"
+
+
+# --- Names and addresses on one line (review checkout F10) -------------------------------------
+
+
+@pytest.mark.parametrize(
+    "bad",
+    ["\u0085", "\u2028", "\u2029", "\u202e", "\u200b", "\x9b", "\x00", "\x7f"],
+)
+def test_names_with_breaks_or_direction_marks_are_refused(world: World, bad: str) -> None:
+    with pytest.raises(InvalidInput):
+        world.service.start(world.tenant_id, one_time(world, name=f"Test{bad}Giver 001"), at=EPOCH)
+    with pytest.raises(InvalidInput):
+        world.service.start(
+            world.tenant_id, one_time(world, email=f"giver{bad}001@example.test"), at=EPOCH
+        )
+    assert world.nothing_written()
+
+
+def test_a_name_in_another_script_is_still_welcome(world: World) -> None:
+    world.service.start(world.tenant_id, one_time(world, name="Test Giver Ŵàłę 001"), at=EPOCH)
+    assert len(world.ledger.gifts) == 1
+
+
+# --- A refusal from the processor cancels the start (review F4) --------------------------------
+
+
+def test_a_first_gift_refused_by_the_processor_cancels_its_schedule_too(world: World) -> None:
+    world.provider.fail_create = True
+    with pytest.raises(ProviderError):
+        world.service.start(world.tenant_id, monthly(world), at=EPOCH)
+    (gift,) = world.ledger.gifts.values()
+    (schedule,) = world.scheduler.rows.values()
+    assert gift.status is GiftStatus.CANCELLED
+    assert schedule.status is ScheduleStatus.CANCELLED
+    assert world.outbox.emails == []  # the giver saw the refusal on our page
