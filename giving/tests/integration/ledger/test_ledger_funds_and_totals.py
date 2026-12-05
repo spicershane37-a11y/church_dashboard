@@ -368,6 +368,10 @@ def test_unsettled_gifts_are_counted_for_every_year_they_could_be_dated_in(
         made(world, conn, datetime(2027, 1, 1, 3, tzinfo=UTC), GiftStatus.PENDING)
         assert count(conn, year=2026, zone=ZONE) == 5
         assert count(conn, year=2027, zone=ZONE) == 1
+        # Opened at 01:00 on 1 January: the processor's clock may still say 31 December.
+        made(world, conn, datetime(2027, 1, 1, 6, tzinfo=UTC), GiftStatus.PENDING)
+        assert count(conn, year=2026, zone=ZONE) == 6
+        assert count(conn, year=2027, zone=ZONE) == 2
         # The latest attempt dates a gift: a retry started in January moves it on.
         old = made(world, conn, datetime(2025, 12, 20, 15, tzinfo=UTC), GiftStatus.FAILED)
         assert count(conn, year=2025, zone=ZONE) == 0
@@ -375,7 +379,7 @@ def test_unsettled_gifts_are_counted_for_every_year_they_could_be_dated_in(
             conn, old, kind=AttemptKind.SAVED_CHARGE, at=datetime(2026, 1, 10, 15, tzinfo=UTC)
         )
         assert count(conn, year=2025, zone=ZONE) == 0
-        assert count(conn, year=2026, zone=ZONE) == 6
+        assert count(conn, year=2026, zone=ZONE) == 7
         with pytest.raises(InvalidInput):
             count(conn, year=0, zone=ZONE)
         with pytest.raises(InvalidInput):

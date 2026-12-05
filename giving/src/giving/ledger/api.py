@@ -16,6 +16,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 from collections.abc import Sequence
+from dataclasses import replace
 from datetime import date, datetime, timedelta
 
 from giving.contracts.authz import BreakdownCell
@@ -341,11 +342,7 @@ class Ledger:
         if payment is not None:
             if outcome.payment_ref not in {None, payment.payment_ref}:
                 raise InvalidInput("the outcome and the payment name different payments")
-            outcome = AttemptOutcome(
-                status=outcome.status,
-                payment_ref=payment.payment_ref,
-                processor_code=outcome.processor_code,
-            )
+            outcome = replace(outcome, payment_ref=payment.payment_ref)
         # The attempt first, then the gift: the resolver's order, so the two never wait on
         # each other.
         attempt = self.get_attempt(conn, attempt_id, for_update=True)
