@@ -30,10 +30,13 @@ from giving.core.clock import FakeClock
 from giving.core.errors import DatabaseError, NotFound
 from giving.core.ids import AttemptId, AuthorizationId, GiftId
 from giving.core.money import Cents, SignedCents
-from giving.db import service_tx
-from giving.db.pool import Conn, Pool
+from giving.db import service_tx, tenant_tx
+from giving.db.migrate import migrate
+from giving.db.pool import Conn, Pool, make_pool
 from giving.ledger import Ledger
-from tests.fixtures.factories import insert_payment_method, insert_user
+from giving.ledger._db import church_of
+from tests.conftest import EPOCH, TestDatabase
+from tests.fixtures.factories import insert_payment_method, insert_user, make_church
 from tests.integration.ledger.support import ZONE, FakeVault, World, make_world
 
 
@@ -91,8 +94,19 @@ def calls(a: World, t: Theirs, conn: Conn) -> list[Callable[[], object]]:
             at=now,
             zone=ZONE,
         ),
-        lambda: led.set_checkout_ref(conn, t.gift, "cs_FAKE_x"),
-        lambda: led.set_next_attempt(conn, t.gift, None),
+        lambda: led.set_checkout_ref(conn, t.gift, "cs_FAKE_x", at=now),
+        lambda: led.set_next_attempt(conn, t.gift, None, at=now),
+        lambda: led.get_attempt(conn, t.attempt),
+        lambda: led.get_attempt(conn, t.attempt, for_update=True),
+        lambda: led.settle_unknown(
+            conn,
+            t.attempt,
+            outcome=AttemptOutcome(AttemptStatus.NOT_SENT),
+            payment=None,
+            by=insert_user(conn, a.tenant_id, a.clock),
+            at=now,
+            zone=ZONE,
+        ),
         lambda: led.start_attempt(conn, t.gift, kind=AttemptKind.SAVED_CHARGE, at=now),
         lambda: led.finish_attempt(conn, t.attempt, AttemptOutcome(AttemptStatus.UNKNOWN), at=now),
         lambda: led.record_unknown_check(conn, t.attempt, next_check_at=None, needs_person=False),
@@ -158,7 +172,26 @@ def test_another_churchs_fund_giver_and_gifts_are_invisible(
             end=a.clock.now().date().replace(year=2100),
         )
         assert everything == []
+        assert a.ledger.latest_attempt(conn, theirs.gift) is None
+        assert a.ledger.list_adjustments(conn, gift_id=theirs.succeeded) == []
+        assert a.ledger.list_adjustments(conn, payment_ref=theirs.payment_ref) == []
+        assert (
+            a.ledger.breakdown(
+                conn,
+                year=a.clock.now().year,
+                zone=ZONE,
+                recorded_after=None,
+                recorded_until=a.clock.now(),
+            )
+            == []
+        )
+        assert a.ledger.unsettled_gifts_in_year(conn, year=a.clock.now().year, zone=ZONE) == 0
     with b.tx() as conn:
+        assert b.ledger.breakdown(
+            conn, year=b.clock.now().year, zone=ZONE, recorded_after=None,
+            recorded_until=b.clock.now(),
+        )  # fmt: skip
+        assert b.ledger.unsettled_gifts_in_year(conn, year=b.clock.now().year, zone=ZONE) == 1
         assert b.ledger.get_gift(conn, theirs.gift).status is GiftStatus.CREATED  # untouched
 
 
@@ -177,3 +210,23 @@ def test_the_ledger_refuses_to_run_outside_a_churchs_transaction(
         ledger.create_fund(conn, name="Test Fund Nowhere", description=None, at=clock.now())
     with app_pool.connection() as conn, conn.transaction(), pytest.raises(DatabaseError):
         ledger.create_fund(conn, name="Test Fund Nowhere", description=None, at=clock.now())
+
+
+def test_a_service_transaction_is_refused_even_with_a_single_church(
+    empty_database: TestDatabase, clock: FakeClock
+) -> None:
+    """Review ledger L5: on a deployment with exactly one church, a service transaction sees
+    one ``tenants`` row, which must not pass for that church's own transaction."""
+    migrate(empty_database.owner_url, FakeClock(EPOCH))
+    pool = make_pool(empty_database.app_url, min_size=1, max_size=1)
+    try:
+        church = make_church(pool, clock)
+        with service_tx(pool) as conn:
+            assert conn.execute("select id from tenants").fetchall() == [(church.tenant_id,)]
+            with pytest.raises(DatabaseError, match="one church") as refused:
+                church_of(conn)
+            assert refused.value.__cause__ is None
+        with tenant_tx(pool, church.tenant_id) as conn:
+            assert church_of(conn) == church.tenant_id
+    finally:
+        pool.close()

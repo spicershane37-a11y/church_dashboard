@@ -7,7 +7,7 @@ from datetime import UTC, date, datetime, timedelta
 
 import pytest
 
-from giving.contracts.ledger import AdjustmentKind, FundStatus, GiftStatus, NewGift
+from giving.contracts.ledger import AdjustmentKind, AttemptKind, FundStatus, GiftStatus, NewGift
 from giving.contracts.reasons import GiftEventReason
 from giving.core.clock import FakeClock
 from giving.core.errors import Conflict, InvalidInput, NotFound
@@ -113,7 +113,7 @@ def give(
             reason=GiftEventReason.PAYMENT_SUCCEEDED,
             at=when,
             zone=ZONE,
-            payment=card_payment(when),
+            payment=card_payment(when, amount=amount),
         )
     return gift.id
 
@@ -204,3 +204,193 @@ def test_a_statement_lists_the_givers_gifts_of_the_year_after_corrections(world:
 def test_a_statement_year_is_a_year(world: World, year: object) -> None:
     with world.tx() as conn, pytest.raises(InvalidInput):
         world.ledger.statement_lines(conn, world.giver_id, year)  # type: ignore[arg-type]
+
+
+def test_a_correction_in_a_later_year_lowers_that_years_statement(world: World) -> None:
+    """Decision 11 and the ``statement_lines`` contract (review ledger L8): a statement
+    takes off every correction whatever its date; the year's totals do not."""
+    with world.tx() as conn:
+        gift = give(world, conn, 2000, utc(10))
+        refund(world, conn, gift, 300, datetime(2027, 2, 1, 15, tzinfo=UTC), "re_FAKE_later")
+        lines = world.ledger.statement_lines(conn, world.giver_id, 2026)
+        totals = world.ledger.totals_by_fund(conn, start=date(2026, 1, 1), end=date(2027, 1, 1))
+    assert [line.amount_cents for line in lines] == [1700]
+    assert [(t.gifts_cents, t.adjustments_cents) for t in totals] == [(2000, 0)]
+
+
+# --- The standard breakdown (decision 12; contract-gaps 48) ------------------------------------
+
+Cells = dict[tuple[FundId, int], tuple[int, frozenset[GiverId]]]
+
+
+def cells(world: World, conn: Conn, year: int, after: datetime | None, until: datetime) -> Cells:
+    found = world.ledger.breakdown(
+        conn, year=year, zone=ZONE, recorded_after=after, recorded_until=until
+    )
+    return {(c.fund_id, c.month): (c.net_cents, c.giver_ids) for c in found}
+
+
+def test_the_breakdown_counts_what_was_recorded_by_month_with_exact_givers(
+    world: World,
+) -> None:
+    with world.tx() as conn:
+        other_fund = world.ledger.create_fund(
+            conn, name="Test Fund Bbb", description=None, at=world.clock.now()
+        )
+        someone = insert_giver(conn, world.tenant_id, world.clock)
+        me = world.giver_id
+        give(world, conn, 1000, utc(2, month=11))
+        give(world, conn, 2000, utc(3, month=11), giver=someone)
+        give(world, conn, 3000, utc(4, month=11))  # the same giver again: still two givers
+        give(world, conn, 400, utc(5, month=11), fund=other_fund)
+        give(world, conn, 700, utc(6, month=11), succeed=False)  # not money
+        # 1 December 04:00 UTC is still 30 November in New York.
+        late = give(world, conn, 50, utc(1, hour=4), giver=someone)
+        december = give(world, conn, 900, utc(2))
+        refund(world, conn, december, 100, utc(3), "re_FAKE_b1")
+        # A correction counts by when it was recorded, not when the processor dated it.
+        world.ledger.record_adjustment(
+            conn,
+            late,
+            kind=AdjustmentKind.REFUND,
+            amount_cents=SignedCents(-50),
+            processor_ref="re_FAKE_b2",
+            occurred_at=utc(1, hour=4),
+            zone=ZONE,
+            at=utc(4),
+        )
+        give(world, conn, 6000, datetime(2027, 1, 1, 6, tzinfo=UTC))  # next year in New York
+        everything = cells(world, conn, 2026, None, utc(31, hour=23))
+        window = cells(world, conn, 2026, utc(2, month=11), utc(1, hour=4))
+        next_year = cells(world, conn, 2027, None, datetime(2027, 2, 1, tzinfo=UTC))
+    assert everything == {
+        (world.fund_id, 11): (1000 + 2000 + 3000 + 50, frozenset({me, someone})),
+        (other_fund, 11): (400, frozenset({me})),
+        (world.fund_id, 12): (900 - 100 - 50, frozenset({me, someone})),
+    }
+    # (after, until]: the first gift's own moment is outside, the late one's is inside.
+    assert window == {
+        (world.fund_id, 11): (2000 + 3000 + 50, frozenset({me, someone})),
+        (other_fund, 11): (400, frozenset({me})),
+    }
+    assert next_year == {(world.fund_id, 1): (6000, frozenset({me}))}
+
+
+def test_a_late_success_counts_when_it_was_recorded_not_when_it_is_dated(world: World) -> None:
+    """Totals by recorded time (``TotalsApi``): a month stops changing when it ends."""
+    with world.tx() as conn:
+        gift = world.new_gift(conn, 5000)
+        world.ledger.move_gift(
+            conn,
+            gift.id,
+            GiftStatus.SUCCEEDED,
+            reason=GiftEventReason.PAYMENT_SUCCEEDED,
+            at=utc(2),
+            zone=ZONE,
+            payment=card_payment(utc(29, month=11)),
+        )
+        assert world.ledger.get_gift(conn, gift.id).effective_date == date(2026, 11, 29)
+        found = cells(world, conn, 2026, None, utc(31))
+    assert found == {(world.fund_id, 12): (5000, frozenset({world.giver_id}))}
+
+
+def test_a_breakdown_needs_a_year_a_zone_and_a_window(world: World) -> None:
+    now = world.clock.now()
+    wrongs: list[dict[str, object]] = [
+        {"year": 0},
+        {"year": True},
+        {"zone": "Not/AZone"},
+        {"recorded_until": now.replace(tzinfo=None)},
+        {"recorded_after": now.replace(tzinfo=None)},
+        {"recorded_after": now},
+        {"recorded_after": now + timedelta(seconds=1)},
+    ]
+    with world.tx() as conn:
+        for wrong in wrongs:
+            args: dict[str, object] = {
+                "year": 2026,
+                "zone": ZONE,
+                "recorded_after": None,
+                "recorded_until": now,
+                **wrong,
+            }
+            with pytest.raises(InvalidInput):
+                world.ledger.breakdown(conn, **args)  # type: ignore[arg-type]
+        empty = world.ledger.breakdown(
+            conn, year=2026, zone=ZONE, recorded_after=now - timedelta(days=1), recorded_until=now
+        )
+    assert list(empty) == []
+
+
+# --- Unsettled gifts hold a statement back (decision 11) ---------------------------------------
+
+_REASON_TO = {
+    GiftStatus.PENDING: GiftEventReason.CHECKOUT_OPENED,
+    GiftStatus.PROCESSING: GiftEventReason.PROCESSOR_ACCEPTED,
+    GiftStatus.UNKNOWN: GiftEventReason.OUTCOME_UNKNOWN,
+    GiftStatus.CANCELLED: GiftEventReason.GIVER_CANCELLED,
+    GiftStatus.FAILED: GiftEventReason.PAYMENT_FAILED,
+}
+
+
+def made(world: World, conn: Conn, when: datetime, to: GiftStatus | None = None) -> GiftId:
+    gift = world.ledger.create_gift(
+        conn, NewGift(world.giver_id, world.fund_id, world.account_id, Cents(100)), at=when
+    )
+    if to is not None:
+        world.ledger.move_gift(conn, gift.id, to, reason=_REASON_TO[to], at=when, zone=ZONE)
+    return gift.id
+
+
+def test_unsettled_gifts_are_counted_for_every_year_they_could_be_dated_in(
+    world: World,
+) -> None:
+    count = world.ledger.unsettled_gifts_in_year
+    with world.tx() as conn:
+        assert count(conn, year=2025, zone=ZONE) == 0
+        made(world, conn, utc(10, month=6), GiftStatus.PROCESSING)
+        made(world, conn, utc(11, month=6), GiftStatus.UNKNOWN)
+        made(world, conn, utc(12, month=6), GiftStatus.PENDING)
+        made(world, conn, utc(13, month=6))  # created, nothing asked yet: not counted
+        made(world, conn, utc(14, month=6), GiftStatus.CANCELLED)
+        made(world, conn, utc(15, month=6), GiftStatus.FAILED)
+        give(world, conn, 100, utc(16, month=6))
+        assert count(conn, year=2026, zone=ZONE) == 3
+        assert count(conn, year=2027, zone=ZONE) == 0
+        assert count(conn, year=2025, zone=ZONE) == 0
+        # A gift being charged right now counts, whatever its status says.
+        charging = made(world, conn, utc(17, month=6))
+        world.ledger.start_attempt(
+            conn, charging, kind=AttemptKind.SAVED_CHARGE, at=utc(17, month=6)
+        )
+        assert count(conn, year=2026, zone=ZONE) == 4
+        # Opened at 22:00 on 31 December in New York: it may be dated either year.
+        made(world, conn, datetime(2027, 1, 1, 3, tzinfo=UTC), GiftStatus.PENDING)
+        assert count(conn, year=2026, zone=ZONE) == 5
+        assert count(conn, year=2027, zone=ZONE) == 1
+        # Opened at 01:00 on 1 January: the processor's clock may still say 31 December.
+        made(world, conn, datetime(2027, 1, 1, 6, tzinfo=UTC), GiftStatus.PENDING)
+        assert count(conn, year=2026, zone=ZONE) == 6
+        assert count(conn, year=2027, zone=ZONE) == 2
+        # The latest attempt dates a gift: a retry started in January moves it on.
+        old = made(world, conn, datetime(2025, 12, 20, 15, tzinfo=UTC), GiftStatus.FAILED)
+        assert count(conn, year=2025, zone=ZONE) == 0
+        world.ledger.start_attempt(
+            conn, old, kind=AttemptKind.SAVED_CHARGE, at=datetime(2026, 1, 10, 15, tzinfo=UTC)
+        )
+        assert count(conn, year=2025, zone=ZONE) == 0
+        assert count(conn, year=2026, zone=ZONE) == 7
+        with pytest.raises(InvalidInput):
+            count(conn, year=0, zone=ZONE)
+        with pytest.raises(InvalidInput):
+            count(conn, year=2026, zone="Not/AZone")
+
+
+def test_a_gift_stuck_from_an_earlier_year_holds_only_its_own(world: World) -> None:
+    count = world.ledger.unsettled_gifts_in_year
+    with world.tx() as conn:
+        stuck = made(world, conn, datetime(2025, 3, 1, 15, tzinfo=UTC))
+        world.ledger.start_attempt(
+            conn, stuck, kind=AttemptKind.SAVED_CHARGE, at=datetime(2025, 3, 1, 15, tzinfo=UTC)
+        )
+        assert (count(conn, year=2025, zone=ZONE), count(conn, year=2026, zone=ZONE)) == (1, 0)

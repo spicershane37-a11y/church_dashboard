@@ -84,7 +84,7 @@ def test_bad_authorizations_are_refused(world: World, app_pool: Pool, clock: Fak
     with world.tx() as conn:
         with pytest.raises(InvalidInput):
             record(world, conn, text="")
-        with pytest.raises(InvalidInput):
+        with pytest.raises(InvalidInput, match="one schedule") as refused:
             world.ledger.record_authorization(
                 conn,
                 world.giver_id,
@@ -96,6 +96,9 @@ def test_bad_authorizations_are_refused(world: World, app_pool: Pool, clock: Fak
                 accepted_at=world.clock.now(),
                 vault=FakeVault(),
             )
+        # The ledger's own check, before anything is sealed or the database's CHECK is asked
+        # (review ledger L3, removal R20).
+        assert refused.value.__cause__ is None
         with pytest.raises(InvalidInput):
             world.ledger.record_authorization(
                 conn,
