@@ -15,7 +15,7 @@ from giving.contracts.states import SubjectKind
 from giving.core.errors import InvalidInput
 from giving.core.ids import TenantId
 from giving.notify import BaseUrlLinks
-from giving.notify.outbox import RECIPIENT_FOR, SIGN_IN_KINDS, validate_params
+from giving.notify.outbox import RECIPIENT_FOR, SIGN_IN_KINDS, canonical_params, validate_params
 
 T = TemplateKind
 ID = str(uuid4())
@@ -77,6 +77,29 @@ def test_parameters_that_are_not_ids_and_codes_are_refused(
 ) -> None:
     with pytest.raises(InvalidInput):
         validate_params(kind, {**GOOD[kind], **change})
+
+
+def test_a_subject_with_a_colon_is_refused_before_it_can_break_the_callers_transaction() -> None:
+    """Review N11: ``po:123`` passed the parameter check and then failed the de-duplication
+    key's pattern inside the caller's transaction. Now refused by the same rule up front."""
+    params = {**GOOD[T.OFFICER_ALERT], "subject_id": "po:123"}
+    with pytest.raises(InvalidInput):
+        validate_params(T.OFFICER_ALERT, params)
+    for subject in ("po_FAKE000001", "x" * 64, "a.b-c_d"):
+        good = {**GOOD[T.OFFICER_ALERT], "subject_id": subject}
+        validate_params(T.OFFICER_ALERT, good)
+        dedupe_key_for(T.OFFICER_ALERT, good)  # never refuses what validate_params accepted
+
+
+def test_ids_are_written_in_their_one_spelling() -> None:
+    """Review N8: an id in upper case is the same id, sealed and keyed in lower case."""
+    upper = {"schedule_id": ID.upper(), "authorization_id": ID.upper()}
+    validate_params(T.SCHEDULE_CONFIRMATION, upper)
+    assert canonical_params(upper) == {"schedule_id": ID, "authorization_id": ID}
+    assert canonical_params({"alert": "rate_mismatch", "head_seq": 3}) == {
+        "alert": "rate_mismatch",
+        "head_seq": 3,
+    }
 
 
 @given(st.text(min_size=1, max_size=80))

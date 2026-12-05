@@ -24,6 +24,7 @@ from giving.contracts.authz import (
     PrincipalKind,
     Resource,
 )
+from giving.contracts.email import SlugLookup
 from giving.contracts.givers import GiversApi
 from giving.contracts.ledger import LedgerApi
 from giving.contracts.states import SubjectKind
@@ -53,14 +54,12 @@ class LinkBuilder(Protocol):
         ...
 
 
-class SlugLookup(Protocol):
-    def slug_for(self, tenant_id: TenantId) -> str: ...
-
-
 @dataclass(frozen=True, slots=True)
 class BaseUrlLinks:
     """A ``LinkBuilder`` from one base address and the church's slug, laid out as
-    ``<base>/c/<slug>/...`` (BUILD.md I1, ``TenantRecord.slug``). I1 may replace it."""
+    ``<base>/c/<slug>/...`` (BUILD.md I1, ``TenantRecord.slug``). The slug comes from
+    ``contracts.email.SlugLookup``, which I1 builds from ``TenancyApi.tenant_by_id``
+    (contract-gaps 6). I1 may replace it."""
 
     base_url: str
     slugs: SlugLookup
@@ -83,8 +82,9 @@ class NotifyDeps:
     """Everything notify calls, by contract (``docs/dev/package-contracts.md`` P11)."""
 
     givers: GiversApi  # read_identity (with a SEND_MESSAGE decision), get_payment_method
-    ledger: LedgerApi  # get_gift, list_funds, statement_lines, authorization_text
-    tenancy: TenancyApi  # get_profile, get_policy, get_settings (time zone)
+    ledger: LedgerApi  # get_gift, list_funds, statement_lines, authorization_text,
+    #                    unsettled_gifts_in_year
+    tenancy: TenancyApi  # get_profile, get_policy, get_settings (time zone), get_tenant
     decide: DecideFunction  # authz.decide (P10)
     seal: SealFunction  # vault.seal (P02)
     open_sealed: OpenFunction  # vault.open_sealed (P02)

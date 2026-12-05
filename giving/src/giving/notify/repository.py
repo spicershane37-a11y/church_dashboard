@@ -18,12 +18,14 @@ from uuid import UUID
 
 from giving.contracts.email import OutboxStatus, TemplateKind
 from giving.contracts.ledger import Cadence, GiverStatus, ScheduleStatus
+from giving.contracts.scheduler import ADVISORY_XACT_LOCK, LockName, lock_text_for_ref
 from giving.core.errors import NotFound
 from giving.core.ids import (
     AuthorizationId,
     FundId,
     GiverId,
     OutboxEmailId,
+    PaymentMethodId,
     ScheduleId,
     StatementId,
     TenantId,
@@ -149,6 +151,86 @@ def postpone_outbox(
     )
 
 
+def keys_like(conn: Conn, base_key: str) -> list[tuple[str, OutboxStatus]]:
+    """Every row whose key is ``base_key`` or ``base_key:<more>`` (an email queued again,
+    or one per officer), with its status, in the order they were made."""
+    rows = conn.execute(
+        "select dedupe_key, status from outbox_emails"
+        " where dedupe_key = %s or starts_with(dedupe_key, %s) order by created_at, dedupe_key",
+        (base_key, f"{base_key}:"),
+    ).fetchall()
+    return [(str(r[0]), OutboxStatus(r[1])) for r in rows]
+
+
+def cancel_queued(conn: Conn, keys: list[str], *, error_code: str) -> int:
+    """Cancel the queued rows with these keys that no worker holds now (``skip locked``: a
+    row being sent is settled by its sender, which re-reads under the same lock). Their
+    parameters are kept; a sign-in link's are wiped by ``wipe_params``."""
+    rows = conn.execute(
+        "select id from outbox_emails where dedupe_key = any(%s) and status = 'queued'"
+        " for update skip locked",
+        (keys,),
+    ).fetchall()
+    ids = [r[0] for r in rows]
+    if ids:
+        conn.execute(
+            "update outbox_emails set status = 'cancelled', last_error_code = %s"
+            " where id = any(%s)",
+            (error_code, ids),
+        )
+    return len(ids)
+
+
+@dataclass(frozen=True, slots=True)
+class QueuedRow:
+    id: OutboxEmailId
+    kind: TemplateKind
+    params_sealed: bytes
+
+
+def queued_of_kinds(conn: Conn, kinds: frozenset[TemplateKind]) -> list[QueuedRow]:
+    """Every queued row of these kinds that no worker holds now, locked."""
+    rows = conn.execute(
+        "select id, kind, params_sealed from outbox_emails"
+        " where status = 'queued' and kind = any(%s) order by id for update skip locked",
+        ([k.value for k in kinds],),
+    ).fetchall()
+    return [QueuedRow(OutboxEmailId(r[0]), TemplateKind(r[1]), bytes(r[2])) for r in rows]
+
+
+def cancel_with_params(
+    conn: Conn, outbox_id: OutboxEmailId, *, error_code: str, params_sealed: bytes
+) -> None:
+    conn.execute(
+        "update outbox_emails set status = 'cancelled', last_error_code = %s,"
+        " params_sealed = %s where id = %s and status = 'queued'",
+        (error_code, params_sealed, outbox_id),
+    )
+
+
+def params_below_version(
+    conn: Conn, version: int, limit: int, leave_out: list[OutboxEmailId]
+) -> list[tuple[OutboxEmailId, bytes]]:
+    """Rows whose sealed parameters were sealed under a key version below ``version``, but
+    for ``leave_out``."""
+    rows = conn.execute(
+        "select id, params_sealed from outbox_emails where sealed_key_version(params_sealed) < %s"
+        " and not (id = any(%s)) order by id limit %s",
+        (version, leave_out, limit),
+    ).fetchall()
+    return [(OutboxEmailId(r[0]), bytes(r[1])) for r in rows]
+
+
+def swap_params(conn: Conn, outbox_id: OutboxEmailId, old: bytes, new: bytes) -> bool:
+    """Replace the sealed parameters only if they are still ``old`` (compare and swap)."""
+    row = conn.execute(
+        "update outbox_emails set params_sealed = %s where id = %s and params_sealed = %s"
+        " returning id",
+        (new, outbox_id, old),
+    ).fetchone()
+    return row is not None
+
+
 # --- Recipients -----------------------------------------------------------------------------
 
 
@@ -208,13 +290,14 @@ class ScheduleRow:
     next_due_date: date | None
     status: ScheduleStatus
     authorization_id: AuthorizationId | None
+    payment_method_id: PaymentMethodId | None
 
 
 def get_schedule(conn: Conn, schedule_id: UUID) -> ScheduleRow:
     row = conn.execute(
         "select id, giver_id, fund_id, amount_cents, fee_cover_cents, cadence, anchor_weekday,"
-        " anchor_day_1, anchor_day_2, start_date, next_due_date, status, authorization_id"
-        " from schedules where id = %s",
+        " anchor_day_1, anchor_day_2, start_date, next_due_date, status, authorization_id,"
+        " payment_method_id from schedules where id = %s",
         (schedule_id,),
     ).fetchone()
     if row is None:
@@ -233,6 +316,7 @@ def get_schedule(conn: Conn, schedule_id: UUID) -> ScheduleRow:
         next_due_date=row[10],
         status=ScheduleStatus(row[11]),
         authorization_id=None if row[12] is None else AuthorizationId(row[12]),
+        payment_method_id=None if row[13] is None else PaymentMethodId(row[13]),
     )
 
 
@@ -301,6 +385,18 @@ def get_statement(conn: Conn, statement_id: UUID) -> StatementRecord:
     return _statement(row)
 
 
+def lock_statement(conn: Conn, tenant_id: TenantId, giver_id: GiverId, year: int) -> None:
+    """``LockName.STATEMENT`` for one (giver, year) until this transaction ends (review N3):
+    a re-make, a delivery and a print of the same year take turns."""
+    ref = f"{giver_id}:{year}"
+    conn.execute(ADVISORY_XACT_LOCK, (lock_text_for_ref(LockName.STATEMENT, tenant_id, ref),))
+
+
+def statement_years(conn: Conn) -> list[int]:
+    """Every year of this church that has statements, oldest first."""
+    return [int(r[0]) for r in conn.execute("select distinct year from statements order by 1")]
+
+
 def statements_for_giver(conn: Conn, giver_id: GiverId) -> list[StatementRecord]:
     rows = conn.execute(
         "select id, giver_id, year, version, total_cents, content_sha256, content_sealed,"
@@ -355,3 +451,22 @@ def mark_statement_sent(
 def audit_head(conn: Conn) -> tuple[int, bytes] | None:
     row = conn.execute("select seq, hash from audit_log order by seq desc limit 1").fetchone()
     return None if row is None else (int(row[0]), bytes(row[1]))
+
+
+@dataclass(frozen=True, slots=True)
+class AuditEntryRow:
+    seq: int
+    action: str
+    subject_kind: str
+    subject_id: str
+    data: str
+
+
+def audit_entry(conn: Conn, seq: int) -> AuditEntryRow:
+    row = conn.execute(
+        "select seq, action, subject_kind, subject_id, data from audit_log where seq = %s",
+        (seq,),
+    ).fetchone()
+    if row is None:
+        raise NotFound("no such entry in the record")
+    return AuditEntryRow(int(row[0]), str(row[1]), str(row[2]), str(row[3]), str(row[4]))

@@ -36,10 +36,12 @@ def every_rendered() -> list[t.Rendered]:
         corrected=False,
     )
     return [
-        t.gift_receipt(PROFILE, GIFT, URL),
+        t.gift_receipt(PROFILE, GIFT, URL, display_name="Test Church"),
         t.gift_failed(PROFILE, GIFT, FailureCode.INSUFFICIENT_FUNDS, URL),
-        t.schedule_confirmation(PROFILE, SCHEDULE, "I agree.", URL, changed=False),
-        t.schedule_confirmation(PROFILE, SCHEDULE, "I agree.", URL, changed=True),
+        t.gift_not_confirmed(PROFILE, GIFT, URL),
+        t.gift_skipped(PROFILE, SCHEDULE, date(2027, 1, 3), URL),
+        t.schedule_confirmation(PROFILE, SCHEDULE, "I agree.", URL, changed=False, method=CARD),
+        t.schedule_confirmation(PROFILE, SCHEDULE, "I agree.", URL, changed=True, method=None),
         t.schedule_cancelled(PROFILE, SCHEDULE, URL),
         t.payment_method_blocked(
             PROFILE,
@@ -49,12 +51,21 @@ def every_rendered() -> list[t.Rendered]:
         ),
         t.statement_email(PROFILE, 2026, content, corrected=False),
         t.statement_email(PROFILE, 2026, content, corrected=True),
+        t.statement_email(PROFILE, 2026, content, corrected=False, copy=True),
         t.giver_sign_in_link(PROFILE, URL),
         t.user_sign_in_link(PROFILE, URL),
-        t.officer_alert(PROFILE, AlertCode.DEPOSIT_MISMATCH, "po_FAKE1", date(2026, 12, 1), URL),
-        t.audit_monthly_summary(PROFILE, "2026-11", 12, "ab" * 32, URL),
-        t.operator_access_notice(PROFILE, 7, URL),
+        *OFFICER_EMAILS,
     ]
+
+
+HEAD = t.ChainHead(41, "cd" * 32)
+CARD = t.MethodView(MethodKind.CARD, CardBrand.VISA, "4242")
+OFFICER_EMAILS = [
+    t.officer_alert(PROFILE, AlertCode.DEPOSIT_MISMATCH, "po_FAKE1", date(2026, 12, 1), URL, HEAD),
+    t.audit_monthly_summary(PROFILE, "2026-11", 12, "ab" * 32, URL, HEAD),
+    t.audit_digest(PROFILE, "2026-W49", 12, "ab" * 32, URL, HEAD),
+    t.operator_access_notice(PROFILE, 7, URL, HEAD),
+]
 
 
 # --- The wording rules ---------------------------------------------------------------------
@@ -99,27 +110,46 @@ def test_every_failure_code_and_alert_has_words() -> None:
 
 
 def test_the_receipt_follows_the_plan_draft() -> None:
-    text = t.gift_receipt(PROFILE, GIFT, URL).text
-    assert "Thank you. Test Church 001 received your gift." in text
+    text = t.gift_receipt(PROFILE, GIFT, URL, display_name="Grace Test Chapel").text
+    # PLAN 4.4 opens with the church's common name; the footer carries the legal name.
+    assert "Thank you. Grace Test Chapel received your gift." in text
     assert "Date: December 31, 2026. Amount: $50.00. Fund: General Fund. Paid by: bank." in text
     assert t.RECEIPT_SENTENCE in text
     assert (
         "Test Church 001, 1 Test Street, Testville, TS 00000. "
         "Questions: 555-0100, office001@example.test." in text
     )
-    card = t.GiftView(5000, "General Fund", date(2026, 12, 31), None)
-    assert "Paid by: online." in t.gift_receipt(PROFILE, card, URL).text
+    card = t.GiftView(5000, "General Fund", date(2026, 12, 31), MethodKind.CARD)
+    assert "Paid by: card." in t.gift_receipt(PROFILE, card, URL, display_name=None).text
+    assert (
+        "Thank you. Test Church 001 received"
+        in t.gift_receipt(PROFILE, card, URL, display_name=" \n").text
+    )
+
+
+def test_a_receipt_never_says_how_it_was_paid_when_it_does_not_know() -> None:
+    """Review N15: no "Paid by: online"; a gift with no method is given up, not receipted."""
+    unknown = t.GiftView(5000, "General Fund", date(2026, 12, 31), None)
+    with pytest.raises(t.RenderProblem) as caught:
+        t.gift_receipt(PROFILE, unknown, URL, display_name=None)
+    assert (caught.value.code, caught.value.final, caught.value.cancel) == (
+        "method_unknown",
+        True,
+        False,
+    )
 
 
 def test_no_giver_email_is_rendered_before_the_church_profile_is_complete() -> None:
     incomplete = ChurchProfile(legal_name="Test Church 001")
     with pytest.raises(t.RenderProblem) as caught:
-        t.gift_receipt(incomplete, GIFT, URL)
+        t.gift_receipt(incomplete, GIFT, URL, display_name=None)
     assert caught.value.code == "profile_incomplete"
     assert not caught.value.final
     assert not caught.value.cancel
     for render in (
         lambda: t.gift_failed(incomplete, GIFT, FailureCode.OTHER, URL),
+        lambda: t.gift_not_confirmed(incomplete, GIFT, URL),
+        lambda: t.gift_skipped(incomplete, SCHEDULE, date(2027, 1, 3), URL),
         lambda: t.schedule_cancelled(incomplete, SCHEDULE, URL),
         lambda: t.statement_email(incomplete, 2026, "x", corrected=False),
         lambda: t.statement_content(
@@ -132,9 +162,69 @@ def test_no_giver_email_is_rendered_before_the_church_profile_is_complete() -> N
 
 def test_a_receipt_needs_a_succeeded_gift() -> None:
     with pytest.raises(t.RenderProblem) as caught:
-        t.gift_receipt(PROFILE, t.GiftView(5000, "General Fund", None, None), URL)
+        t.gift_receipt(
+            PROFILE, t.GiftView(5000, "General Fund", None, MethodKind.CARD), URL, display_name=None
+        )
     assert caught.value.code == "gift_not_succeeded"
     assert caught.value.final
+
+
+def test_a_gift_we_could_not_confirm_is_explained_and_never_retried() -> None:
+    text = t.gift_not_confirmed(PROFILE, GIFT, URL).text
+    assert (
+        "We asked for your gift of $50.00 to General Fund, due December 31, 2026, but could"
+        " not confirm it.\nWe do not know whether the money was taken." in text
+    )
+    assert "We will not try it again, so you are never charged twice for it." in text
+    assert URL in text
+    undated = t.GiftView(5000, "General Fund", None, MethodKind.CARD)
+    assert "to General Fund but could not" in t.gift_not_confirmed(PROFILE, undated, URL).text
+
+
+def test_a_skipped_gift_says_it_will_not_be_taken_later() -> None:
+    text = t.gift_skipped(PROFILE, SCHEDULE, date(2027, 1, 3), URL).text
+    assert (
+        "Your repeating gift of $50.00 to General Fund for January 3, 2027 was skipped."
+        " No money was taken." in text
+    )
+    assert "It will not be taken later." in text
+    assert "Your repeating gift carries on as usual." in text
+    later = t.ScheduleView(
+        5000, "General Fund", "every week on Sunday", date(2027, 1, 3), date(2027, 1, 10)
+    )
+    assert "Your next gift is on January 10, 2027." in (
+        t.gift_skipped(PROFILE, later, date(2027, 1, 3), URL).text
+    )
+
+
+@pytest.mark.parametrize("rendered", OFFICER_EMAILS, ids=lambda r: r.subject)
+def test_every_email_to_officers_shows_the_records_latest_entry(rendered: t.Rendered) -> None:
+    """Decision 17: the chain head (number and the first 16 hex digits) on every one."""
+    assert (
+        "Record check: the latest entry is number 41, fingerprint cdcdcdcdcdcdcdcd. Keep this"
+        " email." in rendered.text
+    )
+
+
+def test_the_weekly_digest_carries_the_whole_fingerprint() -> None:
+    text = t.audit_digest(PROFILE, "2026-W49", 12, "ab" * 32, URL, HEAD).text
+    assert "Week: the week of November 30, 2026." in text
+    assert "Latest entry number: 12." in text
+    assert f"Latest entry fingerprint: {'ab' * 32}" in text
+
+
+@pytest.mark.parametrize(("seq", "digest"), [(-1, "ab" * 32), (True, "ab" * 32), (1, "AB" * 32),
+                                              (1, "ab" * 31)])  # fmt: skip
+def test_a_chain_head_is_a_number_and_a_fingerprint(seq: int, digest: str) -> None:
+    with pytest.raises(InvalidInput):
+        t.ChainHead(seq, digest)
+
+
+def test_weeks_in_words() -> None:
+    assert t.format_week("2027-W01") == "the week of January 4, 2027"
+    for bad in ("2026-W54", "2026-W00", "2026-49", "26-W01"):
+        with pytest.raises(InvalidInput):
+            t.format_week(bad)
 
 
 def test_a_failure_notice_says_whether_we_will_try_again() -> None:
@@ -151,17 +241,20 @@ def test_a_failure_notice_says_whether_we_will_try_again() -> None:
 
 def test_the_confirmation_carries_the_authorization_exactly() -> None:
     wording = "Permission For A Repeating Card Gift\nI, Test Giver 001, agree.\n"
-    text = t.schedule_confirmation(PROFILE, SCHEDULE, wording, URL, changed=False).text
+    text = t.schedule_confirmation(PROFILE, SCHEDULE, wording, URL, changed=False, method=CARD).text
     start = text.index(t.AUTHORIZATION_START) + len(t.AUTHORIZATION_START) + 1
     end = text.index(t.AUTHORIZATION_END)
     assert text[start:end] == wording
     assert "First gift: January 3, 2027." in text
+    # The copy the giver keeps says which card it covers (review, PLAN 4.4).
+    assert "Paid with: your Visa card ending in 4242." in text
     changed = t.ScheduleView(
         5000, "General Fund", "every week on Sunday", date(2027, 1, 3), date(2027, 2, 7)
     )
-    text = t.schedule_confirmation(PROFILE, changed, wording, URL, changed=True).text
+    text = t.schedule_confirmation(PROFILE, changed, wording, URL, changed=True, method=None).text
     assert "Your repeating gift has changed." in text
     assert "Next gift: February 7, 2027." in text
+    assert "Paid with" not in text
 
 
 @pytest.mark.parametrize(
@@ -234,9 +327,25 @@ def test_data_can_never_add_a_line(value: str) -> None:
 
 def test_a_fund_name_cannot_forge_a_line_or_a_header() -> None:
     sly = t.GiftView(5000, "General\nAmount: $0.00\r\nBcc: x", date(2026, 1, 1), MethodKind.CARD)
-    rendered = t.gift_receipt(PROFILE, sly, URL)
+    rendered = t.gift_receipt(PROFILE, sly, URL, display_name="Test\nBcc: y")
     assert "\nAmount: $0.00" not in rendered.text
+    assert "\nBcc" not in rendered.text
     assert "Fund: General Amount: $0.00 Bcc: x." in rendered.text
+
+
+def test_a_givers_name_cannot_forge_a_line_on_a_statement() -> None:
+    """Review M11: a name holding a line break could forge a ``Total:`` line."""
+    text = t.statement_content(
+        PROFILE,
+        year=2026,
+        giver_name="Test Giver 001\nTotal: $9,999.00 (1 gift).",
+        rows=[t.StatementRow(date(2026, 3, 1), 100, "General Fund")],
+        corrected=False,
+    )
+    assert [line for line in text.splitlines() if line.startswith("Total:")] == [
+        "Total: $1.00 (1 gift)."
+    ]
+    assert "For: Test Giver 001 Total: $9,999.00 (1 gift)." in text
 
 
 # --- Statements ----------------------------------------------------------------------------
@@ -316,3 +425,6 @@ def test_the_statement_email_is_the_statement_byte_for_byte() -> None:
     rendered = t.statement_email(PROFILE, 2026, content, corrected=True)
     assert rendered.text == content
     assert rendered.subject == "[DRAFT] Corrected: your 2026 giving statement from Test Church 001"
+    copy = t.statement_email(PROFILE, 2026, content, corrected=True, copy=True)
+    assert copy.text == content
+    assert copy.subject == "[DRAFT] A copy of your 2026 giving statement from Test Church 001"

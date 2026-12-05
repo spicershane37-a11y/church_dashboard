@@ -13,6 +13,10 @@ queued under an older version is not rendered with words it was never queued for
 given up with ``unknown_template_version`` (``RenderProblem``). Keep the old renderer here
 if old rows must still go out.
 
+**Every email to officers carries the record's latest entry** (``ChainHead``: its number and
+the first 16 hex digits of its fingerprint, read when the email is rendered; decision 17), so
+a cut or rewritten record is noticed within a week.
+
 Everything in this module is pure: no database, no clock, no input or output. The views it
 renders are filled by ``giving.notify.delivery`` from the current rows.
 """
@@ -34,7 +38,18 @@ from giving.core.errors import InvalidInput
 DRAFT_LINE: Final = "DRAFT: this wording is not yet approved by the church."
 SUBJECT_PREFIX: Final = "[DRAFT] "
 
-TEMPLATE_VERSIONS: Final[Mapping[TemplateKind, str]] = dict.fromkeys(TemplateKind, "draft-1")
+TEMPLATE_VERSIONS: Final[Mapping[TemplateKind, str]] = {
+    **dict.fromkeys(TemplateKind, "draft-1"),
+    # Changed in the fix phase: the receipt opens with the church's common name and never
+    # says "online" (review N15); a confirmation names the card or account it covers (review,
+    # PLAN 4.4); every email to officers carries the record's latest entry (decision 17).
+    TemplateKind.GIFT_RECEIPT: "draft-2",
+    TemplateKind.SCHEDULE_CONFIRMATION: "draft-2",
+    TemplateKind.SCHEDULE_CHANGED: "draft-2",
+    TemplateKind.OFFICER_ALERT: "draft-2",
+    TemplateKind.AUDIT_MONTHLY_SUMMARY: "draft-2",
+    TemplateKind.OPERATOR_ACCESS_NOTICE: "draft-2",
+}
 """The current template version of each kind (``outbox_emails.template_version``)."""
 
 REQUIRED_SENTENCE: Final = (
@@ -50,6 +65,7 @@ RECEIPT_SENTENCE: Final = (
 """The same sentence on each receipt (PLAN 4.4)."""
 
 LINK_MINUTES: Final = 15  # contracts.auth.LOGIN_LINK_LIFETIME, in words
+HEAD_DIGITS: Final = 16  # how much of the chain head's fingerprint every officer email shows
 
 _MONTHS: Final = (
     "January",
@@ -68,6 +84,8 @@ _MONTHS: Final = (
 _WEEKDAYS: Final = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
 _CONTROL = re.compile("[\\x00-\\x1f\\x7f\\u2028\\u2029]+")
 _MONTH_TEXT = re.compile(r"^(\d{4})-(\d{2})$")
+_WEEK_TEXT = re.compile(r"^(\d{4})-W(\d{2})$")
+_HEX = re.compile(r"^[0-9a-f]{64}$")
 
 
 class RenderProblem(Exception):  # noqa: N818 - "raise RenderProblem" reads as a sentence
@@ -87,6 +105,22 @@ class RenderProblem(Exception):  # noqa: N818 - "raise RenderProblem" reads as a
 class Rendered:
     subject: str
     text: str
+
+
+@dataclass(frozen=True, slots=True)
+class ChainHead:
+    """The latest entry of the church's record of who did what: its number and fingerprint
+    (``audit_log.seq`` and ``hash`` as 64 lower-case hex digits; ``0`` and 64 zeros when the
+    record is empty)."""
+
+    seq: int
+    hash_hex: str
+
+    def __post_init__(self) -> None:
+        if isinstance(self.seq, bool) or not isinstance(self.seq, int) or self.seq < 0:
+            raise InvalidInput("an entry number is a whole number")
+        if not _HEX.match(self.hash_hex):
+            raise InvalidInput("a fingerprint is 64 lower-case hex digits")
 
 
 # --- Small pieces --------------------------------------------------------------------------
@@ -118,6 +152,18 @@ def format_month(month: str) -> str:
     if not found or not 1 <= int(found.group(2)) <= 12:
         raise InvalidInput("a month is YYYY-MM")
     return f"{_MONTHS[int(found.group(2)) - 1]} {found.group(1)}"
+
+
+def format_week(week: str) -> str:
+    """``2026-W49`` -> ``the week of November 30, 2026`` (the Monday of the ISO week)."""
+    found = _WEEK_TEXT.match(week)
+    try:
+        if not found:
+            raise ValueError(week)
+        monday = date.fromisocalendar(int(found.group(1)), int(found.group(2)), 1)
+    except ValueError as exc:
+        raise InvalidInput("a week is YYYY-Www") from exc
+    return f"the week of {format_date(monday)}"
 
 
 def ordinal(day: int) -> str:
@@ -157,6 +203,13 @@ def church_name(profile: ChurchProfile) -> str:
     return clean(profile.legal_name) if profile.legal_name else "your church"
 
 
+def common_name(display_name: str | None, profile: ChurchProfile) -> str:
+    """The name people call the church (``tenants.display_name``), as PLAN 4.4 opens a
+    receipt; the legal name when there is none."""
+    name = clean(display_name or "")
+    return name or church_name(profile)
+
+
 def contact_footer(profile: ChurchProfile) -> str:
     """``[Legal name], [address]. Questions: [phone], [email].`` (PLAN 4.4)."""
     address = ", ".join(clean(line) for line in profile.address_lines)
@@ -173,14 +226,29 @@ def require_complete(profile: ChurchProfile) -> None:
         raise RenderProblem("profile_incomplete", final=False)
 
 
+def head_line(head: ChainHead) -> str:
+    """The record's latest entry, on every email to officers (decision 17)."""
+    return (
+        f"Record check: the latest entry is number {head.seq}, fingerprint"
+        f" {head.hash_hex[:HEAD_DIGITS]}. Keep this email."
+    )
+
+
 def _email(subject: str, lines: Sequence[str]) -> Rendered:
     return Rendered(
         subject=SUBJECT_PREFIX + clean(subject), text="\n".join([DRAFT_LINE, "", *lines]) + "\n"
     )
 
 
+_PAID_BY: Final[Mapping[MethodKind, str]] = {MethodKind.CARD: "card", MethodKind.BANK: "bank"}
+
+
 def _paid_by(kind: MethodKind | None) -> str:
-    return kind.value if kind else "online"
+    """``bank`` or ``card`` (PLAN 4.4). A gift with no method is not receipted (review N15):
+    the ledger requires one on every succeeded gift, so this is a damaged row."""
+    if kind is None:
+        raise RenderProblem("method_unknown", final=True)
+    return _PAID_BY[kind]
 
 
 _BRAND_NAMES: Final[Mapping[CardBrand, str]] = {
@@ -313,14 +381,15 @@ ALERT_WORDS: Final[Mapping[AlertCode, tuple[str, str]]] = {
         "The church's processor key can do more than take gifts."
         " Giving is stopped until it is replaced.",
     ),
-    # Added after the Phase 1 reviews (DRAFT like every other wording).
+    # Added after the Phase 1 reviews (DRAFT like every other wording; reviewed by P11).
     AlertCode.EVENT_FAILED: (
         "A message from the processor could not be recorded",
         "A message about a payment could not be applied. A person must look at it.",
     ),
     AlertCode.ITEM_SET_ASIDE: (
         "Something was set aside",
-        "A task failed several times and was set aside so the others could go on.",
+        "A task could not be finished and was set aside, so the others could go on."
+        " A person must look at it.",
     ),
     AlertCode.GIFT_FAILED_FINAL: (
         "A gift will not be tried again",
@@ -328,7 +397,8 @@ ALERT_WORDS: Final[Mapping[AlertCode, tuple[str, str]]] = {
     ),
     AlertCode.OUTCOME_NEVER_CONFIRMED: (
         "A charge could not be confirmed",
-        "We could not confirm whether a repeating gift was charged. It will not be retried.",
+        "We could not confirm whether a repeating gift was charged. It will not be tried"
+        " again. The giver was told. A person can check it in the processor's site.",
     ),
     AlertCode.GIFT_SKIPPED: (
         "A repeating gift was skipped",
@@ -336,11 +406,13 @@ ALERT_WORDS: Final[Mapping[AlertCode, tuple[str, str]]] = {
     ),
     AlertCode.SIGN_IN_LOCKED: (
         "A sign-in was locked",
-        "Five wrong codes were entered for one of the church's people. Sign-in is paused.",
+        "Five wrong codes were entered for one of the church's people. Sign-in is paused"
+        " for 15 minutes.",
     ),
     AlertCode.STEWARD_GRANTED: (
         "Someone was made a steward",
-        "An officer made someone a steward. It takes effect in 24 hours unless cancelled.",
+        "An officer made someone a steward. It takes effect in 24 hours. Any officer can"
+        " cancel it before then.",
     ),
     AlertCode.AUTHENTICATOR_RESET: (
         "An authenticator was reset",
@@ -352,7 +424,8 @@ ALERT_WORDS: Final[Mapping[AlertCode, tuple[str, str]]] = {
     ),
     AlertCode.STATEMENT_UNSENT: (
         "A statement was not sent",
-        "A giving statement email could not be sent after several tries.",
+        "A giving statement could not be made or sent. It will be tried again when"
+        " statements are next run. A person must look at it.",
     ),
 }
 """What each officer alert says (a test checks that none is missing)."""
@@ -386,14 +459,25 @@ class MethodView:
     last4: str | None
 
 
+def describe_method(method: MethodView) -> str:
+    """``your Visa card ending in 4242``, ``your bank account ending in 6789``."""
+    ending = f" ending in {clean(method.last4)}" if method.last4 else ""
+    if method.kind is MethodKind.CARD:
+        return f"your {_BRAND_NAMES[method.card_brand or CardBrand.OTHER]}{ending}"
+    return f"your bank account{ending}"
+
+
 # --- The templates -------------------------------------------------------------------------
 
 
-def gift_receipt(profile: ChurchProfile, gift: GiftView, manage_url: str) -> Rendered:
+def gift_receipt(
+    profile: ChurchProfile, gift: GiftView, manage_url: str, *, display_name: str | None
+) -> Rendered:
+    """PLAN 4.4: opens with the church's common name; ``Paid by: bank`` or ``card``."""
     require_complete(profile)
     if gift.day is None:
         raise RenderProblem("gift_not_succeeded", final=True)
-    church = church_name(profile)
+    church = common_name(display_name, profile)
     return _email(
         f"Thank you for your gift to {church}",
         [
@@ -434,6 +518,58 @@ def gift_failed(
     )
 
 
+def gift_not_confirmed(profile: ChurchProfile, gift: GiftView, manage_url: str) -> Rendered:
+    """Decision 2: we asked for a repeating gift and could not learn whether it was taken.
+    It is never tried again by itself, so the giver is never charged twice."""
+    require_complete(profile)
+    due = f", due {format_date(gift.day)}," if gift.day else ""
+    return _email(
+        "We could not confirm your gift",
+        [
+            f"We asked for your gift of {format_cents(gift.amount_cents)} to"
+            f" {clean(gift.fund_name)}{due} but could not confirm it.",
+            "We do not know whether the money was taken.",
+            "We will not try it again, so you are never charged twice for it.",
+            "Please look at your bank or card statement.",
+            "If the money was taken, there is nothing to do. Please call the church so we can"
+            " record it.",
+            "If it was not taken and you still want to give it, you can give it in Manage My"
+            " Giving.",
+            "Your repeating gift carries on as usual.",
+            "",
+            f"Manage My Giving: {manage_url}",
+            contact_footer(profile),
+        ],
+    )
+
+
+def gift_skipped(
+    profile: ChurchProfile, schedule: ScheduleView, day: date, manage_url: str
+) -> Rendered:
+    """Decisions 3 and 35: a repeating gift missed by more than 3 days, or due while giving
+    was switched off, is skipped, not made up later."""
+    require_complete(profile)
+    next_gift = (
+        f"Your next gift is on {format_date(schedule.next_date)}."
+        if schedule.next_date
+        else "Your repeating gift carries on as usual."
+    )
+    return _email(
+        "A repeating gift was skipped",
+        [
+            f"Your repeating gift of {format_cents(schedule.amount_cents)} to"
+            f" {clean(schedule.fund_name)} for {format_date(day)} was skipped. No money was"
+            " taken.",
+            "It will not be taken later.",
+            next_gift,
+            "If you want to give it, you can give it in Manage My Giving.",
+            "",
+            f"Manage My Giving: {manage_url}",
+            contact_footer(profile),
+        ],
+    )
+
+
 AUTHORIZATION_START: Final = "----- Your permission, exactly as you saw it -----"
 AUTHORIZATION_END: Final = "----- End of your permission -----"
 
@@ -445,9 +581,11 @@ def schedule_confirmation(
     manage_url: str,
     *,
     changed: bool,
+    method: MethodView | None,
 ) -> Rendered:
     """The confirmation of a new (or changed) repeating gift, with a copy of exactly what
-    the giver agreed to (PLAN 4.2: "A copy is emailed and can be printed")."""
+    the giver agreed to (PLAN 4.2: "A copy is emailed and can be printed"), naming the card
+    or account it covers so the copy the giver keeps says which one (review, PLAN 4.4)."""
     require_complete(profile)
     opening = "Your repeating gift has changed." if changed else "Your repeating gift is set up."
     first = (
@@ -455,12 +593,14 @@ def schedule_confirmation(
         if changed and schedule.next_date
         else f"First gift: {format_date(schedule.start_date)}."
     )
+    paid_with = [f"Paid with: {describe_method(method)}."] if method else []
     return _email(
         "Your repeating gift has changed" if changed else "Your repeating gift is set up",
         [
             opening,
             f"Amount: {format_cents(schedule.amount_cents)}. Fund: {clean(schedule.fund_name)}. "
             f"How often: {schedule.how_often}. {first}",
+            *paid_with,
             "Here is a copy of what you agreed to. Please keep it.",
             "",
             AUTHORIZATION_START,
@@ -494,16 +634,11 @@ def payment_method_blocked(
     profile: ChurchProfile, method: MethodView, failure: FailureCode, manage_url: str
 ) -> Rendered:
     require_complete(profile)
-    ending = f" ending in {clean(method.last4)}" if method.last4 else ""
-    if method.kind is MethodKind.CARD:
-        what = f"your {_BRAND_NAMES[method.card_brand or CardBrand.OTHER]}{ending}"
-    else:
-        what = f"your bank account{ending}"
     why, _ = FAILURE_WORDS[failure]
     return _email(
         "We can no longer use your saved payment",
         [
-            f"We can no longer use {what}.",
+            f"We can no longer use {describe_method(method)}.",
             f"Why: {why}",
             "Your repeating gifts that use it are on hold. No money will be taken.",
             "To start them again, add a new card or bank account in Manage My Giving.",
@@ -515,17 +650,18 @@ def payment_method_blocked(
 
 
 def statement_email(
-    profile: ChurchProfile, year: int, content: str, *, corrected: bool
+    profile: ChurchProfile, year: int, content: str, *, corrected: bool, copy: bool = False
 ) -> Rendered:
     """The email body **is** the statement content, byte for byte, so the sealed copy is
-    exactly what was sent (PLAN 4.5)."""
+    exactly what was sent (PLAN 4.5). ``copy``: a steward re-sent it (contract-gaps 77)."""
     require_complete(profile)
     church = church_name(profile)
-    subject = (
-        f"Corrected: your {year} giving statement from {church}"
-        if corrected
-        else f"Your {year} giving statement from {church}"
-    )
+    if copy:
+        subject = f"A copy of your {year} giving statement from {church}"
+    elif corrected:
+        subject = f"Corrected: your {year} giving statement from {church}"
+    else:
+        subject = f"Your {year} giving statement from {church}"
     return Rendered(subject=SUBJECT_PREFIX + clean(subject), text=content)
 
 
@@ -560,7 +696,12 @@ def user_sign_in_link(profile: ChurchProfile, link: str) -> Rendered:
 
 
 def officer_alert(
-    profile: ChurchProfile, alert: AlertCode, subject_id: str, day: date, church_url: str
+    profile: ChurchProfile,
+    alert: AlertCode,
+    subject_id: str,
+    day: date,
+    church_url: str,
+    head: ChainHead,
 ) -> Rendered:
     title, sentence = ALERT_WORDS[alert]
     return _email(
@@ -571,15 +712,24 @@ def officer_alert(
             "",
             f"Sign in to see more: {church_url}",
             f"This alert is for {church_name(profile)}.",
+            "",
+            head_line(head),
         ],
     )
 
 
 def audit_monthly_summary(
-    profile: ChurchProfile, month: str, head_seq: int, head_hash: str, church_url: str
+    profile: ChurchProfile,
+    month: str,
+    head_seq: int,
+    head_hash: str,
+    church_url: str,
+    head: ChainHead,
 ) -> Rendered:
     """The officers' copy of the record's latest fingerprint, held outside the database
-    (review L7). If anyone changes a past entry, the record will no longer match it."""
+    (review L7). If anyone changes a past entry, the record will no longer match it.
+    ``head_seq``/``head_hash`` are the month's copy, taken when it was queued; ``head`` is
+    the record as it stands when the email is sent."""
     return _email(
         f"Monthly record check for {format_month(month)}",
         [
@@ -592,11 +742,45 @@ def audit_monthly_summary(
             f"Latest entry fingerprint: {head_hash}",
             "",
             f"To check the record, sign in: {church_url}",
+            "",
+            head_line(head),
         ],
     )
 
 
-def operator_access_notice(profile: ChurchProfile, audit_seq: int, church_url: str) -> Rendered:
+def audit_digest(
+    profile: ChurchProfile,
+    week: str,
+    head_seq: int,
+    head_hash: str,
+    church_url: str,
+    head: ChainHead,
+) -> Rendered:
+    """The weekly copy of the record's latest fingerprint (decision 17), so a cut or a
+    rewrite of the record is noticed within a week."""
+    return _email(
+        f"Weekly record check for {format_week(week)}",
+        [
+            f"This is the weekly copy of {church_name(profile)}'s record of who did what.",
+            "Please keep this email. If an old entry in the record is ever changed or removed,",
+            "the record will no longer match this copy.",
+            "",
+            f"Week: {format_week(week)}.",
+            f"Latest entry number: {head_seq}.",
+            f"Latest entry fingerprint: {head_hash}",
+            "",
+            "If the record you see when you sign in has a lower number, or another fingerprint",
+            "for this number, please tell the other officers at once.",
+            f"To check the record, sign in: {church_url}",
+            "",
+            head_line(head),
+        ],
+    )
+
+
+def operator_access_notice(
+    profile: ChurchProfile, audit_seq: int, church_url: str, head: ChainHead
+) -> Rendered:
     """S15: the church is told of any access by the service operator."""
     return _email(
         "The service operator opened your church's data",
@@ -606,6 +790,8 @@ def operator_access_notice(profile: ChurchProfile, audit_seq: int, church_url: s
             "If you did not expect this, please ask the operator why.",
             "",
             f"See the record: {church_url}",
+            "",
+            head_line(head),
         ],
     )
 
@@ -645,7 +831,8 @@ def statement_content(
     if corrected:
         lines += [
             "This statement replaces the one we sent before.",
-            "A gift was refunded or returned, or a record was corrected, so the total changed.",
+            "A gift was added, refunded or returned, or a record was corrected, so the"
+            " total changed.",
         ]
     lines += ["", f"Your gifts in {year}:"]
     lines += [

@@ -6,8 +6,10 @@
 * ``delivery``    ``Delivery`` sends due emails through an ``EmailSender``;
                   ``ConsoleSender`` is the only sender in this build (nothing leaves the
                   machine, decision D21)
-* ``statements``  year-end statements, corrected versions, the sealed copy kept
-* ``summary``     the officers' monthly copy of the audit chain head
+* ``statements``  ``Statements`` (``StatementsApi``): year-end statements, corrected
+                  versions, re-sends, the sealed copy kept
+* ``summary``     the officers' weekly digest and monthly copy of the audit chain head
+* ``rotation``    the ``Resealer`` for the outbox's sealed parameters
 * ``deps``        what notify is given at start-up (the other packages' APIs, links)
 * ``repository``  every SQL statement notify runs
 
@@ -17,8 +19,9 @@ Notify is the only writer of ``outbox_emails`` and ``statements``.
 from giving.notify.delivery import ConsoleSender, Delivery, DeliveryReport
 from giving.notify.deps import BaseUrlLinks, LinkBuilder, NotifyDeps
 from giving.notify.outbox import Outbox
+from giving.notify.rotation import OutboxParamsResealer
 from giving.notify.statements import PreparedStatement, Statements, YearReport
-from giving.notify.summary import queue_monthly_summary
+from giving.notify.summary import iso_week, queue_monthly_summary, queue_weekly_digest
 
 __all__ = [
     "BaseUrlLinks",
@@ -28,8 +31,11 @@ __all__ = [
     "LinkBuilder",
     "NotifyDeps",
     "Outbox",
+    "OutboxParamsResealer",
     "PreparedStatement",
     "Statements",
     "YearReport",
+    "iso_week",
     "queue_monthly_summary",
+    "queue_weekly_digest",
 ]

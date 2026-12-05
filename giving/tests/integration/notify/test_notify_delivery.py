@@ -21,12 +21,14 @@ from giving.contracts.email import (
     TemplateKind,
 )
 from giving.contracts.settings import ChurchProfile
+from giving.contracts.stuck import SET_ASIDE_AFTER_TRIES
 from giving.contracts.vault import SealPurpose
+from giving.core.errors import GivingError
 from giving.core.ids import OutboxEmailId, TenantId
 from giving.notify import ConsoleSender, Delivery, DeliveryReport
 from giving.notify import repository as repo
 from giving.notify.delivery import MAX_TRIES, RETRY_AFTER, WAIT_FOR_PROFILE, mask_address
-from giving.notify.templates import DRAFT_LINE, SUBJECT_PREFIX
+from giving.notify.templates import DRAFT_LINE, SUBJECT_PREFIX, TEMPLATE_VERSIONS
 from tests.fixtures import factories as f
 from tests.integration.notify.conftest import Env
 from tests.integration.notify.fakes import VAULT, params_of
@@ -52,9 +54,19 @@ def queue_receipt(env: Env, *, succeeded: bool = True) -> tuple[Any, Any]:
 
 
 def only_row(env: Env) -> dict[str, Any]:
+    """The one email that is not an officer alert (a given-up email raises one, R1)."""
     with env.tx() as conn:
-        (row,) = env.outbox_rows(conn)
+        (row,) = [r for r in env.outbox_rows(conn) if r["kind"] != "officer_alert"]
     return row
+
+
+def alerts(env: Env) -> list[dict[str, Any]]:
+    """The officer alerts queued, with their parameters opened."""
+    with env.tx() as conn:
+        rows = [r for r in env.outbox_rows(conn) if r["kind"] == "officer_alert"]
+    return [
+        {**r, "params": params_of(env.sealer, env.tid, bytes(r["params_sealed"]))} for r in rows
+    ]
 
 
 def test_a_receipt_is_sent_once_from_the_current_rows(env: Env) -> None:
@@ -113,19 +125,43 @@ def test_no_receipt_is_rendered_before_the_church_profile_is_complete(env: Env) 
     assert env.deliver().sent == 1
 
 
-def test_a_receipt_for_a_gift_that_has_not_succeeded_is_given_up(env: Env) -> None:
-    queue_receipt(env, succeeded=False)
+def test_a_receipt_for_a_gift_that_has_not_succeeded_is_given_up_and_alerted(env: Env) -> None:
+    """Review M7: the gift carries a date (a bank gift dated by its start while it is still
+    processing), so only the status check stops the receipt. R1: the officers are told."""
+    _, gift = queue_receipt(env, succeeded=False)
+    with env.tx() as conn:
+        f.move_gift(conn, gift, "processing", env.clock, reason="processor_accepted")
+        conn.execute(
+            "update gifts set method_kind = 'bank', effective_date = %s where id = %s",
+            (date(2026, 12, 1), gift),
+        )
     report = env.deliver()
     assert (report.failed, report.codes) == (1, ["gift_not_succeeded"])
     row = only_row(env)
     assert row["status"] == "failed"
     assert row["sent_at"] is None
-    assert env.sender.sent == []
+    (alert,) = alerts(env)
+    assert alert["params"] == {"alert": "item_set_aside", "subject_id": str(row["id"]),
+                               "day": "2026-12-01"}  # fmt: skip
+    # No officer: the church's contact address gets it (decision 27), and it was sent.
+    assert alert["dedupe_key"].endswith(":contact")
+    (msg,) = env.sender.sent
+    assert msg.kind is T.OFFICER_ALERT
+    assert msg.to_address == env.tenancy.profile.contact_email
+    assert "Thank you" not in msg.text_body
 
 
-def test_a_sender_that_fails_is_tried_again_then_given_up(env: Env) -> None:
+@pytest.mark.parametrize("error", [GivingError, OSError, RuntimeError, KeyError])
+def test_a_sender_that_fails_is_tried_again_then_given_up_and_alerted(
+    env: Env, error: type[Exception]
+) -> None:
+    """Any exception from the sender counts (review N7), each try is recorded in
+    ``stuck_items``, and the officers are told once the email is given up (R1)."""
+    with env.tx() as conn:
+        env.user(conn, 1)
     queue_receipt(env)
     env.sender.fail_next = MAX_TRIES
+    env.sender.fail_with = error
     for tries in range(1, MAX_TRIES):
         report = env.deliver()
         assert report.waiting == 1
@@ -136,14 +172,35 @@ def test_a_sender_that_fails_is_tried_again_then_given_up(env: Env) -> None:
             "send_failed",
         )
         assert row["send_after"] == env.clock.now() + RETRY_AFTER * 2 ** (tries - 1)
+        assert stuck(env, row["id"]) == (tries, "failing")
         env.clock.set(row["send_after"])
     report = env.deliver()
     assert report.failed == 1
     row = only_row(env)
     assert (row["status"], row["tries"]) == ("failed", MAX_TRIES)
+    assert stuck(env, row["id"]) == (MAX_TRIES, "set_aside")
+    (alert,) = alerts(env)
+    assert alert["params"]["alert"] == "item_set_aside"
+    assert alert["params"]["subject_id"] == str(row["id"])
+    assert alert["dedupe_key"].endswith(str(alert_officer(env)))
+    assert [m.kind for m in env.sender.sent] == [T.OFFICER_ALERT]
     env.clock.advance(timedelta(days=1))
     assert env.deliver().sent == 0
-    assert env.sender.sent == []
+    assert [m.kind for m in env.sender.sent] == [T.OFFICER_ALERT]
+
+
+def stuck(env: Env, subject: object) -> tuple[int, str] | None:
+    with env.tx() as conn:
+        row = conn.execute(
+            "select tries, status from stuck_items where subject_id = %s", (str(subject),)
+        ).fetchone()
+    return None if row is None else (int(row[0]), str(row[1]))
+
+
+def alert_officer(env: Env) -> object:
+    with env.tx() as conn:
+        (user,) = conn.execute("select id from users").fetchone()  # type: ignore[misc]
+    return user
 
 
 def test_a_sender_that_recovers_sends_once(env: Env) -> None:
@@ -295,7 +352,7 @@ def test_officer_emails_render_for_each_officer(env: Env) -> None:
     assert "entry number 42" in texts[(T.OPERATOR_ACCESS_NOTICE, f.user_email(1))]
 
 
-def insert_raw(env: Env, kind: TemplateKind, params: dict[str, Any], *, version: str = "draft-1",
+def insert_raw(env: Env, kind: TemplateKind, params: dict[str, Any], *, version: str | None = None,
                address: str = "giver001@example.test") -> OutboxEmailId | None:  # fmt: skip
     """A row written the way ``Outbox`` writes it, but without its checks: what an old or
     damaged row would look like."""
@@ -305,7 +362,7 @@ def insert_raw(env: Env, kind: TemplateKind, params: dict[str, Any], *, version:
             conn,
             tenant_id=env.tid,
             kind=kind,
-            template_version=version,
+            template_version=version or TEMPLATE_VERSIONS[kind],
             recipient_sealed=seal(address.encode(), tenant_id=env.tid,
                                   purpose=SealPurpose.OUTBOX_RECIPIENT, vault=VAULT,
                                   conn=conn).encode(),
@@ -322,28 +379,28 @@ def test_a_row_queued_under_another_template_version_is_not_rendered(env: Env) -
     _, gift = queue_receipt(env)
     insert_raw(env, T.GIFT_RECEIPT, {"gift_id": str(gift)}, version="draft-0")
     report = env.deliver()
-    assert report.sent == 1
+    assert report.sent == 2  # the receipt, and the alert about the row given up
     assert report.failed == 1
     assert report.codes == ["unknown_template_version"]
 
 
-@pytest.mark.parametrize(
-    ("params", "address", "code"),
-    [
-        ({"gift_id": "MISSING"}, "giver001@example.test", "render_error"),
-        ({"gift_id": "GIFT"}, "not an address", "render_error"),
-    ],
-)
-def test_a_row_that_cannot_be_rendered_is_given_up_not_retried_for_ever(
-    env: Env, params: dict[str, Any], address: str, code: str
-) -> None:
-    _, gift = queue_receipt(env)
-    value = {"MISSING": str(uuid4()), "GIFT": str(gift)}[params["gift_id"]]
-    insert_raw(env, T.GIFT_RECEIPT, {"gift_id": value}, address=address)
+def test_a_row_about_nothing_is_given_up_not_retried_for_ever(env: Env) -> None:
+    queue_receipt(env)
+    insert_raw(env, T.GIFT_RECEIPT, {"gift_id": str(uuid4())})
     report = env.deliver()
-    assert report.failed == 1
-    assert report.codes == [code]
-    assert report.sent == 1
+    assert (report.failed, report.codes, report.sent) == (1, ["render_error"], 2)
+
+
+def test_an_officer_row_with_a_damaged_address_is_given_up_without_an_alert_loop(
+    env: Env,
+) -> None:
+    """An email to officers that cannot go is not alerted by email (that would loop); it is
+    set aside in ``stuck_items``, which the daily self-check reports (R1)."""
+    made = insert_raw(env, T.OPERATOR_ACCESS_NOTICE, {"audit_seq": 1}, address="not an address")
+    report = env.deliver()
+    assert (report.failed, report.codes, report.sent) == (1, ["render_error"], 0)
+    assert alerts(env) == []
+    assert stuck(env, made) == (SET_ASIDE_AFTER_TRIES, "set_aside")
 
 
 def test_a_gift_in_a_fund_the_ledger_does_not_list_is_given_up(env: Env) -> None:
