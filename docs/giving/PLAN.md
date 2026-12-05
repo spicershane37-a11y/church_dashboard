@@ -34,6 +34,8 @@ Shane's direction, 2026-12-05:
 | 2026-12-05 | **Open source, plus a free shared service.** All code is open source. Churches may use one free shared service (one system, many churches) or run their own copy. This replaces "each church gets its own copy" as the main offer. Lakeland Family Church is still first. | Shane |
 | 2026-12-05 | **Built to the standard of the best long-established open source projects**, because it is open to everyone and others will build on it: code, notes, security, testing. Slower and more careful than the CRM. The standard is being written from a study of such projects: `docs/giving/ENGINEERING-STANDARDS.md`. It also reports that a nonprofit, ChurchApps, already runs a free open source shared giving service on churches' own Stripe accounts; talking to them comes before building the shared service. | Shane |
 
+| 2026-12-05 | **Build our own, from the ground up.** ChurchApps does good work and Shane is glad to support it, but he is not copying it and it does not change the plan: there is room for more than one free tool, and building it himself lets him think it through and build it better. A friendly conversation with ChurchApps is welcome at any point but is not a gate. | Shane |
+
 Open items the shared-service decision creates (parts 1.4 and 1.6 below were written before it and will be
 revised): who the operator is in law (Shane personally, or a small nonprofit or a sponsor organization); how
 each church's Stripe key and records are sealed from the others and, as far as possible, from the operator;

@@ -347,8 +347,8 @@ choices:
 3. **Talk to them first, then decide.** Costs one conversation. They have run a free shared giving service on
    churches' own Stripe accounts for years and will know things this research does not.
 
-Recommendation: option 3. It should come before forming any organization, and it need not delay stage one
-for Lakeland Family Church.
+**Decided (Shane, 2026-12-05): build new.** ChurchApps is doing good work and there is room for more than
+one free tool. A conversation with them is welcome but is not a gate for any stage.
 
 ---
 
@@ -357,7 +357,7 @@ for Lakeland Family Church.
 | Stage | What | Must be true first |
 |---|---|---|
 | **1. Lakeland only** | One church, its own copy, test money first | Everything in `PLAN.md`, built to sections 3 to 5 here. The outside review in gate A. |
-| **2. Open the code** | Repository made public | Every document in 3.4 present. Security policy live. Licence chosen. No secrets anywhere in the history. A conversation with ChurchApps and ChurchCRM has happened. |
+| **2. Open the code** | Repository made public | Every document in 3.4 present. Security policy live. Licence chosen. No secrets anywhere in the history.  |
 | **3. An operator exists** | Nonprofit formed, or sponsor or partner agreed | Three directors or equivalent. Attorney has reviewed. The name, web address and code repository belong to the organization, not to Shane. At least two people can reach the live system. |
 | **4. Shared service, by invitation, five churches at most** | First real use by other churches | Gate B. Signed agreements. Insurance answered. A cash reserve for 12 months of running costs. Each new church approved by hand. Churches in California and Hawaii wait until the organization has registered there. |
 | **5. Open to any church** | | A year of stage 4 without an unexplained cent or a privacy failure. A second maintainer. |
@@ -425,7 +425,7 @@ that is not literally true.
 
 ## 13. Decisions for Shane
 
-1. Talk to ChurchApps and ChurchCRM before building the shared service? (Recommended: yes.)
+1. ~~Talk to ChurchApps first?~~ Decided 2026-12-05: build new; talking to them is optional.
 2. Licence: AGPL (keeps every copy open) or MIT (simplest)?
 3. Who operates the shared service: a new small nonprofit, a sponsor, a church body, or an existing project?
 4. Offer both the shared service and run-your-own, or one?
