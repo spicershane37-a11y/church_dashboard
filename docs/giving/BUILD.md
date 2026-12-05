@@ -49,6 +49,7 @@ Made by Fable on Shane's instruction. Any of them can be changed by Shane before
 | D21 | Email goes through an `EmailSender` interface. This build ships a sender that writes to an outbox table and a console; nothing leaves the machine. | No email to anyone real |
 | D22 | The operator has no web login in this build. Operator actions are command-line only and are written to the affected church's audit log. | S15 |
 | D23 | Commits use Conventional Commit titles and end with the attribution lines the session gives. Each names the model that wrote it. | ENGINEERING-STANDARDS 3.3 |
+| D24 | **Python 3.13** or later, replacing 3.12 in D3. One lock, one tested version. | Phase 0 review; the locks were made on 3.13 and 3.12 was never tested |
 
 Open for Shane (none blocks the build): the licence (D2); whether the code moves to its own repository (D1).
 

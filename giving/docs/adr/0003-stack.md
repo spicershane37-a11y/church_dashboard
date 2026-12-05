@@ -1,6 +1,6 @@
 # 0003. Python, FastAPI, PostgreSQL 16, server-rendered pages, no third-party scripts
 
-Status: Accepted, 2026-12-05 (D3 in `docs/giving/BUILD.md` section 1).
+Status: Accepted, 2026-12-05 (D3 in `docs/giving/BUILD.md` section 1). The Python version is replaced by note 0021 (3.13 or later).
 
 ## Context
 

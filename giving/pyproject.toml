@@ -10,11 +10,11 @@ version = "0.0.0"
 description = "Open-source church giving platform. Not yet independently reviewed. Pretend money only."
 readme = "README.md"
 license = "AGPL-3.0-or-later"
-requires-python = ">=3.12"
+requires-python = ">=3.13"
 
 [tool.ruff]
 line-length = 100
-target-version = "py312"
+target-version = "py313"
 src = ["src", "."]
 extend-exclude = [".venv"]
 
@@ -57,7 +57,7 @@ select = [
 quote-style = "double"
 
 [tool.mypy]
-python_version = "3.12"
+python_version = "3.13"
 strict = true
 mypy_path = "src"
 explicit_package_bases = true

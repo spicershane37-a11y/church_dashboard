@@ -5,8 +5,8 @@ run from the `giving/` folder.
 
 ## What you need
 
-- **Python 3.13** (the code supports 3.12 and later, but the lock files are resolved on
-  3.13 and CI runs 3.13).
+- **Python 3.13** or later (decision D3 as changed by D24; `requires-python = ">=3.13"`).
+  The lock files are resolved on 3.13 and CI runs 3.13.
 - **PostgreSQL 16** server binaries (`initdb`, `pg_ctl`, `postgres`). On Debian or Ubuntu:
   `apt-get install postgresql-16`. They are found with `pg_config --bindir`, or at
   `/usr/lib/postgresql/16/bin`, or wherever `GIVING_PG_BIN` points.
@@ -92,10 +92,11 @@ Hypothesis runs 200 random examples per property by default. CI sets
 ## Updating the locked dependencies
 
 Only the libraries allowed in decision D6 may appear in `requirements.in` and
-`requirements-dev.in`. pip-tools is used to lock them but is not itself locked:
+`requirements-dev.in`. pip-tools is used to lock them but is not itself a locked dependency
+(decision note 0006). Use exactly this version, so that every lock is made by the same tool:
 
 ```
-.venv/bin/pip install pip-tools
+.venv/bin/pip install pip-tools==7.7.0
 .venv/bin/pip-compile --generate-hashes --allow-unsafe --strip-extras -o requirements.txt requirements.in
 .venv/bin/pip-compile --generate-hashes --allow-unsafe --strip-extras -o requirements-dev.txt requirements-dev.in
 ```
@@ -106,8 +107,14 @@ package name in the diff.
 ## Optional pre-commit hooks
 
 `.pre-commit-config.yaml` runs ruff, the format check and mypy from `.venv`. pre-commit is
-not a project dependency; if you have it: `pre-commit install --config giving/.pre-commit-config.yaml`
-from the repository root.
+not a project dependency. Use exactly `pre-commit==4.7.0` (installed outside the project's
+virtual environment, for example with `pipx install pre-commit==4.7.0`), then from the
+repository root: `pre-commit install --config giving/.pre-commit-config.yaml`.
+
+**These two tools are the only unlocked packages.** A development virtual environment that
+has them installed is therefore not byte-for-byte the CI environment; CI (which installs only
+the two lock files) is the reference. `scripts/check.sh --fast` also skips bandit, pip-audit
+and coverage; run the full `scripts/check.sh` before handing work back.
 
 ## Rules to know before changing anything
 
