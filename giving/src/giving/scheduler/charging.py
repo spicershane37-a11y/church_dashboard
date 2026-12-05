@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""What the daily run and the resolver share: the M9 re-check, the saved-charge request, and
-how a processor's answer is written down (ENGINEERING-STANDARDS M4, M5, M9; PLAN 4.2).
+"""What the daily run and the resolver share: the M9 re-check, the saved-charge request, how
+a processor's answer is written down, and the rules after a failure (ENGINEERING-STANDARDS
+M4, M5, M9; PLAN 4.2; DECISIONS-AFTER-REVIEW 1, 2, 4, 6, 7, R1, R3, R4).
 
 Every function here runs inside the caller's ``tenant_tx`` and changes gifts and attempts
 only through ``LedgerApi`` and payment methods only through ``GiversApi``.
@@ -14,7 +15,9 @@ from datetime import date, datetime, timedelta
 from enum import StrEnum
 from typing import TYPE_CHECKING, Final
 
-from giving.contracts.email import Recipient, RecipientKind, TemplateKind
+from psycopg import Error as DatabaseError
+
+from giving.contracts.email import AlertCode, Recipient, RecipientKind, TemplateKind
 from giving.contracts.ledger import (
     AttemptOutcome,
     AttemptStatus,
@@ -25,19 +28,23 @@ from giving.contracts.ledger import (
     ScheduleStatus,
 )
 from giving.contracts.provider import (
-    CardBrand,
     ChargeResult,
     ChargeStatus,
     FailureCode,
-    Funding,
     MethodKind,
+    PaymentStatus,
     SavedChargeRequest,
     saved_charge_description,
 )
 from giving.contracts.reasons import GiftEventReason, RevocationReason
-from giving.contracts.scheduler import BLOCKS_PAYMENT_METHOD, next_retry_in_days
+from giving.contracts.scheduler import (
+    BLOCKS_PAYMENT_METHOD,
+    RETRY_EXPIRES_AFTER,
+    next_retry_in_days,
+)
 from giving.core.clock import local_date
-from giving.core.errors import InvalidInput
+from giving.core.errors import GivingError, InvalidInput
+from giving.db.stuck import stuck_items
 from giving.scheduler import repository as repo
 
 if TYPE_CHECKING:
@@ -45,7 +52,8 @@ if TYPE_CHECKING:
     from giving.contracts.email import EnqueueEmail
     from giving.contracts.givers import GiversApi, PaymentMethodRecord
     from giving.contracts.ledger import AttemptRecord, GiftRecord, LedgerApi
-    from giving.contracts.provider import ProviderFactory
+    from giving.contracts.provider import PaymentProvider, PaymentState, ProviderFactory
+    from giving.contracts.stuck import StuckItemsApi
     from giving.contracts.tenancy import TenancyApi
     from giving.contracts.vault import KeyVault
     from giving.core.clock import Clock
@@ -62,14 +70,16 @@ NEEDS_PERSON_RECHECK: Final = timedelta(days=1)
 """How often it keeps looking once a person has been asked to decide."""
 
 MAX_NOT_SENT_RETRIES: Final = 2
-"""How many times a gift is tried again after a charge was proved never sent."""
+"""How many times the daily run tries a gift again after its charge was refused unsent
+(``ProviderError``: the processor certainly did nothing). A charge whose answer was lost is
+never tried again with a new key (decision 2)."""
 
 
 @dataclass(frozen=True, slots=True)
 class SchedulerDeps:
     """Everything the scheduler is built with (``SchedulerApi.run_day``: "built with the
     pool, the ``ProviderFactory``, the ``Clock``, the ``KeyVault`` and the other packages'
-    APIs, not given them per call")."""
+    APIs, not given them per call"). ``stuck`` is the shared ``giving.db.stuck`` writer."""
 
     pool: Pool
     clock: Clock
@@ -80,6 +90,7 @@ class SchedulerDeps:
     providers: ProviderFactory
     enqueue_email: EnqueueEmail
     replay_window: timedelta = field(default=timedelta(hours=20))
+    stuck: StuckItemsApi = field(default=stuck_items)
 
 
 def present[T](value: T | None) -> T:
@@ -88,6 +99,11 @@ def present[T](value: T | None) -> T:
     if value is None:
         raise InvalidInput("a value this step relies on is missing")
     return value
+
+
+def error_code(exc: BaseException) -> str:
+    """A ``stuck_items`` error code for an exception: its class name, never its message."""
+    return f"error.{type(exc).__name__.lower()}"
 
 
 def email(
@@ -105,6 +121,37 @@ def email(
 
 def giver(giver_id: GiverId) -> Recipient:
     return Recipient(kind=RecipientKind.GIVER, giver_id=giver_id)
+
+
+def alert(
+    deps: SchedulerDeps, conn: Conn, code: AlertCode, subject: object, day: date, *, at: datetime
+) -> None:
+    """One officers' alert (R1), at most one per (code, subject, day)."""
+    email(
+        deps, conn, TemplateKind.OFFICER_ALERT, Recipient(kind=RecipientKind.OFFICERS),
+        {"alert": code.value, "subject_id": str(subject), "day": day.isoformat()}, at=at,
+    )  # fmt: skip
+
+
+def skipped(
+    deps: SchedulerDeps,
+    conn: Conn,
+    schedule_id: ScheduleId,
+    giver_id: GiverId,
+    day: date,
+    *,
+    tell_giver: bool,
+    at: datetime,
+) -> None:
+    """A schedule's due date that will never be charged (missed by more than
+    ``MAX_DAYS_LATE``, switched off, over the ceiling): the giver (``GIFT_SKIPPED``) and the
+    officers are told (decisions 3, 35)."""
+    if tell_giver:
+        email(
+            deps, conn, TemplateKind.GIFT_SKIPPED, giver(giver_id),
+            {"schedule_id": str(schedule_id), "day": day.isoformat()}, at=at,
+        )  # fmt: skip
+    alert(deps, conn, AlertCode.GIFT_SKIPPED, schedule_id, day, at=at)
 
 
 # --- The M9 re-check ---------------------------------------------------------------------------
@@ -177,17 +224,42 @@ def charge_request(
     )
 
 
-# --- Writing down an answer --------------------------------------------------------------------
+# --- Reading an answer -------------------------------------------------------------------------
 
 
 @dataclass(frozen=True, slots=True)
 class Answer:
-    """A processor's answer about one attempt, from ``charge_saved`` or from a lookup."""
+    """A processor's answer about one attempt. ``payment`` is the payment as the processor
+    reports it, required for a success: the gift's date and amount come from it, never from
+    our clock (decisions 1, 6)."""
 
     result: ChargeResult
-    created_at: datetime | None = None
-    funding: Funding | None = None
-    card_brand: CardBrand | None = None
+    payment: PaymentState | None = None
+
+
+def payment_matches(payment: PaymentState, gift: GiftRecord, attempt: AttemptRecord) -> bool:
+    """The payment is the one this attempt asked for: our gift, our attempt, the amount."""
+    return (
+        payment.amount_cents == attempt.amount_cents
+        and payment.reference == str(gift.id)
+        and payment.attempt_reference == str(attempt.id)
+    )
+
+
+def read_answer(
+    provider: PaymentProvider, gift: GiftRecord, attempt: AttemptRecord, result: ChargeResult
+) -> Answer | None:
+    """The answer to record for ``charge_saved``'s ``result``. A success is read back with
+    ``fetch_payment`` (a ``ChargeResult`` carries no time or amount; review L6) and is
+    ``None`` unless that payment is exactly the one asked for: a person decides. Raises
+    ``ProviderError`` when the payment cannot be read: the caller leaves the attempt
+    ``unknown`` for the resolver, which never charges with a new key."""
+    if result.status is not ChargeStatus.SUCCEEDED:
+        return Answer(result)
+    payment = provider.fetch_payment(present(result.payment_ref))
+    if payment.status is not PaymentStatus.SUCCEEDED or not payment_matches(payment, gift, attempt):
+        return None
+    return Answer(result, payment)
 
 
 @dataclass(frozen=True, slots=True)
@@ -213,6 +285,8 @@ def record_answer(
     """Finish the attempt and move the gift by the processor's answer, in one transaction."""
     ledger, result, at = deps.ledger, answer.result, place.at
     if result.status is ChargeStatus.SUCCEEDED:
+        payment = present(answer.payment)
+        card = method.kind is MethodKind.CARD
         ledger.finish_attempt(
             conn,
             attempt_id,
@@ -223,7 +297,6 @@ def record_answer(
             ),
             at=at,
         )
-        card = method.kind is MethodKind.CARD
         ledger.move_gift(
             conn,
             gift.id,
@@ -233,16 +306,16 @@ def record_answer(
             zone=place.zone,
             attempt_id=attempt_id,
             payment=PaymentFacts(
-                payment_ref=present(result.payment_ref),
+                payment_ref=payment.payment_ref,
                 method_kind=method.kind,
-                payment_created_at=answer.created_at or at,
-                # FIX-PHASE(scheduler): the processor's time and amount (PaymentState after
-                # fetch_payment), never our clock (decision 1, 6).
-                succeeded_at=answer.created_at or at,
-                amount_cents=gift.total_cents,
+                payment_created_at=payment.created_at,
+                # The processor's time of success; its creation time when it reports none
+                # (the contract's rule for a synchronous answer). Never our clock.
+                succeeded_at=payment.succeeded_at or payment.created_at,
+                amount_cents=payment.amount_cents,
                 payment_method_id=method.id,
-                funding=(answer.funding or method.funding) if card else None,
-                card_brand=(answer.card_brand or method.card_brand) if card else None,
+                funding=(payment.funding or method.funding) if card else None,
+                card_brand=(payment.card_brand or method.card_brand) if card else None,
             ),
         )
         email(
@@ -301,36 +374,62 @@ def _reason(reason: GiftEventReason, by_resolver: bool) -> GiftEventReason:
     return GiftEventReason.RESOLVER_FOUND_PAYMENT if by_resolver else reason
 
 
+# --- After a failure ---------------------------------------------------------------------------
+
+
+def retry_limit(gift: GiftRecord, zone: str) -> date:
+    """The last day a failed gift may still be tried: ``RETRY_EXPIRES_AFTER`` after its due
+    date, or after the day it was made for a gift that has none (decision 4)."""
+    start = gift.due_date or local_date(gift.created_at, zone)
+    return start + RETRY_EXPIRES_AFTER
+
+
+def retry_on(gift: GiftRecord, on: date, zone: str) -> date | None:
+    """``on``, unless it is past the gift's retry limit: then no retry at all."""
+    return on if on <= retry_limit(gift, zone) else None
+
+
+def final_failure(deps: SchedulerDeps, conn: Conn, gift: GiftRecord, place: Place) -> None:
+    """A gift that will not be tried again: the officers are told (R1)."""
+    alert(deps, conn, AlertCode.GIFT_FAILED_FINAL, gift.id, place.today, at=place.at)
+
+
 def after_failure(
     deps: SchedulerDeps,
     conn: Conn,
     place: Place,
     gift: GiftRecord,
     attempt_id: AttemptId,
-    method: PaymentMethodRecord,
+    method: PaymentMethodRecord | None,
     code: FailureCode,
 ) -> None:
     """The retry rules (PLAN 4.2): email the giver after every failure; block the method
-    after a failure that means it can never be used again; otherwise retry only for the
-    allowed reasons, only the allowed number of times."""
+    after a failure that means it can never be used again; otherwise retry a schedule's gift
+    only for the allowed reasons, the allowed number of times, and never past its retry
+    limit. Every failure that will not be retried is alerted (R1)."""
     email(
         deps, conn, TemplateKind.GIFT_FAILED, giver(gift.giver_id),
         {"gift_id": str(gift.id), "attempt_id": str(attempt_id), "failure_code": code.value},
         at=place.at,
     )  # fmt: skip
     if code in BLOCKS_PAYMENT_METHOD:
-        deps.ledger.set_next_attempt(conn, gift.id, None, at=place.at)
-        block_method(deps, conn, method, code, at=place.at)
+        if method is not None:
+            block_method(deps, conn, method, code, at=place.at)
+        final_failure(deps, conn, gift, place)
         return
-    failures = repo.count_attempts(conn, gift.id, ("failed", "requires_action"))
-    days = next_retry_in_days(method.kind, code, failures)
-    # FIX-PHASE(scheduler): cap the retry date at due_date + RETRY_EXPIRES_AFTER (decision 4).
-    deps.ledger.set_next_attempt(
-        conn, gift.id, None if days is None else place.today + timedelta(days=days), at=place.at
-    )
+    on = None
+    kind = gift.method_kind
+    if gift.schedule_id is not None and kind is not None:
+        failures = repo.count_attempts(conn, gift.id, ("failed", "requires_action"))
+        days = next_retry_in_days(kind, code, failures)
+        if days is not None:
+            on = retry_on(gift, place.today + timedelta(days=days), place.zone)
+    deps.ledger.set_next_attempt(conn, gift.id, on, at=place.at)
+    if on is None:
+        final_failure(deps, conn, gift, place)
 
 
-def failure_learned_later(
+def record_failure(
     deps: SchedulerDeps,
     conn: Conn,
     gift_id: GiftId,
@@ -339,15 +438,21 @@ def failure_learned_later(
     *,
     at: datetime,
 ) -> None:
-    """The retry rules for a failure learned after the run (a bank debit that came back
-    days later), once the caller has finished the attempt and moved the gift to
-    ``failed``. A gift that is not a schedule's is not the scheduler's to retry."""
-    gift = deps.ledger.get_gift(conn, gift_id)
-    if gift.schedule_id is None or gift.payment_method_id is None:
-        return
-    method = deps.givers.get_payment_method(conn, gift.payment_method_id)
+    """``SchedulerApi.record_failure``: the one owner of the rules for a failure learned
+    later (decision 7; contract-gaps 22), after the caller finished the attempt and moved the
+    gift to ``failed``. Its own work runs in a savepoint, so a refusal there never undoes the
+    caller's move (R4): it is alerted instead (R1)."""
     zone = deps.tenancy.get_settings(conn).time_zone
-    after_failure(deps, conn, Place(zone, local_date(at, zone), at), gift, attempt_id, method, code)
+    place = Place(zone, local_date(at, zone), at)
+    gift = deps.ledger.get_gift(conn, gift_id)
+    try:
+        with conn.transaction():
+            method = None
+            if gift.payment_method_id is not None:
+                method = deps.givers.get_payment_method(conn, gift.payment_method_id)
+            after_failure(deps, conn, place, gift, attempt_id, method, code)
+    except (GivingError, DatabaseError):
+        final_failure(deps, conn, gift, place)
 
 
 def block_method(
@@ -357,9 +462,14 @@ def block_method(
     code: FailureCode,
     *,
     at: datetime,
+    mark_method: bool = True,
 ) -> None:
-    """Mark the method blocked, block every schedule using it, and tell the giver."""
-    if method.status in {PaymentMethodStatus.ACTIVE, PaymentMethodStatus.PENDING_VERIFICATION}:
+    """Mark the method blocked (unless the giver already removed it, or ``mark_method`` is
+    false), block every schedule using it, and tell the giver."""
+    if mark_method and method.status in {
+        PaymentMethodStatus.ACTIVE,
+        PaymentMethodStatus.PENDING_VERIFICATION,
+    }:
         deps.givers.set_payment_method_status(conn, method.id, PaymentMethodStatus.BLOCKED, at=at)
     block_schedules(deps, conn, method.id, at=at)
     email(
@@ -378,12 +488,20 @@ def block_schedules(
     zone = deps.tenancy.get_settings(conn).time_zone if blocked else ""
     for schedule_id in blocked:
         schedule = repo.lock_schedule(conn, schedule_id)
-        repo.set_status(conn, schedule_id, ScheduleStatus.BLOCKED, at=at)
-        revoke(deps, conn, schedule, RevocationReason.PAYMENT_METHOD_BLOCKED, at=at)
-        cancel_waiting(
-            deps, conn, schedule_id, GiftEventReason.PAYMENT_METHOD_BLOCKED, zone=zone, at=at
-        )
+        block_schedule(deps, conn, schedule, zone=zone, at=at)
     return blocked
+
+
+def block_schedule(
+    deps: SchedulerDeps, conn: Conn, schedule: repo.ScheduleRow, *, zone: str, at: datetime
+) -> None:
+    """One schedule that can no longer be charged becomes ``blocked``: its authorization is
+    revoked and its gifts still waiting to be charged are cancelled."""
+    repo.set_status(conn, schedule.id, ScheduleStatus.BLOCKED, at=at)
+    revoke(deps, conn, schedule, RevocationReason.PAYMENT_METHOD_BLOCKED, at=at)
+    cancel_waiting(
+        deps, conn, schedule.id, GiftEventReason.PAYMENT_METHOD_BLOCKED, zone=zone, at=at
+    )
 
 
 def revoke(
@@ -410,7 +528,7 @@ def cancel_waiting(
     at: datetime,
 ) -> None:
     """Cancel the schedule's gifts that would otherwise still be charged (a retry, or one
-    waiting after a charge that was never sent)."""
+    waiting after a charge that was refused unsent)."""
     for gift_id in repo.gifts_waiting_on_schedule(conn, schedule_id):
         cancel_gift(deps, conn, gift_id, reason, zone=zone, at=at)
 
@@ -428,7 +546,7 @@ def cancel_gift(
     deps.ledger.move_gift(conn, gift_id, GiftStatus.CANCELLED, reason=reason, at=at, zone=zone)
 
 
-# --- Unknown and never sent --------------------------------------------------------------------
+# --- Unknown ----------------------------------------------------------------------------------
 
 
 def mark_unknown(
@@ -449,3 +567,16 @@ def mark_unknown(
         zone=place.zone,
         attempt_id=attempt_id,
     )
+
+
+def ask_a_person(
+    deps: SchedulerDeps, conn: Conn, attempt_id: AttemptId, *, already: bool, place: Place
+) -> None:
+    """An ``unknown`` attempt no machine can settle (the processor cannot tell, or reports a
+    payment that is not the one asked for): flagged, looked at again daily, and the officers
+    alerted once (ENGINEERING-STANDARDS M5: "a person decides")."""
+    deps.ledger.record_unknown_check(
+        conn, attempt_id, next_check_at=place.at + NEEDS_PERSON_RECHECK, needs_person=True
+    )
+    if not already:
+        alert(deps, conn, AlertCode.UNKNOWN_NEEDS_PERSON, attempt_id, place.today, at=place.at)

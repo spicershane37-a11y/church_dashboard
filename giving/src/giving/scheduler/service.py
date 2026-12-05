@@ -77,7 +77,7 @@ class Scheduler:
     def change_schedule(
         self, conn: Conn, schedule_id: ScheduleId, change: ScheduleChange, *, at: datetime
     ) -> None:
-        """Not in ``SchedulerApi`` (a contract gap, reported): a giver's change of amount,
+        """``SchedulerApi.change_schedule`` (contract-gaps 23): a giver's change of amount,
         method or dates, with the new authorization P05 or I1 recorded first."""
         schedules.change_schedule(self.deps, conn, schedule_id, change, at=at)
 
@@ -95,11 +95,13 @@ class Scheduler:
         *,
         at: datetime,
     ) -> None:
-        """Not in ``SchedulerApi`` (a contract gap, reported): for P07, after it finished an
-        attempt as ``failed`` and moved its gift to ``failed`` (a bank debit that came back
-        days later). Emails the giver, then retries, or blocks the method and its
-        schedules, by the same rules as a failure the run saw itself."""
-        charging.failure_learned_later(self.deps, conn, gift_id, attempt_id, failure_code, at=at)
+        """``SchedulerApi.record_failure``, the single owner of the rules for a failure
+        learned later (decision 7; contract-gaps 22): for P07, after it finished an attempt
+        as ``failed`` and moved its gift to ``failed`` (a bank debit that came back days
+        later). Emails the giver, then retries (within ``RETRY_EXPIRES_AFTER``), or blocks
+        the method and its schedules, by the same rules as a failure the run saw itself; in
+        a savepoint, so a refusal there never undoes the caller's move."""
+        charging.record_failure(self.deps, conn, gift_id, attempt_id, failure_code, at=at)
 
     def set_setup_checkout(
         self,

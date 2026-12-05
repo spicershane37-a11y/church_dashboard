@@ -16,9 +16,10 @@ from __future__ import annotations
 from calendar import monthrange
 from datetime import UTC, date, datetime, timedelta
 
+from giving.contracts.email import TemplateKind
 from giving.contracts.ledger import Cadence
+from giving.contracts.scheduler import MAX_DAYS_LATE
 from giving.core.clock import local_date
-from giving.scheduler.runner import MAX_DAYS_LATE
 from tests.integration.scheduler.harness import ZONE, World
 
 FIRST_RUN = datetime(2027, 1, 1, 4, 30, tzinfo=UTC)  # local 2026-12-31 23:30
@@ -64,13 +65,13 @@ def expected(cadence: Cadence, start: date, day_1: int | None, day_2: int | None
 
 
 def test_three_years_of_every_cadence_each_due_gift_exactly_once(world: World) -> None:
+    world.clock.set(FIRST_RUN)  # every start date is within a year of the set-up (review L4)
     sids = {
         name: world.schedule(
             cadence=cadence, start=start, day_1=d1, day_2=d2, kind=kind, amount=1000 + n
         )
         for n, (name, cadence, start, d1, d2, kind) in enumerate(PLANS)
     }
-    world.clock.set(FIRST_RUN)
     run_dates: list[date] = []
     while world.clock.now() <= LAST_RUN:
         run_date = local_date(world.clock.now(), ZONE)
@@ -103,6 +104,11 @@ def test_three_years_of_every_cadence_each_due_gift_exactly_once(world: World) -
         }, name  # fmt: skip
     assert len(world.provider.payments) == total
     world.assert_never_charged_twice()
+    # Nothing was skipped and nothing went wrong, so no giver or officer was told anything
+    # but receipts and confirmations (decisions 3, 35; R1).
+    assert world.outbox.of(TemplateKind.GIFT_SKIPPED) == []
+    assert world.outbox.alerts() == []
+    assert len(world.outbox.of(TemplateKind.GIFT_RECEIPT)) == total
     # Spot checks a reader can verify by hand.
     assert date(2028, 2, 29) in [g[0] for g in world.gifts(sids["monthly 29"])]
     assert date(2027, 2, 28) in [g[0] for g in world.gifts(sids["monthly 31"])]

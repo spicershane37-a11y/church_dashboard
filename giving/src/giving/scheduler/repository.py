@@ -316,15 +316,45 @@ def gifts_waiting_on_schedule(conn: Conn, schedule_id: ScheduleId) -> list[GiftI
     return [r[0] for r in rows]
 
 
-def orphaned_attempts(conn: Conn) -> list[tuple[AttemptId, GiftId]]:
-    """Saved-charge attempts still ``started``. Only the scheduler makes them and only while
-    it holds the church's scheduler lock, so when a new run holds the lock, each of these
-    belongs to a run that stopped between writing it and recording the answer."""
+def orphaned_attempts(
+    conn: Conn, *, started_before: datetime | None = None
+) -> list[tuple[AttemptId, GiftId]]:
+    """Saved-charge attempts still ``started`` (and started before ``started_before``, when
+    given). Only the scheduler makes them and only while it holds the church's scheduler
+    lock, so when a new run holds the lock, each of these belongs to a run that stopped
+    between writing it and recording the answer. Never a checkout's attempt: checkout and
+    webhooks settle those (contract-gaps 31)."""
     rows = conn.execute(
         "select id, gift_id from gift_attempts where kind = 'saved_charge'"
-        " and status = 'started' order by started_at, id"
+        " and status = 'started' and (%s::timestamptz is null or started_at < %s)"
+        " order by started_at, id",
+        (started_before, started_before),
     ).fetchall()
     return [(r[0], r[1]) for r in rows]
+
+
+def expired_retries(conn: Conn, due_before: date) -> list[GiftId]:
+    """Scheduled gifts still waiting for a retry whose due date is before the given day
+    (``RETRY_EXPIRES_AFTER`` before today, the last day a retry may be made): they expire
+    (decision 4)."""
+    rows = conn.execute(
+        "select id from gifts where schedule_id is not null and status = 'failed'"
+        " and next_attempt_on is not null and due_date < %s order by due_date, id",
+        (due_before,),
+    ).fetchall()
+    return [r[0] for r in rows]
+
+
+def stranded_unknown_gifts(conn: Conn) -> list[GiftId]:
+    """Scheduled gifts ``unknown`` with no attempt still open: nothing will ever look at them
+    again unless a person does (review M2)."""
+    rows = conn.execute(
+        "select g.id from gifts g where g.schedule_id is not null and g.status = 'unknown'"
+        " and not exists (select 1 from gift_attempts a where a.gift_id = g.id"
+        "                 and a.status in ('started', 'unknown', 'processing'))"
+        " order by g.id"
+    ).fetchall()
+    return [r[0] for r in rows]
 
 
 def count_attempts(conn: Conn, gift_id: GiftId, statuses: tuple[str, ...]) -> int:
@@ -355,12 +385,15 @@ def running_run(conn: Conn) -> RunningRow | None:
 
 def finish_run(
     conn: Conn, run_id: SchedulerRunId, outcome: str, *, at: datetime, error_code: str | None
-) -> None:
-    conn.execute(
+) -> bool:
+    """Close a run that is still ``running``; ``False`` (and nothing written) if it was
+    closed already, for example as abandoned by a later run (review M2)."""
+    done = conn.execute(
         "update scheduler_runs set outcome = %s, finished_at = greatest(%s, started_at),"
-        " error_code = %s where id = %s",
+        " error_code = %s where id = %s and outcome = 'running'",
         (outcome, at, error_code, run_id),
     )
+    return done.rowcount == 1
 
 
 def start_run(conn: Conn, tenant_id: TenantId, run_date: date, *, at: datetime) -> SchedulerRunId:
@@ -382,6 +415,17 @@ def count_into_run(
         " gifts_charged = gifts_charged + %s, total_cents = total_cents + %s where id = %s",
         (due, charged, cents, run_id),
     )
+
+
+def lock_run_if_running(conn: Conn, run_id: SchedulerRunId) -> bool:
+    """Lock the run's row until the transaction ends, if it is still ``running``. A later
+    run closing it as abandoned waits for this transaction (``running_run`` locks it too),
+    so an item either finishes under a live run or does not start (review M2)."""
+    row = conn.execute(
+        "select 1 from scheduler_runs where id = %s and outcome = 'running' for update",
+        (run_id,),
+    ).fetchone()
+    return row is not None
 
 
 def day_total(conn: Conn, run_date: date) -> Cents:
