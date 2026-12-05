@@ -20,6 +20,7 @@ from datetime import date, timedelta
 
 import pytest
 
+from giving.contracts.email import TemplateKind
 from giving.contracts.ledger import Cadence
 from giving.contracts.provider import DEFAULT_REPLAY_WINDOW, FailureCode
 from giving.scheduler import Outcome
@@ -92,11 +93,28 @@ def restart_until_settled(world: World, after: timedelta) -> None:
 
 
 def _assert_every_gift_once(world: World, sids: list[object], due: date) -> None:
+    """Each gift was charged exactly once, or (decision 2, R3) its charge could not be
+    confirmed after the window and it was never charged at all: then it failed with
+    ``outcome_never_confirmed``, and the giver and the officers were told. Never twice."""
+    told = {str(q.params["gift_id"]) for q in world.outbox.of(TemplateKind.GIFT_NOT_CONFIRMED)}
+    alerted = set(world.outbox.alerts())
+    succeeded = 0
     for sid in sids:
-        assert world.gifts(sid) == [(due, "succeeded")], sid
+        ((gift_due, status),) = world.gifts(sid)
+        (gift,) = world.gift_ids(sid)
+        assert gift_due == due, sid
+        if status == "failed":
+            assert world.last_reason(gift) == "outcome_never_confirmed", sid
+            assert world.provider.money_taken(gift) == [], sid
+            assert str(gift) in told
+            assert "outcome_never_confirmed" in alerted
+        else:
+            assert status == "succeeded", sid
+            assert len(world.provider.money_taken(gift)) == 1, sid
+            succeeded += 1
     world.assert_never_charged_twice()
-    assert sum(len(world.provider.money_taken(g)) for s in sids for g in world.gift_ids(s)) == len(
-        sids
+    assert sum(len(world.provider.money_taken(g)) for s in sids for g in world.gift_ids(s)) == (
+        succeeded
     )
 
 
@@ -115,6 +133,30 @@ def test_a_run_killed_at_any_step_charges_each_gift_once(
     restart_until_settled(world, RESTARTS[restart])
     _assert_every_gift_once(world, sids, D)
     assert "abandoned" in {r[0] for r in world.rows("select error_code from scheduler_runs")}
+    # Only a charge that never left can end unconfirmed, and only once the window has passed
+    # before anyone looked; a charge that was made is always found and recorded.
+    failed = [s for s in sids if world.gifts(s)[0][1] == "failed"]
+    if step != "after_attempt_row_before_send" or restart == "same_day":
+        assert failed == []
+    else:
+        assert len(failed) == 1
+
+
+def test_a_charge_that_never_left_is_replayed_when_the_resolver_finds_it_in_time(
+    world: World,
+) -> None:
+    """With the resolver running as I1 runs it (every ten minutes, review L2), the attempt a
+    dead run left is found within the replay window and the gift is charged once."""
+    sids = [world.schedule(start=D, cadence=Cadence.WEEKLY) for _ in range(SCHEDULES)]
+    _crash_before_the_request_leaves(world)
+    with pytest.raises(SimulatedCrash):
+        world.run()
+    for _ in range(12):
+        world.clock.advance(timedelta(minutes=10))
+        world.resolve()
+    assert world.run().outcome is Outcome.COMPLETED  # the rest of the day's schedules
+    _assert_every_gift_once(world, sids, D)
+    assert all(world.gifts(s)[0][1] == "succeeded" for s in sids)
 
 
 @pytest.mark.parametrize("step", ["after_attempt_row_before_send", "during_the_call",

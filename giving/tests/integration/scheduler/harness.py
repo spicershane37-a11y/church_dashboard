@@ -34,12 +34,12 @@ from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from enum import StrEnum
-from typing import Any
+from typing import Any, Final
 from zoneinfo import ZoneInfo
 
 import pytest
 
-from giving.contracts.email import Recipient, TemplateKind, dedupe_key_for
+from giving.contracts.email import Recipient, RecipientKind, TemplateKind, dedupe_key_for
 from giving.contracts.ledger import (
     AttemptKind,
     AttemptOutcome,
@@ -49,6 +49,7 @@ from giving.contracts.ledger import (
     GiftRecord,
     GiftStatus,
     NewGift,
+    PaymentFacts,
 )
 from giving.contracts.provider import (
     BoundProvider,
@@ -73,7 +74,7 @@ from giving.contracts.settings import STANDARD_CARD_RATE, Limits
 from giving.contracts.states import ProcessorName, ProviderMode
 from giving.contracts.vault import SealPurpose
 from giving.core.clock import FakeClock, local_date
-from giving.core.errors import Conflict, NotFound, SwitchedOff
+from giving.core.errors import Conflict, InvalidInput, NotFound, PermissionDenied, SwitchedOff
 from giving.core.ids import (
     AttemptId,
     AuthorizationId,
@@ -91,6 +92,7 @@ from giving.db.tx import service_tx, tenant_tx
 from giving.givers import Givers
 from giving.ledger import Ledger
 from giving.notify import Outbox
+from giving.notify.outbox import validate_params
 from giving.scheduler import Scheduler, SchedulerDeps
 from giving.tenancy import Tenancy
 from giving.vault import seal
@@ -122,6 +124,7 @@ class CrashingLedger:
         self.real = real
         self.crash_on: dict[str, int] = {}
         self.fail_on: dict[str, int] = {}
+        self.facts: list[PaymentFacts] = []  # every PaymentFacts the scheduler passed
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self.real, name)
@@ -145,6 +148,8 @@ class CrashingLedger:
 
     def move_gift(self, conn: Conn, gift_id: GiftId, to: GiftStatus, **kwargs: Any) -> GiftRecord:
         self._maybe_crash("move_gift")
+        if kwargs.get("payment") is not None:
+            self.facts.append(kwargs["payment"])
         return self.real.move_gift(conn, gift_id, to, **kwargs)
 
     def start_attempt(
@@ -168,6 +173,10 @@ class CrashingLedger:
         self.real.set_next_attempt(conn, gift_id, on, at=at)
 
 
+NOTIFY_NOT_YET: Final = frozenset({TemplateKind.GIFT_SKIPPED, TemplateKind.GIFT_NOT_CONFIRMED})
+"""Kinds the real ``Outbox`` cannot queue yet (``notify/outbox.py``: FIX-PHASE(notify))."""
+
+
 @dataclass(frozen=True)
 class Queued:
     kind: TemplateKind
@@ -186,6 +195,7 @@ class RecordingOutbox:
     pool: Pool
     tenant_id: TenantId | None = None
     sent: list[Queued] = field(default_factory=list)
+    stand_in_keys: set[str] = field(default_factory=set)
 
     def __call__(
         self,
@@ -198,19 +208,47 @@ class RecordingOutbox:
         at: datetime,
         send_after: datetime | None = None,
     ) -> object:
-        made = self.real(
-            conn, kind=kind, recipient=recipient, params=params, vault=vault, at=at,
-            send_after=send_after,
-        )  # fmt: skip
+        if kind in NOTIFY_NOT_YET:
+            made: object = self._stand_in(conn, kind, recipient, params)
+        else:
+            made = self.real(
+                conn, kind=kind, recipient=recipient, params=params, vault=vault, at=at,
+                send_after=send_after,
+            )  # fmt: skip
         if made is not None:
             self.sent.append(Queued(kind, recipient, dict(params)))
         return made
+
+    def _stand_in(
+        self, conn: Conn, kind: TemplateKind, recipient: Recipient, params: Mapping[str, Any]
+    ) -> str | None:
+        """``EnqueueEmail``'s rules for the two kinds P11 has not built yet (fix-phase rule
+        5): exactly the kind's ids, a giver recipient, the giver's own record, once per key.
+        The real-stack tests for them are marked ``xfail(strict=True)`` until P11's fix."""
+        validate_params(kind, params)
+        if recipient.kind is not RecipientKind.GIVER:
+            raise InvalidInput(f"{kind.value} goes to a giver")
+        if kind is TemplateKind.GIFT_SKIPPED:
+            owner = conn.execute(
+                "select giver_id from schedules where id = %s", (params["schedule_id"],)
+            ).fetchone()
+        else:
+            owner = conn.execute(
+                "select giver_id from gifts where id = %s", (params["gift_id"],)
+            ).fetchone()
+        if owner is None or owner[0] != recipient.giver_id:
+            raise PermissionDenied("a giver is only ever sent their own records")
+        key = dedupe_key_for(kind, params)
+        if key in self.stand_in_keys:
+            return None
+        self.stand_in_keys.add(key)
+        return key
 
     def _keys(self) -> set[str]:
         assert self.tenant_id is not None
         with tenant_tx(self.pool, self.tenant_id) as conn:
             rows = conn.execute("select dedupe_key from outbox_emails").fetchall()
-        keys = {str(r[0]) for r in rows}
+        keys = {str(r[0]) for r in rows} | self.stand_in_keys
         # An officers' alert is one row per officer, its key ending ":<user id>".
         return keys | {k.rsplit(":", 1)[0] for k in keys if k.startswith("officer_alert:")}
 
@@ -292,6 +330,7 @@ class ScriptedProvider:
 
     clock: FakeClock
     script: deque[Scripted] = field(default_factory=deque)
+    script_for: dict[str, deque[Scripted]] = field(default_factory=dict)  # by customer
     lookups: deque[LookupResult | type[ProviderError]] = field(default_factory=deque)
     fetches: deque[type[ProviderError] | Callable[[PaymentState], PaymentState]] = field(
         default_factory=deque
@@ -330,7 +369,11 @@ class ScriptedProvider:
                 if first != req:
                     raise ProviderError("the request differs from the first with this key")
                 return answer
-            scripted = self.script.popleft() if self.script else Scripted()
+            own = self.script_for.get(req.customer_ref)
+            if own:
+                scripted = own.popleft()
+            else:
+                scripted = self.script.popleft() if self.script else Scripted()
             now = self.clock.now()
             step = scripted.step
             if step is Step.UNAVAILABLE:
@@ -580,6 +623,16 @@ class World:
                 first_gift_taken=first_gift_taken, at=at,
             )  # fmt: skip
         return sid
+
+    def script(self, schedule_id: ScheduleId, *steps: Scripted | Step) -> None:
+        """What this schedule's giver's next charges do, whatever order the run takes."""
+        customer = self.one(
+            "select v.processor_customer_ref from schedules s join givers v"
+            " on v.id = s.giver_id where s.id = %s",
+            schedule_id,
+        )
+        queue = self.provider.script_for.setdefault(str(customer), deque())
+        queue.extend(s if isinstance(s, Scripted) else Scripted(s) for s in steps)
 
     # What happened.
     def gifts(self, schedule_id: ScheduleId) -> list[tuple[date, str]]:
