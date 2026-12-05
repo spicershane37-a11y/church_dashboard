@@ -371,12 +371,12 @@ def _charge_line_of(world: World, church: Church, ref: str, category: str = "cha
     return row[0]
 
 
-def _gift_linked_to_a_fee_line(world: World, church: Church, db: TestDatabase) -> str:
-    # Review F12: a gift linked to a line that is not a charge.
+def _charge_line_recategorised(world: World, church: Church, db: TestDatabase) -> str:
+    # Review F12 (removal 24): a line linked to a gift, with the gift's payment and total,
+    # that is no longer a charge.
     _, ref, _ = _matched_payout(world, church)
-    other, _ = world.gift(church, 1_000)
-    line_id = _charge_line_of(world, church, ref, "fee")
-    _tamper(db, "update payout_lines set gift_id = %s where id = %s", (other, line_id))
+    line_id = _charge_line_of(world, church, ref)
+    _tamper(db, "update payout_lines set category = 'other' where id = %s", (line_id,))
     return str(line_id)
 
 
@@ -428,7 +428,7 @@ def _line_linked_to_another_gift(world: World, church: Church, db: TestDatabase)
         (_payout_amount_changed, FindingCode.MATCHED_PAYOUT_DOES_NOT_ADD_UP),
         (_gift_linked_twice, FindingCode.COUNTED_TWICE),
         (_line_linked_to_another_gift, FindingCode.LINE_LINK_WRONG),
-        (_gift_linked_to_a_fee_line, FindingCode.LINE_LINK_WRONG),
+        (_charge_line_recategorised, FindingCode.LINE_LINK_WRONG),
         (_gift_total_changed, FindingCode.LINE_LINK_WRONG),
         (_adjustment_amount_changed, FindingCode.LINE_LINK_WRONG),
     ],

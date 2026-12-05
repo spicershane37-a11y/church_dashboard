@@ -445,6 +445,21 @@ def test_a_payout_that_fails_after_its_month_is_signed_is_flagged(world: World) 
             "select from_status, to_status from payout_status_changes order by seen_at"
         ).fetchall()
     assert rows == [("paid", "failed"), ("failed", "paid")]
+    # Failed once more: that change is already on record, so nothing new is written, alerted
+    # or audited, on any day (the self-check still sees the status differ).
+    world.clock.advance(timedelta(days=1))
+    church.processor.add_payout(
+        lines, arrival=date(2026, 11, 22), ref=summary.payout_ref, status=PayoutStatus.FAILED
+    )
+    assert world.reconciler.pull_payouts(church.tenant_id, since=SINCE) == 0
+    with tenant_tx(world.pool, church.tenant_id) as conn:
+        entries = conn.execute(
+            "select count(*) from audit_log where action = 'payout.reopened'"
+        ).fetchone()
+    assert entries == (2,)
+    assert Finding(FindingCode.PAYOUT_DIFFERS, str(payout.id)) in (
+        world.reconciler.run_self_check(church.tenant_id).findings
+    )
 
 
 def changes_id(world: World, church: Church) -> str:

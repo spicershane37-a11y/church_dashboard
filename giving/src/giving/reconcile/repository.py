@@ -205,7 +205,7 @@ def latest_known_status(conn: Conn, payout: StoredPayout) -> PayoutStatus:
     recorded since its month was signed."""
     row = conn.execute(
         "select to_status from payout_status_changes where payout_id = %s"
-        " order by seen_at desc, id desc limit 1",
+        " order by seen_at desc, xmin::text::bigint desc limit 1",  # same time: the later write
         (payout.id,),
     ).fetchone()
     return payout.processor_status if row is None else PayoutStatus(row[0])
