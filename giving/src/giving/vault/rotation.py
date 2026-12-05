@@ -1,0 +1,201 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Key rotation for one church (decision D13, ENGINEERING-STANDARDS S6).
+
+**Seal keys** rotate in two stages, and can be stopped and resumed at any point:
+
+1. ``rotate_seal_key`` makes a new current seal key and retires the old one, in one short
+   transaction. From its commit, everything new is sealed under the new key; the old key
+   still opens what it sealed.
+2. ``reseal_all`` re-seals old values in small batches, one transaction per batch, through
+   the ``Resealer`` each owning package supplies for its own columns (one writer per table).
+   Progress is the data itself: a value still under an old key version is simply picked up
+   by the next batch. A batch that fails rolls back whole, so nothing is ever half-written;
+   running it again carries on. Each value is replaced only if it has not changed since it
+   was read (compare and swap), so a concurrent writer is never overwritten.
+
+Columns in append-only tables (``authorizations.text_sealed``, ``audit_log.reason_sealed``,
+``statements.content_sealed``, ``outbox_emails.recipient_sealed``) can never be rewritten,
+so their old seal keys stay needed for as long as those rows are kept. ``rotation_status``
+reports, for every sealed column in the schema, how many values each key version holds.
+
+**Index keys** rotate in one transaction (review Q3): a new index key, every blind index
+recomputed through the ``Reindexer`` of each owning package, the old key retired. Sign-in
+uses only the current version, so the index must never be half-rotated. If, at the end, any
+indexed row still names an old version (an owning package supplied no reindexer), the
+rotation raises ``Conflict`` and the caller's transaction must roll back.
+"""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Final, Protocol
+
+from psycopg import sql
+
+from giving.contracts.states import DataKeyKind
+from giving.contracts.vault import KeyVault
+from giving.core.errors import Conflict
+from giving.core.ids import TenantId
+from giving.db.pool import Conn, Pool
+from giving.db.tx import tenant_tx
+from giving.vault.keys import add_key_version, current_version, lock_church_keys
+
+log = logging.getLogger(__name__)
+
+SEALED_COLUMNS: Final[tuple[tuple[str, str], ...]] = (
+    ("provider_accounts", "key_sealed"),
+    ("provider_accounts", "webhook_secret_sealed"),
+    ("givers", "identity_sealed"),
+    ("payment_methods", "bank_name_sealed"),
+    ("authorizations", "text_sealed"),
+    ("users", "identity_sealed"),
+    ("users", "totp_secret_sealed"),
+    ("audit_log", "reason_sealed"),
+    ("outbox_emails", "recipient_sealed"),
+    ("outbox_emails", "params_sealed"),
+    ("statements", "content_sealed"),
+)
+"""Every sealed column in the schema. A test keeps this equal to the database."""
+
+INDEXED_COLUMNS: Final[tuple[tuple[str, str], ...]] = (
+    ("givers", "email_bidx_key_version"),
+    ("users", "email_bidx_key_version"),
+)
+"""Every column recording which index key version made a stored blind index.
+(``rate_buckets.bucket_key`` is also a keyed hash, but its rows last one window: after an
+index rotation the old buckets simply stop matching and expire.)"""
+
+DEFAULT_BATCH: Final = 100
+
+
+class Resealer(Protocol):
+    """Re-seals one package's own sealed columns under the church's current seal key."""
+
+    @property
+    def name(self) -> str: ...
+
+    def reseal_batch(
+        self, conn: Conn, tenant_id: TenantId, *, vault: KeyVault, version: int, limit: int
+    ) -> int:
+        """Re-seal at most ``limit`` values sealed under a version below ``version``, in
+        ``conn`` (the church's ``tenant_tx``). Returns how many it re-sealed."""
+        ...
+
+
+class Reindexer(Protocol):
+    """Recomputes one package's own blind indexes under a new index key."""
+
+    @property
+    def name(self) -> str: ...
+
+    def reindex(self, conn: Conn, tenant_id: TenantId, *, vault: KeyVault, version: int) -> int:
+        """Recompute every index made under a version other than ``version``. Returns how
+        many rows it changed."""
+        ...
+
+
+@dataclass(frozen=True, slots=True)
+class ColumnStatus:
+    """How many values of one column each seal (or index) key version holds."""
+
+    table: str
+    column: str
+    by_version: dict[int, int]
+
+
+def _column_counts(
+    conn: Conn, tenant_id: TenantId, table: str, column: str, *, sealed: bool
+) -> dict[int, int]:
+    expr: sql.Composable = sql.Identifier(column)
+    if sealed:
+        expr = sql.SQL("sealed_key_version({})").format(expr)
+    query = sql.SQL(
+        "select {expr} as v, count(*) from {table}"
+        " where tenant_id = %s and {expr} is not null group by v order by v"
+    ).format(expr=expr, table=sql.Identifier(table))
+    rows = conn.execute(query, (tenant_id,)).fetchall()
+    return {int(version): int(count) for version, count in rows}
+
+
+def rotation_status(conn: Conn, tenant_id: TenantId) -> list[ColumnStatus]:
+    """For every sealed and indexed column, how many values each key version holds."""
+    sealed = [
+        ColumnStatus(t, c, _column_counts(conn, tenant_id, t, c, sealed=True))
+        for t, c in SEALED_COLUMNS
+    ]
+    indexed = [
+        ColumnStatus(t, c, _column_counts(conn, tenant_id, t, c, sealed=False))
+        for t, c in INDEXED_COLUMNS
+    ]
+    return sealed + indexed
+
+
+def rotate_seal_key(conn: Conn, tenant_id: TenantId, *, vault: KeyVault, at: datetime) -> int:
+    """Stage 1: a new current seal key. Returns its version. Commit, then ``reseal_all``."""
+    version = add_key_version(conn, tenant_id, DataKeyKind.SEAL, vault=vault, at=at)
+    log.info("new seal key version %d for church %s", version, tenant_id)
+    return version
+
+
+def reseal_step(
+    conn: Conn,
+    tenant_id: TenantId,
+    *,
+    vault: KeyVault,
+    resealers: Sequence[Resealer],
+    limit: int = DEFAULT_BATCH,
+) -> int:
+    """One batch of stage 2 in the caller's transaction: up to ``limit`` values per
+    resealer. Returns how many were re-sealed (0: nothing left for these resealers)."""
+    lock_church_keys(conn, tenant_id)
+    version = current_version(conn, tenant_id, DataKeyKind.SEAL)
+    if version is None:
+        return 0
+    done = 0
+    for resealer in resealers:
+        count = resealer.reseal_batch(conn, tenant_id, vault=vault, version=version, limit=limit)
+        if count:
+            log.info("re-sealed %d values (%s) for church %s", count, resealer.name, tenant_id)
+        done += count
+    return done
+
+
+def reseal_all(
+    pool: Pool,
+    tenant_id: TenantId,
+    *,
+    vault: KeyVault,
+    resealers: Sequence[Resealer],
+    limit: int = DEFAULT_BATCH,
+) -> list[ColumnStatus]:
+    """Stage 2: batches, each in its own ``tenant_tx``, until nothing is left. Safe to run
+    again after any interruption. Returns ``rotation_status`` at the end, which shows the
+    values left under old keys in columns no resealer covers."""
+    while True:
+        with tenant_tx(pool, tenant_id) as conn:
+            if reseal_step(conn, tenant_id, vault=vault, resealers=resealers, limit=limit) == 0:
+                return rotation_status(conn, tenant_id)
+
+
+def rotate_index_key(
+    conn: Conn,
+    tenant_id: TenantId,
+    *,
+    vault: KeyVault,
+    reindexers: Sequence[Reindexer],
+    at: datetime,
+) -> int:
+    """A new index key, every blind index recomputed, in the caller's one transaction.
+    Raises ``Conflict`` (roll back) if any indexed row is left under an old version."""
+    version = add_key_version(conn, tenant_id, DataKeyKind.INDEX, vault=vault, at=at)
+    for reindexer in reindexers:
+        count = reindexer.reindex(conn, tenant_id, vault=vault, version=version)
+        log.info("re-indexed %d rows (%s) for church %s", count, reindexer.name, tenant_id)
+    for table, column in INDEXED_COLUMNS:
+        if set(_column_counts(conn, tenant_id, table, column, sealed=False)) - {version}:
+            raise Conflict(f"{table}.{column} still has rows under an old index key")
+    log.info("new index key version %d for church %s", version, tenant_id)
+    return version
