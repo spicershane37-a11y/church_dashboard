@@ -2,42 +2,71 @@
 """``Reconciler``: P08's implementation of ``contracts.reconcile.ReconcileApi``.
 
 Built once at start-up with the pool, the clock, the ``ProviderFactory`` (P04), P11's
-``enqueue_email`` and the ``KeyVault`` (which ``enqueue_email`` needs to seal). Every alert
-is an ``officer_alert`` queued in the same transaction as the change it is about; it is
-de-duplicated per (alert, subject, day), so a job that runs again the same day does not
-email twice.
+``enqueue_email``, the ``KeyVault`` (which ``enqueue_email`` and the audit writer need), P10's
+audit writer and P01's ``TenancyApi`` (the church's zone, policy and fee rates). Every alert is
+an ``officer_alert`` queued in the same transaction as the change it is about; it is
+de-duplicated per (alert, subject, day).
+
+**No transaction is open while the processor is called (R5).** A payout pull opens the
+church's processor accounts in one short transaction (opening a key is audited there), lists
+payouts and lines with none open, then records each payout in its own transaction (R2). The
+self-check does the same: read, call, then compare and alert in a new transaction.
+
+**One stuck payout never blocks the others (R2).** A payout the database refuses or the
+processor will not list is counted in ``stuck_items`` (``StuckKind.PAYOUT``), alerted the first
+time, set aside after ``SET_ASIDE_AFTER_TRIES`` with one ``item_set_aside`` alert, and skipped
+until a person resolves it; the self-check reports it every day meanwhile (R1).
 """
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import re
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from datetime import date, datetime
-from typing import TYPE_CHECKING, Final
+from datetime import date, datetime, time, timedelta
+from typing import TYPE_CHECKING, Final, Protocol
 
+from psycopg import Error as DbError
 from psycopg import errors as pg_errors
 
+from giving.contracts.audit import AuditFunction, SubjectRef
+from giving.contracts.authz import ChurchPolicy, Principal, PrincipalKind
 from giving.contracts.email import AlertCode, EnqueueEmail, Recipient, RecipientKind, TemplateKind
 from giving.contracts.ledger import AdjustmentKind, GiftStatus
 from giving.contracts.provider import (
+    BoundProvider,
+    MethodKind,
     PaymentProvider,
-    PaymentState,
     PaymentStatus,
     PayoutLine,
+    PayoutLineCategory,
+    PayoutStatus,
     PayoutSummary,
     ProviderError,
     ProviderFactory,
 )
+from giving.contracts.reasons import LineAcknowledgement
+from giving.contracts.reconcile import DepositLine
 from giving.contracts.scheduler import ADVISORY_TRY_LOCK, LockName, lock_text
-from giving.contracts.settings import FeeRate, RateCheck
+from giving.contracts.settings import FeeRate, RateCheck, fee_rate_for
 from giving.contracts.states import ReconcileStatus
-from giving.core.clock import Clock, local_date
-from giving.core.errors import Conflict, InvalidInput, NotFound, SwitchedOff
-from giving.core.ids import PayoutId, ProviderAccountId, TenantId, UserId
+from giving.contracts.stuck import StuckKind
+from giving.contracts.tenancy import TenantSettings
+from giving.core.clock import Clock, local_date, zone
+from giving.core.errors import Conflict, GivingError, InvalidInput, NotFound
+from giving.core.ids import PayoutId, PayoutLineId, ProviderAccountId, TenantId, UserId
 from giving.db.pool import Conn, Pool
+from giving.db.stuck import stuck_items
 from giving.db.tx import tenant_tx
 from giving.reconcile import rate, repository
-from giving.reconcile.matching import PayoutProblem, PayoutVerdict, match_payout
+from giving.reconcile.matching import (
+    NEVER_ARRIVED,
+    ExpectedRate,
+    LineMatch,
+    PayoutProblem,
+    PayoutVerdict,
+    match_payout,
+)
 from giving.reconcile.selfcheck import (
     LOOKBACK,
     PAYOUT_SETTLE,
@@ -45,12 +74,21 @@ from giving.reconcile.selfcheck import (
     FindingCode,
     SelfCheckReport,
     ledger_findings,
+    standing_findings,
 )
 
 if TYPE_CHECKING:
+    from giving.contracts.provider import PaymentState
     from giving.contracts.vault import KeyVault
 
 _UNLOCK: Final = "select pg_advisory_unlock(hashtextextended(%s, 0))"
+
+PULL_LOOKBACK_LIMIT: Final = timedelta(days=100)
+"""How far back a pull ever looks for open payouts (review F7). An older payout still open
+is listed by the self-check and settled by an officer's acknowledgement, not re-fetched."""
+
+ACTOR_LABEL: Final = "reconcile"
+REOPENED: Final = "payout.reopened"
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,8 +117,34 @@ def _require_month(month: date) -> None:
         raise InvalidInput("a month is given as its first day")
 
 
-# FIX-PHASE(reconcile): implement ReconcileApi.record_rate_applied, acknowledge_line,
-#   deposit_lines; lock the rate_check row (decision 9).
+def error_code(exc: BaseException) -> str:
+    """An exception's class name as a code (``RaiseException`` -> ``raise_exception``)."""
+    return re.sub(r"(?<!^)(?=[A-Z])", "_", type(exc).__name__).lower()
+
+
+class SignedMonthError(GivingError):
+    """A payout the processor puts in a month already signed: never recorded (D37)."""
+
+
+_ITEM_ERRORS: Final = (DbError, GivingError)
+"""What one payout may fail with without stopping the others (R2)."""
+
+
+class TenancyReads(Protocol):
+    """The part of ``contracts.tenancy.TenancyApi`` P08 calls (package-contracts: P08 may
+    call ``TenancyApi.get_policy``; the zone and fee rates come with the settings)."""
+
+    def get_settings(self, conn: Conn) -> TenantSettings: ...
+    def get_policy(self, conn: Conn) -> ChurchPolicy: ...
+
+
+@dataclass(frozen=True, slots=True)
+class _Fetched:
+    account_id: ProviderAccountId
+    summary: PayoutSummary
+    lines: list[PayoutLine] | None  # None: its month is signed; only its status matters
+
+
 class Reconciler:
     """P08. See ``contracts.reconcile.ReconcileApi`` for the contract of each method."""
 
@@ -92,17 +156,29 @@ class Reconciler:
         providers: ProviderFactory,
         enqueue_email: EnqueueEmail,
         vault: KeyVault,
+        audit: AuditFunction | None = None,
+        tenancy: TenancyReads | None = None,
     ) -> None:
+        if audit is None:  # the wiring map passes none yet (see the hand-back)
+            from giving.audit import audit as default_audit
+
+            audit = default_audit
+        if tenancy is None:
+            from giving.tenancy import Tenancy
+
+            tenancy = Tenancy()
         self._pool = pool
         self._clock = clock
         self._providers = providers
         self._enqueue = enqueue_email
         self._vault = vault
+        self._audit = audit
+        self._tenancy = tenancy
 
-    # --- Alerts -----------------------------------------------------------------------
+    # --- Alerts and the audit log ------------------------------------------------------
 
     def _alert(self, conn: Conn, code: AlertCode, subject: object, *, at: datetime) -> None:
-        zone = repository.church(conn).time_zone
+        zone_name = self._tenancy.get_settings(conn).time_zone
         self._enqueue(
             conn,
             kind=TemplateKind.OFFICER_ALERT,
@@ -110,7 +186,7 @@ class Reconciler:
             params={
                 "alert": code.value,
                 "subject_id": str(subject),
-                "day": local_date(at, zone).isoformat(),
+                "day": local_date(at, zone_name).isoformat(),
             },
             vault=self._vault,
             at=at,
@@ -125,34 +201,58 @@ class Reconciler:
     def record_rate_decision(
         self, conn: Conn, *, entered_card_rate: FeeRate, approved_on: date, at: datetime
     ) -> RateCheck:
-        zone = repository.church(conn).time_zone
+        zone_name = self._tenancy.get_settings(conn).time_zone
         row = rate.decide(
-            repository.read_rate(conn),
+            repository.read_rate(conn, lock=True),
             entered=entered_card_rate,
             approved_on=approved_on,
             at=at,
-            zone=zone,
+            zone=zone_name,
+        )
+        repository.write_rate(conn, row)
+        return RateCheck(row.state, row.entered)
+
+    def record_rate_applied(self, conn: Conn, *, applied_on: date, at: datetime) -> RateCheck:
+        zone_name = self._tenancy.get_settings(conn).time_zone
+        row = rate.applied(
+            repository.read_rate(conn, lock=True), applied_on=applied_on, at=at, zone=zone_name
         )
         repository.write_rate(conn, row)
         return RateCheck(row.state, row.entered)
 
     def observe_payment_fee(self, conn: Conn, payment: PaymentState, *, at: datetime) -> None:
-        church = repository.church(conn)
-        outcome = rate.judge(repository.read_rate(conn), payment, at=at, zone=church.time_zone)
-        if outcome.row is not None:
+        settings = self._tenancy.get_settings(conn)
+        outcome = rate.judge(
+            repository.read_rate(conn, lock=True),
+            payment,
+            standard=settings.fee_rates.card,
+            at=at,
+            zone=settings.time_zone,
+        )
+        if outcome.row is not None and (
+            not outcome.counts
+            or repository.count_rate_payment(conn, settings.tenant_id, payment.payment_ref, at=at)
+        ):
             repository.write_rate(conn, outcome.row)
         if outcome.raises_alarm:
-            self._alert(conn, AlertCode.RATE_MISMATCH, church.tenant_id, at=at)
+            self._alert(conn, AlertCode.RATE_MISMATCH, settings.tenant_id, at=at)
+
+    def _expected_rate(self, conn: Conn, settings: TenantSettings) -> ExpectedRate:
+        check = self.get_rate_check(conn)
+
+        def expected(kind: MethodKind) -> FeeRate:
+            return fee_rate_for(kind, None, settings.fee_rates, check)
+
+        return expected
 
     # --- Payouts ------------------------------------------------------------------------
 
     def pull_payouts(self, tenant_id: TenantId, *, since: date) -> int:
         """Under ``LockName.PAYOUT_PULL`` (another worker holding it: return 0 at once).
-        Fetches the payouts from the processor in one transaction, then records and checks
-        each payout in its own transaction, so one the database refuses (for example in a
-        month signed meanwhile) does not undo the others. Looks back at least to the
-        oldest payout still pending or mismatched in an unsigned month. Returns how many
-        payouts were recorded or checked again."""
+        See the module docstring for the transactions. Looks back to ``since``, and further
+        to the oldest payout still pending or mismatched in an unsigned month, but never
+        more than ``PULL_LOOKBACK_LIMIT``. Returns how many payouts were recorded or checked
+        again (a payout already matched and unchanged is only marked seen)."""
         key = lock_text(LockName.PAYOUT_PULL, tenant_id)
         with self._pool.connection() as lock_conn:
             got = lock_conn.execute(ADVISORY_TRY_LOCK, (key,)).fetchone()
@@ -164,125 +264,175 @@ class Reconciler:
                 lock_conn.execute(_UNLOCK, (key,))
 
     def _pull(self, tenant_id: TenantId, *, since: date) -> int:
+        at = self._clock.now()
+        failures: list[tuple[str, str]] = []
+        bound: list[BoundProvider] = []
         with tenant_tx(self._pool, tenant_id) as conn:
-            bound = self._providers.provider_for(tenant_id, conn)
-            oldest = repository.oldest_open_arrival(conn)
-            start = since if oldest is None else min(since, oldest)
-            fetched = [
-                (summary, list(bound.provider.list_payout_lines(summary.payout_ref)))
-                for summary in bound.provider.list_payouts(start)
-            ]
-        done = 0
-        for summary, lines in fetched:
-            if self._record_one(tenant_id, bound.account_id, summary, lines):
-                done += 1
+            today = local_date(at, self._tenancy.get_settings(conn).time_zone)
+            aside = {
+                item.subject_id
+                for item in stuck_items.set_aside_items(conn)
+                if item.kind is StuckKind.PAYOUT
+            }
+            for account_id in self._providers.accounts_to_visit(conn):
+                if _account_subject(account_id) in aside:
+                    continue
+                try:
+                    bound.append(self._providers.provider_for_account(tenant_id, conn, account_id))
+                except (NotFound, ProviderError) as exc:
+                    failures.append((_account_subject(account_id), error_code(exc)))
+            oldest = repository.oldest_open_arrival(conn, not_before=today - PULL_LOOKBACK_LIMIT)
+            signed = repository.signed_months(conn)
+        start = since if oldest is None else min(since, oldest)
+        fetched: list[_Fetched] = []
+        visited: list[str] = []
+        for account in bound:  # no transaction open (R5)
+            try:
+                summaries = list(account.provider.list_payouts(start))
+            except ProviderError as exc:
+                failures.append((_account_subject(account.account_id), error_code(exc)))
+                continue
+            visited.append(_account_subject(account.account_id))
+            for summary in summaries:
+                if summary.payout_ref in aside:
+                    continue
+                if first_of_month(summary.arrival_date) in signed:
+                    fetched.append(_Fetched(account.account_id, summary, None))
+                    continue
+                try:
+                    lines = list(account.provider.list_payout_lines(summary.payout_ref))
+                except ProviderError as exc:
+                    failures.append((summary.payout_ref, error_code(exc)))
+                    continue
+                fetched.append(_Fetched(account.account_id, summary, lines))
+        done = sum(1 for item in fetched if self._record_one(tenant_id, item, at=at))
+        with tenant_tx(self._pool, tenant_id) as conn:
+            for subject in visited:
+                stuck_items.resolve(conn, kind=StuckKind.PAYOUT, subject_id=subject, at=at)
+            for subject, code in failures:
+                self._failed(conn, subject, code, at=at)
         return done
 
-    def _record_one(
-        self,
-        tenant_id: TenantId,
-        account_id: ProviderAccountId,
-        summary: PayoutSummary,
-        lines: Sequence[PayoutLine],
-    ) -> bool:
-        at = self._clock.now()
+    def _failed(self, conn: Conn, subject: str, code: str, *, at: datetime) -> None:
+        state = stuck_items.record_failure(
+            conn, kind=StuckKind.PAYOUT, subject_id=subject, error_code=code, at=at
+        )
+        about = subject.removeprefix(_ACCOUNT)  # an alert names the account by its id alone
+        if state.tries == 1:
+            self._alert(conn, AlertCode.DEPOSIT_MISMATCH, about, at=at)
+        if state.newly_set_aside:
+            self._alert(conn, AlertCode.ITEM_SET_ASIDE, about, at=at)
+
+    def _record_one(self, tenant_id: TenantId, item: _Fetched, *, at: datetime) -> bool:
+        ref = item.summary.payout_ref
         try:
             with tenant_tx(self._pool, tenant_id) as conn:
-                return self._record(conn, tenant_id, account_id, summary, lines, at=at)
-        except pg_errors.RaiseException:
-            # The database refused (a month signed meanwhile): nothing of this payout was
-            # written. Say so in a transaction of its own.
+                done = self._record(conn, tenant_id, item, at=at)
+                stuck_items.resolve(conn, kind=StuckKind.PAYOUT, subject_id=ref, at=at)
+                return done
+        except _ITEM_ERRORS as exc:
+            # Nothing of this payout was written (for example the database refused it in
+            # a month signed meanwhile). Counted, alerted, and the others go on (R2).
+            signed = isinstance(exc, pg_errors.RaiseException | SignedMonthError)
+            code = "signed_month" if signed else error_code(exc)
             with tenant_tx(self._pool, tenant_id) as conn:
-                self._alert(conn, AlertCode.DEPOSIT_MISMATCH, tenant_id, at=at)
+                self._failed(conn, ref, code, at=at)
             return False
 
-    def _record(
-        self,
-        conn: Conn,
-        tenant_id: TenantId,
-        account_id: ProviderAccountId,
-        summary: PayoutSummary,
-        lines: Sequence[PayoutLine],
-        *,
-        at: datetime,
-    ) -> bool:
+    def _record(self, conn: Conn, tenant_id: TenantId, item: _Fetched, *, at: datetime) -> bool:
+        summary = item.summary
         stored = repository.payout_by_ref(conn, summary.payout_ref)
+        lines = item.lines
         if stored is None:
-            if repository.month_is_signed(conn, first_of_month(summary.arrival_date)):
+            if lines is None or repository.month_is_signed(
+                conn, first_of_month(summary.arrival_date)
+            ):
                 # A payout the processor puts in a month already signed: the month was
                 # signed too early or the processor changed its records. A person looks.
-                self._alert(conn, AlertCode.DEPOSIT_MISMATCH, tenant_id, at=at)
-                return False
-            payout_id = repository.insert_payout(conn, tenant_id, account_id, summary, at=at)
+                raise SignedMonthError("a payout arrived in a month already signed")
+            payout_id = repository.insert_payout(conn, tenant_id, item.account_id, summary, at=at)
             problems: list[PayoutProblem] = []
         else:
             payout_id = stored.id
             if repository.month_is_signed(conn, first_of_month(stored.arrival_date)):
-                return False  # frozen (D37); the self-check still compares it
-            same = self._same_facts(stored, account_id, summary)
+                return self._signed_payout(conn, tenant_id, stored, summary, at=at)
+            recorded = repository.lines_of(conn, stored.id)
+            if lines is None:  # the processor moved it into a signed month
+                lines = [s.line for s in recorded.values()]
+            same = _same_facts(stored, item.account_id, summary)
             if (
                 same
                 and stored.reconcile_status is ReconcileStatus.MATCHED
                 and stored.processor_status == summary.status
+                and _same_line_set(recorded, lines)
             ):
+                repository.mark_seen(conn, stored.id, at=at)
                 return False  # already matched to the cent; nothing new
             problems = [] if same else [PayoutProblem.FACTS_CHANGED]
-        changed, gone = self._store_lines(conn, tenant_id, payout_id, lines, at=at)
+        changed, gone = _store_lines(conn, tenant_id, payout_id, lines, at=at)
         if gone:
             problems.append(PayoutProblem.LINE_GONE)
+        acknowledged = frozenset(
+            ref for ref, s in repository.lines_of(conn, payout_id).items() if s.acknowledged
+        )
         verdict = match_payout(
             amount_cents=summary.amount_cents,
             processor_status=summary.status,
             lines=lines,
             view=repository.SqlLedgerView(conn),
+            payout_ref=summary.payout_ref,
             changed_lines=changed,
+            acknowledged=acknowledged,
             problems=problems,
+            expected_rate=self._expected_rate(conn, self._tenancy.get_settings(conn)),
         )
-        self._save_verdict(conn, payout_id, summary, verdict, at=at)
+        self._save_verdict(conn, payout_id, summary.status, verdict, previous=stored, at=at)
         return True
 
-    @staticmethod
-    def _same_facts(
-        stored: repository.StoredPayout, account_id: ProviderAccountId, summary: PayoutSummary
-    ) -> bool:
-        return (
-            stored.amount_cents == summary.amount_cents
-            and stored.arrival_date == summary.arrival_date
-            and stored.provider_account_id == account_id
-        )
-
-    @staticmethod
-    def _store_lines(
+    def _signed_payout(
+        self,
         conn: Conn,
         tenant_id: TenantId,
-        payout_id: PayoutId,
-        lines: Sequence[PayoutLine],
+        stored: repository.StoredPayout,
+        summary: PayoutSummary,
         *,
         at: datetime,
-    ) -> tuple[frozenset[str], bool]:
-        """Record lines not seen before. Returns the references of lines the processor now
-        reports differently (or under another payout) and whether a recorded line of this
-        payout is no longer reported."""
-        recorded = repository.lines_of(conn, payout_id)
-        changed: set[str] = set()
-        for line in lines:
-            mine = recorded.get(line.line_ref)
-            elsewhere = None if mine is not None else repository.line_by_ref(conn, line.line_ref)
-            if mine is None and elsewhere is None:
-                repository.insert_line(conn, tenant_id, payout_id, line, at=at)
-            elif mine is None or not _same_line(mine.line, line):
-                changed.add(line.line_ref)
-        reported = {line.line_ref for line in lines}
-        return frozenset(changed), bool(set(recorded) - reported)
+    ) -> bool:
+        """A signed month never changes (D37). A new status from the processor is recorded
+        beside it, alerted and audited once, and stays an open question for an officer
+        until acknowledged (decision 8; review F1)."""
+        known = repository.latest_known_status(conn, stored)
+        if summary.status == known or not repository.record_status_change(
+            conn, tenant_id, stored.id, from_status=known, to_status=summary.status, at=at
+        ):
+            return False
+        self._alert(conn, AlertCode.PAYOUT_REOPENED, stored.id, at=at)
+        self._audit(
+            conn,
+            actor=Principal(kind=PrincipalKind.SYSTEM, tenant_id=tenant_id, label=ACTOR_LABEL),
+            action=REOPENED,
+            subject=SubjectRef(kind="payout", id=str(stored.id)),
+            data={
+                "payout_id": str(stored.id),
+                "month": first_of_month(stored.arrival_date).isoformat(),
+                "from_status": known.value,
+                "to_status": summary.status.value,
+            },
+            occurred_at=at,
+            vault=self._vault,
+        )
+        return True
 
     def _save_verdict(
         self,
         conn: Conn,
         payout_id: PayoutId,
-        summary: PayoutSummary,
+        processor_status: PayoutStatus,
         verdict: PayoutVerdict,
         *,
+        previous: repository.StoredPayout | None,
         at: datetime,
+        seen: bool = True,
     ) -> None:
         recorded = repository.lines_of(conn, payout_id)
         for match in verdict.lines:
@@ -294,49 +444,158 @@ class Reconciler:
                     conn, match.line_ref, gift_id=match.gift_id, adjustment_id=match.adjustment_id
                 )
         repository.set_payout_verdict(
-            conn, payout_id, processor_status=summary.status, verdict=verdict, at=at
+            conn,
+            payout_id,
+            processor_status=processor_status,
+            verdict=verdict,
+            at=at,
+            seen=seen,
         )
-        if verdict.status is ReconcileStatus.MISMATCH:
+        # Alert when the verdict changes, not every day (review F7).
+        changed = (
+            previous is None
+            or previous.reconcile_status is not verdict.status
+            or previous.mismatch_cents != verdict.mismatch_cents
+        )
+        if verdict.status is ReconcileStatus.MISMATCH and changed:
             self._alert(conn, AlertCode.DEPOSIT_MISMATCH, payout_id, at=at)
 
     def payout_verdict(self, conn: Conn, payout_id: PayoutId) -> PayoutVerdict:
         """The verdict on a recorded payout, worked out again from the rows: which lines
-        are off and why, for the officers' page and the alert email (codes only).
+        are off and why, and which fees are flagged, for the officers' page and the alert
+        email (codes only).
 
         It sees only what is recorded. A payout found off for a reason the rows cannot show
         (the processor later reported a line or the payout differently: ``LINE_CHANGED``,
         ``LINE_GONE``, ``FACTS_CHANGED``) keeps ``mismatch`` as its stored status, which is
         the authority; this may then show no line at fault."""
         stored = repository.payout_by_id(conn, payout_id)
-        lines = [s.line for s in repository.lines_of(conn, payout_id).values()]
+        recorded = repository.lines_of(conn, payout_id)
         return match_payout(
             amount_cents=stored.amount_cents,
-            processor_status=stored.processor_status,
-            lines=lines,
+            processor_status=repository.latest_known_status(conn, stored),
+            lines=[s.line for s in recorded.values()],
             view=repository.SqlLedgerView(conn),
+            payout_ref=stored.ref,
+            acknowledged=frozenset(ref for ref, s in recorded.items() if s.acknowledged),
+            expected_rate=self._expected_rate(conn, self._tenancy.get_settings(conn)),
         )
+
+    # --- An officer explains a line (decision 8) -------------------------------------------
+
+    def acknowledge_line(
+        self,
+        conn: Conn,
+        line_id: PayoutLineId,
+        *,
+        code: LineAcknowledgement,
+        note_sealed: bytes,
+        by: UserId,
+        at: datetime,
+    ) -> None:
+        """See the contract. Refuses (``InvalidInput``) a charge line (a gift's money is fixed
+        in the ledger, never acknowledged) and an empty note; (``Conflict``) a line already
+        acknowledged or already explained, someone not an active church user, a signed
+        month, a payout's own line unless the payout never arrived and the code is
+        ``payout_failed``, and a payout whose stored verdict the rows no longer show (the
+        processor changed its report: the next pull must see it first)."""
+        if not note_sealed:
+            raise InvalidInput("an acknowledgement needs the officer's note")
+        stored_line = repository.line_by_id(conn, line_id)
+        line = stored_line.line
+        if line.category is PayoutLineCategory.CHARGE:
+            raise InvalidInput("a gift's line is never acknowledged")
+        if stored_line.acknowledged:
+            raise Conflict("this line is already acknowledged")
+        if not repository.user_is_active(conn, by):
+            raise Conflict("only an active church user can acknowledge a line")
+        payout = repository.payout_by_id(conn, stored_line.payout_id)
+        if repository.month_is_signed(conn, first_of_month(payout.arrival_date)):
+            raise Conflict("the month of this payout is signed off")
+        before = self.payout_verdict(conn, payout.id)
+        if (before.status, before.mismatch_cents) != (
+            payout.reconcile_status,
+            payout.mismatch_cents,
+        ):
+            raise Conflict("this payout must be pulled again before a line is acknowledged")
+        mine = _match_of(before.lines, line.line_ref)
+        if line.category is PayoutLineCategory.PAYOUT:
+            if payout.processor_status not in NEVER_ARRIVED:
+                raise Conflict("only a payout that never arrived is acknowledged by its line")
+            if code is not LineAcknowledgement.PAYOUT_FAILED:
+                raise InvalidInput("a payout that never arrived is acknowledged as payout_failed")
+        elif mine.problem is None:
+            raise Conflict("this line is already explained")
+        try:
+            with conn.transaction():
+                repository.acknowledge_line(
+                    conn, line_id, code=code, note_sealed=note_sealed, by=by, at=at
+                )
+        except pg_errors.RaiseException as exc:
+            raise Conflict("the database refused the acknowledgement") from exc
+        after = self.payout_verdict(conn, payout.id)
+        self._save_verdict(
+            conn, payout.id, payout.processor_status, after, previous=payout, at=at, seen=False
+        )
+
+    def acknowledge_status_change(
+        self,
+        conn: Conn,
+        change_id: object,
+        *,
+        code: LineAcknowledgement,
+        note_sealed: bytes,
+        by: UserId,
+        at: datetime,
+    ) -> PayoutId:
+        """An officer answers a signed month's payout that changed status (decision 8): the
+        code, the sealed note and who, once. Not yet in ``ReconcileApi`` (see the hand-back);
+        the caller decides ``ACKNOWLEDGE_DEPOSIT_LINE`` and audits, as for a line."""
+        if not note_sealed:
+            raise InvalidInput("an acknowledgement needs the officer's note")
+        if not repository.user_is_active(conn, by):
+            raise Conflict("only an active church user can acknowledge a change")
+        payout_id = repository.acknowledge_status_change(
+            conn, change_id, code=code, note_sealed=note_sealed, by=by, at=at
+        )
+        if payout_id is None:
+            raise NotFound("no such change waiting for an acknowledgement")
+        return payout_id
+
+    def deposit_lines(self, conn: Conn, payout_id: PayoutId) -> list[DepositLine]:
+        repository.payout_by_id(conn, payout_id)  # NotFound for another church's payout
+        return repository.deposit_lines(conn, payout_id)
 
     # --- Month sign-off ---------------------------------------------------------------------
 
     def sign_off_month(self, conn: Conn, month: date, *, by: UserId, at: datetime) -> int:
         """Record ``by``'s sign-off of ``month``. ``Conflict`` if the month has not ended in
         the church's time zone, if ``by`` is not an active church user or has already
-        signed it, or if the database refuses because a payout of the month is pending or
-        mismatched. The caller has an allowing ``SIGN_OFF_MONTH`` decision for ``by``."""
+        signed it, if no payout pull has seen the month's payouts since the month ended
+        plus ``PAYOUT_SETTLE`` (review F5), if the month's totals do not add up (review F15),
+        or if the database refuses because a payout of the month is pending or mismatched.
+        The payouts lock is taken before the totals are read (review F6). The caller has an
+        allowing ``SIGN_OFF_MONTH`` decision for ``by``."""
         _require_month(month)
-        church = repository.church(conn)
+        settings = self._tenancy.get_settings(conn)
         end = next_month(month)
-        if local_date(at, church.time_zone) < end:
+        if local_date(at, settings.time_zone) < end:
             raise Conflict("a month can be signed off only once it has ended")
         if not repository.user_is_active(conn, by):
             raise Conflict("only an active church user can sign off a month")
         if repository.has_signed(conn, month, by):
             raise Conflict("this person has already signed off this month")
-        totals = repository.month_totals(conn, month, end)
+        repository.lock_payouts(conn, settings.tenant_id)
+        settled = datetime.combine(end, time(0), zone(settings.time_zone)) + PAYOUT_SETTLE
+        if not repository.pulled_since(conn, month, end, since=settled):
+            raise Conflict("payouts must be pulled once the month has settled")
+        totals, adds_up = repository.month_totals(conn, month, end)
+        if not adds_up:
+            raise Conflict("the month's lines do not add up to its payouts")
         try:
             with conn.transaction():
                 repository.insert_signoff(
-                    conn, church.tenant_id, month, by=by, at=at, totals=totals
+                    conn, settings.tenant_id, month, by=by, at=at, totals=totals
                 )
         except pg_errors.RaiseException as exc:
             raise Conflict("a payout of this month is unchecked or does not match") from exc
@@ -345,11 +604,10 @@ class Reconciler:
     def signoff_status(self, conn: Conn, month: date) -> MonthSignoffStatus:
         """How many have signed ``month`` and how many the church's policy requires."""
         _require_month(month)
-        church = repository.church(conn)
         return MonthSignoffStatus(
             month=month,
             signed=repository.signoff_count(conn, month),
-            required=church.policy.signoffs_required,
+            required=self._tenancy.get_policy(conn).signoffs_required,
         )
 
     # --- The self-check (M7) ------------------------------------------------------------------
@@ -358,52 +616,39 @@ class Reconciler:
         return self.run_self_check(tenant_id).ok
 
     def run_self_check(self, tenant_id: TenantId) -> SelfCheckReport:
-        """Every check, in one church transaction; one ``self_check_failed`` alert (per day)
-        if anything other than an unreachable processor was found."""
+        """Every check; one ``self_check_failed`` alert (per day) if anything other than a
+        quiet finding was made. Reads in one transaction, calls the processor with none
+        open, compares and alerts in a second (R5)."""
         now = self._clock.now()
-        with tenant_tx(self._pool, tenant_id) as conn:
-            findings = ledger_findings(conn, now=now)
-            findings += self._gifts_against_processor(conn, tenant_id, now=now)
-            findings += self._payouts_against_processor(conn, tenant_id, now=now)
-            report = SelfCheckReport(tuple(sorted(set(findings))))
-            if report.alarming:
-                self._alert(conn, AlertCode.SELF_CHECK_FAILED, tenant_id, at=now)
-        return report
-
-    def _gifts_against_processor(
-        self, conn: Conn, tenant_id: TenantId, *, now: datetime
-    ) -> list[Finding]:
-        rows = conn.execute(
-            "select g.id, g.provider_account_id, g.payment_ref, g.total_cents,"
-            " exists (select 1 from adjustments a where a.gift_id = g.id"
-            "   and a.kind = %s and a.processor_ref = g.payment_ref)"
-            " from gifts g where g.status = %s and g.succeeded_at >= %s"
-            " order by g.provider_account_id, g.succeeded_at, g.id",
-            (AdjustmentKind.RETURN.value, GiftStatus.SUCCEEDED.value, now - LOOKBACK),
-        ).fetchall()
         found: list[Finding] = []
-        providers: dict[object, PaymentProvider | None] = {}
-        for gift_id, account_id, payment_ref, total, has_return in rows:
-            if account_id not in providers:
-                providers[account_id] = self._provider_of(
-                    conn, tenant_id, ProviderAccountId(account_id), found
-                )
+        with tenant_tx(self._pool, tenant_id) as conn:
+            zone_name = self._tenancy.get_settings(conn).time_zone
+            found += ledger_findings(conn, now=now)
+            found += standing_findings(conn, set_aside=stuck_items.set_aside_items(conn))
+            gifts = _recent_gifts(conn, now=now)
+            accounts = set(self._providers.accounts_to_visit(conn))
+            providers: dict[ProviderAccountId, PaymentProvider | None] = {}
+            for account_id in sorted(accounts | {g[1] for g in gifts}, key=str):
+                providers[account_id] = self._open(conn, tenant_id, account_id, found)
+        found += _gifts_against_processor(gifts, providers)
+        summaries: list[tuple[ProviderAccountId, PayoutSummary]] = []
+        since = local_date(now - LOOKBACK, zone_name)
+        for account_id in sorted(accounts, key=str):
             provider = providers[account_id]
             if provider is None:
                 continue
             try:
-                payment = provider.fetch_payment(str(payment_ref))
+                summaries += [(account_id, s) for s in provider.list_payouts(since)]
             except ProviderError:
                 found.append(Finding(FindingCode.PROCESSOR_UNREACHABLE, str(account_id)))
-                providers[account_id] = None
-                continue
-            if payment.status is not PaymentStatus.SUCCEEDED or payment.amount_cents != total:
-                found.append(Finding(FindingCode.PROCESSOR_DISAGREES, str(gift_id)))
-            elif payment.returned_after_success and not has_return:
-                found.append(Finding(FindingCode.RETURN_NOT_RECORDED, str(gift_id)))
-        return found
+        with tenant_tx(self._pool, tenant_id) as conn:
+            found += _payouts_against_processor(conn, summaries, now=now)
+            report = SelfCheckReport(tuple(sorted(set(found))))
+            if report.alarming:
+                self._alert(conn, AlertCode.SELF_CHECK_FAILED, tenant_id, at=now)
+        return report
 
-    def _provider_of(
+    def _open(
         self, conn: Conn, tenant_id: TenantId, account_id: ProviderAccountId, found: list[Finding]
     ) -> PaymentProvider | None:
         try:
@@ -412,27 +657,54 @@ class Reconciler:
             found.append(Finding(FindingCode.PROCESSOR_UNREACHABLE, str(account_id)))
             return None
 
-    def _payouts_against_processor(
-        self, conn: Conn, tenant_id: TenantId, *, now: datetime
-    ) -> list[Finding]:
-        try:
-            bound = self._providers.provider_for(tenant_id, conn)
-        except SwitchedOff:
-            return []  # no active account: nothing new can be paid out to compare
-        zone = repository.church(conn).time_zone
-        try:
-            summaries = list(bound.provider.list_payouts(local_date(now - LOOKBACK, zone)))
-        except ProviderError:
-            return [Finding(FindingCode.PROCESSOR_UNREACHABLE, str(bound.account_id))]
-        found: list[Finding] = []
-        for summary in summaries:
-            stored = repository.payout_by_ref(conn, summary.payout_ref)
-            if stored is None:
-                if summary.created_at <= now - PAYOUT_SETTLE:
-                    found.append(Finding(FindingCode.PAYOUT_NOT_RECORDED, summary.payout_ref))
-            elif not self._same_facts(stored, bound.account_id, summary):
-                found.append(Finding(FindingCode.PAYOUT_DIFFERS, str(stored.id)))
-        return found
+
+# --- Helpers ----------------------------------------------------------------------------------
+
+
+_ACCOUNT: Final = "account:"
+
+
+def _account_subject(account_id: ProviderAccountId) -> str:
+    """A processor account as a stuck item's subject (its listing failed)."""
+    return f"{_ACCOUNT}{account_id}"
+
+
+def _match_of(lines: Iterable[LineMatch], line_ref: str) -> LineMatch:
+    return next(m for m in lines if m.line_ref == line_ref)
+
+
+def _same_facts(
+    stored: repository.StoredPayout, account_id: ProviderAccountId, summary: PayoutSummary
+) -> bool:
+    return (
+        stored.amount_cents == summary.amount_cents
+        and stored.arrival_date == summary.arrival_date
+        and stored.provider_account_id == account_id
+    )
+
+
+def _store_lines(
+    conn: Conn,
+    tenant_id: TenantId,
+    payout_id: PayoutId,
+    lines: Sequence[PayoutLine],
+    *,
+    at: datetime,
+) -> tuple[frozenset[str], bool]:
+    """Record lines not seen before. Returns the references of lines the processor now
+    reports differently (or under another payout) and whether a recorded line of this
+    payout is no longer reported."""
+    recorded = repository.lines_of(conn, payout_id)
+    changed: set[str] = set()
+    for line in lines:
+        mine = recorded.get(line.line_ref)
+        elsewhere = None if mine is not None else repository.line_by_ref(conn, line.line_ref)
+        if mine is None and elsewhere is None:
+            repository.insert_line(conn, tenant_id, payout_id, line, at=at)
+        elif mine is None or not _same_line(mine.line, line):
+            changed.add(line.line_ref)
+    reported = {line.line_ref for line in lines}
+    return frozenset(changed), bool(set(recorded) - reported)
 
 
 _LINE_FACTS = (
@@ -448,3 +720,71 @@ _LINE_FACTS = (
 
 def _same_line(a: PayoutLine, b: PayoutLine) -> bool:
     return all(getattr(a, name) == getattr(b, name) for name in _LINE_FACTS)
+
+
+def _same_line_set(recorded: dict[str, repository.StoredLine], lines: Sequence[PayoutLine]) -> bool:
+    """The processor still reports exactly the recorded lines (review F14)."""
+    return set(recorded) == {line.line_ref for line in lines} and all(
+        _same_line(recorded[line.line_ref].line, line) for line in lines
+    )
+
+
+_Gift = tuple[str, ProviderAccountId, str, int, bool]
+
+
+def _recent_gifts(conn: Conn, *, now: datetime) -> list[_Gift]:
+    rows = conn.execute(
+        "select g.id, g.provider_account_id, g.payment_ref, g.total_cents,"
+        " exists (select 1 from adjustments a where a.gift_id = g.id"
+        "   and a.kind = %s and a.processor_ref = g.payment_ref)"
+        " from gifts g where g.status = %s and g.succeeded_at >= %s"
+        " order by g.provider_account_id, g.succeeded_at, g.id",
+        (AdjustmentKind.RETURN.value, GiftStatus.SUCCEEDED.value, now - LOOKBACK),
+    ).fetchall()
+    return [(str(r[0]), ProviderAccountId(r[1]), str(r[2]), int(r[3]), bool(r[4])) for r in rows]
+
+
+def _gifts_against_processor(
+    gifts: list[_Gift], providers: dict[ProviderAccountId, PaymentProvider | None]
+) -> list[Finding]:
+    """Every gift that succeeded in the last ``LOOKBACK`` is still a succeeded payment of the
+    same amount at the processor, and a returned bank debit has its ``return``."""
+    found: list[Finding] = []
+    for gift_id, account_id, payment_ref, total, has_return in gifts:
+        provider = providers[account_id]
+        if provider is None:
+            continue
+        try:
+            payment = provider.fetch_payment(payment_ref)
+        except ProviderError:
+            found.append(Finding(FindingCode.PROCESSOR_UNREACHABLE, str(account_id)))
+            providers[account_id] = None
+            continue
+        if payment.status is not PaymentStatus.SUCCEEDED or payment.amount_cents != total:
+            found.append(Finding(FindingCode.PROCESSOR_DISAGREES, gift_id))
+        elif payment.returned_after_success and not has_return:
+            found.append(Finding(FindingCode.RETURN_NOT_RECORDED, gift_id))
+    return found
+
+
+def _payouts_against_processor(
+    conn: Conn, summaries: list[tuple[ProviderAccountId, PayoutSummary]], *, now: datetime
+) -> list[Finding]:
+    """Every payout the processor made in the last ``LOOKBACK`` is recorded, with the same
+    amount, date and account; and with the same status where a difference matters: a
+    signed month's payout (review F1), or one the processor says never arrived."""
+    found: list[Finding] = []
+    for account_id, summary in summaries:
+        stored = repository.payout_by_ref(conn, summary.payout_ref)
+        if stored is None:
+            if summary.created_at <= now - PAYOUT_SETTLE:
+                found.append(Finding(FindingCode.PAYOUT_NOT_RECORDED, summary.payout_ref))
+            continue
+        if not _same_facts(stored, account_id, summary):
+            found.append(Finding(FindingCode.PAYOUT_DIFFERS, str(stored.id)))
+            continue
+        known = repository.latest_known_status(conn, stored)
+        signed = repository.month_is_signed(conn, first_of_month(stored.arrival_date))
+        if summary.status != known and (signed or summary.status in NEVER_ARRIVED):
+            found.append(Finding(FindingCode.PAYOUT_DIFFERS, str(stored.id)))
+    return found

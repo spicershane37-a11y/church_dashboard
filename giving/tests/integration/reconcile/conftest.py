@@ -1,14 +1,21 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """P08's database test set-up: small in-test fakes for the packages P08 calls (P04's
-``ProviderFactory``, P11's ``enqueue_email``, P02's ``KeyVault``), and helpers that write
-ledger rows the way P03 will (through the shared factories)."""
+``ProviderFactory``, P11's ``enqueue_email``), and helpers that write ledger rows the way P03
+does (through the shared factories).
+
+Each fake obeys its contract's docstring (DECISIONS-AFTER-REVIEW R6): the factory visits
+every non-pending account and refuses an account the church does not have; the outbox checks
+the parameters and de-duplicates as P11 does. P08's audit entries go to the real writer
+(``giving.audit.audit``) and its settings come from the real ``Tenancy``; the tests that
+cross into the real neighbours on ``FakeProvider`` are in ``test_reconcile_real_stack.py``."""
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -70,8 +77,12 @@ class FakeProcessor:
         self.payments: dict[str, PaymentState] = {}
         self.unreachable = False
         self.payout_calls = 0
+        self.on_call: list[Callable[[], None]] = []
+        self.unlistable: set[str] = set()
 
     def _check(self) -> None:
+        for hook in self.on_call:
+            hook()
         if self.unreachable:
             raise ProviderError("the fake processor is unreachable")
 
@@ -82,6 +93,8 @@ class FakeProcessor:
 
     def list_payout_lines(self, payout_ref: str) -> Iterable[PayoutLine]:
         self._check()
+        if payout_ref in self.unlistable:
+            raise ProviderError("the fake processor cannot list these lines")
         return list(self.lines.get(payout_ref, []))
 
     def fetch_payment(self, ref: str) -> PaymentState:
@@ -137,6 +150,7 @@ class FakeFactory:
     def __init__(self) -> None:
         self.processors: dict[ProviderAccountId, FakeProcessor] = {}
         self.no_active: set[TenantId] = set()
+        self.unopenable: set[ProviderAccountId] = set()
 
     def processor(self, account_id: ProviderAccountId) -> FakeProcessor:
         return self.processors.setdefault(account_id, FakeProcessor())
@@ -159,9 +173,17 @@ class FakeFactory:
     def provider_for_account(
         self, tenant_id: TenantId, conn: Conn, account_id: ProviderAccountId
     ) -> BoundProvider:
-        if account_id not in self.processors:
+        row = conn.execute("select 1 from provider_accounts where id = %s", (account_id,))
+        if row.fetchone() is None or account_id in self.unopenable:
             raise NotFound("no such account")
         return self._bound(account_id)
+
+    def accounts_to_visit(self, conn: Conn) -> list[ProviderAccountId]:
+        """``ProviderFactory.accounts_to_visit``: every account that is not ``pending``."""
+        rows = conn.execute(
+            "select id from provider_accounts where status <> 'pending' order by created_at, id"
+        ).fetchall()
+        return [ProviderAccountId(row[0]) for row in rows]
 
 
 @dataclass
@@ -260,6 +282,20 @@ class World:
     def officer(self, church: Church) -> Any:
         with tenant_tx(self.pool, church.tenant_id) as conn:
             return insert_user(conn, church.tenant_id, self.clock)
+
+    def settle(self, church: Church, month: date = date(2026, 11, 1)) -> None:
+        """Make ``month`` signable as far as the pull goes (review F5): move the clock past
+        the month's end plus a day in the church's zone and pull. A church with no payout
+        at all gets an empty one in the next month, so the pull leaves its mark."""
+        end = date(month.year + month.month // 12, month.month % 12 + 1, 1)
+        settled = datetime.combine(end, time(0), ZoneInfo("America/New_York")) + timedelta(
+            days=1, minutes=1
+        )
+        if self.clock.now() < settled:
+            self.clock.set(settled)
+        if not church.processor.payouts:
+            church.processor.add_payout([], arrival=end + timedelta(days=1))
+        self.reconciler.pull_payouts(church.tenant_id, since=month)
 
 
 def card_payment(ref: str, total: int, clock: FakeClock, **changes: Any) -> PaymentState:

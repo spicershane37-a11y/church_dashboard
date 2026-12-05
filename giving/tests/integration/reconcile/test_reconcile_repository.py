@@ -21,7 +21,7 @@ pytestmark = pytest.mark.db
 def test_a_transaction_without_a_real_church_finds_nothing(world: World) -> None:
     with tenant_tx(world.pool, TenantId(new_uuid())) as conn:
         with pytest.raises(NotFound):
-            repository.church(conn)
+            world.reconciler.deposit_lines(conn, PayoutId(new_uuid()))
         with pytest.raises(NotFound):
             repository.read_rate(conn)
         with pytest.raises(NotFound):

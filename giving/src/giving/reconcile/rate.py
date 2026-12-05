@@ -1,15 +1,19 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""The nonprofit rate check as pure rules (PLAN part 3.2; BUILD P08).
+"""The nonprofit rate check as pure rules (PLAN part 3.2; BUILD P08; decision 9).
 
-No database, no clock: ``service`` reads the ``rate_check`` row, calls ``judge`` and writes
-back what it returns. Kept apart so every rule can be tested over all inputs.
+No database, no clock: ``service`` reads the ``rate_check`` row **locked**
+(``select ... for update``, decision 9), calls ``judge`` and writes back what it returns.
+Kept apart so every rule can be tested over all inputs.
 
 The rules:
 
 * Only a **clean** card gift is judged: it succeeded, it is a card, a US Visa, Mastercard
-  or Discover card, in US dollars (the only currency this program accepts), and its fee is
-  known. American Express, international cards and bank gifts are never judged: their
-  prices differ, so they say nothing about the nonprofit card rate.
+  or Discover card, in US dollars (the only currency this program accepts), of at least
+  ``RATE_CHECK_MIN_CENTS`` (decision 9), and its fee is known. American Express,
+  international cards and bank gifts are never judged: their prices differ, so they say
+  nothing about the nonprofit card rate.
+* **A gift whose fee is the same at both rates is not judged** (review F9): at 50 cents
+  2.9% + 30 and 2.2% + 30 both give 31, so such a fee cannot tell the rates apart.
 * **A zero fee is never read as free** (PLAN 3.2 "The fee may read zero"). A fee of zero, or
   a payment whose fees are billed separately, is not judged at all: it neither counts
   towards verification nor raises the alarm.
@@ -17,18 +21,14 @@ The rules:
   ``charge.updated`` event brings it later.
 * The expected fee is ``core.money.fee_for`` at the entered rate: Stripe's rounding, half a
   cent up. Equal to the cent is a match; anything else is a mismatch.
-* A payment created before the day the processor approved the rate is not judged.
-* Two clean matches **in a row**, from **two different payments**, verify the rate. A
-  mismatch at any time while approved or verified raises the alarm (``mismatch``), resets
-  the count and is remembered (when, which payment). Nothing leaves ``mismatch`` except a new
-  decision by an officer (``record_rate_decision``).
-* Two different payments: the schema keeps a count, not the payments counted (see the
-  hand-back, "Contract problems"). A match therefore counts only if its payment was created
-  **after** the rate check last changed (``changed_at``), and a counted match moves
-  ``changed_at`` to at least that payment's creation time. The same payment seen twice (a
-  repeated ``charge.updated``) can then never count twice; the price is that a payment
-  created before an earlier count was written is not counted (verification waits for the
-  next gift), which only ever delays verification.
+* A payment made **on or before** the day the processor approved the rate (in the church's
+  time zone) is not judged (review F10): the switch may take effect during that day.
+* Two clean matches **in a row**, from **two different payments**, verify the rate. Each
+  payment counts once: ``service`` inserts it into ``rate_check_payments`` and counts it
+  only when the row is new (contract-gaps 32). A mismatch at any time while approved or
+  verified raises the alarm (``mismatch``), resets the count and is remembered (when, which
+  payment). Nothing leaves ``mismatch`` except a new decision by an officer
+  (``record_rate_decision``).
 """
 
 from __future__ import annotations
@@ -39,10 +39,11 @@ from enum import StrEnum
 from typing import Final
 
 from giving.contracts.provider import CardBrand, MethodKind, PaymentState, PaymentStatus
+from giving.contracts.reconcile import RATE_CHECK_MIN_CENTS
 from giving.contracts.settings import FeeRate
 from giving.contracts.states import RATE_CHECK_CLEAN_MATCHES_TO_VERIFY, RateState
 from giving.core.clock import local_date
-from giving.core.errors import InvalidInput
+from giving.core.errors import Conflict, InvalidInput
 from giving.core.money import Cents, fee_for
 
 CLEAN_BRANDS: Final = frozenset({CardBrand.VISA, CardBrand.MASTERCARD, CardBrand.DISCOVER})
@@ -77,14 +78,20 @@ class RateRow:
     last_mismatch_at: datetime | None
     last_mismatch_payment_ref: str | None
     changed_at: datetime  # rate_check.updated_at
+    applied_on: date | None = None
+    last_counted_payment_ref: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class Outcome:
-    """The row to write back (``None``: write nothing) and the judgement made."""
+    """The row to write back (``None``: write nothing) and the judgement made.
+
+    ``counts``: a match that counts towards verification **if** its payment has not been
+    counted before; ``service`` writes ``row`` only once ``rate_check_payments`` took it."""
 
     judgement: Judgement
     row: RateRow | None = None
+    counts: bool = False
 
     @property
     def raises_alarm(self) -> bool:
@@ -92,13 +99,14 @@ class Outcome:
 
 
 def is_clean(payment: PaymentState) -> bool:
-    """A gift the rate check may judge (PLAN 3.2 step 2), ignoring its fee."""
+    """A gift the rate check may judge (PLAN 3.2 step 2; decision 9), ignoring its fee."""
     return (
         payment.status is PaymentStatus.SUCCEEDED
         and payment.method_kind is MethodKind.CARD
         and payment.card_brand in CLEAN_BRANDS
         and payment.card_country == CLEAN_COUNTRY
         and payment.currency == "usd"
+        and payment.amount_cents >= RATE_CHECK_MIN_CENTS
     )
 
 
@@ -107,12 +115,19 @@ def expected_fee(amount: Cents, rate: FeeRate) -> Cents:
     return fee_for(amount, rate.pct, rate.fixed, rate.cap)
 
 
-def judge(row: RateRow, payment: PaymentState, *, at: datetime, zone: str) -> Outcome:
-    """Judge one observed payment and say what the ``rate_check`` row becomes."""
+def judge(
+    row: RateRow, payment: PaymentState, *, standard: FeeRate, at: datetime, zone: str
+) -> Outcome:
+    """Judge one observed payment and say what the ``rate_check`` row becomes.
+    ``standard``: the church's standard card rate (``FeeRates.card``)."""
     if row.state not in JUDGED_STATES or row.entered is None or not is_clean(payment):
         return Outcome(Judgement.NOT_JUDGED)
-    if row.approved_on is not None and local_date(payment.created_at, zone) < row.approved_on:
+    if row.approved_on is not None and local_date(payment.created_at, zone) <= row.approved_on:
         return Outcome(Judgement.NOT_JUDGED)
+    if expected_fee(payment.amount_cents, row.entered) == expected_fee(
+        payment.amount_cents, standard
+    ):
+        return Outcome(Judgement.NOT_JUDGED)  # this fee cannot tell the rates apart
     if payment.fee_billed_separately or payment.fee_cents == 0:
         return Outcome(Judgement.FEE_BILLED_SEPARATELY)
     if payment.fee_cents is None:
@@ -130,10 +145,8 @@ def judge(row: RateRow, payment: PaymentState, *, at: datetime, zone: str) -> Ou
                 changed_at=at,
             ),
         )
-    if row.state is RateState.VERIFIED or payment.created_at <= row.changed_at:
-        # Already verified, or a payment that may already have been counted: nothing to
-        # write (see the module docstring on counting two different payments).
-        return Outcome(Judgement.MATCH)
+    if row.state is RateState.VERIFIED:
+        return Outcome(Judgement.MATCH)  # already verified: nothing to write
     count = row.clean_match_count + 1
     verified = count >= RATE_CHECK_CLEAN_MATCHES_TO_VERIFY
     return Outcome(
@@ -143,8 +156,10 @@ def judge(row: RateRow, payment: PaymentState, *, at: datetime, zone: str) -> Ou
             state=RateState.VERIFIED if verified else row.state,
             verified_on=local_date(at, zone) if verified else None,
             clean_match_count=count,
-            changed_at=max(at, payment.created_at),
+            last_counted_payment_ref=payment.payment_ref,
+            changed_at=at,
         ),
+        counts=True,
     )
 
 
@@ -169,3 +184,14 @@ def decide(
         clean_match_count=0,
         changed_at=at,
     )
+
+
+def applied(row: RateRow, *, applied_on: date, at: datetime, zone: str) -> RateRow:
+    """The officer applied for the nonprofit rate (contract-gaps 35): ``not_applied ->
+    applied``. Refuses (``Conflict``) from any other state and (``InvalidInput``) a date
+    after today in the church's time zone."""
+    if row.state is not RateState.NOT_APPLIED:
+        raise Conflict("the nonprofit rate has already been applied for")
+    if applied_on > local_date(at, zone):
+        raise InvalidInput("the application date cannot be in the future")
+    return replace(row, state=RateState.APPLIED, applied_on=applied_on, changed_at=at)

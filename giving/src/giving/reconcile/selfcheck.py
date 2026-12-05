@@ -24,6 +24,16 @@ database already enforces, so that a row changed behind the program's back is st
 * ``line_link_wrong``: a charge line linked to a gift of another payment or another total,
   or a correction line linked to an adjustment of another amount.
 
+**What is still waiting for a person** (R1: counted every day until resolved):
+
+* ``event_failed``: a processor event P07 could not apply (``provider_events.outcome =
+  'failed'``).
+* ``item_set_aside``: a ``stuck_items`` row set aside after its tries, of any package.
+* ``payout_reopened``: a signed month's payout whose status changed and that no officer has
+  acknowledged yet (decision 8).
+* ``payout_mismatch`` (quiet: alerted once when its verdict changed, review F7): a payout
+  still mismatched.
+
 **The ledger against the processor** (``service``): every gift that succeeded in the last
 ``LOOKBACK`` is still a succeeded payment of the same amount at the processor, and a
 returned bank debit has its ``return`` adjustment; every payout the processor made in that
@@ -37,6 +47,7 @@ from datetime import datetime, timedelta
 from enum import StrEnum
 from typing import Final
 
+from giving.contracts.stuck import StuckItem
 from giving.db.pool import Conn
 
 ADJUSTMENT_SETTLE: Final = timedelta(hours=24)
@@ -63,11 +74,16 @@ class FindingCode(StrEnum):
     PAYOUT_NOT_RECORDED = "payout_not_recorded"
     PAYOUT_DIFFERS = "payout_differs"
     PROCESSOR_UNREACHABLE = "processor_unreachable"  # could not compare; no alert on its own
+    EVENT_FAILED = "event_failed"  # R1
+    ITEM_SET_ASIDE = "item_set_aside"  # R1, R2
+    PAYOUT_REOPENED = "payout_reopened"  # decision 8
+    PAYOUT_MISMATCH = "payout_mismatch"  # waiting for a person; alerted when it changed
 
 
-QUIET: Final = frozenset({FindingCode.PROCESSOR_UNREACHABLE})
+QUIET: Final = frozenset({FindingCode.PROCESSOR_UNREACHABLE, FindingCode.PAYOUT_MISMATCH})
 """Findings that make the check fail but do not, alone, alert the officers: an outage is
-not a discrepancy, and the next run compares again."""
+not a discrepancy, and the next run compares again; a mismatched payout was alerted when its
+verdict changed (review F7) and stays on the officers' page."""
 
 
 @dataclass(frozen=True, slots=True, order=True)
@@ -173,5 +189,28 @@ def ledger_findings(conn: Conn, *, now: datetime) -> list[Finding]:
         "          or g.total_cents <> l.gross_cents))"
         "    or (l.adjustment_id is not null and a.amount_cents <> l.gross_cents)"
         " order by l.id",
+    )
+    return found
+
+
+def standing_findings(conn: Conn, *, set_aside: list[StuckItem]) -> list[Finding]:
+    """What is still waiting for a person (module docstring; R1)."""
+    found = _found(
+        conn,
+        FindingCode.EVENT_FAILED,
+        "select id from provider_events where outcome = 'failed' order by id",
+    )
+    found += [
+        Finding(FindingCode.ITEM_SET_ASIDE, f"{i.kind.value}:{i.subject_id}") for i in set_aside
+    ]
+    found += _found(
+        conn,
+        FindingCode.PAYOUT_REOPENED,
+        "select id from payout_status_changes where ack_code is null order by id",
+    )
+    found += _found(
+        conn,
+        FindingCode.PAYOUT_MISMATCH,
+        "select id from payouts where reconcile_status = 'mismatch' order by id",
     )
     return found
