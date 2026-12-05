@@ -26,7 +26,7 @@ Shane's direction, 2026-12-05:
 | 2026-12-05 | Shane pays for hosting. | Shane |
 | 2026-12-05 | The aim is to build it, prove it works, and hand it to the church. Once the church does not need Shane, he steps back. | Shane |
 | 2026-12-05 | Stripe is not assumed. Other processors are being compared on price and on whether they can keep the same safety rules: `docs/giving/PROCESSORS.md`. Result after two rounds and about 75 providers: build stage one on Stripe, the only one that passes every requirement; Helcim is the one alternative worth written questions; Planning Center Giving is the ready-made price to compare against. |
-| 2026-12-05 | The platform must be fully automatable. No manual steps in normal running. Zelle, bill pay and bank file uploads are not part of the design. | Shane | Shane |
+| 2026-12-05 | The platform must be fully automatable. No manual steps in normal running. Zelle, bill pay and bank file uploads are not part of the design. | Shane |
 
 | 2026-12-05 | **Two stages.** Stage one: Lakeland Family Church only, its own copy, Shane pays. Stage two, only if stage one works: offer it free to other churches. How (open source that each church runs itself, or a shared service run by a small nonprofit) is decided then, with an attorney. Shane wants nothing from it; the aim is that more of each gift reaches the church. | Shane |
 | 2026-12-05 | Build so stage two is not blocked: every record is tagged with its church from day one, so the same code can run as one copy per church or as a shared service. | Shane |
