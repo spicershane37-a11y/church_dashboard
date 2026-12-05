@@ -74,7 +74,13 @@ from giving.contracts.provider import (
 )
 from giving.contracts.reasons import GiftEventReason, RevocationReason
 from giving.contracts.scheduler import NewSchedule
-from giving.contracts.settings import ChurchProfile, Features, FeeRates, Limits
+from giving.contracts.settings import (
+    STANDARD_CARD_RATE,
+    ChurchProfile,
+    Features,
+    FeeRates,
+    Limits,
+)
 from giving.contracts.states import ProcessorName, ProviderMode, TenantStatus
 from giving.contracts.tenancy import Switches, TenantRecord, TenantSettings
 from giving.core.clock import FakeClock, local_date
@@ -558,6 +564,8 @@ class ScriptedProvider:
     def find_payment_for_attempt(
         self, attempt_reference: str, *, customer_ref: str | None, created_after: datetime
     ) -> PaymentLookup:
+        if self.before_call is not None:
+            self.before_call()
         self.calls.append(f"find_payment_for_attempt:{attempt_reference}")
         if self.lookups:
             scripted = self.lookups.popleft()
@@ -686,13 +694,13 @@ class World:
     def today(self) -> date:
         return local_date(self.clock.now(), ZONE)
 
-    def at_local(self, day: date, hour: int = 6) -> datetime:
+    def at_local(self, day: date, hour: int = 9) -> datetime:
         """``hour`` o'clock on ``day`` in the church's zone, as UTC."""
         from zoneinfo import ZoneInfo
 
         return datetime(day.year, day.month, day.day, hour, tzinfo=ZoneInfo(ZONE)).astimezone(UTC)
 
-    def go_to(self, day: date, hour: int = 6) -> None:
+    def go_to(self, day: date, hour: int = 9) -> None:
         self.clock.set(self.at_local(day, hour))
 
     def run(self, day: date | None = None) -> Any:
@@ -745,6 +753,7 @@ class World:
         kind: str = "card",
         giver: tuple[GiverId, PaymentMethodId] | None = None,
         first_gift_taken: bool = False,
+        fee_cover: int = 0,
     ) -> ScheduleId:
         """A schedule set up as checkout does it: pending, method, authorization, active."""
         start = start or self.today()
@@ -761,6 +770,9 @@ class World:
             anchor_weekday=start.isoweekday() if weekly else None,
             anchor_day_1=None if weekly else day_1,
             anchor_day_2=day_2,
+            fee_cover_cents=Cents(fee_cover),
+            fee_rate=STANDARD_CARD_RATE if fee_cover else None,
+            method_kind=MethodKind(kind) if fee_cover else None,
         )
         at = self.clock.now()
         with self.tx() as conn:

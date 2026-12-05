@@ -61,10 +61,6 @@ class ScheduleRow:
     next_due_date: date | None
     status: ScheduleStatus
 
-    @property
-    def total_cents(self) -> Cents:
-        return Cents(self.amount_cents + self.fee_cover_cents)
-
 
 def _schedule(row: tuple[Any, ...]) -> ScheduleRow:
     (sid, giver, fund, method, auth, amount, fee, pct, fixed, cap, kind, cadence, weekday,

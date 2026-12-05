@@ -27,7 +27,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from enum import StrEnum
 from functools import partial
 from typing import TYPE_CHECKING, Final
@@ -252,8 +252,19 @@ class _Run:
         with tenant_tx(self.deps.pool, self.tenant_id) as conn:
             now = self.deps.clock.now()
             for schedule_id in repo.due_schedules(conn, self.run_date):
-                s = repo.lock_schedule(conn, schedule_id)
-                repo.set_next_due(conn, schedule_id, self._after_today(s), at=now)
+                self._advance(conn, repo.lock_schedule(conn, schedule_id), at=now)
+
+    def _advance(
+        self, conn: Conn, s: repo.ScheduleRow, *, at: datetime
+    ) -> ChargeContext | NotWanted:
+        """Move a due schedule's next date past the run date, after the M9 re-check. A
+        schedule whose method or authorization can no longer be used is blocked first (the
+        database would refuse to touch it while it claims to be active)."""
+        context = check_wanted(self.deps, conn, s, None)
+        if context in {NotWanted.METHOD_NOT_USABLE, NotWanted.AUTHORIZATION_REVOKED}:
+            repo.set_status(conn, s.id, ScheduleStatus.BLOCKED, at=at)
+        repo.set_next_due(conn, s.id, self._after_today(s), at=at)
+        return context
 
     def _after_today(self, s: repo.ScheduleRow) -> date:
         return next_due_date(
@@ -315,15 +326,12 @@ class _Run:
             place = self._place()
             self._count(conn, due=1)
             due = self._latest_due(s)
-            repo.set_next_due(conn, schedule_id, self._after_today(s), at=place.at)
-            if (self.run_date - due).days > MAX_DAYS_LATE or repo.gift_for_date(
-                conn, schedule_id, due
+            context = self._advance(conn, s, at=place.at)
+            if (
+                isinstance(context, NotWanted)
+                or (self.run_date - due).days > MAX_DAYS_LATE
+                or repo.gift_for_date(conn, schedule_id, due)
             ):
-                return None
-            context = check_wanted(deps, conn, s, None)
-            if isinstance(context, NotWanted):
-                if context in {NotWanted.METHOD_NOT_USABLE, NotWanted.AUTHORIZATION_REVOKED}:
-                    repo.set_status(conn, schedule_id, ScheduleStatus.BLOCKED, at=place.at)
                 return None
             gift = deps.ledger.create_gift(
                 conn,
