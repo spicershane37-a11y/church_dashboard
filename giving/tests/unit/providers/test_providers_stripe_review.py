@@ -695,3 +695,39 @@ def test_the_librarys_console_logging_refuses_to_start(monkeypatch: pytest.Monke
     monkeypatch.setattr(stripe_library, "log", "info")
     with pytest.raises(ConfigError):
         stripe_api.LibraryStripeApi.for_key("rk_test_FAKE001", http_client=StubHttp())
+
+
+def test_the_version_stays_pinned_when_the_library_moves_on(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P04-18: a library upgrade (here, its default version changed) cannot change the
+    shapes we are sent."""
+    from stripe._api_version import _ApiVersion
+
+    monkeypatch.setattr(_ApiVersion, "CURRENT", "2099-01-01.FAKE")
+    provider, http = make_provider(FakeClock(NOW))
+    http.on("get /v1/payment_intents/pi_FAKE001", fx.payment_intent())
+    provider.fetch_payment("pi_FAKE001")
+    sent = http.last("get /v1/payment_intents/pi_FAKE001").headers["Stripe-Version"]
+    assert sent == stripe_api.API_VERSION
+
+
+def test_building_the_factory_quiets_the_librarys_logger() -> None:
+    """Decision 30: fixed at start-up, before any client is made."""
+    from giving.providers.factory import DefaultProviderFactory
+    from giving.vault import LocalKeyVault, open_sealed
+    from tests.fixtures.strict import StrictAudit
+
+    logger = logging.getLogger("stripe")
+    logger.setLevel(logging.DEBUG)
+    logger.propagate = True
+    try:
+        DefaultProviderFactory(
+            vault=LocalKeyVault.from_spec(LocalKeyVault.generate_spec()),
+            open_sealed=open_sealed,
+            audit=StrictAudit(),
+            clock=FakeClock(NOW),
+        )
+        assert (logger.level, logger.propagate) == (logging.WARNING, False)
+    finally:
+        stripe_api.quiet_stripe_logs()

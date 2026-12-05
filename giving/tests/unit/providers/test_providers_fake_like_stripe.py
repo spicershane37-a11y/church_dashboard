@@ -597,3 +597,20 @@ def test_a_reserve_is_held_and_released(fake: FakeProvider) -> None:
 def test_a_reserve_is_a_whole_number_of_cents(fake: FakeProvider, amount: Any) -> None:
     with pytest.raises(InvalidInput):
         fake.add_reserve(amount)
+
+
+def test_a_bank_page_whose_debit_fails_later_is_no_longer_ready(
+    fake: FakeProvider, clock: FakeClock
+) -> None:
+    """As Stripe's: the session stays complete, but its PaymentIntent is no longer
+    succeeded or processing."""
+    redirect = fake.create_checkout(page(), idempotency_key="k1")
+    script = ChargeScript(S.BANK_FAILS, failure_code=FailureCode.ACCOUNT_CLOSED)
+    first = fake.complete_checkout(
+        redirect.checkout_ref, method_kind=MethodKind.BANK, script=script
+    )
+    assert first.method_ready  # processing
+    later(clock, fake, timedelta(days=4))
+    after = fake.fetch_checkout(redirect.checkout_ref)
+    assert after.status is CheckoutStatus.COMPLETE
+    assert not after.method_ready

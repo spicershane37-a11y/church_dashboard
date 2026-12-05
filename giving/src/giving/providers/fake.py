@@ -351,45 +351,39 @@ type _Answer = ChargeResult | CheckoutRedirect | _ServerError
 
 @dataclass(slots=True)
 class _Kept:
-    """What an idempotency key remembers: the endpoint and request, its answer (``None``
-    while the first request is still running), and when it was first used."""
+    """What an idempotency key remembers: the request, its answer (``None`` while the first
+    request is still running), and when it was first used."""
 
-    endpoint: str
     request: SavedChargeRequest | CheckoutRequest
     answer: _Answer | None
     at: datetime
 
 
 class _KeyMisused(Exception):  # noqa: N818 - internal, never leaves the fake
-    """The key was first used on another endpoint or with other parameters."""
+    """The key was first used with another request: other parameters, or another endpoint
+    (a charge request never equals a checkout request, so one comparison covers both)."""
 
 
 class _Keys:
-    """Idempotency keys as Stripe keeps them: per account, across every endpoint, for
-    ``IDEMPOTENCY_KEPT`` after first use."""
+    """Idempotency keys as Stripe keeps them: one store per account, across every endpoint,
+    for ``IDEMPOTENCY_KEPT`` after first use."""
 
     def __init__(self, clock: Clock) -> None:
         self._clock = clock
         self._kept: dict[str, _Kept] = {}
 
-    def find(
-        self, key: str, endpoint: str, request: SavedChargeRequest | CheckoutRequest
-    ) -> _Kept | None:
+    def find(self, key: str, request: SavedChargeRequest | CheckoutRequest) -> _Kept | None:
         cutoff = self._clock.now() - IDEMPOTENCY_KEPT
         self._kept = {k: kept for k, kept in self._kept.items() if kept.at > cutoff}
         kept = self._kept.get(key)
-        if kept is not None and (kept.endpoint != endpoint or kept.request != request):
+        if kept is not None and kept.request != request:
             raise _KeyMisused
         return kept
 
     def keep(
-        self,
-        key: str,
-        endpoint: str,
-        request: SavedChargeRequest | CheckoutRequest,
-        answer: _Answer | None,
+        self, key: str, request: SavedChargeRequest | CheckoutRequest, answer: _Answer | None
     ) -> _Kept:
-        kept = _Kept(endpoint, request, answer, self._clock.now())
+        kept = _Kept(request, answer, self._clock.now())
         self._kept[key] = kept
         return kept
 
@@ -637,7 +631,7 @@ class FakeProvider:
         if self._take(Fault.CHECKOUT_CREATE_FAILS):
             raise ProviderError("the fake processor refused the checkout page")
         try:
-            kept = self._keys.find(idempotency_key, "checkout", req)
+            kept = self._keys.find(idempotency_key, req)
         except _KeyMisused:
             # Stripe's 400 idempotency_error, which StripeProvider reads as ProviderError.
             raise ProviderError("the idempotency key was used for another request") from None
@@ -657,7 +651,7 @@ class FakeProvider:
             url=f"https://checkout.fake.test/pay/{session.ref}",
             expires_at=expires_at,
         )
-        self._keys.keep(idempotency_key, "checkout", req, redirect)
+        self._keys.keep(idempotency_key, req, redirect)
         return redirect
 
     def fetch_checkout(self, ref: str) -> CheckoutResult:
@@ -667,7 +661,7 @@ class FakeProvider:
     def charge_saved(self, req: SavedChargeRequest, *, idempotency_key: str) -> ChargeResult:
         self._enter("charge_saved")
         try:
-            kept = self._keys.find(idempotency_key, "charge", req)
+            kept = self._keys.find(idempotency_key, req)
         except _KeyMisused:
             # The first request under this key did run: Stripe refuses this one with
             # idempotency_error, which StripeProvider reads as OutcomeUnknown (review P04-7).
@@ -685,11 +679,11 @@ class FakeProvider:
             raise OutcomeUnknown(idempotency_key, "timed out before the request arrived")
         self._check_script(script, req.method_kind, on_page=False)
         if script.scenario is Scenario.SERVER_ERROR:
-            self._keys.keep(idempotency_key, "charge", req, SERVER_ERROR_KEPT)
+            self._keys.keep(idempotency_key, req, SERVER_ERROR_KEPT)
             raise OutcomeUnknown(idempotency_key, "the processor answered with a server error")
         method = self._method_for(req, script)
         if script.scenario is Scenario.SLOW_ANSWER:
-            slow = self._keys.keep(idempotency_key, "charge", req, None)
+            slow = self._keys.keep(idempotency_key, req, None)
             landing = replace(script, scenario=Scenario.SUCCEED)
 
             def land() -> None:
@@ -698,7 +692,7 @@ class FakeProvider:
             self._later(script.delay, land)
             raise OutcomeUnknown(idempotency_key, "no answer yet")
         payment = self._start_payment(req.amount_cents, req, method, script)
-        self._keys.keep(idempotency_key, "charge", req, payment.result())
+        self._keys.keep(idempotency_key, req, payment.result())
         if script.scenario is Scenario.TIMEOUT_AFTER_CHARGE:
             raise OutcomeUnknown(idempotency_key, "timed out after the charge was made")
         return payment.result()
