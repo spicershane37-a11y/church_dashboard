@@ -79,6 +79,8 @@ def _require_month(month: date) -> None:
         raise InvalidInput("a month is given as its first day")
 
 
+# FIX-PHASE(reconcile): implement ReconcileApi.record_rate_applied, acknowledge_line,
+#   deposit_lines; lock the rate_check row (decision 9).
 class Reconciler:
     """P08. See ``contracts.reconcile.ReconcileApi`` for the contract of each method."""
 

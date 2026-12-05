@@ -9,6 +9,9 @@
 ``view_audit_log``, ``export_audit_log``  the log screen and the church's download
 """
 
+# FIX-PHASE(authz-audit): build contracts.authz.TotalsApi (published snapshots, decision 12)
+#   and DepositsApi (decision 13); write look-up entries in their own committed transaction
+#   before returning a name (decision 15).
 from giving.authz.decide import (
     REDACTED_FOR_OTHERS,
     SHOWN_BY_ACTION,

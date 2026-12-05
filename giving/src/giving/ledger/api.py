@@ -75,6 +75,9 @@ _NO_PAYMENT_FOR = frozenset({GiftStatus.UNKNOWN, GiftStatus.CANCELLED})
 _IN_FLIGHT = frozenset({GiftStatus.PROCESSING, GiftStatus.UNKNOWN})
 
 
+# FIX-PHASE(ledger): implement LedgerApi.get_attempt, latest_attempt, settle_unknown,
+#   list_adjustments, breakdown, unsettled_gifts_in_year; check PaymentFacts.amount_cents and use
+#   succeeded_at in move_gift (decisions 1, 6).
 class Ledger:
     """``LedgerApi``. Built once with P02's ``seal`` and ``open_sealed`` (the ledger seals
     only authorization text and never opens anything else)."""

@@ -86,6 +86,9 @@ def _check_name(name: str) -> str:
     return trimmed
 
 
+# FIX-PHASE(auth): implement AuthApi.request_link, process_sign_in_requests (decision 22),
+#   reset_authenticator (23), reindexers/resealers (24); enrol_totp takes the session token;
+#   redeem_link takes expect; confirm_totp returns NewSession | None (20, 21).
 class AuthService:
     """Implements ``contracts.auth.AuthApi``. Every method takes the church's ``tenant_tx``
     (the church is read from the transaction itself, never from an argument that could

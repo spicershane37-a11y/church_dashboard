@@ -156,6 +156,9 @@ _PAYMENT_TARGETS: dict[PaymentStatus, tuple[GiftStatus, AttemptStatus, GiftEvent
 is absent: the giver is still on the processor's page, so nothing changes yet."""
 
 
+# FIX-PHASE(checkout): start(tenant_id, ...) in two transactions and expire_abandoned(tenant_id,
+#   ...) per row (CheckoutApi); implement authorization_text_for_change,
+#   record_change_authorization; complete_from_return returns ReturnOutcome.
 class CheckoutService:
     """P05's ``CheckoutApi``. Built once at start-up with the other packages' APIs."""
 

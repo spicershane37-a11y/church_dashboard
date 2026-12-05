@@ -128,6 +128,8 @@ def _check_method_state(state: PaymentMethodState) -> None:
         raise InvalidInput("a verified bank account needs its mandate")
 
 
+# FIX-PHASE(vault-givers): implement GiversApi.payment_method_by_ref; read_identity must call
+#   require_decision_for (decision 14).
 class Givers:
     """``GiversApi``. Holds nothing: the vault and the time are passed to each call."""
 

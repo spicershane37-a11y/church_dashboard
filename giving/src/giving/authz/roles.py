@@ -78,6 +78,8 @@ def _check_role(role: Role) -> None:
         raise InvalidInput("the giver role is never granted")
 
 
+# FIX-PHASE(authz-audit): roles_of(conn, user_id, *, at) and pending_grants (RolesApi, decision
+#   16).
 class Roles:
     """``RolesApi``. ``audit`` and ``vault`` are the audit writer and key vault the entries
     are written with."""

@@ -75,6 +75,8 @@ class FakeProviderRegistry:
         return self._providers[(tenant_id, account_id)]
 
 
+# FIX-PHASE(providers): implement ProviderFactory.verifier_for_account (no key opened, nothing
+#   audited; decision 32) and accounts_to_visit; set the stripe logger to WARNING (decision 30).
 class DefaultProviderFactory:
     """``contracts.provider.ProviderFactory``. Built once at start-up."""
 

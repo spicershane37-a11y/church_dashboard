@@ -55,6 +55,8 @@ class YearReport:
     statements: list[PreparedStatement] = field(default_factory=list)
 
 
+# FIX-PHASE(notify): StatementsApi: issue_year(conn, year, *, vault, at), reissue_for_giver,
+#   resend_statement (decision 11).
 class Statements:
     def __init__(self, deps: NotifyDeps, outbox: Outbox) -> None:
         self._deps = deps

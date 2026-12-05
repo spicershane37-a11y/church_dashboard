@@ -48,6 +48,8 @@ def church_of(conn: Conn) -> TenantId:
     return TenantId(rows[0][0])
 
 
+# FIX-PHASE(providers): implement ProviderAccountsApi.set_webhook_secret (webhook_secret optional
+#   in add_account) and reprobe.
 class ProviderAccounts:
     """``contracts.provider.ProviderAccountsApi``."""
 

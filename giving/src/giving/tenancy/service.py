@@ -59,6 +59,8 @@ from giving.tenancy.rules import (
 _NO_CHURCH = "no church in this transaction"
 
 
+# FIX-PHASE(tenancy): implement TenancyApi.tenant_by_id and churches_for_jobs (decision 28);
+#   create_church makes the first keys (decision 26).
 class Tenancy:
     """``TenancyApi`` (P01). Errors: ``NotFound``, ``SwitchedOff``, ``Conflict``,
     ``InvalidInput``, and ``PermissionDenied`` for a call made in the wrong scope."""
