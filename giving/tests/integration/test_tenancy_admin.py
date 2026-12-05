@@ -2,21 +2,23 @@
 """``ChurchAdmin`` (P01): each settings-screen action asks ``decide`` first, changes nothing
 when refused, and writes one audit entry in the same transaction when allowed.
 
-``decide``, ``audit`` and the processor accounts belong to other packages (P10, P04); here
-they are small in-test fakes that follow their contracts."""
+``decide`` is the real, pure ``authz.decide``; ``audit`` is ``StrictAudit`` (the registry's
+own rules, R6; the real writer is used in ``test_tenancy_real_stack.py``). The processor
+accounts are a stand-in that obeys ``ProviderAccountsApi``'s docstrings exactly and writes
+real rows, so the database's own checks apply; the real P04 is used in the real-stack file.
+"""
 
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import cast
 
 import pytest
 
 from giving.authz import decide as real_decide
-from giving.contracts.audit import JsonValue, SubjectRef, canonical_json
+from giving.contracts.audit import SubjectRef, canonical_json
 from giving.contracts.authz import (
     Action,
     ChurchPolicy,
@@ -26,21 +28,24 @@ from giving.contracts.authz import (
     Resource,
     Role,
 )
-from giving.contracts.provider import Capabilities, KeyKind
-from giving.contracts.settings import Limits
+from giving.contracts.provider import Capabilities, KeyKind, classify_key
+from giving.contracts.settings import Features, FeeRate, FeeRates, Limits
 from giving.contracts.states import ProcessorName, ProviderMode, TenantStatus
 from giving.contracts.vault import KeyVault
+from giving.contracts.webhooks import WEBHOOK_PATH
 from giving.core.clock import FakeClock
 from giving.core.errors import Conflict, InvalidInput, NotFound, PermissionDenied
 from giving.core.ids import ProviderAccountId, TenantId, UserId, new_uuid
-from giving.core.money import Cents
+from giving.core.money import BasisPoints, Cents
 from giving.db import service_tx, tenant_tx
 from giving.db.pool import Conn, Pool
-from giving.tenancy import ChurchAdmin, Tenancy
+from giving.tenancy import SWITCH_OFF_WORDING, ChurchAdmin, ProcessorAdded, Tenancy
 from tests.fixtures.factories import (
     SAFE_CAPABILITIES,
+    church_profile,
     fake_sealed,
     make_church,
+    populate_church,
     prepare_for_activation,
     restricted_key,
     webhook_secret,
@@ -53,49 +58,29 @@ UNSAFE = Capabilities(**{**SAFE_JSON, "can_refund": True,  # type: ignore[arg-ty
                          "key_kind": KeyKind.RESTRICTED})  # fmt: skip
 
 
-def fake_decide(
-    principal: Principal, action: Action, resource: Resource, policy: ChurchPolicy
-) -> Decision:
-    """The real, pure ``authz.decide`` (R6: no stand-in where the real one exists)."""
-    return real_decide(principal, action, resource, policy)
-
-
 @dataclass
-class Recorder:
-    decided: list[tuple[Action, ChurchPolicy]] = field(default_factory=list)
-    entries: list[tuple[str, SubjectRef, str, datetime]] = field(default_factory=list)
+class Decisions:
+    """The real ``decide``, with the policy each call saw kept for the test."""
 
-    def decide(
+    decided: list[tuple[Action, ChurchPolicy]] = field(default_factory=list)
+
+    def __call__(
         self, principal: Principal, action: Action, resource: Resource, policy: ChurchPolicy
     ) -> Decision:
         self.decided.append((action, policy))
-        return fake_decide(principal, action, resource, policy)
-
-    def audit(
-        self,
-        conn: Conn,
-        *,
-        actor: Principal,
-        action: str,
-        subject: SubjectRef,
-        data: Mapping[str, JsonValue],
-        occurred_at: datetime,
-        vault: KeyVault,
-    ) -> int:
-        conn.execute("select 1")  # in the caller's transaction
-        # R6: refuse what the real writer refuses (the one registry, decision 39).
-        StrictAudit()(conn, actor=actor, action=action, subject=subject, data=data,
-                      occurred_at=occurred_at, vault=vault)  # fmt: skip
-        self.entries.append((action, subject, canonical_json(data), occurred_at))
-        return len(self.entries)
+        return real_decide(principal, action, resource, policy)
 
 
-@dataclass
-class FakeAccounts:
-    """``ProviderAccountsApi`` with a scripted probe result."""
+class StrictAccounts:
+    """``ProviderAccountsApi`` as its docstrings say, on real rows, with a scripted probe:
+    ``add_account`` refuses a key that is not restricted or not of ``mode``;
+    ``set_webhook_secret`` only for a ``pending`` account, once; ``probe_and_activate`` only
+    a ``pending`` account, active only if usable (the database refuses an active account
+    without a webhook secret)."""
 
-    probe_result: Capabilities = SAFE_CAPABILITIES
-    keys_seen: list[str] = field(default_factory=list)
+    def __init__(self) -> None:
+        self.probe_result: Capabilities = SAFE_CAPABILITIES
+        self.keys_seen: list[str] = []
 
     def add_account(
         self,
@@ -104,25 +89,59 @@ class FakeAccounts:
         processor: ProcessorName,
         mode: ProviderMode,
         api_key: str,
-        webhook_secret: str,
+        webhook_secret: str | None = None,
         at: datetime,
     ) -> ProviderAccountId:
-        self.keys_seen.append(api_key)
+        self.keys_seen.append(api_key)  # every key handed over, even one refused here
+        if classify_key(api_key) is not KeyKind.RESTRICTED:
+            raise InvalidInput("not a restricted key")
+        if ("_live_" in api_key) != (mode is ProviderMode.LIVE):
+            raise InvalidInput("the key's mode differs")
         tenant = conn.execute("select id from tenants").fetchone()
         assert tenant is not None
         row = conn.execute(
             "insert into provider_accounts (tenant_id, processor, mode, key_sealed,"
             " webhook_secret_sealed, status, created_at, updated_at)"
             " values (%s, %s, %s, %s, %s, 'pending', %s, %s) returning id",
-            (tenant[0], processor.value, mode.value, fake_sealed(), fake_sealed(), at, at),
+            (
+                tenant[0],
+                processor.value,
+                mode.value,
+                fake_sealed(),
+                None if webhook_secret is None else fake_sealed(),
+                at,
+                at,
+            ),
         ).fetchone()
         assert row is not None
         return ProviderAccountId(row[0])
+
+    def set_webhook_secret(
+        self, conn: Conn, account_id: ProviderAccountId, secret: str, *, at: datetime
+    ) -> None:
+        assert secret
+        changed = conn.execute(
+            "update provider_accounts set webhook_secret_sealed = %s, updated_at = %s"
+            " where id = %s and status = 'pending' and webhook_secret_sealed is null",
+            (fake_sealed(), at, account_id),
+        ).rowcount
+        if changed != 1:
+            raise Conflict("the secret is set once, on a pending account")
+
+    def reprobe(self, conn: Conn, account_id: ProviderAccountId, *, at: datetime) -> Capabilities:
+        raise NotImplementedError
 
     def probe_and_activate(
         self, conn: Conn, account_id: ProviderAccountId, *, at: datetime
     ) -> Capabilities:
         caps = self.probe_result
+        row = conn.execute(
+            "select status from provider_accounts where id = %s", (account_id,)
+        ).fetchone()
+        if row is None:
+            raise NotFound("no such processor account")
+        if row[0] != "pending":
+            raise Conflict("only a pending account is probed")
         conn.execute(
             "update provider_accounts set capabilities = %s, capabilities_probed_at = %s,"
             " status = %s, updated_at = %s where id = %s",
@@ -161,24 +180,38 @@ def leader(tenant_id: TenantId) -> Principal:
 
 
 @pytest.fixture
-def rec() -> Recorder:
-    return Recorder()
+def decisions() -> Decisions:
+    return Decisions()
 
 
 @pytest.fixture
-def accounts() -> FakeAccounts:
-    return FakeAccounts()
+def audit() -> StrictAudit:
+    return StrictAudit()
 
 
 @pytest.fixture
-def admin(rec: Recorder, accounts: FakeAccounts) -> ChurchAdmin:
+def accounts() -> StrictAccounts:
+    return StrictAccounts()
+
+
+@pytest.fixture
+def admin(decisions: Decisions, audit: StrictAudit, accounts: StrictAccounts) -> ChurchAdmin:
     return ChurchAdmin(
         tenancy=Tenancy(),
-        decide=rec.decide,
-        audit=rec.audit,
+        decide=decisions,
+        audit=audit,
         vault=cast(KeyVault, object()),
         accounts=accounts,
     )
+
+
+def entries(audit: StrictAudit) -> list[tuple[str, SubjectRef, str]]:
+    return [(e.action, e.subject, canonical_json(e.data)) for e in audit.entries]
+
+
+def settings_of(pool: Pool, tenant_id: TenantId) -> object:
+    with tenant_tx(pool, tenant_id) as conn:
+        return Tenancy().get_settings(conn)
 
 
 def limits_of(pool: Pool, tenant_id: TenantId) -> Limits:
@@ -186,11 +219,23 @@ def limits_of(pool: Pool, tenant_id: TenantId) -> Limits:
         return Tenancy().get_settings(conn).limits
 
 
+def account_rows(pool: Pool, tenant_id: TenantId) -> list[tuple[object, ...]]:
+    with tenant_tx(pool, tenant_id) as conn:
+        found = conn.execute(
+            "select status, webhook_secret_sealed is not null from provider_accounts"
+            " order by created_at, id"
+        )
+        return list(found.fetchall())
+
+
 NEW_LIMITS = Limits(Cents(1_000), Cents(20_000), Cents(100_000))
 
 
+# --- Settings --------------------------------------------------------------------------------
+
+
 def test_an_officer_changes_settings_and_it_is_recorded(
-    app_pool: Pool, clock: FakeClock, admin: ChurchAdmin, rec: Recorder
+    app_pool: Pool, clock: FakeClock, admin: ChurchAdmin, audit: StrictAudit
 ) -> None:
     church = make_church(app_pool, clock)
     with tenant_tx(app_pool, church.tenant_id) as conn:
@@ -200,17 +245,62 @@ def test_an_officer_changes_settings_and_it_is_recorded(
             at=clock.now(),
             limits=NEW_LIMITS,
             time_zone="America/Denver",
+            profile=church_profile(church.number + 1),
+            features=Features(bank=False),
         )
     assert settings.limits == NEW_LIMITS
     assert settings.time_zone == "America/Denver"
-    assert rec.entries == [
+    assert (settings.profile, settings.features) == (
+        church_profile(church.number + 1),
+        Features(bank=False),
+    )
+    assert entries(audit) == [
         (
             "settings.update",
             SubjectRef("settings", str(church.tenant_id)),
-            '{"changed":["time_zone","limits"]}',
-            clock.now(),
+            '{"changed":["time_zone","profile","features","limits"]}',
         )
     ]
+    assert audit.entries[0].occurred_at == clock.now()
+
+
+def test_a_policy_and_fee_rate_change_records_what_changed(
+    app_pool: Pool, clock: FakeClock, admin: ChurchAdmin, audit: StrictAudit
+) -> None:
+    """Review T8: a widening, or a new fee rate, is visible in the log as codes."""
+    church = make_church(app_pool, clock)
+    widened = ChurchPolicy(widen={Role.LEADER: frozenset({Action.LOOK_UP_GIVER})})
+    rates = FeeRates(card=FeeRate(BasisPoints(220), Cents(30)))
+    with tenant_tx(app_pool, church.tenant_id) as conn:
+        admin.change_settings(
+            conn, officer(church.tenant_id), at=clock.now(), policy=widened, fee_rates=rates
+        )
+    assert [data for _, _, data in entries(audit)] == [
+        '{"changed":["policy.widen.leader+look_up_giver","fee_rates.card.pct_bp:290>220"]}'
+    ]
+
+
+def test_settings_given_unchanged_are_neither_written_nor_recorded(
+    app_pool: Pool, clock: FakeClock, admin: ChurchAdmin, audit: StrictAudit
+) -> None:
+    church = make_church(app_pool, clock)
+    before = settings_of(app_pool, church.tenant_id)
+    later = clock.advance(timedelta(minutes=5))
+    with tenant_tx(app_pool, church.tenant_id) as conn:
+        same = Tenancy().get_settings(conn)
+        result = admin.change_settings(
+            conn,
+            officer(church.tenant_id),
+            at=later,
+            time_zone=same.time_zone,
+            profile=same.profile,
+            policy=same.policy,
+            features=same.features,
+            fee_rates=same.fee_rates,
+            limits=same.limits,
+        )
+    assert result == before == settings_of(app_pool, church.tenant_id)
+    assert audit.entries == []
 
 
 @pytest.mark.parametrize(
@@ -221,11 +311,21 @@ def test_a_refused_change_changes_nothing_and_records_nothing(
     app_pool: Pool,
     clock: FakeClock,
     admin: ChurchAdmin,
-    rec: Recorder,
+    audit: StrictAudit,
+    accounts: StrictAccounts,
     who: str,
     error: type[Exception],
 ) -> None:
     church, other = make_church(app_pool, clock), make_church(app_pool, clock)
+    with tenant_tx(app_pool, church.tenant_id) as conn:
+        pending = accounts.add_account(
+            conn,
+            processor=ProcessorName.FAKE,
+            mode=ProviderMode.TEST,
+            api_key=restricted_key(9),
+            at=clock.now(),
+        )
+    accounts.keys_seen.clear()
     actor = {
         "leader": leader(church.tenant_id),
         "not_stepped_up": officer(church.tenant_id, stepped_up=False),
@@ -236,27 +336,31 @@ def test_a_refused_change_changes_nothing_and_records_nothing(
     for call in (
         lambda conn: admin.set_church_switches(conn, actor, at=clock.now(), giving_enabled=True),
         lambda conn: admin.set_church_status(conn, actor, TenantStatus.ACTIVE, at=clock.now()),
-        lambda conn: admin.connect_processor(
+        lambda conn: admin.add_processor(
             conn,
             actor,
             processor=ProcessorName.FAKE,
             mode=ProviderMode.TEST,
             api_key=restricted_key(1),
-            webhook_secret=webhook_secret(1),
             at=clock.now(),
         ),
+        lambda conn: admin.set_processor_webhook_secret(
+            conn, actor, pending, webhook_secret=webhook_secret(1), at=clock.now()
+        ),
+        lambda conn: admin.activate_processor(conn, actor, pending, at=clock.now()),
     ):
         with pytest.raises(error), tenant_tx(app_pool, church.tenant_id) as conn:
             call(conn)
     assert limits_of(app_pool, church.tenant_id) == Limits()
-    assert rec.entries == []
+    assert audit.entries == []
+    assert accounts.keys_seen == []
     with tenant_tx(app_pool, church.tenant_id) as conn:
         assert not Tenancy().get_settings(conn).giving_enabled
-        assert conn.execute("select count(*) from provider_accounts").fetchone() == (0,)
+    assert account_rows(app_pool, church.tenant_id) == [("pending", False)]
 
 
 def test_the_policy_before_the_change_decides(
-    app_pool: Pool, clock: FakeClock, admin: ChurchAdmin, rec: Recorder
+    app_pool: Pool, clock: FakeClock, admin: ChurchAdmin, decisions: Decisions, audit: StrictAudit
 ) -> None:
     """Someone who narrows away their own ``manage_settings`` cannot use it again. (Since
     decision 18 an officer can no longer lose it, so a leader given it by the policy does.)"""
@@ -268,39 +372,93 @@ def test_the_policy_before_the_change_decides(
     narrowed = ChurchPolicy()
     with tenant_tx(app_pool, church.tenant_id) as conn:
         admin.change_settings(conn, actor, at=clock.now(), policy=narrowed)
-    assert rec.decided[-1] == (Action.MANAGE_SETTINGS, widened)
+    assert decisions.decided[-1] == (Action.MANAGE_SETTINGS, widened)
     with pytest.raises(PermissionDenied), tenant_tx(app_pool, church.tenant_id) as conn:
         admin.change_settings(conn, actor, at=clock.now(), policy=widened)
-    assert rec.decided[-1] == (Action.MANAGE_SETTINGS, narrowed)
-    assert len(rec.entries) == 2
+    assert decisions.decided[-1] == (Action.MANAGE_SETTINGS, narrowed)
+    assert len(audit.entries) == 2
 
 
 def test_nothing_to_change_records_nothing(
-    app_pool: Pool, clock: FakeClock, admin: ChurchAdmin, rec: Recorder
+    app_pool: Pool, clock: FakeClock, admin: ChurchAdmin, decisions: Decisions, audit: StrictAudit
 ) -> None:
     church = make_church(app_pool, clock)
     with tenant_tx(app_pool, church.tenant_id) as conn:
         settings = admin.change_settings(conn, officer(church.tenant_id), at=clock.now())
         switches = admin.set_church_switches(conn, officer(church.tenant_id), at=clock.now())
     assert settings == switches
-    assert rec.entries == []
-    assert [action for action, _ in rec.decided] == [
+    assert audit.entries == []
+    assert [action for action, _ in decisions.decided] == [
         Action.MANAGE_SETTINGS,
         Action.OPERATE_SWITCHES,
     ]
 
 
 def test_a_bad_setting_records_nothing(
-    app_pool: Pool, clock: FakeClock, admin: ChurchAdmin, rec: Recorder
+    app_pool: Pool, clock: FakeClock, admin: ChurchAdmin, audit: StrictAudit
 ) -> None:
     church = make_church(app_pool, clock)
     with pytest.raises(InvalidInput), tenant_tx(app_pool, church.tenant_id) as conn:
         admin.change_settings(conn, officer(church.tenant_id), at=clock.now(), time_zone="Mars/X")
-    assert rec.entries == []
+    assert audit.entries == []
+
+
+def test_a_policy_that_locks_officers_out_is_refused_and_changes_nothing(
+    app_pool: Pool, clock: FakeClock, admin: ChurchAdmin, audit: StrictAudit
+) -> None:
+    """Review T4, decision 18: even a policy object forced past its own check."""
+    church = make_church(app_pool, clock)
+    before = settings_of(app_pool, church.tenant_id)
+    for action in (Action.MANAGE_SETTINGS, Action.OPERATE_SWITCHES, Action.MANAGE_USERS):
+        lockout = ChurchPolicy()
+        object.__setattr__(lockout, "narrow", {Role.OFFICER: frozenset({action})})
+        with (
+            pytest.raises(InvalidInput, match="cannot take settings, the off switch or roles"),
+            tenant_tx(app_pool, church.tenant_id) as conn,
+        ):
+            admin.change_settings(conn, officer(church.tenant_id), at=clock.now(), policy=lockout)
+    assert settings_of(app_pool, church.tenant_id) == before
+    assert audit.entries == []
+
+
+def test_a_fee_rate_above_the_limits_is_refused_with_a_plain_message(
+    app_pool: Pool, clock: FakeClock, admin: ChurchAdmin, audit: StrictAudit
+) -> None:
+    """Review T3, decision 10: the contract's own refusal reaches the screen."""
+    church = make_church(app_pool, clock)
+    before = settings_of(app_pool, church.tenant_id)
+    greedy = FeeRates()
+    object.__setattr__(greedy, "card", FeeRate(BasisPoints(9_999), Cents(1_000_000)))
+    with (
+        pytest.raises(InvalidInput, match="a card rate above 5% plus 100 cents is refused"),
+        tenant_tx(app_pool, church.tenant_id) as conn,
+    ):
+        admin.change_settings(conn, officer(church.tenant_id), at=clock.now(), fee_rates=greedy)
+    assert settings_of(app_pool, church.tenant_id) == before
+    assert audit.entries == []
+
+
+def test_the_time_zone_is_fixed_once_a_gift_has_succeeded(
+    app_pool: Pool, clock: FakeClock, admin: ChurchAdmin, audit: StrictAudit
+) -> None:
+    church = populate_church(app_pool, clock).church
+    with (
+        pytest.raises(Conflict, match="cannot change once the church has received a gift"),
+        tenant_tx(app_pool, church.tenant_id) as conn,
+    ):
+        admin.change_settings(
+            conn, officer(church.tenant_id), at=clock.now(), time_zone="America/Denver"
+        )
+    with tenant_tx(app_pool, church.tenant_id) as conn:
+        assert Tenancy().get_settings(conn).time_zone == "America/New_York"
+    assert audit.entries == []
+
+
+# --- Switches and status ---------------------------------------------------------------------
 
 
 def test_the_church_switches_are_recorded(
-    app_pool: Pool, clock: FakeClock, admin: ChurchAdmin, rec: Recorder
+    app_pool: Pool, clock: FakeClock, admin: ChurchAdmin, decisions: Decisions, audit: StrictAudit
 ) -> None:
     church = make_church(app_pool, clock)
     with tenant_tx(app_pool, church.tenant_id) as conn:
@@ -311,38 +469,141 @@ def test_the_church_switches_are_recorded(
             conn, officer(church.tenant_id), at=clock.now(), recurring_paused=True
         )
     assert (settings.giving_enabled, settings.recurring_paused) == (True, True)
-    assert [(action, data) for action, _, data, _ in rec.entries] == [
+    assert [(action, data) for action, _, data in entries(audit)] == [
         ("switch.church", '{"giving_enabled":true}'),
         ("switch.church", '{"recurring_paused":true}'),
     ]
-    assert rec.decided[0][0] is Action.OPERATE_SWITCHES
+    assert decisions.decided[0][0] is Action.OPERATE_SWITCHES
 
 
-def test_connecting_a_safe_key_then_activating_the_church(
-    app_pool: Pool, clock: FakeClock, admin: ChurchAdmin, rec: Recorder
+def test_the_switch_screen_says_that_days_recurring_gifts_are_skipped() -> None:
+    """Decision 35."""
+    assert "skipped, not made up later" in SWITCH_OFF_WORDING
+    assert SWITCH_OFF_WORDING.startswith("DRAFT")
+
+
+def test_activation_needs_a_fresh_code(
+    app_pool: Pool, clock: FakeClock, admin: ChurchAdmin, decisions: Decisions, audit: StrictAudit
+) -> None:
+    """Contract-gaps 60: ``ACTIVATION_ACTION`` (``manage_settings``) with a step-up."""
+    church = make_church(app_pool, clock)
+    with pytest.raises(PermissionDenied), tenant_tx(app_pool, church.tenant_id) as conn:
+        admin.set_church_status(
+            conn, officer(church.tenant_id, stepped_up=False), TenantStatus.ACTIVE, at=clock.now()
+        )
+    assert decisions.decided[-1][0] is Action.MANAGE_SETTINGS
+    assert audit.entries == []
+
+
+@pytest.mark.parametrize("missing", ["officer", "keys"])
+def test_activation_without_an_officer_or_keys_gives_the_plain_reason(
+    app_pool: Pool, clock: FakeClock, admin: ChurchAdmin, audit: StrictAudit, missing: str
+) -> None:
+    """Decision 27 and 26: the database refuses, the screen says why in plain words."""
+    church = make_church(app_pool, clock)
+    actor = officer(church.tenant_id)
+    with tenant_tx(app_pool, church.tenant_id) as conn:
+        Tenancy().update_settings(conn, at=clock.now(), profile=church_profile(church.number))
+        added = admin.add_processor(
+            conn,
+            actor,
+            processor=ProcessorName.FAKE,
+            mode=ProviderMode.TEST,
+            api_key=restricted_key(5),
+            at=clock.now(),
+        )
+        admin.set_processor_webhook_secret(
+            conn, actor, added.account_id, webhook_secret=webhook_secret(5), at=clock.now()
+        )
+        admin.activate_processor(conn, actor, added.account_id, at=clock.now())
+        if missing == "officer":
+            prepare_for_activation(conn, church.tenant_id, clock)
+            conn.execute("update users set status = 'disabled'")
+        else:
+            prepare_for_activation(conn, church.tenant_id, clock, keys=False)
+    with (
+        pytest.raises(Conflict, match="its data keys and at least one active officer"),
+        tenant_tx(app_pool, church.tenant_id) as conn,
+    ):
+        admin.set_church_status(conn, actor, TenantStatus.ACTIVE, at=clock.now())
+    assert [action for action, _, _ in entries(audit)][-1] == "processor.connect"
+
+
+def test_a_church_cannot_suspend_or_close_itself_through_the_screen(
+    app_pool: Pool, clock: FakeClock, admin: ChurchAdmin, audit: StrictAudit
+) -> None:
+    church = make_church(app_pool, clock)
+    for status in (TenantStatus.SUSPENDED, TenantStatus.CLOSED):
+        with pytest.raises(PermissionDenied), tenant_tx(app_pool, church.tenant_id) as conn:
+            admin.set_church_status(conn, officer(church.tenant_id), status, at=clock.now())
+    with pytest.raises(InvalidInput), tenant_tx(app_pool, church.tenant_id) as conn:
+        admin.set_church_status(
+            conn,
+            officer(church.tenant_id),
+            "deleted",  # type: ignore[arg-type]
+            at=clock.now(),
+        )
+    assert audit.entries == []
+    with service_tx(app_pool) as conn:
+        found = Tenancy().tenant_by_slug(conn, church.slug)
+    assert found is not None
+    assert found.status is TenantStatus.PENDING
+
+
+# --- Connecting a processor, in three steps (contract-gaps 14) -------------------------------
+
+
+def test_connecting_a_safe_key_in_three_steps_then_activating_the_church(
+    app_pool: Pool,
+    clock: FakeClock,
+    admin: ChurchAdmin,
+    decisions: Decisions,
+    audit: StrictAudit,
 ) -> None:
     church = make_church(app_pool, clock)
     actor = officer(church.tenant_id)
     with tenant_tx(app_pool, church.tenant_id) as conn:
-        outcome = admin.connect_processor(
+        Tenancy().update_settings(conn, at=clock.now(), profile=church_profile(church.number))
+        added = admin.add_processor(
             conn,
             actor,
             processor=ProcessorName.FAKE,
             mode=ProviderMode.TEST,
             api_key=restricted_key(2),
-            webhook_secret=webhook_secret(2),
             at=clock.now(),
         )
+    assert added == ProcessorAdded(
+        added.account_id,
+        WEBHOOK_PATH.format(tenant_id=church.tenant_id, provider_account_id=added.account_id),
+    )
+    assert account_rows(app_pool, church.tenant_id) == [("pending", False)]
+    with tenant_tx(app_pool, church.tenant_id) as conn:
+        admin.set_processor_webhook_secret(
+            conn, actor, added.account_id, webhook_secret=webhook_secret(2), at=clock.now()
+        )
+    with tenant_tx(app_pool, church.tenant_id) as conn:
+        outcome = admin.activate_processor(conn, actor, added.account_id, at=clock.now())
         prepare_for_activation(conn, church.tenant_id, clock)
         admin.set_church_status(conn, actor, TenantStatus.ACTIVE, at=clock.now())
         assert Tenancy().get_tenant(conn).status is TenantStatus.ACTIVE
     assert outcome.active
     assert outcome.capabilities == SAFE_CAPABILITIES
-    assert [(a, s, d) for a, s, d, _ in rec.entries] == [
+    account = SubjectRef("processor_account", str(added.account_id))
+    assert entries(audit) == [
+        (
+            "manage_processor",
+            account,
+            f'{{"change":"added","provider_account_id":"{added.account_id}"}}',
+        ),
+        (
+            "manage_processor",
+            account,
+            f'{{"change":"webhook_secret_set","provider_account_id":"{added.account_id}"}}',
+        ),
         (
             "processor.connect",
-            SubjectRef("processor_account", str(outcome.account_id)),
-            '{"usable":true}',
+            account,
+            f'{{"provider_account_id":"{added.account_id}","usable":true}}',
         ),
         (
             "church.status",
@@ -350,30 +611,95 @@ def test_connecting_a_safe_key_then_activating_the_church(
             '{"from_status":"pending","to_status":"active"}',
         ),
     ]
-    assert rec.decided[0][0] is Action.MANAGE_PROCESSOR
+    assert [action for action, _ in decisions.decided] == [
+        *[Action.MANAGE_PROCESSOR] * 3,
+        Action.MANAGE_SETTINGS,
+    ]
 
 
 def test_an_unsafe_key_is_recorded_and_the_church_cannot_activate(
-    app_pool: Pool, clock: FakeClock, admin: ChurchAdmin, rec: Recorder, accounts: FakeAccounts
+    app_pool: Pool,
+    clock: FakeClock,
+    admin: ChurchAdmin,
+    audit: StrictAudit,
+    accounts: StrictAccounts,
 ) -> None:
     church = make_church(app_pool, clock)
     actor = officer(church.tenant_id)
     accounts.probe_result = UNSAFE
     with tenant_tx(app_pool, church.tenant_id) as conn:
-        outcome = admin.connect_processor(
+        added = admin.add_processor(
             conn,
             actor,
             processor=ProcessorName.FAKE,
             mode=ProviderMode.TEST,
             api_key=restricted_key(3),
-            webhook_secret=webhook_secret(3),
             at=clock.now(),
         )
+        admin.set_processor_webhook_secret(
+            conn, actor, added.account_id, webhook_secret=webhook_secret(3), at=clock.now()
+        )
+        outcome = admin.activate_processor(conn, actor, added.account_id, at=clock.now())
     assert not outcome.active
-    assert rec.entries[-1][2] == '{"usable":false}'
+    assert entries(audit)[-1][2] == (
+        f'{{"provider_account_id":"{added.account_id}","usable":false}}'
+    )
     with pytest.raises(Conflict, match="safe"), tenant_tx(app_pool, church.tenant_id) as conn:
         admin.set_church_status(conn, actor, TenantStatus.ACTIVE, at=clock.now())
-    assert len(rec.entries) == 1
+    assert len(audit.entries) == 3
+
+
+def test_an_account_cannot_be_activated_before_its_webhook_secret(
+    app_pool: Pool, clock: FakeClock, admin: ChurchAdmin, audit: StrictAudit
+) -> None:
+    """The database refuses an active account without a secret (migration 0002); the
+    screen says what to do, and the transaction goes on (the refusal ran in a savepoint)."""
+    church = make_church(app_pool, clock)
+    actor = officer(church.tenant_id)
+    with tenant_tx(app_pool, church.tenant_id) as conn:
+        added = admin.add_processor(
+            conn,
+            actor,
+            processor=ProcessorName.FAKE,
+            mode=ProviderMode.TEST,
+            api_key=restricted_key(8),
+            at=clock.now(),
+        )
+        with pytest.raises(Conflict, match="store its webhook secret first"):
+            admin.activate_processor(conn, actor, added.account_id, at=clock.now())
+        admin.set_processor_webhook_secret(
+            conn, actor, added.account_id, webhook_secret=webhook_secret(8), at=clock.now()
+        )
+        assert admin.activate_processor(conn, actor, added.account_id, at=clock.now()).active
+    assert [action for action, _, _ in entries(audit)] == [
+        "manage_processor",
+        "manage_processor",
+        "processor.connect",
+    ]
+
+
+def test_a_second_webhook_secret_is_refused_and_not_recorded(
+    app_pool: Pool, clock: FakeClock, admin: ChurchAdmin, audit: StrictAudit
+) -> None:
+    church = make_church(app_pool, clock)
+    actor = officer(church.tenant_id)
+    with tenant_tx(app_pool, church.tenant_id) as conn:
+        added = admin.add_processor(
+            conn,
+            actor,
+            processor=ProcessorName.FAKE,
+            mode=ProviderMode.TEST,
+            api_key=restricted_key(6),
+            at=clock.now(),
+        )
+        admin.set_processor_webhook_secret(
+            conn, actor, added.account_id, webhook_secret=webhook_secret(6), at=clock.now()
+        )
+    with pytest.raises(Conflict), tenant_tx(app_pool, church.tenant_id) as conn:
+        admin.set_processor_webhook_secret(
+            conn, actor, added.account_id, webhook_secret=webhook_secret(7), at=clock.now()
+        )
+    assert len(audit.entries) == 2
 
 
 @pytest.mark.parametrize("key", ["sk_test_FAKE001", "pk_test_FAKE001", "FAKE001", ""])
@@ -381,36 +707,21 @@ def test_only_a_restricted_key_is_passed_on(
     app_pool: Pool,
     clock: FakeClock,
     admin: ChurchAdmin,
-    rec: Recorder,
-    accounts: FakeAccounts,
+    audit: StrictAudit,
+    accounts: StrictAccounts,
     key: str,
 ) -> None:
     church = make_church(app_pool, clock)
     with pytest.raises(InvalidInput) as refused, tenant_tx(app_pool, church.tenant_id) as conn:
-        admin.connect_processor(
+        admin.add_processor(
             conn,
             officer(church.tenant_id),
             processor=ProcessorName.FAKE,
             mode=ProviderMode.TEST,
             api_key=key,
-            webhook_secret=webhook_secret(4),
             at=clock.now(),
         )
     assert accounts.keys_seen == []
-    assert rec.entries == []
+    assert audit.entries == []
     if key:
         assert key not in str(refused.value)
-
-
-def test_a_church_cannot_suspend_or_close_itself_through_the_screen(
-    app_pool: Pool, clock: FakeClock, admin: ChurchAdmin, rec: Recorder
-) -> None:
-    church = make_church(app_pool, clock)
-    for status in (TenantStatus.SUSPENDED, TenantStatus.CLOSED):
-        with pytest.raises(PermissionDenied), tenant_tx(app_pool, church.tenant_id) as conn:
-            admin.set_church_status(conn, officer(church.tenant_id), status, at=clock.now())
-    assert rec.entries == []
-    with service_tx(app_pool) as conn:
-        found = Tenancy().tenant_by_slug(conn, church.slug)
-    assert found is not None
-    assert found.status is TenantStatus.PENDING

@@ -5,26 +5,36 @@
 ``authz.decide`` and to write the audit entry. This class is that caller for the settings
 screen: each method reads the church's current policy, asks ``decide`` for the action,
 refuses on a denial, makes the change, and writes the audit entry, all in the caller's
-``tenant_tx`` so the change and its record commit or roll back together.
+``tenant_tx`` so the change and its record commit or roll back together. (``authz.guard``'s
+``require`` is not used: it would write a second entry for the same change.)
 
 The web routes (I1) call these methods; they never call ``Tenancy``'s writers directly.
 
-======================  ======================  =====================  ===================
-method                  action                  resource               audit action
-======================  ======================  =====================  ===================
-``change_settings``     ``manage_settings``     ``settings``           ``settings.update``
-``set_church_switches`` ``operate_switches``    ``switch``             ``switch.church``
-``set_church_status``   ``manage_settings``     ``settings``           ``church.status``
-``connect_processor``   ``manage_processor``    ``processor_account``  ``processor.connect``
-======================  ======================  =====================  ===================
+Each method, the action it asks ``decide`` for, and the audit action it writes:
 
-Audit data holds names of settings, booleans, statuses and ids only (decision D27).
+* ``change_settings``: ``manage_settings``; ``settings.update``.
+* ``set_church_switches``: ``operate_switches``; ``switch.church``.
+* ``set_church_status``: ``ACTIVATION_ACTION`` (``manage_settings``); ``church.status``.
+* ``add_processor``, ``set_processor_webhook_secret``: ``manage_processor``;
+  ``manage_processor`` with ``change`` ``added`` or ``webhook_secret_set``.
+* ``activate_processor``: ``manage_processor``; ``processor.connect``.
+
+Connecting a processor is three steps (contract-gaps 14), because the processor issues the
+webhook secret only once the endpoint is registered, and the endpoint's address holds the
+new account's id: add the account (the screen shows ``ProcessorAdded.webhook_path``), store
+the secret the processor then shows, and probe the key and activate the account.
+
+Audit data holds codes, booleans, statuses, ids, basis points and cents only (decision D27);
+the keys are those of ``contracts.audit.AUDIT_ACTIONS``.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
+from typing import Final
+
+from psycopg import errors as pg
 
 from giving.contracts.audit import AuditFunction, JsonValue, SubjectRef
 from giving.contracts.authz import (
@@ -44,17 +54,40 @@ from giving.contracts.provider import (
 )
 from giving.contracts.settings import ChurchProfile, Features, FeeRates, Limits
 from giving.contracts.states import ProcessorName, ProviderMode, TenantStatus
-from giving.contracts.tenancy import TenancyApi, TenantSettings
+from giving.contracts.tenancy import ACTIVATION_ACTION, TenancyApi, TenantSettings
 from giving.contracts.vault import KeyVault
-from giving.core.errors import InvalidInput, NotFound, PermissionDenied
+from giving.contracts.webhooks import WEBHOOK_PATH
+from giving.core.errors import Conflict, InvalidInput, NotFound, PermissionDenied
 from giving.core.ids import ProviderAccountId, TenantId
 from giving.db.pool import Conn
+from giving.tenancy.rules import fee_rate_changes, known, policy_changes
+
+SWITCH_OFF_WORDING: Final = (
+    "DRAFT. Turning giving off stops every new gift at once. Recurring gifts that fall due"
+    " while it is off are skipped, not made up later: each schedule carries on at its next"
+    " due date once giving is back on. Gifts already being processed still finish."
+)
+"""What the switch screen says beside the church's off switch and "pause all recurring"
+(decision 35). The operator's global switch has the same effect on every church."""
+
+ACCOUNT_NOT_READY: Final = (
+    "this processor account cannot become active yet: store its webhook secret first"
+)
+
+
+@dataclass(frozen=True, slots=True)
+class ProcessorAdded:
+    """The outcome of ``add_processor``: the new ``pending`` account and the address the
+    officer registers as its webhook endpoint at the processor (``contracts.webhooks``)."""
+
+    account_id: ProviderAccountId
+    webhook_path: str
 
 
 @dataclass(frozen=True, slots=True)
 class ProcessorConnected:
-    """The outcome of ``connect_processor``: the new account, what its key proved able to
-    do, and whether it is now the church's active account."""
+    """The outcome of ``activate_processor``: the account, what its key proved able to do,
+    and whether it is now the church's active account."""
 
     account_id: ProviderAccountId
     capabilities: Capabilities
@@ -96,19 +129,32 @@ class ChurchAdmin:
         limits: Limits | None = None,
     ) -> TenantSettings:
         """Change the given settings (``None`` keeps one). The policy that decides is the
-        church's policy **before** the change."""
+        church's policy **before** the change. The audit entry's ``changed`` lists each
+        setting that differs; for the policy and the fee rates, each change itself, as codes
+        (``rules.policy_changes``, ``rules.fee_rate_changes``; review T8). A setting given
+        unchanged is not written; if nothing differs, nothing is written or recorded.
+
+        Refused with ``InvalidInput`` and nothing changed: a fee rate above the limits of
+        decision 10, a policy that takes settings, the off switch or roles from officers
+        (decision 18), and any other value its type refuses; with ``Conflict``: a new time
+        zone once the church has a succeeded gift."""
         tenant_id = self._allow(conn, actor, Action.MANAGE_SETTINGS, ResourceKind.SETTINGS)
-        given = {
-            "time_zone": time_zone,
-            "profile": profile,
-            "policy": policy,
-            "features": features,
-            "fee_rates": fee_rates,
-            "limits": limits,
-        }
-        changed: list[JsonValue] = [name for name, value in given.items() if value is not None]
+        before = self._tenancy.get_settings(conn)
+        changed: list[JsonValue] = []
+        if time_zone is not None and time_zone != before.time_zone:
+            changed.append("time_zone")
+        if profile is not None and profile != before.profile:
+            changed.append("profile")
+        if policy is not None:
+            changed += policy_changes(before.policy, policy)
+        if features is not None and features != before.features:
+            changed.append("features")
+        if fee_rates is not None:
+            changed += fee_rate_changes(before.fee_rates, fee_rates)
+        if limits is not None and limits != before.limits:
+            changed.append("limits")
         if not changed:
-            return self._tenancy.get_settings(conn)
+            return before
         settings = self._tenancy.update_settings(
             conn,
             at=at,
@@ -131,7 +177,8 @@ class ChurchAdmin:
         giving_enabled: bool | None = None,
         recurring_paused: bool | None = None,
     ) -> TenantSettings:
-        """The church's own off switch and its "pause all recurring" switch."""
+        """The church's own off switch and its "pause all recurring" switch (the screen shows
+        ``SWITCH_OFF_WORDING``)."""
         tenant_id = self._allow(conn, actor, Action.OPERATE_SWITCHES, ResourceKind.SWITCH)
         data: dict[str, JsonValue] = {}
         if giving_enabled is not None:
@@ -149,12 +196,15 @@ class ChurchAdmin:
     def set_church_status(
         self, conn: Conn, actor: Principal, status: TenantStatus, *, at: datetime
     ) -> None:
-        """Start taking gifts (``active``) or step back (``pending``). The database refuses
-        ``active`` without a safe, active processor account and a complete profile;
-        ``Tenancy.set_status`` refuses every other move in a church's own transaction."""
-        tenant_id = self._allow(conn, actor, Action.MANAGE_SETTINGS, ResourceKind.SETTINGS)
+        """Start taking gifts (``active``) or step back (``pending``), guarded by
+        ``ACTIVATION_ACTION`` with a fresh code (contract-gaps 60). The database refuses
+        ``active`` without a safe, active processor account, a complete profile, the
+        church's data keys and an active officer (decisions 26, 27), and ``Tenancy.set_status``
+        refuses every other move in a church's own transaction."""
+        tenant_id = self._allow(conn, actor, ACTIVATION_ACTION, ResourceKind.SETTINGS)
+        target = known(TenantStatus, status, "church status")
         before = self._tenancy.get_tenant(conn).status
-        self._tenancy.set_status(conn, tenant_id, status, at=at)
+        self._tenancy.set_status(conn, tenant_id, target, at=at)
         self._record(
             conn,
             actor,
@@ -163,10 +213,10 @@ class ChurchAdmin:
             tenant_id,
             at,
             from_status=before.value,
-            to_status=TenantStatus(status).value,
+            to_status=target.value,
         )
 
-    def connect_processor(
+    def add_processor(
         self,
         conn: Conn,
         actor: Principal,
@@ -174,25 +224,52 @@ class ChurchAdmin:
         processor: ProcessorName,
         mode: ProviderMode,
         api_key: str,
-        webhook_secret: str,
         at: datetime,
-    ) -> ProcessorConnected:
-        """The settings screen's processor step: store the key (sealed, by P04), probe what
-        it can do, and make the account active only if it is safe and can take gifts. An
-        unsafe key is recorded as refused and the church's active account, if any, stays.
-        Activating the church itself is a separate step (``set_church_status``)."""
-        self._allow(conn, actor, Action.MANAGE_PROCESSOR, ResourceKind.PROCESSOR_ACCOUNT)
+    ) -> ProcessorAdded:
+        """Step 1: store the restricted key (sealed, by P04) as a new ``pending`` account and
+        return the webhook address to register at the processor. Nothing is probed yet."""
+        tenant_id = self._allow(
+            conn, actor, Action.MANAGE_PROCESSOR, ResourceKind.PROCESSOR_ACCOUNT
+        )
         if classify_key(api_key) is not KeyKind.RESTRICTED:
             raise InvalidInput("only a restricted key (rk_...) is accepted")
         account_id = self._accounts.add_account(
-            conn,
-            processor=processor,
-            mode=mode,
-            api_key=api_key,
-            webhook_secret=webhook_secret,
-            at=at,
+            conn, processor=processor, mode=mode, api_key=api_key, at=at
         )
-        capabilities = self._accounts.probe_and_activate(conn, account_id, at=at)
+        self._processor_change(conn, actor, account_id, at, "added")
+        return ProcessorAdded(
+            account_id,
+            WEBHOOK_PATH.format(tenant_id=tenant_id, provider_account_id=account_id),
+        )
+
+    def set_processor_webhook_secret(
+        self,
+        conn: Conn,
+        actor: Principal,
+        account_id: ProviderAccountId,
+        *,
+        webhook_secret: str,
+        at: datetime,
+    ) -> None:
+        """Step 2: store the secret the processor showed for the registered endpoint
+        (``ProviderAccountsApi.set_webhook_secret``: a ``pending`` account, once)."""
+        self._allow(conn, actor, Action.MANAGE_PROCESSOR, ResourceKind.PROCESSOR_ACCOUNT)
+        self._accounts.set_webhook_secret(conn, account_id, webhook_secret, at=at)
+        self._processor_change(conn, actor, account_id, at, "webhook_secret_set")
+
+    def activate_processor(
+        self, conn: Conn, actor: Principal, account_id: ProviderAccountId, *, at: datetime
+    ) -> ProcessorConnected:
+        """Step 3: probe what the key can do and make the account active only if it is safe
+        and can take gifts. An unsafe key is recorded as unusable and the church's active
+        account, if any, stays. Activating the church itself is ``set_church_status``."""
+        self._allow(conn, actor, Action.MANAGE_PROCESSOR, ResourceKind.PROCESSOR_ACCOUNT)
+        try:
+            with conn.transaction():
+                capabilities = self._accounts.probe_and_activate(conn, account_id, at=at)
+        except pg.CheckViolation as exc:
+            # Migration 0002: an active account needs its webhook secret (step 2).
+            raise Conflict(ACCOUNT_NOT_READY) from exc
         outcome = ProcessorConnected(account_id, capabilities)
         self._record(
             conn,
@@ -201,6 +278,7 @@ class ChurchAdmin:
             "processor_account",
             account_id,
             at,
+            provider_account_id=str(account_id),
             usable=outcome.active,
         )
         return outcome
@@ -216,6 +294,25 @@ class ChurchAdmin:
         if decision.deny_reason is DenyReason.WRONG_CHURCH:
             raise NotFound("not found")
         raise PermissionDenied(str(decision.deny_reason))
+
+    def _processor_change(
+        self,
+        conn: Conn,
+        actor: Principal,
+        account_id: ProviderAccountId,
+        at: datetime,
+        change: str,
+    ) -> None:
+        self._record(
+            conn,
+            actor,
+            Action.MANAGE_PROCESSOR.value,
+            "processor_account",
+            account_id,
+            at,
+            provider_account_id=str(account_id),
+            change=change,
+        )
 
     def _record(
         self,
