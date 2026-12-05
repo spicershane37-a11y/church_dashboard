@@ -125,3 +125,10 @@ class DataKeyKind(StrEnum):
 
     SEAL = "seal"  # AES-256-GCM key for sealed values
     INDEX = "index"  # HMAC-SHA256 key for blind indexes
+
+
+class UnmatchedStatus(StrEnum):
+    """``unmatched_payments.status``: an officer has not, or has, decided what it was."""
+
+    OPEN = "open"
+    RESOLVED = "resolved"

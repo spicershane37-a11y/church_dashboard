@@ -29,10 +29,13 @@ from giving.contracts.settings import ChurchProfile, Features, FeeRates, Limits
 from giving.contracts.vault import IndexPurpose, Sealed, index_message
 from giving.core.clock import FakeClock
 from giving.core.ids import (
+    AttemptId,
+    AuthorizationId,
     FundId,
     GiftId,
     GiverId,
     PaymentMethodId,
+    ProviderAccountId,
     ScheduleId,
     TenantId,
     UserId,
@@ -191,22 +194,50 @@ def insert_giver(conn: Conn, tenant_id: TenantId, clock: FakeClock) -> GiverId:
     return GiverId(row[0])
 
 
+def account_for(conn: Conn, tenant_id: TenantId, clock: FakeClock) -> ProviderAccountId:
+    """The church's processor account: its first one, or a new active fake test account."""
+    row = conn.execute("select id from provider_accounts order by created_at, id limit 1")
+    found = row.fetchone()
+    if found is not None:
+        return ProviderAccountId(found[0])
+    now = clock.now()
+    made = conn.execute(
+        "insert into provider_accounts (tenant_id, processor, mode, key_sealed,"
+        " webhook_secret_sealed, capabilities, capabilities_probed_at, status, created_at,"
+        " updated_at) values (%s, 'fake', 'test', %s, %s, %s, %s, 'active', %s, %s)"
+        " returning id",
+        (
+            tenant_id,
+            fake_sealed(),
+            fake_sealed(),
+            json.dumps(SAFE_CAPABILITIES.to_json()),
+            now,
+            now,
+            now,
+        ),
+    ).fetchone()
+    assert made is not None
+    return ProviderAccountId(made[0])
+
+
 def insert_payment_method(
     conn: Conn, tenant_id: TenantId, giver_id: GiverId, clock: FakeClock, *, kind: str = "card"
 ) -> PaymentMethodId:
     now = clock.now()
+    card = kind == "card"
     row = conn.execute(
-        "insert into payment_methods (tenant_id, giver_id, processor_ref, kind, brand, last4,"
-        " funding, mandate_ref, created_at, updated_at)"
-        " values (%s, %s, %s, %s, %s, '4242', %s, %s, %s, %s) returning id",
+        "insert into payment_methods (tenant_id, giver_id, processor_ref, kind, card_brand,"
+        " bank_name_sealed, last4, funding, mandate_ref, created_at, updated_at)"
+        " values (%s, %s, %s, %s, %s, %s, '4242', %s, %s, %s, %s) returning id",
         (
             tenant_id,
             giver_id,
             fake_ref("pm"),
             kind,
-            "visa" if kind == "card" else "TEST BANK",
-            "debit" if kind == "card" else "unknown",
-            None if kind == "card" else fake_ref("mandate"),
+            "visa" if card else None,
+            None if card else fake_sealed(),
+            "debit" if card else "unknown",
+            None if card else fake_ref("mandate"),
             now,
             now,
         ),
@@ -219,23 +250,35 @@ AUTHORIZATION_TEXT = "DRAFT. Permission for a repeating card gift (test wording)
 
 
 def insert_authorization(
-    conn: Conn, tenant_id: TenantId, giver_id: GiverId, pm_id: PaymentMethodId, clock: FakeClock
-) -> object:
+    conn: Conn,
+    tenant_id: TenantId,
+    giver_id: GiverId,
+    pm_id: PaymentMethodId | None,
+    clock: FakeClock,
+    *,
+    schedule_id: ScheduleId | None,
+    kind: str = "recurring_card",
+) -> AuthorizationId:
     row = conn.execute(
-        "insert into authorizations (tenant_id, giver_id, payment_method_id, kind,"
-        " wording_version, text_shown, text_sha256, accepted_at)"
-        " values (%s, %s, %s, 'recurring_card', 'draft-1', %s, %s, %s) returning id",
+        "insert into authorizations (tenant_id, giver_id, payment_method_id, schedule_id, kind,"
+        " wording_version, text_sealed, text_key_version, text_sha256, accepted_at)"
+        " values (%s, %s, %s, %s, %s, 'draft-1', %s, 1, %s, %s) returning id",
         (
             tenant_id,
             giver_id,
             pm_id,
-            AUTHORIZATION_TEXT,
+            schedule_id,
+            kind,
+            fake_sealed(),
             hashlib.sha256(AUTHORIZATION_TEXT.encode()).digest(),
             clock.now(),
         ),
     ).fetchone()
     assert row is not None
-    return row[0]
+    return AuthorizationId(row[0])
+
+
+START_DATE = date(2027, 1, 1)
 
 
 def insert_schedule(
@@ -243,34 +286,62 @@ def insert_schedule(
     tenant_id: TenantId,
     giver_id: GiverId,
     fund_id: FundId,
-    pm_id: PaymentMethodId,
-    authorization_id: object,
     clock: FakeClock,
     *,
     amount_cents: int = 5000,
+    start: date = START_DATE,
 ) -> ScheduleId:
+    """A monthly schedule on the 1st, ``pending_setup`` (no method or authorization yet)."""
     now = clock.now()
-    start = date(2027, 1, 1)
     row = conn.execute(
-        "insert into schedules (tenant_id, giver_id, fund_id, payment_method_id,"
-        " authorization_id, amount_cents, cadence, anchor_day_1, start_date, next_due_date,"
-        " created_at, updated_at)"
-        " values (%s, %s, %s, %s, %s, %s, 'monthly', 1, %s, %s, %s, %s) returning id",
-        (
-            tenant_id,
-            giver_id,
-            fund_id,
-            pm_id,
-            authorization_id,
-            amount_cents,
-            start,
-            start,
-            now,
-            now,
-        ),
+        "insert into schedules (tenant_id, giver_id, fund_id, amount_cents, cadence,"
+        " anchor_day_1, start_date, created_at, updated_at)"
+        " values (%s, %s, %s, %s, 'monthly', %s, %s, %s, %s) returning id",
+        (tenant_id, giver_id, fund_id, amount_cents, start.day, start, now, now),
     ).fetchone()
     assert row is not None
     return ScheduleId(row[0])
+
+
+def activate_schedule(
+    conn: Conn,
+    schedule_id: ScheduleId,
+    pm_id: PaymentMethodId,
+    auth_id: AuthorizationId,
+    *,
+    next_due: date | None = None,
+) -> None:
+    conn.execute(
+        "update schedules set status = 'active', payment_method_id = %s, authorization_id = %s,"
+        " next_due_date = coalesce(%s, start_date) where id = %s",
+        (pm_id, auth_id, next_due, schedule_id),
+    )
+
+
+@dataclass(frozen=True)
+class ActiveSchedule:
+    schedule_id: ScheduleId
+    pm_id: PaymentMethodId
+    auth_id: AuthorizationId
+
+
+def insert_active_schedule(
+    conn: Conn,
+    tenant_id: TenantId,
+    giver_id: GiverId,
+    fund_id: FundId,
+    clock: FakeClock,
+    *,
+    amount_cents: int = 5000,
+) -> ActiveSchedule:
+    """The recurring set-up order (decision D28): schedule, method, authorization, active."""
+    schedule_id = insert_schedule(
+        conn, tenant_id, giver_id, fund_id, clock, amount_cents=amount_cents
+    )
+    pm_id = insert_payment_method(conn, tenant_id, giver_id, clock)
+    auth_id = insert_authorization(conn, tenant_id, giver_id, pm_id, clock, schedule_id=schedule_id)
+    activate_schedule(conn, schedule_id, pm_id, auth_id)
+    return ActiveSchedule(schedule_id, pm_id, auth_id)
 
 
 def insert_gift(
@@ -285,25 +356,119 @@ def insert_gift(
     due_date: date | None = None,
     status: str = "created",
 ) -> GiftId:
+    """A gift and its first event, as the ledger writes them."""
     now = clock.now()
+    account = account_for(conn, tenant_id, clock)
     row = conn.execute(
-        "insert into gifts (tenant_id, giver_id, fund_id, schedule_id, due_date, amount_cents,"
-        " status, created_at, updated_at)"
-        " values (%s, %s, %s, %s, %s, %s, %s, %s, %s) returning id",
-        (tenant_id, giver_id, fund_id, schedule_id, due_date, amount_cents, status, now, now),
+        "insert into gifts (tenant_id, giver_id, fund_id, schedule_id, due_date,"
+        " provider_account_id, amount_cents, status, created_at, updated_at)"
+        " values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s) returning id",
+        (
+            tenant_id,
+            giver_id,
+            fund_id,
+            schedule_id,
+            due_date,
+            account,
+            amount_cents,
+            status,
+            now,
+            now,
+        ),
     ).fetchone()
     assert row is not None
-    return GiftId(row[0])
+    gift_id = GiftId(row[0])
+    insert_event(conn, tenant_id, gift_id, None, "created", clock, reason="gift_created")
+    return gift_id
+
+
+def insert_event(
+    conn: Conn,
+    tenant_id: TenantId,
+    gift_id: GiftId,
+    from_status: str | None,
+    to_status: str,
+    clock: FakeClock,
+    *,
+    reason: str,
+    attempt_id: AttemptId | None = None,
+) -> None:
+    conn.execute(
+        "insert into gift_events (tenant_id, gift_id, from_status, to_status, occurred_at,"
+        " reason_code, attempt_id) values (%s, %s, %s, %s, %s, %s, %s)",
+        (tenant_id, gift_id, from_status, to_status, clock.now(), reason, attempt_id),
+    )
+
+
+def move_gift(
+    conn: Conn,
+    gift_id: GiftId,
+    to_status: str,
+    clock: FakeClock,
+    *,
+    reason: str = "payment_succeeded",
+    attempt_id: AttemptId | None = None,
+) -> None:
+    """Move a gift to ``to_status`` with its event, as the ledger would (one function)."""
+    row = conn.execute("select tenant_id, status from gifts where id = %s", (gift_id,)).fetchone()
+    assert row is not None
+    tenant_id, current = TenantId(row[0]), str(row[1])
+    insert_event(conn, tenant_id, gift_id, current, to_status, clock, reason=reason,
+                 attempt_id=attempt_id)  # fmt: skip
+    now = clock.now()
+    if to_status == "succeeded":
+        conn.execute(
+            "update gifts set status = 'succeeded', succeeded_at = %s, effective_date = %s,"
+            " payment_ref = %s, method_kind = coalesce(method_kind, 'card'), updated_at = %s"
+            " where id = %s",
+            (now, now.date(), fake_ref("pi"), now, gift_id),
+        )
+    else:
+        conn.execute(
+            "update gifts set status = %s, updated_at = %s where id = %s",
+            (to_status, now, gift_id),
+        )
 
 
 def succeed_gift(conn: Conn, gift_id: GiftId, clock: FakeClock) -> None:
-    """Move a ``created`` gift to ``succeeded`` (with its event), as the ledger would."""
-    now = clock.now()
-    conn.execute(
-        "update gifts set status = 'succeeded', succeeded_at = %s, effective_date = %s,"
-        " payment_ref = %s, updated_at = %s where id = %s",
-        (now, now.date(), fake_ref("pi"), now, gift_id),
-    )
+    """Move a gift to ``succeeded`` (with its event), as the ledger would."""
+    move_gift(conn, gift_id, "succeeded", clock)
+
+
+def insert_attempt(
+    conn: Conn,
+    tenant_id: TenantId,
+    gift_id: GiftId,
+    clock: FakeClock,
+    *,
+    kind: str = "saved_charge",
+) -> AttemptId:
+    """The next attempt of a gift, for its total, on its account."""
+    row = conn.execute(
+        "select coalesce(max(a.attempt_no), 0) + 1, g.total_cents, g.provider_account_id"
+        " from gifts g left join gift_attempts a on a.gift_id = g.id where g.id = %s"
+        " group by g.total_cents, g.provider_account_id",
+        (gift_id,),
+    ).fetchone()
+    assert row is not None
+    number, total, account = row
+    made = conn.execute(
+        "insert into gift_attempts (tenant_id, gift_id, attempt_no, kind, provider_account_id,"
+        " amount_cents, idempotency_key, started_at)"
+        " values (%s, %s, %s, %s, %s, %s, %s, %s) returning id",
+        (
+            tenant_id,
+            gift_id,
+            number,
+            kind,
+            account,
+            total,
+            idempotency_key_for(gift_id, number),
+            clock.now(),
+        ),
+    ).fetchone()
+    assert made is not None
+    return AttemptId(made[0])
 
 
 def insert_user(conn: Conn, tenant_id: TenantId, clock: FakeClock) -> UserId:
@@ -377,42 +542,21 @@ def populate_church(pool: Pool, clock: FakeClock) -> PopulatedChurch:
             " (%s, 'index', 1, 'local-test', 1, %s, %s)",
             (tid, b"FAKE-wrapped", now, tid, b"FAKE-wrapped", now),
         )
-        account = conn.execute(
-            "insert into provider_accounts (tenant_id, processor, mode, key_sealed,"
-            " webhook_secret_sealed, capabilities, capabilities_probed_at, status, created_at,"
-            " updated_at) values (%s, 'fake', 'test', %s, %s, %s, %s, 'active', %s, %s)"
-            " returning id",
-            (
-                tid,
-                fake_sealed(),
-                fake_sealed(),
-                json.dumps(SAFE_CAPABILITIES.to_json()),
-                now,
-                now,
-                now,
-            ),
-        ).fetchone()
-        assert account is not None
+        account = account_for(conn, tid, clock)
         fund_id = insert_fund(conn, tid, clock)
         giver_id = insert_giver(conn, tid, clock)
-        pm_id = insert_payment_method(conn, tid, giver_id, clock)
-        auth_id = insert_authorization(conn, tid, giver_id, pm_id, clock)
-        schedule_id = insert_schedule(conn, tid, giver_id, fund_id, pm_id, auth_id, clock)
+        schedule = insert_active_schedule(conn, tid, giver_id, fund_id, clock)
         gift_id = insert_gift(
-            conn, tid, giver_id, fund_id, clock, schedule_id=schedule_id, due_date=date(2027, 1, 1)
-        )
-        attempt = conn.execute(
-            "insert into gift_attempts (tenant_id, gift_id, attempt_no, idempotency_key,"
-            " started_at) values (%s, %s, 1, %s, %s) returning id",
-            (tid, gift_id, idempotency_key_for(gift_id, 1), now),
-        ).fetchone()
-        assert attempt is not None
+            conn, tid, giver_id, fund_id, clock, schedule_id=schedule.schedule_id,
+            due_date=START_DATE,
+        )  # fmt: skip
+        attempt = insert_attempt(conn, tid, gift_id, clock)
         conn.execute(
-            "insert into gift_events (tenant_id, gift_id, from_status, to_status, occurred_at,"
-            " reason, attempt_id) values (%s, %s, null, 'created', %s, 'test: created', %s)",
-            (tid, gift_id, now, attempt[0]),
+            "update gift_attempts set status = 'succeeded', finished_at = %s, payment_ref = %s"
+            " where id = %s",
+            (now, fake_ref("pi"), attempt),
         )
-        succeed_gift(conn, gift_id, clock)
+        move_gift(conn, gift_id, "succeeded", clock, attempt_id=attempt)
         adjustment = conn.execute(
             "insert into adjustments (tenant_id, gift_id, kind, amount_cents, processor_ref,"
             " occurred_at, recorded_at, effective_date)"
@@ -424,7 +568,7 @@ def populate_church(pool: Pool, clock: FakeClock) -> PopulatedChurch:
             "insert into provider_events (tenant_id, provider_account_id, event_id, type,"
             " object_kind, object_ref, livemode, received_at)"
             " values (%s, %s, %s, 'payment_intent.succeeded', 'payment', %s, false, %s)",
-            (tid, account[0], fake_ref("evt"), fake_ref("pi"), now),
+            (tid, account, fake_ref("evt"), fake_ref("pi"), now),
         )
         payout_id = insert_payout(conn, tid, clock, arrival=date(2026, 11, 3))
         conn.execute(
@@ -493,6 +637,12 @@ def populate_church(pool: Pool, clock: FakeClock) -> PopulatedChurch:
         conn.execute(
             "insert into scheduler_runs (tenant_id, run_date, started_at) values (%s, %s, %s)",
             (tid, now.date(), now),
+        )
+        conn.execute(
+            "insert into unmatched_payments (tenant_id, provider_account_id, payment_ref,"
+            " amount_cents, claimed_gift_id, reason_code, seen_at)"
+            " values (%s, %s, %s, 5000, %s, 'duplicate_payment', %s)",
+            (tid, account, fake_ref("pi"), gift_id, now),
         )
     return PopulatedChurch(
         church=church, giver_id=giver_id, fund_id=fund_id, gift_id=gift_id, user_id=user_id

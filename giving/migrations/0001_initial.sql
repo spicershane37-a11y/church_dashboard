@@ -261,69 +261,145 @@ create table givers (
 comment on table givers is
   'Givers: random id, sealed name and email (D13, D14), keyed-hash email for look-up.';
 
+-- The key version inside a sealed value (contracts.vault.Sealed.encode: one format byte 1,
+-- then the key version as four bytes big-endian), or NULL if it is not a sealed value.
+create function sealed_key_version(sealed bytea) returns integer
+  language sql immutable parallel safe
+  as $$
+    select case when length(sealed) >= 1 + 4 + 12 + 16 and get_byte(sealed, 0) = 1
+           then ('x' || encode(substring(sealed from 2 for 4), 'hex'))::bit(32)::integer end
+  $$;
+
 create table payment_methods (
   id uuid primary key default gen_random_uuid(),
   tenant_id uuid not null references tenants (id),
   giver_id uuid not null,
-  processor_ref text not null,
+  processor_ref text not null check (length(processor_ref) between 1 and 200),
   kind text not null check (kind in ('card', 'bank')),
-  brand text check (length(brand) <= 100),
+  card_brand text
+    check (card_brand in ('visa', 'mastercard', 'amex', 'discover', 'diners', 'jcb',
+                          'unionpay', 'other')),
+  -- A bank's name is sealed (purpose payment_method.bank_name), never plain (D27).
+  bank_name_sealed bytea,
   last4 text check (last4 ~ '^[0-9]{4}$'),
   funding text not null default 'unknown' check (funding in ('debit', 'credit', 'unknown')),
-  mandate_ref text,
-  status text not null default 'active' check (status in ('active', 'blocked', 'removed')),
+  mandate_ref text check (length(mandate_ref) between 1 and 200),
+  status text not null default 'active'
+    check (status in ('pending_verification', 'active', 'blocked', 'removed')),
   created_at timestamptz not null,
   updated_at timestamptz not null,
   unique (tenant_id, id),
+  -- Giver-scoped key: rows that name a payment method name it with its giver (D30).
+  unique (tenant_id, giver_id, id),
   unique (tenant_id, processor_ref),
   foreign key (tenant_id, giver_id) references givers (tenant_id, id),
-  check (kind = 'card' or funding = 'unknown')
+  check (kind = 'card' or (funding = 'unknown' and card_brand is null)),
+  check (kind = 'bank' or bank_name_sealed is null),
+  check (kind = 'card' or status <> 'active' or mandate_ref is not null)
 );
 comment on table payment_methods is
-  'Saved methods: processor reference, brand, last four, debit or credit. Never the number.';
+  'Saved methods: processor reference, card brand, last four, debit or credit, a sealed '
+  'bank name. Never the number.';
+
+create function payment_methods_guard() returns trigger
+  language plpgsql
+  as $$
+  begin
+    if tg_op = 'DELETE' then
+      raise exception 'payment methods are never deleted; mark them removed'
+        using errcode = 'P0001';
+    end if;
+    if new.tenant_id is distinct from old.tenant_id
+       or new.giver_id is distinct from old.giver_id
+       or new.kind is distinct from old.kind
+       or new.processor_ref is distinct from old.processor_ref
+       or (old.status = 'removed' and new.status <> 'removed') then
+      raise exception 'a payment method''s giver, kind and reference never change, and'
+                      ' removed is final'
+        using errcode = 'P0001';
+    end if;
+    return new;
+  end
+  $$;
+create trigger payment_methods_guard
+  before update or delete on payment_methods
+  for each row execute function payment_methods_guard();
 
 create table authorizations (
   id uuid primary key default gen_random_uuid(),
   tenant_id uuid not null references tenants (id),
   giver_id uuid not null,
+  -- May be set once, from NULL, when the method becomes known after the giver accepted.
   payment_method_id uuid,
+  -- The schedule this permission is for (required for the recurring kinds).
+  schedule_id uuid,
   kind text not null
     check (kind in ('recurring_bank', 'recurring_card', 'one_time_bank', 'saved_bank')),
-  wording_version text not null check (length(wording_version) between 1 and 100),
-  text_shown text not null check (length(text_shown) between 1 and 20000),
-  text_sha256 bytea not null,
+  wording_version text not null check (wording_version ~ '^[a-z0-9][a-z0-9._-]{0,99}$'),
+  -- The exact text shown, sealed (purpose authorization.text; decision D27), the key
+  -- version that sealed it, and the SHA-256 of the UTF-8 plaintext (computed by the
+  -- program before sealing; P05 tests it equals what was rendered, byte for byte).
+  text_sealed bytea not null,
+  text_key_version integer not null check (text_key_version > 0),
+  text_sha256 bytea not null check (length(text_sha256) = 32),
   accepted_at timestamptz not null,
   revoked_at timestamptz,
-  revoked_reason text check (length(revoked_reason) <= 500),
+  revoked_reason_code text
+    check (revoked_reason_code in ('giver_stopped', 'giver_changed_method',
+                                   'giver_changed_gift', 'schedule_cancelled',
+                                   'payment_method_blocked', 'payment_method_removed',
+                                   'church_closed')),
   unique (tenant_id, id),
+  unique (tenant_id, giver_id, id),
   foreign key (tenant_id, giver_id) references givers (tenant_id, id),
-  foreign key (tenant_id, payment_method_id) references payment_methods (tenant_id, id),
-  -- The hash is of exactly the text stored, byte for byte (UTF-8).
-  check (text_sha256 = sha256(convert_to(text_shown, 'UTF8'))),
+  foreign key (tenant_id, giver_id, payment_method_id)
+    references payment_methods (tenant_id, giver_id, id),
+  check (sealed_key_version(text_sealed) = text_key_version),
   check (revoked_at is null or revoked_at >= accepted_at),
-  check (revoked_reason is null or revoked_at is not null)
+  check ((revoked_at is null) = (revoked_reason_code is null)),
+  check (kind not in ('recurring_bank', 'recurring_card') or schedule_id is not null)
 );
 comment on table authorizations is
-  'What each giver agreed to, with the exact wording shown. Append-only; revoked_at may be '
-  'set once.';
+  'What each giver agreed to: the exact wording shown, sealed, with its hash and version. '
+  'Append-only; payment_method_id may be set once from NULL, and revoked_at once.';
 
 create function authorizations_guard() returns trigger
   language plpgsql
+  set search_path = pg_catalog, public, pg_temp
   as $$
+  declare
+    method_kind text;
   begin
-    if tg_op = 'UPDATE'
-       and old.revoked_at is null
-       and new.revoked_at is not null
-       and (to_jsonb(new) - 'revoked_at' - 'revoked_reason')
-           = (to_jsonb(old) - 'revoked_at' - 'revoked_reason') then
-      return new;
+    if tg_op = 'DELETE' then
+      raise exception 'authorizations are append-only' using errcode = 'P0001';
     end if;
-    raise exception 'authorizations are append-only; only setting revoked_at once is allowed'
-      using errcode = 'P0001';
+    if tg_op = 'UPDATE' and not (
+         (to_jsonb(new) - 'revoked_at' - 'revoked_reason_code' - 'payment_method_id')
+           = (to_jsonb(old) - 'revoked_at' - 'revoked_reason_code' - 'payment_method_id')
+         and (new.payment_method_id is not distinct from old.payment_method_id
+              or old.payment_method_id is null)
+         and ((new.revoked_at is not distinct from old.revoked_at
+               and new.revoked_reason_code is not distinct from old.revoked_reason_code)
+              or old.revoked_at is null)) then
+      raise exception 'authorizations are append-only; only naming the payment method once'
+                      ' and revoking once are allowed'
+        using errcode = 'P0001';
+    end if;
+    if new.payment_method_id is not null then
+      select m.kind into method_kind from public.payment_methods m
+        where m.tenant_id = new.tenant_id and m.id = new.payment_method_id;
+      if method_kind is distinct from
+           (case when new.kind = 'recurring_card' then 'card' else 'bank' end) then
+        raise exception 'an authorization of kind % cannot name a % payment method',
+          new.kind, method_kind
+          using errcode = 'P0001';
+      end if;
+    end if;
+    return new;
   end
   $$;
-create trigger authorizations_append_only
-  before update or delete on authorizations
+create trigger authorizations_guard
+  before insert or update or delete on authorizations
   for each row execute function authorizations_guard();
 create trigger authorizations_no_truncate
   before truncate on authorizations
@@ -334,31 +410,46 @@ create table schedules (
   tenant_id uuid not null references tenants (id),
   giver_id uuid not null,
   fund_id uuid not null,
-  payment_method_id uuid not null,
-  authorization_id uuid not null,
+  -- NULL only while pending_setup (or cancelled before set-up finished): decision D28.
+  payment_method_id uuid,
+  authorization_id uuid,
   amount_cents bigint not null check (amount_cents > 0),
+  -- Cover the fee: fixed when the giver sets the schedule up (it is in the authorization
+  -- they accept) and changed only when they change the schedule (review M11).
   cover_fee boolean not null default false,
   fee_cover_cents bigint not null default 0 check (fee_cover_cents >= 0),
+  fee_rate_pct_bp integer check (fee_rate_pct_bp between 0 and 9999),
+  fee_rate_fixed_cents bigint check (fee_rate_fixed_cents >= 0),
+  fee_rate_cap_cents bigint check (fee_rate_cap_cents >= 0),
+  method_kind text check (method_kind in ('card', 'bank')),
   cadence text not null check (cadence in ('weekly', 'biweekly', 'semimonthly', 'monthly')),
   anchor_weekday smallint check (anchor_weekday between 1 and 7),
   anchor_day_1 smallint check (anchor_day_1 between 1 and 31),
   anchor_day_2 smallint check (anchor_day_2 between 1 and 31),
   start_date date not null,
   next_due_date date,
-  status text not null default 'active'
-    check (status in ('active', 'paused', 'cancelled', 'blocked')),
+  status text not null default 'pending_setup'
+    check (status in ('pending_setup', 'active', 'paused', 'cancelled', 'blocked')),
   created_at timestamptz not null,
   updated_at timestamptz not null,
   cancelled_at timestamptz,
   unique (tenant_id, id),
+  unique (tenant_id, giver_id, id),
   foreign key (tenant_id, giver_id) references givers (tenant_id, id),
   foreign key (tenant_id, fund_id) references funds (tenant_id, id),
-  foreign key (tenant_id, payment_method_id) references payment_methods (tenant_id, id),
-  foreign key (tenant_id, authorization_id) references authorizations (tenant_id, id),
+  foreign key (tenant_id, giver_id, payment_method_id)
+    references payment_methods (tenant_id, giver_id, id),
+  foreign key (tenant_id, giver_id, authorization_id)
+    references authorizations (tenant_id, giver_id, id),
   check (cover_fee or fee_cover_cents = 0),
+  check (fee_cover_cents <= amount_cents),
+  check ((fee_rate_pct_bp is null) = (fee_rate_fixed_cents is null)),
+  check (fee_rate_cap_cents is null or fee_rate_pct_bp is not null),
+  check (not cover_fee or (fee_rate_pct_bp is not null and method_kind is not null)),
   check (
     (cadence in ('weekly', 'biweekly')
-      and anchor_weekday is not null and anchor_day_1 is null and anchor_day_2 is null)
+      and anchor_weekday is not null and anchor_day_1 is null and anchor_day_2 is null
+      and anchor_weekday = extract(isodow from start_date))
     or (cadence = 'monthly'
       and anchor_weekday is null and anchor_day_1 is not null and anchor_day_2 is null)
     or (cadence = 'semimonthly'
@@ -366,8 +457,80 @@ create table schedules (
       and anchor_day_1 < anchor_day_2)
   ),
   check (next_due_date is null or next_due_date >= start_date),
-  check ((status = 'cancelled') = (cancelled_at is not null))
+  check ((status = 'cancelled') = (cancelled_at is not null)),
+  check (status not in ('active', 'paused', 'blocked')
+         or (payment_method_id is not null and authorization_id is not null))
 );
+comment on table schedules is
+  'Recurring gifts. Made pending_setup before the hosted page; active once the method and '
+  'authorization exist (decision D28).';
+
+alter table authorizations
+  add foreign key (tenant_id, giver_id, schedule_id)
+  references schedules (tenant_id, giver_id, id);
+
+-- contracts.ledger.SCHEDULE_TRANSITIONS (a test compares the two).
+create function schedule_transition_allowed(from_status text, to_status text)
+  returns boolean
+  language sql immutable parallel safe
+  as $$
+    select (from_status, to_status) in (
+      ('pending_setup', 'active'), ('pending_setup', 'cancelled'),
+      ('active', 'paused'), ('active', 'blocked'), ('active', 'cancelled'),
+      ('paused', 'active'), ('paused', 'blocked'), ('paused', 'cancelled'),
+      ('blocked', 'active'), ('blocked', 'cancelled')
+    )
+  $$;
+
+create function schedules_guard() returns trigger
+  language plpgsql
+  set search_path = pg_catalog, public, pg_temp
+  as $$
+  begin
+    if tg_op = 'DELETE' then
+      raise exception 'schedules are never deleted; cancel them' using errcode = 'P0001';
+    end if;
+    if tg_op = 'INSERT' and new.status <> 'pending_setup' then
+      raise exception 'a schedule starts as pending_setup' using errcode = 'P0001';
+    end if;
+    if tg_op = 'UPDATE' then
+      if new.tenant_id is distinct from old.tenant_id
+         or new.giver_id is distinct from old.giver_id
+         or new.created_at is distinct from old.created_at then
+        raise exception 'a schedule''s church and giver never change' using errcode = 'P0001';
+      end if;
+      if new.status is distinct from old.status
+         and not public.schedule_transition_allowed(old.status, new.status) then
+        raise exception 'schedule status cannot move from % to %', old.status, new.status
+          using errcode = 'P0001';
+      end if;
+      if old.status = 'cancelled' then
+        raise exception 'a cancelled schedule never changes' using errcode = 'P0001';
+      end if;
+    end if;
+    -- M9 in the database: an active schedule's method is usable and its authorization is
+    -- this schedule's, for this method, and not revoked.
+    if new.status = 'active' and not exists (
+         select 1
+         from public.authorizations a
+         join public.payment_methods m
+           on m.tenant_id = a.tenant_id and m.id = new.payment_method_id
+         where a.tenant_id = new.tenant_id and a.id = new.authorization_id
+           and a.schedule_id = new.id
+           and a.payment_method_id = new.payment_method_id
+           and a.revoked_at is null
+           and a.kind in ('recurring_card', 'recurring_bank')
+           and m.status = 'active') then
+      raise exception 'an active schedule needs an active payment method and this'
+                      ' schedule''s unrevoked authorization for it'
+        using errcode = 'P0001';
+    end if;
+    return new;
+  end
+  $$;
+create trigger schedules_guard
+  before insert or update or delete on schedules
+  for each row execute function schedules_guard();
 
 -- ---------------------------------------------------------------------------------------
 -- Gifts, attempts, events, adjustments
@@ -380,36 +543,61 @@ create table gifts (
   fund_id uuid not null,
   schedule_id uuid,
   due_date date,
+  -- The processor account the gift is taken on (review M14). Never changes.
+  provider_account_id uuid not null,
   amount_cents bigint not null check (amount_cents > 0),
   fee_cover_cents bigint not null default 0 check (fee_cover_cents >= 0),
   total_cents bigint generated always as (amount_cents + fee_cover_cents) stored,
+  -- The rate the covered fee was worked out with, for the church's books (review H7).
+  fee_rate_pct_bp integer check (fee_rate_pct_bp between 0 and 9999),
+  fee_rate_fixed_cents bigint check (fee_rate_fixed_cents >= 0),
+  fee_rate_cap_cents bigint check (fee_rate_cap_cents >= 0),
   payment_method_id uuid,
   method_kind text check (method_kind in ('card', 'bank')),
-  checkout_ref text,
-  payment_ref text,
+  -- What the processor reported about the card used (review H5); NULL for bank gifts.
+  funding text check (funding in ('debit', 'credit', 'unknown')),
+  card_brand text
+    check (card_brand in ('visa', 'mastercard', 'amex', 'discover', 'diners', 'jcb',
+                          'unionpay', 'other')),
+  checkout_ref text check (length(checkout_ref) between 1 and 200),
+  payment_ref text check (length(payment_ref) between 1 and 200),
   status text not null default 'created'
     check (status in
       ('created', 'pending', 'processing', 'succeeded', 'failed', 'unknown', 'cancelled')),
+  -- A failed gift that will be tried again on this date (church time zone); NULL when no
+  -- more tries will be made (review M4).
+  next_attempt_on date,
   effective_date date,
   succeeded_at timestamptz,
   created_at timestamptz not null,
   updated_at timestamptz not null,
   unique (tenant_id, id),
   -- Decision D18, M3: a schedule cannot have two gifts for the same date.
-  constraint gifts_one_per_schedule_and_date unique (schedule_id, due_date),
+  constraint gifts_one_per_schedule_and_date unique (tenant_id, schedule_id, due_date),
   unique (tenant_id, checkout_ref),
   unique (tenant_id, payment_ref),
   foreign key (tenant_id, giver_id) references givers (tenant_id, id),
   foreign key (tenant_id, fund_id) references funds (tenant_id, id),
-  foreign key (tenant_id, schedule_id) references schedules (tenant_id, id),
-  foreign key (tenant_id, payment_method_id) references payment_methods (tenant_id, id),
+  foreign key (tenant_id, giver_id, schedule_id) references schedules (tenant_id, giver_id, id),
+  foreign key (tenant_id, giver_id, payment_method_id)
+    references payment_methods (tenant_id, giver_id, id),
+  foreign key (tenant_id, provider_account_id) references provider_accounts (tenant_id, id),
   check ((schedule_id is null) = (due_date is null)),
   -- succeeded_at records that the gift has succeeded; succeeded is final, so it never clears.
   check ((status = 'succeeded') = (succeeded_at is not null)),
-  check (status <> 'succeeded' or effective_date is not null)
+  check (status <> 'succeeded'
+         or (effective_date is not null and method_kind is not null and payment_ref is not null)),
+  check (fee_cover_cents <= amount_cents),
+  check ((fee_rate_pct_bp is null) = (fee_rate_fixed_cents is null)),
+  check (fee_rate_cap_cents is null or fee_rate_pct_bp is not null),
+  -- A covered fee is worked out for one method, chosen before the hosted page (H7).
+  check (fee_cover_cents = 0 or (fee_rate_pct_bp is not null and method_kind is not null)),
+  check (method_kind = 'card' or (funding is null and card_brand is null)),
+  check (next_attempt_on is null or status = 'failed')
 );
 comment on column gifts.effective_date is
-  'The date used on statements, in the church''s time zone (CPA rule for bank gifts).';
+  'The date used on statements, in the church''s time zone, from '
+  'contracts.ledger.effective_date_for (set by the ledger when the gift succeeds).';
 
 -- The gift status machine, generated from contracts.ledger.GIFT_TRANSITIONS (a test
 -- compares the two).
@@ -431,39 +619,89 @@ create function gift_transition_allowed(from_status text, to_status text) return
 
 create function gifts_guard() returns trigger
   language plpgsql
+  set search_path = pg_catalog, public, pg_temp
   as $$
+  declare
+    sched record;
+    method_kind text;
   begin
-    if tg_op = 'INSERT' then
-      if new.status = 'succeeded' then
-        raise exception 'a gift cannot be created as succeeded' using errcode = 'P0001';
-      end if;
-      return new;
-    end if;
     if tg_op = 'DELETE' then
       raise exception 'gifts are never deleted' using errcode = 'P0001';
     end if;
-    -- M2, M3: once succeeded, the money facts of a gift never change.
-    if old.succeeded_at is not null and (
-         new.amount_cents is distinct from old.amount_cents
-         or new.fee_cover_cents is distinct from old.fee_cover_cents
-         or new.fund_id is distinct from old.fund_id
-         or new.giver_id is distinct from old.giver_id
-         or new.succeeded_at is distinct from old.succeeded_at
-         or new.effective_date is distinct from old.effective_date
-         or new.payment_ref is distinct from old.payment_ref) then
-      raise exception 'gift % has succeeded; its amounts, fund and giver cannot change', old.id
-        using errcode = 'P0001';
+    if tg_op = 'INSERT' then
+      if new.status <> 'created' then
+        raise exception 'a gift is created as created, with its first event'
+          using errcode = 'P0001';
+      end if;
+      if new.schedule_id is not null then
+        select s.fund_id, s.status, s.start_date into sched from public.schedules s
+          where s.tenant_id = new.tenant_id and s.giver_id = new.giver_id
+            and s.id = new.schedule_id;
+        if not found then
+          return new;  -- the foreign key reports it, saying nothing about other rows
+        end if;
+        if sched.fund_id is distinct from new.fund_id then
+          raise exception 'a scheduled gift goes to its schedule''s fund' using errcode = 'P0001';
+        end if;
+        -- Only an active schedule gets gifts, except the first gift of one being set up,
+        -- which is due on its start date (decision D28).
+        if not (sched.status = 'active'
+                or (sched.status = 'pending_setup' and new.due_date = sched.start_date)) then
+          raise exception 'a % schedule takes no gift for %', sched.status, new.due_date
+            using errcode = 'P0001';
+        end if;
+      end if;
+    else
+      if new.tenant_id is distinct from old.tenant_id
+         or new.schedule_id is distinct from old.schedule_id
+         or new.due_date is distinct from old.due_date
+         or new.provider_account_id is distinct from old.provider_account_id
+         or new.created_at is distinct from old.created_at then
+        raise exception 'a gift''s church, schedule, due date and processor account never'
+                        ' change'
+          using errcode = 'P0001';
+      end if;
+      -- Decision D29: once anything has been asked of the processor, the money, the fund
+      -- and the giver of a gift are fixed.
+      if old.status <> 'created' and (
+           new.amount_cents is distinct from old.amount_cents
+           or new.fee_cover_cents is distinct from old.fee_cover_cents
+           or new.fee_rate_pct_bp is distinct from old.fee_rate_pct_bp
+           or new.fee_rate_fixed_cents is distinct from old.fee_rate_fixed_cents
+           or new.fee_rate_cap_cents is distinct from old.fee_rate_cap_cents
+           or new.fund_id is distinct from old.fund_id
+           or new.giver_id is distinct from old.giver_id) then
+        raise exception 'gift % has left created; its amounts, fund and giver cannot change',
+          old.id
+          using errcode = 'P0001';
+      end if;
+      -- M2, M3, M13: once succeeded, nothing about how it was paid changes.
+      if old.succeeded_at is not null and (
+           new.succeeded_at is distinct from old.succeeded_at
+           or new.effective_date is distinct from old.effective_date
+           or new.payment_ref is distinct from old.payment_ref
+           or new.checkout_ref is distinct from old.checkout_ref
+           or new.payment_method_id is distinct from old.payment_method_id
+           or new.method_kind is distinct from old.method_kind
+           or new.funding is distinct from old.funding
+           or new.card_brand is distinct from old.card_brand) then
+        raise exception 'gift % has succeeded; how it was paid cannot change', old.id
+          using errcode = 'P0001';
+      end if;
+      if new.status is distinct from old.status
+         and not public.gift_transition_allowed(old.status, new.status) then
+        raise exception 'gift status cannot move from % to %', old.status, new.status
+          using errcode = 'P0001';
+      end if;
     end if;
-    if new.tenant_id is distinct from old.tenant_id
-       or new.schedule_id is distinct from old.schedule_id
-       or new.due_date is distinct from old.due_date then
-      raise exception 'a gift''s church, schedule and due date never change'
-        using errcode = 'P0001';
-    end if;
-    if new.status is distinct from old.status
-       and not gift_transition_allowed(old.status, new.status) then
-      raise exception 'gift status cannot move from % to %', old.status, new.status
-        using errcode = 'P0001';
+    if new.payment_method_id is not null and new.method_kind is not null then
+      select m.kind into method_kind from public.payment_methods m
+        where m.tenant_id = new.tenant_id and m.id = new.payment_method_id;
+      if method_kind is distinct from new.method_kind then
+        raise exception 'a gift paid by % cannot use a % payment method', new.method_kind,
+          method_kind
+          using errcode = 'P0001';
+      end if;
     end if;
     return new;
   end
@@ -480,29 +718,144 @@ create table gift_attempts (
   tenant_id uuid not null references tenants (id),
   gift_id uuid not null,
   attempt_no integer not null check (attempt_no > 0),
-  idempotency_key text not null unique,
-  payment_ref text,
+  kind text not null check (kind in ('checkout', 'saved_charge')),
+  provider_account_id uuid not null,
+  -- What was asked for: always the gift's total (a trigger checks). Review B6.
+  amount_cents bigint not null check (amount_cents > 0),
+  idempotency_key text not null,
+  checkout_ref text check (length(checkout_ref) between 1 and 200),
+  payment_ref text check (length(payment_ref) between 1 and 200),
   status text not null default 'started'
     check (status in ('started', 'succeeded', 'processing', 'requires_action', 'failed',
-                      'unknown', 'not_sent')),
-  failure_code text check (length(failure_code) <= 100),
-  processor_code text check (length(processor_code) <= 100),
+                      'unknown', 'not_sent', 'expired')),
+  failure_code text
+    check (failure_code in ('insufficient_funds', 'generic_decline', 'do_not_honor',
+                            'try_again_later', 'processing_error', 'expired_card',
+                            'incorrect_details', 'lost_or_stolen', 'fraud_suspected',
+                            'authentication_required', 'card_not_supported', 'account_closed',
+                            'no_account', 'invalid_account', 'debit_not_authorized',
+                            'authorization_revoked', 'payment_stopped', 'account_frozen',
+                            'other')),
+  processor_code text check (processor_code ~ '^[A-Za-z0-9_./:-]{1,100}$'),
   started_at timestamptz not null,
   finished_at timestamptz,
+  -- The resolver's bookkeeping for an unknown attempt (review M4).
+  next_check_at timestamptz,
+  check_count integer not null default 0 check (check_count >= 0),
+  needs_person boolean not null default false,
   unique (tenant_id, id),
-  unique (gift_id, attempt_no),
+  unique (tenant_id, gift_id, id),
+  unique (tenant_id, gift_id, attempt_no),
+  unique (tenant_id, idempotency_key),
   foreign key (tenant_id, gift_id) references gifts (tenant_id, id),
+  foreign key (tenant_id, provider_account_id) references provider_accounts (tenant_id, id),
   -- Decision D18: the request label is derived from the attempt row only
   -- (contracts.ledger.idempotency_key_for).
   check (idempotency_key = 'gift-' || gift_id::text || '-attempt-' || attempt_no::text),
   check (finished_at is null or finished_at >= started_at),
-  check ((status in ('failed', 'requires_action')) = (failure_code is not null))
+  check ((status in ('started', 'unknown', 'processing')) = (finished_at is null)),
+  check ((status in ('failed', 'requires_action')) = (failure_code is not null)),
+  check (kind = 'checkout' or (status <> 'expired' and checkout_ref is null)),
+  check (next_check_at is null or status = 'unknown'),
+  check (not needs_person or status = 'unknown')
 );
+comment on table gift_attempts is
+  'One row per try at charging a gift, written before the processor is asked. At most one '
+  'open (started, unknown, processing) per gift (decision D29).';
+-- Decision D29, review B6: a second attempt while one is still open could charge twice.
+create unique index gift_attempts_one_open on gift_attempts (tenant_id, gift_id)
+  where status in ('started', 'unknown', 'processing');
+
+-- contracts.ledger.ATTEMPT_TRANSITIONS (a test compares the two).
+create function attempt_transition_allowed(from_status text, to_status text)
+  returns boolean
+  language sql immutable parallel safe
+  as $$
+    select (from_status, to_status) in (
+      ('started', 'succeeded'), ('started', 'processing'), ('started', 'requires_action'),
+      ('started', 'failed'), ('started', 'unknown'), ('started', 'not_sent'),
+      ('started', 'expired'),
+      ('unknown', 'succeeded'), ('unknown', 'processing'), ('unknown', 'requires_action'),
+      ('unknown', 'failed'), ('unknown', 'not_sent'),
+      ('processing', 'succeeded'), ('processing', 'failed')
+    )
+  $$;
+
+create function gift_attempts_guard() returns trigger
+  language plpgsql
+  set search_path = pg_catalog, public, pg_temp
+  as $$
+  declare
+    gift record;
+    last_no integer;
+  begin
+    if tg_op = 'DELETE' then
+      raise exception 'attempts are never deleted' using errcode = 'P0001';
+    end if;
+    if tg_op = 'INSERT' then
+      if new.status <> 'started' then
+        raise exception 'an attempt is written as started, before the processor is asked'
+          using errcode = 'P0001';
+      end if;
+      select g.status, g.total_cents, g.provider_account_id into gift from public.gifts g
+        where g.tenant_id = new.tenant_id and g.id = new.gift_id
+        for update;
+      if gift.status not in ('created', 'pending', 'failed') then
+        raise exception 'a % gift takes no new attempt', gift.status using errcode = 'P0001';
+      end if;
+      if new.amount_cents <> gift.total_cents
+         or new.provider_account_id is distinct from gift.provider_account_id then
+        raise exception 'an attempt asks for exactly the gift''s total on the gift''s account'
+          using errcode = 'P0001';
+      end if;
+      select max(a.attempt_no) into last_no from public.gift_attempts a
+        where a.tenant_id = new.tenant_id and a.gift_id = new.gift_id;
+      if new.attempt_no <> coalesce(last_no, 0) + 1 then
+        raise exception 'attempt numbers run 1, 2, 3 ...; this one must be %',
+          coalesce(last_no, 0) + 1
+          using errcode = 'P0001';
+      end if;
+      return new;
+    end if;
+    if new.tenant_id is distinct from old.tenant_id
+       or new.gift_id is distinct from old.gift_id
+       or new.attempt_no is distinct from old.attempt_no
+       or new.kind is distinct from old.kind
+       or new.provider_account_id is distinct from old.provider_account_id
+       or new.amount_cents is distinct from old.amount_cents
+       or new.idempotency_key is distinct from old.idempotency_key
+       or new.started_at is distinct from old.started_at
+       or (old.payment_ref is not null and new.payment_ref is distinct from old.payment_ref)
+       or (old.checkout_ref is not null
+           and new.checkout_ref is distinct from old.checkout_ref) then
+      raise exception 'an attempt''s request never changes once written'
+        using errcode = 'P0001';
+    end if;
+    if new.status is distinct from old.status
+       and not public.attempt_transition_allowed(old.status, new.status) then
+      raise exception 'attempt status cannot move from % to %', old.status, new.status
+        using errcode = 'P0001';
+    end if;
+    if old.status not in ('started', 'unknown', 'processing')
+       and to_jsonb(new) is distinct from to_jsonb(old) then
+      raise exception 'a finished attempt never changes' using errcode = 'P0001';
+    end if;
+    return new;
+  end
+  $$;
+create trigger gift_attempts_guard
+  before insert or update or delete on gift_attempts
+  for each row execute function gift_attempts_guard();
+create trigger gift_attempts_no_truncate
+  before truncate on gift_attempts
+  for each statement execute function refuse_change();
 
 create table gift_events (
   id uuid primary key default gen_random_uuid(),
   tenant_id uuid not null references tenants (id),
   gift_id uuid not null,
+  -- 1, 2, 3 ... per gift, set by the database (review M2).
+  seq integer not null check (seq > 0),
   from_status text
     check (from_status in
       ('created', 'pending', 'processing', 'succeeded', 'failed', 'unknown', 'cancelled')),
@@ -510,17 +863,68 @@ create table gift_events (
     check (to_status in
       ('created', 'pending', 'processing', 'succeeded', 'failed', 'unknown', 'cancelled')),
   occurred_at timestamptz not null,
-  reason text not null check (length(reason) between 1 and 500),
+  -- contracts.reasons.GiftEventReason: a code, never free text (decision D27).
+  reason_code text not null
+    check (reason_code in ('gift_created', 'checkout_opened', 'checkout_expired',
+                           'processor_accepted', 'payment_succeeded', 'payment_failed',
+                           'outcome_unknown', 'resolver_found_payment', 'resolver_not_sent',
+                           'giver_cancelled', 'schedule_cancelled', 'payment_method_blocked',
+                           'not_wanted_at_charge_time', 'switched_off', 'over_daily_ceiling',
+                           'person_decided')),
   attempt_id uuid,
-  provider_event_id text,
+  provider_event_id text check (length(provider_event_id) between 1 and 200),
   unique (tenant_id, id),
+  unique (tenant_id, gift_id, seq),
   foreign key (tenant_id, gift_id) references gifts (tenant_id, id),
-  foreign key (tenant_id, attempt_id) references gift_attempts (tenant_id, id),
+  -- The attempt named is one of this gift's attempts (review M3).
+  foreign key (tenant_id, gift_id, attempt_id) references gift_attempts (tenant_id, gift_id, id),
   check (from_status is distinct from to_status),
-  check (from_status is not null or to_status = 'created'
-         or to_status in ('pending', 'processing'))
+  check ((seq = 1) = (from_status is null)),
+  check (seq > 1 or to_status = 'created')
 );
-comment on table gift_events is 'Every gift status change: from, to, when, why. Append-only.';
+comment on table gift_events is
+  'Every gift status change: from, to, when, why (a code). Append-only. The latest event''s '
+  'to_status always equals the gift''s status when a transaction commits.';
+
+-- Each event follows the one before it, by an allowed move (review M2).
+create function gift_events_chain() returns trigger
+  language plpgsql
+  set search_path = pg_catalog, public, pg_temp
+  as $$
+  declare
+    last_seq integer;
+    last_status text;
+  begin
+    perform 1 from public.gifts g
+      where g.tenant_id = new.tenant_id and g.id = new.gift_id
+      for update;
+    select e.seq, e.to_status into last_seq, last_status from public.gift_events e
+      where e.tenant_id = new.tenant_id and e.gift_id = new.gift_id
+      order by e.seq desc
+      limit 1;
+    if last_seq is null then
+      if new.from_status is not null or new.to_status <> 'created' then
+        raise exception 'a gift''s first event is its creation' using errcode = 'P0001';
+      end if;
+    elsif new.from_status is distinct from last_status then
+      raise exception 'event from % does not follow the gift''s last event (%)',
+        new.from_status, last_status
+        using errcode = 'P0001';
+    elsif not public.gift_transition_allowed(new.from_status, new.to_status) then
+      raise exception 'gift status cannot move from % to %', new.from_status, new.to_status
+        using errcode = 'P0001';
+    end if;
+    if new.seq is not null and new.seq <> coalesce(last_seq, 0) + 1 then
+      raise exception 'gift event seq must be %', coalesce(last_seq, 0) + 1
+        using errcode = 'P0001';
+    end if;
+    new.seq := coalesce(last_seq, 0) + 1;
+    return new;
+  end
+  $$;
+create trigger gift_events_chain
+  before insert on gift_events
+  for each row execute function gift_events_chain();
 create trigger gift_events_append_only
   before update or delete on gift_events
   for each row execute function refuse_change();
@@ -528,26 +932,89 @@ create trigger gift_events_no_truncate
   before truncate on gift_events
   for each statement execute function refuse_change();
 
+-- At commit: a gift's status is its latest event's to_status (review M2). So a gift cannot
+-- be created, or change status, without the event that records it.
+create function gift_matches_its_events() returns trigger
+  language plpgsql
+  set search_path = pg_catalog, public, pg_temp
+  as $$
+  declare
+    gift_tenant uuid := new.tenant_id;
+    -- gifts rows have no gift_id (the gift is new.id); gift_events rows do.
+    gift uuid := coalesce((to_jsonb(new) ->> 'gift_id')::uuid, new.id);
+    gift_status text;
+    event_status text;
+  begin
+    select g.status into gift_status from public.gifts g
+      where g.tenant_id = gift_tenant and g.id = gift;
+    select e.to_status into event_status from public.gift_events e
+      where e.tenant_id = gift_tenant and e.gift_id = gift
+      order by e.seq desc
+      limit 1;
+    if gift_status is distinct from event_status then
+      raise exception 'gift % is % but its last event says %', gift, gift_status,
+        coalesce(event_status, 'nothing')
+        using errcode = 'P0001';
+    end if;
+    return null;
+  end
+  $$;
+create constraint trigger gifts_match_events
+  after insert or update on gifts
+  deferrable initially deferred
+  for each row execute function gift_matches_its_events();
+create constraint trigger gift_events_match_gift
+  after insert on gift_events
+  deferrable initially deferred
+  for each row execute function gift_matches_its_events();
+
 create table adjustments (
   id uuid primary key default gen_random_uuid(),
   tenant_id uuid not null references tenants (id),
   gift_id uuid not null,
-  kind text not null check (kind in ('refund', 'dispute', 'dispute_reversal', 'return')),
+  kind text not null
+    check (kind in ('refund', 'refund_reversal', 'dispute', 'dispute_reversal', 'return')),
   amount_cents bigint not null,
+  -- refund, refund_reversal: the refund id; dispute, dispute_reversal: the dispute id;
+  -- return: the payment id (contracts.ledger.AdjustmentKind).
   processor_ref text not null check (length(processor_ref) between 1 and 200),
   occurred_at timestamptz not null,
   recorded_at timestamptz not null,
   effective_date date not null,
   unique (tenant_id, id),
-  unique (tenant_id, processor_ref),
+  -- Review H3: a dispute and its reversal share the dispute id; each is recorded once.
+  unique (tenant_id, kind, processor_ref),
   foreign key (tenant_id, gift_id) references gifts (tenant_id, id),
   -- contracts.ledger.ADJUSTMENT_SIGN
-  check ((kind = 'dispute_reversal' and amount_cents > 0)
-         or (kind <> 'dispute_reversal' and amount_cents < 0))
+  check ((kind in ('dispute_reversal', 'refund_reversal') and amount_cents > 0)
+         or (kind not in ('dispute_reversal', 'refund_reversal') and amount_cents < 0))
 );
 comment on table adjustments is
-  'Refunds, disputes, dispute reversals and returns learned from the processor (D20). '
-  'Signed cents. Append-only; never edits the gift.';
+  'Refunds, refund reversals, disputes, dispute reversals and returns learned from the '
+  'processor (D20). Signed cents. Append-only; never edits the gift.';
+
+-- Review L11: only a succeeded gift can be corrected, and never by more than its total.
+create function adjustments_guard() returns trigger
+  language plpgsql
+  set search_path = pg_catalog, public, pg_temp
+  as $$
+  declare
+    gift record;
+  begin
+    select g.status, g.total_cents into gift from public.gifts g
+      where g.tenant_id = new.tenant_id and g.id = new.gift_id;
+    if gift.status is distinct from 'succeeded' then
+      raise exception 'only a succeeded gift can have an adjustment' using errcode = 'P0001';
+    end if;
+    if abs(new.amount_cents) > gift.total_cents then
+      raise exception 'an adjustment cannot be larger than the gift' using errcode = 'P0001';
+    end if;
+    return new;
+  end
+  $$;
+create trigger adjustments_guard
+  before insert on adjustments
+  for each row execute function adjustments_guard();
 create trigger adjustments_append_only
   before update or delete on adjustments
   for each row execute function refuse_change();
@@ -705,6 +1172,36 @@ create table user_roles (
   primary key (tenant_id, user_id, role),
   foreign key (tenant_id, user_id) references users (tenant_id, id),
   foreign key (tenant_id, granted_by) references users (tenant_id, id)
+);
+
+-- A payment the processor reports that cannot be any gift's (review H8): for example the
+-- second payment of a giver who paid twice in two browser tabs. The officers are alerted to
+-- refund it in the processor's dashboard (D20) and record what they decided.
+create table unmatched_payments (
+  id uuid primary key default gen_random_uuid(),
+  tenant_id uuid not null references tenants (id),
+  provider_account_id uuid not null,
+  payment_ref text not null check (length(payment_ref) between 1 and 200),
+  amount_cents bigint not null check (amount_cents > 0),
+  -- The gift its metadata names, if it names one of ours.
+  claimed_gift_id uuid,
+  reason_code text not null
+    check (reason_code in ('duplicate_payment', 'unknown_reference', 'amount_differs')),
+  seen_at timestamptz not null,
+  status text not null default 'open' check (status in ('open', 'resolved')),
+  resolution_code text
+    check (resolution_code in ('refunded_by_church', 'kept_as_new_gift', 'not_a_gift')),
+  resolved_at timestamptz,
+  resolved_by uuid,
+  unique (tenant_id, id),
+  unique (tenant_id, payment_ref),
+  foreign key (tenant_id, provider_account_id) references provider_accounts (tenant_id, id),
+  foreign key (tenant_id, claimed_gift_id) references gifts (tenant_id, id),
+  foreign key (tenant_id, resolved_by) references users (tenant_id, id),
+  check ((status = 'resolved') = (resolved_at is not null)),
+  check ((status = 'resolved') = (resolution_code is not null)),
+  check ((status = 'resolved') = (resolved_by is not null)),
+  check (resolved_at is null or resolved_at >= seen_at)
 );
 
 create table login_tokens (
@@ -976,23 +1473,22 @@ create index provider_accounts_tenant on provider_accounts (tenant_id);
 create index funds_tenant on funds (tenant_id);
 create index givers_tenant on givers (tenant_id);
 create index payment_methods_giver on payment_methods (tenant_id, giver_id);
-create index authorizations_giver on authorizations (tenant_id, giver_id);
-create index authorizations_payment_method on authorizations (tenant_id, payment_method_id);
-create index schedules_giver on schedules (tenant_id, giver_id);
+create index authorizations_payment_method
+  on authorizations (tenant_id, giver_id, payment_method_id);
+create index authorizations_schedule on authorizations (tenant_id, giver_id, schedule_id);
 create index schedules_fund on schedules (tenant_id, fund_id);
-create index schedules_payment_method on schedules (tenant_id, payment_method_id);
-create index schedules_authorization on schedules (tenant_id, authorization_id);
+create index schedules_payment_method on schedules (tenant_id, giver_id, payment_method_id);
+create index schedules_authorization on schedules (tenant_id, giver_id, authorization_id);
 create index schedules_due on schedules (tenant_id, status, next_due_date);
-create index gifts_giver on gifts (tenant_id, giver_id);
 create index gifts_fund on gifts (tenant_id, fund_id);
-create index gifts_schedule on gifts (tenant_id, schedule_id, due_date);
-create index gifts_payment_method on gifts (tenant_id, payment_method_id);
-create index gifts_status on gifts (tenant_id, status);
+create index gifts_schedule on gifts (tenant_id, giver_id, schedule_id);
+create index gifts_payment_method on gifts (tenant_id, giver_id, payment_method_id);
+create index gifts_provider_account on gifts (tenant_id, provider_account_id);
+create index gifts_status on gifts (tenant_id, status, next_attempt_on);
 create index gifts_effective_date on gifts (tenant_id, effective_date);
-create index gift_attempts_gift on gift_attempts (tenant_id, gift_id);
-create index gift_attempts_status on gift_attempts (tenant_id, status);
-create index gift_events_gift on gift_events (tenant_id, gift_id, occurred_at);
-create index gift_events_attempt on gift_events (tenant_id, attempt_id);
+create index gift_attempts_status on gift_attempts (tenant_id, status, next_check_at);
+create index gift_attempts_provider_account on gift_attempts (tenant_id, provider_account_id);
+create index gift_events_attempt on gift_events (tenant_id, gift_id, attempt_id);
 create index adjustments_gift on adjustments (tenant_id, gift_id);
 create index provider_events_account on provider_events (tenant_id, provider_account_id);
 create index provider_events_outcome on provider_events (tenant_id, outcome);
@@ -1009,6 +1505,10 @@ create index login_tokens_giver on login_tokens (tenant_id, giver_id);
 create index login_tokens_user on login_tokens (tenant_id, user_id);
 create index sessions_giver on sessions (tenant_id, giver_id);
 create index sessions_user on sessions (tenant_id, user_id);
+create index unmatched_payments_account on unmatched_payments (tenant_id, provider_account_id);
+create index unmatched_payments_gift on unmatched_payments (tenant_id, claimed_gift_id);
+create index unmatched_payments_resolved_by on unmatched_payments (tenant_id, resolved_by);
+create index unmatched_payments_open on unmatched_payments (tenant_id, status);
 create index outbox_emails_due on outbox_emails (tenant_id, status, send_after);
 create index statements_giver on statements (tenant_id, giver_id, year);
 create index scheduler_runs_date on scheduler_runs (tenant_id, run_date);
@@ -1175,7 +1675,8 @@ begin
     'payment_methods', 'authorizations', 'schedules', 'gifts', 'gift_attempts',
     'gift_events', 'adjustments', 'provider_events', 'payouts', 'payout_lines',
     'month_signoffs', 'users', 'user_roles', 'login_tokens', 'sessions', 'audit_log',
-    'outbox_emails', 'statements', 'rate_check', 'rate_buckets', 'scheduler_runs'
+    'outbox_emails', 'statements', 'rate_check', 'rate_buckets', 'scheduler_runs',
+    'unmatched_payments'
   ] loop
     execute format('alter table %I enable row level security', t);
     execute format('alter table %I force row level security', t);
@@ -1210,7 +1711,8 @@ grant select, insert, update on provider_accounts to giving_app;
 grant select, insert, update on funds to giving_app;
 grant select, insert, update on givers to giving_app;
 grant select, insert, update on payment_methods to giving_app;
-grant select, insert, update (revoked_at, revoked_reason) on authorizations to giving_app;
+grant select, insert, update (payment_method_id, revoked_at, revoked_reason_code)
+  on authorizations to giving_app;
 grant select, insert, update on schedules to giving_app;
 grant select, insert, update on gifts to giving_app;
 grant select, insert, update on gift_attempts to giving_app;
@@ -1233,4 +1735,6 @@ grant select, update (state, applied_on, approved_on, verified_on, expected_card
   expected_card_fixed_cents, clean_match_count, last_mismatch_at, last_mismatch_payment_ref,
   updated_at) on rate_check to giving_app;
 grant select, insert, update, delete on rate_buckets to giving_app;
+grant select, insert, update (status, resolution_code, resolved_at, resolved_by)
+  on unmatched_payments to giving_app;
 grant select, insert, update on scheduler_runs to giving_app;

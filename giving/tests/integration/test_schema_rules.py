@@ -22,7 +22,6 @@ from tests.fixtures.factories import (
     SAFE_CAPABILITIES,
     PopulatedChurch,
     fake_sealed,
-    insert_authorization,
     insert_fund,
     insert_gift,
     insert_giver,
@@ -31,6 +30,7 @@ from tests.fixtures.factories import (
     insert_schedule,
     insert_user,
     make_church,
+    move_gift,
     populate_church,
     succeed_gift,
 )
@@ -83,7 +83,7 @@ def test_an_authorization_can_be_revoked_once_and_otherwise_never_changes(
     with tenant_tx(app_pool, tid) as conn:
         later = clock.now() + timedelta(days=3)
         changed = conn.execute(
-            "update authorizations set revoked_at = %s, revoked_reason = 'test: giver stopped'"
+            "update authorizations set revoked_at = %s, revoked_reason_code = 'giver_stopped'"
             " where giver_id = %s",
             (later, church.giver_id),
         ).rowcount
@@ -101,18 +101,19 @@ def test_an_authorization_can_be_revoked_once_and_otherwise_never_changes(
             owner_conn.execute("delete from authorizations")
 
 
-def test_an_authorization_text_must_match_its_hash(
+def test_an_authorization_records_the_key_version_inside_its_sealed_text(
     app_pool: Pool, church: PopulatedChurch, clock: FakeClock
 ) -> None:
     with pytest.raises(errors.CheckViolation), tenant_tx(app_pool, church.church.tenant_id) as conn:
         conn.execute(
-            "insert into authorizations (tenant_id, giver_id, kind, wording_version, text_shown,"
-            " text_sha256, accepted_at) values (%s, %s, 'recurring_card', 'draft-1', %s, %s, %s)",
+            "insert into authorizations (tenant_id, giver_id, kind, wording_version,"
+            " text_sealed, text_key_version, text_sha256, accepted_at)"
+            " values (%s, %s, 'one_time_bank', 'draft-1', %s, 2, %s, %s)",
             (
                 church.church.tenant_id,
                 church.giver_id,
-                "DRAFT. The text shown.",
-                hashlib.sha256(b"DRAFT. Some other text.").digest(),
+                fake_sealed(),  # sealed under key version 1
+                hashlib.sha256(b"DRAFT. The text shown.").digest(),
                 clock.now(),
             ),
         )
@@ -209,24 +210,14 @@ def test_the_database_refuses_illegal_status_moves(
 ) -> None:
     gift = _new_gift(app_pool, church, clock)
     tid = church.church.tenant_id
-
-    def move(conn: Conn, status: str) -> None:
-        conn.execute(
-            "update gifts set status = %(status)s,"
-            " succeeded_at = case when %(status)s = 'succeeded' then %(now)s end,"
-            " effective_date = case when %(status)s = 'succeeded' then %(day)s end"
-            " where id = %(gift)s",
-            {"status": status, "gift": gift, "now": clock.now(), "day": clock.now().date()},
-        )
-
     if refused is None:
         with tenant_tx(app_pool, tid) as conn:
             for status in path:
-                move(conn, status)
+                move_gift(conn, gift, status, clock)  # type: ignore[arg-type]
         return
     with pytest.raises(P0001, match=refused), tenant_tx(app_pool, tid) as conn:
         for status in path:
-            move(conn, status)
+            move_gift(conn, gift, status, clock)  # type: ignore[arg-type]
 
 
 def test_a_status_change_to_the_same_status_is_not_a_move(
@@ -272,11 +263,14 @@ def test_the_second_gift_for_the_same_schedule_and_date_is_refused(
 def test_the_idempotency_key_must_be_derived_from_the_attempt(
     app_pool: Pool, church: PopulatedChurch, clock: FakeClock
 ) -> None:
+    gift = _new_gift(app_pool, church, clock)
     with pytest.raises(errors.CheckViolation), tenant_tx(app_pool, church.church.tenant_id) as conn:
         conn.execute(
-            "insert into gift_attempts (tenant_id, gift_id, attempt_no, idempotency_key,"
-            " started_at) values (%s, %s, 2, 'my-own-label', %s)",
-            (church.church.tenant_id, church.gift_id, clock.now()),
+            "insert into gift_attempts (tenant_id, gift_id, attempt_no, kind,"
+            " provider_account_id, amount_cents, idempotency_key, started_at)"
+            " select tenant_id, id, 1, 'saved_charge', provider_account_id, total_cents,"
+            " 'my-own-label', %s from gifts where id = %s",
+            (clock.now(), gift),
         )
 
 
@@ -442,9 +436,7 @@ def test_schedules_need_the_anchors_their_cadence_uses(
 ) -> None:
     tid = church.church.tenant_id
     with tenant_tx(app_pool, tid) as conn:
-        pm = insert_payment_method(conn, tid, church.giver_id, clock)
-        auth = insert_authorization(conn, tid, church.giver_id, pm, clock)
-        schedule = insert_schedule(conn, tid, church.giver_id, church.fund_id, pm, auth, clock)
+        schedule = insert_schedule(conn, tid, church.giver_id, church.fund_id, clock)
     with pytest.raises(errors.CheckViolation), tenant_tx(app_pool, tid) as conn:
         conn.execute("update schedules set cadence = 'weekly' where id = %s", (schedule,))
     with pytest.raises(errors.CheckViolation), tenant_tx(app_pool, tid) as conn:

@@ -34,7 +34,7 @@ EXPECTED: dict[str, tuple[set[str], str | set[str]]] = {
     "funds": ({S, INS, U}, ALL_COLUMNS),
     "givers": ({S, INS, U}, ALL_COLUMNS),
     "payment_methods": ({S, INS, U}, ALL_COLUMNS),
-    "authorizations": ({S, INS}, {"revoked_at", "revoked_reason"}),
+    "authorizations": ({S, INS}, {"payment_method_id", "revoked_at", "revoked_reason_code"}),
     "schedules": ({S, INS, U}, ALL_COLUMNS),
     "gifts": ({S, INS, U}, ALL_COLUMNS),
     "gift_attempts": ({S, INS, U}, ALL_COLUMNS),
@@ -68,6 +68,7 @@ EXPECTED: dict[str, tuple[set[str], str | set[str]]] = {
     ),
     "rate_buckets": ({S, INS, U, D}, ALL_COLUMNS),
     "scheduler_runs": ({S, INS, U}, ALL_COLUMNS),
+    "unmatched_payments": ({S, INS}, {"status", "resolution_code", "resolved_at", "resolved_by"}),
 }
 
 APPEND_ONLY = {"gift_events", "adjustments", "audit_log", "month_signoffs", "authorizations"}

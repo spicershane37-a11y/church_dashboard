@@ -190,6 +190,21 @@ class MethodKind(StrEnum):
     BANK = "bank"  # US bank account debit (ACH)
 
 
+class CardBrand(StrEnum):
+    """Card networks, as stored in ``payment_methods.card_brand`` and ``gifts.card_brand``.
+    Anything else the processor reports is ``other``. A bank's name is never stored in
+    plain text (decision D27): it is sealed (``SealPurpose.BANK_NAME``)."""
+
+    VISA = "visa"
+    MASTERCARD = "mastercard"
+    AMEX = "amex"
+    DISCOVER = "discover"
+    DINERS = "diners"
+    JCB = "jcb"
+    UNIONPAY = "unionpay"
+    OTHER = "other"
+
+
 class Funding(StrEnum):
     """Card funding type. Stripe's ``prepaid`` and anything else are recorded as ``unknown``.
     Bank accounts are always ``unknown``."""

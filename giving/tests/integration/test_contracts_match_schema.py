@@ -8,7 +8,7 @@ from enum import StrEnum
 
 import pytest
 
-from giving.contracts import authz, email, ledger, provider, states
+from giving.contracts import authz, email, ledger, provider, reasons, states
 from giving.db.pool import Conn
 
 # (table, column) -> the enumeration its CHECK constraint must equal
@@ -47,6 +47,18 @@ VOCABULARIES: dict[tuple[str, str], type[StrEnum] | frozenset[str]] = {
     ("outbox_emails", "status"): email.OutboxStatus,
     ("rate_check", "state"): states.RateState,
     ("scheduler_runs", "outcome"): states.SchedulerRunOutcome,
+    ("service_switches", "reason_code"): reasons.SwitchReason,
+    ("payment_methods", "card_brand"): provider.CardBrand,
+    ("authorizations", "revoked_reason_code"): reasons.RevocationReason,
+    ("gifts", "funding"): provider.Funding,
+    ("gifts", "card_brand"): provider.CardBrand,
+    ("gift_attempts", "kind"): ledger.AttemptKind,
+    ("gift_attempts", "failure_code"): provider.FailureCode,
+    ("gift_events", "reason_code"): reasons.GiftEventReason,
+    ("unmatched_payments", "reason_code"): reasons.UnmatchedReason,
+    ("unmatched_payments", "resolution_code"): reasons.UnmatchedResolution,
+    ("unmatched_payments", "status"): states.UnmatchedStatus,
+    ("schedules", "method_kind"): provider.MethodKind,
 }
 
 # A constraint that is exactly "column IN (...)": the column's vocabulary.

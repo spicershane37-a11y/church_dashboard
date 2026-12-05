@@ -25,7 +25,7 @@ CHURCH_TABLES = {
     "payment_methods", "authorizations", "schedules", "gifts", "gift_attempts", "gift_events",
     "adjustments", "provider_events", "payouts", "payout_lines", "month_signoffs", "users",
     "user_roles", "login_tokens", "sessions", "audit_log", "outbox_emails", "statements",
-    "rate_check", "rate_buckets", "scheduler_runs",
+    "rate_check", "rate_buckets", "scheduler_runs", "unmatched_payments",
 }  # fmt: skip
 
 
