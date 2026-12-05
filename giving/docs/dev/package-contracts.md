@@ -203,50 +203,93 @@ The order works top to bottom; there is no cycle. `tests/fixtures/real_stack.py`
 this (with `FakeProviderRegistry` and a buffer for the console).
 
 ```python
-clock  = SystemClock()                                         # core
-pool   = make_pool(config.database_url)                        # db
-vault  = LocalKeyVault.from_spec(env["GIVING_MASTER_KEYS"])    # P02
-from giving.vault import seal, open_sealed, blind_index         # P02 functions
+clock = SystemClock()  # core
+pool = make_pool(config.database_url)  # db
+vault = LocalKeyVault.from_spec(env["GIVING_MASTER_KEYS"])  # P02
+from giving.vault import seal, open_sealed, blind_index  # P02 functions
 
-audit  = AuditWriter(seal=seal)                                # P10 (pass this one everywhere)
-from giving.authz import decide                                # P10, pure
-roles  = Roles(audit=audit, vault=vault)                       # P10
+audit = AuditWriter(seal=seal)  # P10 (pass this one everywhere)
+from giving.authz import decide  # P10, pure
 
-tenancy = Tenancy()                                            # P01 (fix phase: + first keys)
-givers  = Givers()                                             # P02
-ledger  = Ledger(seal=seal, open_sealed=open_sealed)           # P03
+roles = Roles(audit=audit, vault=vault)  # P10
 
-factory  = DefaultProviderFactory(vault=vault, open_sealed=open_sealed, audit=audit,
-                                  clock=clock, fakes=None)     # P04; tests: FakeProviderRegistry
-accounts = ProviderAccounts(vault=vault, seal=seal, factory=factory)            # P04
-church_admin = ChurchAdmin(tenancy=tenancy, decide=decide, audit=audit, vault=vault,
-                           accounts=accounts)                  # P01
+tenancy = Tenancy()  # P01 (fix phase: + first keys)
+givers = Givers()  # P02
+ledger = Ledger(seal=seal, open_sealed=open_sealed)  # P03
+
+factory = DefaultProviderFactory(
+    vault=vault, open_sealed=open_sealed, audit=audit, clock=clock, fakes=None
+)  # P04; tests: FakeProviderRegistry
+accounts = ProviderAccounts(vault=vault, seal=seal, factory=factory)  # P04
+church_admin = ChurchAdmin(
+    tenancy=tenancy, decide=decide, audit=audit, vault=vault, accounts=accounts
+)  # P01
 
 links = BaseUrlLinks(config.public_base_url, slugs=SlugLookupFromTenancy(pool, tenancy))  # I1
-notify_deps = NotifyDeps(givers=givers, ledger=ledger, tenancy=tenancy, decide=decide,
-                         seal=seal, open_sealed=open_sealed, links=links)
-enqueue_email = Outbox(notify_deps)                            # P11: one object, passed everywhere
-delivery   = Delivery(notify_deps, ConsoleSender(dev_stream), clock=clock, vault=vault)
+notify_deps = NotifyDeps(
+    givers=givers,
+    ledger=ledger,
+    tenancy=tenancy,
+    decide=decide,
+    seal=seal,
+    open_sealed=open_sealed,
+    links=links,
+)
+enqueue_email = Outbox(notify_deps)  # P11: one object, passed everywhere
+delivery = Delivery(notify_deps, ConsoleSender(dev_stream), clock=clock, vault=vault)
 statements = Statements(notify_deps, enqueue_email)
 
-limiter = DbRateLimiter(blind_index=blind_index)               # P09
-auth = AuthService(givers=givers, enqueue_email=enqueue_email, seal=seal,
-                   open_sealed=open_sealed, blind_index=blind_index, rate_limiter=limiter)
+limiter = DbRateLimiter(blind_index=blind_index)  # P09
+auth = AuthService(
+    givers=givers,
+    enqueue_email=enqueue_email,
+    seal=seal,
+    open_sealed=open_sealed,
+    blind_index=blind_index,
+    rate_limiter=limiter,
+)
 
-reconciler = Reconciler(pool=pool, clock=clock, providers=factory,
-                        enqueue_email=enqueue_email, vault=vault)          # P08
-scheduler = Scheduler(SchedulerDeps(pool=pool, clock=clock, vault=vault, tenancy=tenancy,
-                                    ledger=ledger, givers=givers, providers=factory,
-                                    enqueue_email=enqueue_email))          # P06
-checkout = CheckoutService(tenancy=tenancy, givers=givers, ledger=ledger, scheduler=scheduler,
-                           reconcile=reconciler, providers=factory, enqueue_email=enqueue_email,
-                           vault=vault, return_urls=HttpsReturnUrls(config.public_base_url),
-                           reads=PgCheckoutReads())                        # P05
-webhooks = WebhookService(pool=pool, providers=factory, clock=clock, vault=vault, ledger=ledger,
-                          checkout=checkout, givers=givers, reconcile=reconciler,
-                          tenancy=tenancy, enqueue_email=enqueue_email,
-                          scheduler=scheduler)                             # P07 (fix phase adds scheduler=)
-totals, deposits = ..., ...                                    # P10 (fix phase), with ledger and reconciler
+reconciler = Reconciler(
+    pool=pool, clock=clock, providers=factory, enqueue_email=enqueue_email, vault=vault
+)  # P08
+scheduler = Scheduler(
+    SchedulerDeps(
+        pool=pool,
+        clock=clock,
+        vault=vault,
+        tenancy=tenancy,
+        ledger=ledger,
+        givers=givers,
+        providers=factory,
+        enqueue_email=enqueue_email,
+    )
+)  # P06
+checkout = CheckoutService(
+    tenancy=tenancy,
+    givers=givers,
+    ledger=ledger,
+    scheduler=scheduler,
+    reconcile=reconciler,
+    providers=factory,
+    enqueue_email=enqueue_email,
+    vault=vault,
+    return_urls=HttpsReturnUrls(config.public_base_url),
+    reads=PgCheckoutReads(),
+)  # P05
+webhooks = WebhookService(
+    pool=pool,
+    providers=factory,
+    clock=clock,
+    vault=vault,
+    ledger=ledger,
+    checkout=checkout,
+    givers=givers,
+    reconcile=reconciler,
+    tenancy=tenancy,
+    enqueue_email=enqueue_email,
+    scheduler=scheduler,
+)  # P07 (fix phase adds scheduler=)
+totals, deposits = ..., ...  # P10 (fix phase), with ledger and reconciler
 ```
 
 Dependency graph (edges = "needs"): P10 → P02 (and P03, P08 for totals and deposits); P01 →
