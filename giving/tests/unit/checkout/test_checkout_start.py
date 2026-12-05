@@ -209,6 +209,23 @@ def test_a_giver_who_is_not_active_cannot_start_a_gift(world: World) -> None:
     assert len(world.ledger.gifts) == 1
 
 
+def test_a_giver_disabled_after_their_customer_was_made_cannot_start(world: World) -> None:
+    """The gift's own transaction checks the giver again: one disabled between the customer
+    step (decision 5) and the gift starts nothing."""
+    real = world.provider.create_customer
+
+    def disabled_meanwhile(*, reference: str, idempotency_key: str) -> str:
+        made = real(reference=reference, idempotency_key=idempotency_key)
+        (giver_id,) = world.givers.givers
+        world.givers.set_status(giver_id, GiverStatus.DISABLED)
+        return made
+
+    world.provider.create_customer = disabled_meanwhile  # type: ignore[method-assign]
+    with pytest.raises(InvalidInput):
+        world.service.start(world.tenant_id, one_time(world), at=EPOCH)
+    assert world.ledger.gifts == {}
+
+
 def test_a_page_that_is_not_https_is_never_used(world: World) -> None:
     world.provider.url_scheme = "http://"
     with pytest.raises(ProviderError):

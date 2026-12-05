@@ -5,6 +5,7 @@ completion path, unmatched payments, failures and "try later" (BUILD.md P07)."""
 from __future__ import annotations
 
 import itertools
+from dataclasses import replace
 from datetime import date, timedelta
 
 import pytest
@@ -423,6 +424,27 @@ def test_a_completed_checkout_goes_to_the_checkout_package(world: World) -> None
         payment_ref=pay.ref)))  # fmt: skip
     assert reply.outcome == "applied"
     assert world.checkout.calls == [f"{gift.checkout_ref}:complete"]
+    assert world.gift_status(gift.id) == "succeeded"
+
+
+def test_a_completed_page_with_no_saved_method_is_read_ahead_without_one(world: World) -> None:
+    """R5 read-ahead: a page and payment that name no saved method fetch nothing more."""
+    gift = world.checkout_gift()
+    pay = _pay(world, gift, PaymentStatus.SUCCEEDED)
+    assert pay.payment is not None
+    world.processor.put(replace(pay, payment=replace(pay.payment, payment_method_ref=None)))
+    page = checkout_obj(
+        gift.checkout_ref or "",
+        gift_id=gift.id,
+        status=CheckoutStatus.COMPLETE,
+        amount=5000,
+        payment_ref=pay.ref,
+    )
+    assert page.checkout is not None
+    page = replace(page, checkout=replace(page.checkout, payment_method_ref=None))
+    reply = world.receive(world.processor.emit("checkout.session.completed", page))
+    assert reply.outcome == "applied"
+    assert "pm_FAKE000001" not in world.processor.fetches
     assert world.gift_status(gift.id) == "succeeded"
 
 

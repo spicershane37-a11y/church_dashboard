@@ -9,6 +9,7 @@ from datetime import timedelta
 
 import pytest
 
+from giving.audit import AuditWriter
 from giving.auth import AuthService
 from giving.auth.tokens import token_hash
 from giving.contracts.authz import Principal, PrincipalKind, Role
@@ -209,3 +210,15 @@ def test_an_officer_role_not_yet_in_effect_does_not_count(kit: Kit) -> None:
         )
     with pytest.raises(PermissionDenied):
         _reset(kit, church, target.user_id, _officer(church, later))
+
+
+def test_a_service_built_without_an_audit_writer_uses_the_vaults_seal(kit: Kit) -> None:
+    """The wiring passes the shared writer (``audit=``); built without one, the service makes
+    its own over the same chain (P09's default), never none."""
+    stack = kit.stack
+    bare = AuthService(
+        givers=stack.givers, enqueue_email=stack.outbox, seal=kit.auth._seal,
+        open_sealed=kit.auth._open, blind_index=kit.auth._blind_index,
+        rate_limiter=stack.limiter,
+    )  # fmt: skip
+    assert isinstance(bare._audit, AuditWriter)

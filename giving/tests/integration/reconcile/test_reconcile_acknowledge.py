@@ -12,6 +12,7 @@ from typing import cast
 import psycopg
 import pytest
 
+from giving.contracts.authz import Principal, PrincipalKind
 from giving.contracts.provider import PayoutLine, PayoutStatus
 from giving.contracts.provider import PayoutLineCategory as C
 from giving.contracts.reasons import LineAcknowledgement
@@ -270,6 +271,12 @@ def test_a_status_change_is_acknowledged_once(world: World) -> None:
 
     with pytest.raises(InvalidInput):
         answer(officer, b"")
+    system = Principal(kind=PrincipalKind.SYSTEM, tenant_id=church.tenant_id, label="tests")
+    with pytest.raises(InvalidInput), tenant_tx(world.pool, church.tenant_id) as conn:
+        world.reconciler.acknowledge_status_change(  # a person's answer, never the program's
+            conn, change, code=LineAcknowledgement.PAYOUT_FAILED, note_sealed=NOTE,
+            by=system, at=world.clock.now(),
+        )  # fmt: skip
     stranger = world.officer(world.church())
     with pytest.raises(Conflict):
         answer(stranger)

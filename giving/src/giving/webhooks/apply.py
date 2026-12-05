@@ -276,13 +276,10 @@ class EventApplier:
         if method_ref is None:
             return CheckoutReadAhead(payment=payment)
         found = ctx.fetched.get((METHOD, method_ref))
-        if found is None:
-            raise NeedsFetch((METHOD, method_ref))
         if isinstance(found, MethodUnreadable):
             return CheckoutReadAhead(payment=payment, method_error=found.code)
-        if not isinstance(found, PaymentMethodState):
-            raise Conflict("the processor returned another kind of object than asked for")
-        return CheckoutReadAhead(payment=payment, method=found)
+        method = self._fetched(ctx, METHOD, method_ref, PaymentMethodState)
+        return CheckoutReadAhead(payment=payment, method=method)
 
     # --- Payments ---------------------------------------------------------------------------
 
