@@ -11,7 +11,8 @@ import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
-from giving.contracts.authz import Action, ChurchPolicy, Role
+from giving.contracts.audit import canonical_json
+from giving.contracts.authz import POLICY_FLOOR, Action, ChurchPolicy, Role
 from giving.contracts.ledger import Cadence
 from giving.contracts.reasons import SwitchReason
 from giving.contracts.settings import ChurchProfile, Features, FeeRate, FeeRates, Limits
@@ -21,7 +22,6 @@ from giving.core.errors import InvalidInput
 from giving.core.money import BasisPoints, Cents
 from giving.tenancy.rules import (
     CHURCH_STATUS_MOVES,
-    POLICY_KEYS,
     BlockReason,
     block_reason,
     check_display_name,
@@ -31,7 +31,9 @@ from giving.tenancy.rules import (
     check_switch_reason,
     check_time_zone_here,
     checked_json,
-    read_policy,
+    fee_rate_changes,
+    known,
+    policy_changes,
     switches_from_rows,
 )
 from tests.fixtures.factories import church_profile
@@ -164,16 +166,107 @@ def test_a_setting_that_reads_back_different_is_refused() -> None:
         checked_json(profile)
 
 
+def test_a_policy_forced_to_lock_officers_out_is_refused() -> None:
+    """Decision 18 (review T4): the contract refuses it, and so does storing it."""
+    for action in POLICY_FLOOR:
+        with pytest.raises(InvalidInput, match="officers"):
+            ChurchPolicy(narrow={Role.OFFICER: frozenset({action})})
+        policy = ChurchPolicy()
+        object.__setattr__(policy, "narrow", {Role.OFFICER: frozenset({action})})
+        with pytest.raises(InvalidInput, match="officers"):
+            checked_json(policy)
+
+
+@pytest.mark.parametrize(
+    "rate",
+    [
+        {"card": FeeRate(BasisPoints(501), Cents(30))},
+        {"card": FeeRate(BasisPoints(290), Cents(101))},
+        {"bank": FeeRate(BasisPoints(201), Cents(0))},
+        {"bank": FeeRate(BasisPoints(80), Cents(0), Cents(1_001))},
+    ],
+)
+def test_fee_rates_forced_above_the_limits_are_refused(rate: dict[str, FeeRate]) -> None:
+    """Decision 10 (review T3)."""
+    with pytest.raises(InvalidInput, match="refused"):
+        FeeRates(**rate)
+    rates = FeeRates()
+    for name, value in rate.items():
+        object.__setattr__(rates, name, value)
+    with pytest.raises(InvalidInput, match="refused"):
+        checked_json(rates)
+
+
 def test_a_stored_policy_must_have_exactly_its_keys() -> None:
+    """Strict since contract-gaps 56, in the contract itself; P01 reads only through it."""
     good = ChurchPolicy().to_json()
-    assert set(good) == POLICY_KEYS
-    assert read_policy(good) == ChurchPolicy()
     with pytest.raises(InvalidInput, match="keys"):
-        read_policy({**good, "small_group_floor": 1})
-    missing = dict(good)
-    del missing["signoffs_required"]
-    with pytest.raises(InvalidInput, match="keys"):
-        read_policy(missing)
+        ChurchPolicy.from_json({**good, "small_group_floor": 1})
+
+
+# --- What a settings change did, as codes (review T8) -------------------------------------
+
+
+def test_a_policy_change_is_listed_action_by_action() -> None:
+    before = ChurchPolicy(
+        widen={Role.REVIEWER: frozenset({Action.VIEW_TOTALS})},
+        narrow={Role.LEADER: frozenset({Action.VIEW_TOTALS, Action.VIEW_DEPOSITS})},
+    )
+    after = ChurchPolicy(
+        widen={Role.LEADER: frozenset({Action.VIEW_DEPOSITS, Action.LOOK_UP_GIVER})},
+        narrow={Role.LEADER: frozenset({Action.VIEW_DEPOSITS})},
+        reviewer_enabled=True,
+        small_group_threshold=5,
+        signoffs_required=2,
+    )
+    assert policy_changes(before, after) == [
+        "policy.widen.leader+look_up_giver",
+        "policy.widen.leader+view_deposits",
+        "policy.widen.reviewer-view_totals",
+        "policy.narrow.leader-view_totals",
+        "policy.reviewer_enabled:false>true",
+        "policy.small_group_threshold:3>5",
+        "policy.signoffs_required:1>2",
+    ]
+    assert policy_changes(after, after) == []
+    assert policy_changes(ChurchPolicy(), ChurchPolicy()) == []
+
+
+def test_a_fee_rate_change_is_listed_in_basis_points_and_cents() -> None:
+    after = FeeRates(
+        card=FeeRate(BasisPoints(220), Cents(30)),
+        bank=FeeRate(BasisPoints(80), Cents(0), None),
+    )
+    assert fee_rate_changes(FeeRates(), after) == [
+        "fee_rates.card.pct_bp:290>220",
+        "fee_rates.bank.cap_cents:500>none",
+    ]
+    assert fee_rate_changes(after, FeeRates()) == [
+        "fee_rates.card.pct_bp:220>290",
+        "fee_rates.bank.cap_cents:none>500",
+    ]
+    assert fee_rate_changes(after, after) == []
+
+
+def test_the_change_codes_are_audit_data() -> None:
+    """Every code passes ``canonical_json`` (no spaces, no ``@``; decision D27)."""
+    widest = ChurchPolicy(
+        widen={role: frozenset(Action) - frozenset(POLICY_FLOOR) for role in Role
+               if role is not Role.GIVER},
+    )  # fmt: skip
+    codes = policy_changes(ChurchPolicy(), widest)
+    assert codes
+    canonical_json({"changed": codes})
+
+
+# --- Values from outside become members or InvalidInput (review T10) ------------------------
+
+
+def test_an_unknown_value_is_invalid_input() -> None:
+    assert known(TenantStatus, "active", "status") is TenantStatus.ACTIVE
+    assert known(SwitchReason, SwitchReason.TEST, "reason") is SwitchReason.TEST
+    with pytest.raises(InvalidInput, match="unknown status"):
+        known(TenantStatus, "deleted", "status")
 
 
 # --- Switches and the gate -------------------------------------------------------------------

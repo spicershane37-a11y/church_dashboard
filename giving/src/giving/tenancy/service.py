@@ -2,19 +2,27 @@
 """``Tenancy``: P01's implementation of ``contracts.tenancy.TenancyApi``.
 
 Churches, their settings, the church and global off switches, and the one gate every
-package calls before taking money (``require_giving_enabled``). It holds no state: every
-call works in the transaction it is given, and every time it writes comes from the caller's
-injected clock (``at``).
+package calls before taking money (``require_giving_enabled``). It holds no state but the
+``FirstChurchKeys`` it is built with: every call works in the transaction it is given, and
+every time it writes comes from the caller's injected clock (``at``).
 
 What it adds to the contract, each for a stated reason:
 
 * A setting is stored only after it has passed its type's ``from_json`` on exactly the JSON
   that is written (``rules.checked_json``); a stored setting is read back the same way.
-* ``set_status`` in a church's own transaction allows only ``rules.CHURCH_STATUS_MOVES``:
-  the database lets a church move itself along any allowed transition, which would let a
-  suspended church lift its own suspension. Every ``set_status`` first takes a per-church
-  transaction lock (``repository.STATUS_LOCK``), so the status the church's check reads
-  cannot be changed underneath it by an operator's change still in flight.
+* ``set_status`` in a church's own transaction allows only ``rules.CHURCH_STATUS_MOVES``,
+  checked here **and** by the database function (migration 0002, review T6): the check here
+  refuses before the database is asked, and the database's own refusal becomes the same
+  ``PermissionDenied`` for a caller that goes round this class. Every ``set_status`` first
+  takes the church's ``LockName.TENANT_STATUS`` transaction lock, so the status the church's
+  check reads cannot be changed underneath it by an operator's change still in flight.
+* ``require_giving_enabled`` locks the church's settings row ``for share`` (review T7): a
+  change to the church's own switches waits until every transaction that already passed the
+  gate has ended, so the caller must keep that transaction open until its gift row is
+  written. The **global** switches stay point-in-time: an operator's switch that commits
+  after a charge's transaction passed the gate does not stop that one charge.
+* The time zone cannot change once the church has a succeeded gift (review T9): every "which
+  day" and "which year" of a gift already given would move.
 * The service-scope functions refuse to run in a church's transaction (``PermissionDenied``)
   instead of quietly answering for that one church, or changing nothing.
 """
@@ -31,7 +39,7 @@ from giving.contracts.authz import ChurchPolicy
 from giving.contracts.reasons import SwitchReason
 from giving.contracts.settings import ChurchProfile, Features, FeeRates, Limits
 from giving.contracts.states import GlobalSwitch, TenantStatus
-from giving.contracts.tenancy import Switches, TenantRecord, TenantSettings
+from giving.contracts.tenancy import FirstChurchKeys, Switches, TenantRecord, TenantSettings
 from giving.core.errors import (
     Conflict,
     InvalidInput,
@@ -52,18 +60,34 @@ from giving.tenancy.rules import (
     check_switch_reason,
     check_time_zone_here,
     checked_json,
-    read_policy,
+    known,
     switches_from_rows,
 )
 
 _NO_CHURCH = "no church in this transaction"
+_OPERATOR_ONLY = "only the operator can make this status change"
+NOT_READY_TO_ACTIVATE = (
+    "a church becomes active only with a verified, safe processor account, a complete"
+    " profile, its data keys and at least one active officer"
+)
+TIME_ZONE_FIXED = (
+    "the time zone cannot change once the church has received a gift: the day and year of"
+    " every gift already given would move"
+)
 
 
-# FIX-PHASE(tenancy): implement TenancyApi.tenant_by_id and churches_for_jobs (decision 28);
-#   create_church makes the first keys (decision 26).
 class Tenancy:
     """``TenancyApi`` (P01). Errors: ``NotFound``, ``SwitchedOff``, ``Conflict``,
-    ``InvalidInput``, and ``PermissionDenied`` for a call made in the wrong scope."""
+    ``InvalidInput``, and ``PermissionDenied`` for a call made in the wrong scope or a status
+    change the church may not make itself.
+
+    ``first_keys`` makes each new church's first data keys in ``create_church``'s transaction
+    (decision 26); the program is always built with P02's. Built without it, ``create_church``
+    makes a church with no keys, which the database refuses to activate until
+    ``ensure_church_keys`` has given it some (migration 0002); only tests build it so."""
+
+    def __init__(self, first_keys: FirstChurchKeys | None = None) -> None:
+        self._first_keys = first_keys
 
     # --- Reading -------------------------------------------------------------------------
 
@@ -83,7 +107,7 @@ class Tenancy:
         row = repo.policy(conn)
         if row is None:
             raise NotFound(_NO_CHURCH)
-        return read_policy(row[0])
+        return ChurchPolicy.from_json(row[0])
 
     def get_profile(self, conn: Conn) -> ChurchProfile:
         row = repo.profile(conn)
@@ -95,13 +119,13 @@ class Tenancy:
         return switches_from_rows(repo.switch_rows(conn))
 
     def require_giving_enabled(self, conn: Conn, *, recurring: bool = False) -> TenantSettings:
-        status = repo.own_status(conn)
-        if status is None:
+        row = repo.settings_and_status_for_share(conn)
+        if row is None:
             raise NotFound(_NO_CHURCH)
-        settings = self.get_settings(conn)
+        settings, status = _settings(row[:-1]), TenantStatus(row[-1])
         reason = block_reason(
             self.switches(conn),
-            TenantStatus(status),
+            status,
             giving_enabled=settings.giving_enabled,
             recurring_paused=settings.recurring_paused,
             recurring=recurring,
@@ -128,6 +152,8 @@ class Tenancy:
         values: dict[str, object] = {}
         if time_zone is not None:
             values["time_zone"] = self._checked_time_zone(conn, time_zone)
+            if time_zone != self.get_settings(conn).time_zone and repo.has_succeeded_gift(conn):
+                raise Conflict(TIME_ZONE_FIXED)
         for name, value in (
             ("profile", profile),
             ("policy", policy),
@@ -163,7 +189,7 @@ class Tenancy:
         self, conn: Conn, tenant_id: TenantId, status: TenantStatus, *, at: datetime
     ) -> None:
         check_instant(at)
-        status = TenantStatus(status)
+        status = known(TenantStatus, status, "church status")
         if repo.is_service(conn):
             repo.lock_status(conn, tenant_id)
         else:
@@ -173,17 +199,17 @@ class Tenancy:
             # Read again under the lock: an operator's change may have committed meanwhile.
             current = self.get_tenant(conn).status
             if (current, status) not in CHURCH_STATUS_MOVES:
-                raise PermissionDenied("only the operator can make this status change")
+                raise PermissionDenied(_OPERATOR_ONLY)
         try:
             repo.set_tenant_status(conn, tenant_id, status.value, at)
         except pg.NoDataFound as exc:
             raise NotFound("no such church") from exc
+        except pg.InsufficientPrivilege as exc:
+            # The database's own rule (migration 0002), for a caller that skipped the one above.
+            raise PermissionDenied(_OPERATOR_ONLY) from exc
         except pg.RaiseException as exc:
             if status is TenantStatus.ACTIVE and "becomes active only" in str(exc):
-                raise Conflict(
-                    "a church becomes active only with a verified, safe processor account"
-                    " and a complete profile"
-                ) from exc
+                raise Conflict(NOT_READY_TO_ACTIVATE) from exc
             raise Conflict("this church status change is not allowed") from exc
 
     # --- Service scope -------------------------------------------------------------------
@@ -208,36 +234,56 @@ class Tenancy:
         check_display_name(display_name)
         self._checked_time_zone(conn, time_zone)
         try:
-            new_id = repo.create_tenant(
-                conn,
-                slug=slug,
-                display_name=display_name,
-                time_zone=time_zone,
-                profile=checked_json(profile or ChurchProfile()),
-                policy=checked_json(policy or ChurchPolicy()),
-                features=checked_json(features or Features()),
-                fee_rates=checked_json(fee_rates or FeeRates()),
-                limits=checked_json(limits or Limits()),
-                at=at,
+            new_id = TenantId(
+                repo.create_tenant(
+                    conn,
+                    slug=slug,
+                    display_name=display_name,
+                    time_zone=time_zone,
+                    profile=checked_json(profile or ChurchProfile()),
+                    policy=checked_json(policy or ChurchPolicy()),
+                    features=checked_json(features or Features()),
+                    fee_rates=checked_json(fee_rates or FeeRates()),
+                    limits=checked_json(limits or Limits()),
+                    at=at,
+                )
             )
         except pg.UniqueViolation as exc:
             raise Conflict("that church address is already taken") from exc
         except pg.CheckViolation as exc:
             raise InvalidInput("the database refused these church settings") from exc
-        return TenantId(new_id)
+        if self._first_keys is not None:
+            # Decision 26: in this same transaction, so a failure here leaves no church.
+            kek_id, kek_version, seal_wrapped, index_wrapped = self._first_keys(new_id)
+            repo.add_first_church_keys(
+                conn,
+                new_id,
+                kek_id=kek_id,
+                kek_version=kek_version,
+                seal_wrapped=seal_wrapped,
+                index_wrapped=index_wrapped,
+                at=at,
+            )
+        return new_id
+
+    def tenant_by_id(self, conn: Conn, tenant_id: TenantId) -> TenantRecord | None:
+        self._require_service(conn)
+        row = repo.tenant_by_id(conn, tenant_id)
+        return None if row is None else _tenant(row)
 
     def tenant_by_slug(self, conn: Conn, slug: str) -> TenantRecord | None:
         self._require_service(conn)
-        try:
-            check_slug(slug)
-        except InvalidInput:
-            return None
         row = repo.tenant_by_slug(conn, slug)
         return None if row is None else _tenant(row)
 
-    def active_tenants(self, conn: Conn) -> list[TenantId]:
+    def churches_for_jobs(self, conn: Conn, *, charging: bool) -> list[TenantId]:
         self._require_service(conn)
-        return [TenantId(tenant_id) for tenant_id in repo.active_tenant_ids(conn)]
+        if not isinstance(charging, bool):
+            raise InvalidInput("charging must be true or false")
+        return [TenantId(tid) for tid in repo.church_ids_for_jobs(conn, charging=charging)]
+
+    def active_tenants(self, conn: Conn) -> list[TenantId]:
+        return self.churches_for_jobs(conn, charging=True)
 
     def set_global_switch(
         self,
@@ -249,10 +295,14 @@ class Tenancy:
         changed_by: str,
         at: datetime,
     ) -> None:
+        """The operator's switch. Turning ``all_giving`` off also skips that day's recurring
+        gifts for good (decision 35); the operator's command (I1) writes ``switch.global`` to
+        every non-closed church's audit log."""
         self._require_service(conn)
         check_instant(at)
         check_label(changed_by)
-        switch, reason = GlobalSwitch(switch), SwitchReason(reason)
+        switch = known(GlobalSwitch, switch, "switch")
+        reason = known(SwitchReason, reason, "switch reason")
         check_switch_reason(off=off, reason=reason)
         if not isinstance(off, bool):
             raise InvalidInput("off must be true or false")
@@ -316,7 +366,7 @@ def _settings(row: tuple[Any, ...]) -> TenantSettings:
         tenant_id=TenantId(tenant_id),
         time_zone=time_zone,
         profile=ChurchProfile.from_json(profile),
-        policy=read_policy(policy),
+        policy=ChurchPolicy.from_json(policy),
         features=Features.from_json(features),
         fee_rates=FeeRates.from_json(fee_rates),
         limits=Limits.from_json(limits),

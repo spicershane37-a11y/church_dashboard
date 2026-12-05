@@ -18,8 +18,9 @@ from datetime import datetime
 from enum import StrEnum
 from typing import Final, Protocol, Self
 
-from giving.contracts.authz import ChurchPolicy
+from giving.contracts.authz import Action, ChurchPolicy, Role
 from giving.contracts.reasons import SwitchReason
+from giving.contracts.settings import FeeRates
 from giving.contracts.states import GlobalSwitch, TenantStatus
 from giving.contracts.tenancy import Switches
 from giving.core.clock import zone
@@ -33,13 +34,6 @@ LABEL_PATTERN: Final = re.compile(r"^[a-z][a-z0-9_.-]{0,63}$")
 """An operator or system label (``service_switches.changed_by``)."""
 
 MAX_DISPLAY_NAME: Final = 200
-
-POLICY_KEYS: Final = frozenset(
-    {"version", "widen", "narrow", "reviewer_enabled", "small_group_threshold"}
-    | {"signoffs_required"}
-)
-"""Exactly the keys ``ChurchPolicy.to_json`` writes. ``ChurchPolicy.from_json`` itself
-tolerates missing and unknown keys; P01 refuses both, like every other settings type."""
 
 CHURCH_STATUS_MOVES: Final[frozenset[tuple[TenantStatus, TenantStatus]]] = frozenset(
     {
@@ -118,21 +112,59 @@ def checked_json[T: _Setting](value: T) -> dict[str, object]:
     parsed = type(value).from_json(dict(value.to_json()))
     if parsed != value:
         raise InvalidInput(f"{type(value).__name__} does not survive being stored")
-    if isinstance(parsed, ChurchPolicy):
-        check_policy_keys(parsed.to_json())
     return dict(parsed.to_json())
 
 
-def check_policy_keys(data: Mapping[str, object]) -> None:
-    """Refuse a stored policy with missing or unknown keys (see ``POLICY_KEYS``)."""
-    if set(data) != POLICY_KEYS:
-        raise InvalidInput("policy: unexpected or missing keys")
+def known[E: StrEnum](kind: type[E], value: str, label: str) -> E:
+    """``value`` as a member of ``kind``, or ``InvalidInput`` (review T10: the operator's
+    command line passes plain text, and a bad value is bad input, not a program error)."""
+    try:
+        return kind(value)
+    except ValueError as exc:
+        raise InvalidInput(f"unknown {label}") from exc
 
 
-def read_policy(data: Mapping[str, object]) -> ChurchPolicy:
-    """A stored policy, strictly: exact keys, then ``ChurchPolicy.from_json``."""
-    check_policy_keys(data)
-    return ChurchPolicy.from_json(data)
+def _code(value: object) -> str:
+    if value is None:
+        return "none"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return str(value)
+
+
+def policy_changes(before: ChurchPolicy, after: ChurchPolicy) -> list[str]:
+    """What a policy change did, as codes only (review T8), for the ``changed`` list of a
+    ``settings.update`` audit entry: ``policy.widen.leader+view_deposits`` (an action added
+    to a role's widening), ``policy.narrow.reviewer-view_totals`` (removed), and
+    ``policy.small_group_threshold:3>5`` (a value, before and after). Empty if equal."""
+    changes: list[str] = []
+    for table in ("widen", "narrow"):
+        old_table: Mapping[Role, frozenset[Action]] = getattr(before, table)
+        new_table: Mapping[Role, frozenset[Action]] = getattr(after, table)
+        for role in sorted(set(old_table) | set(new_table)):
+            old = old_table.get(role, frozenset())
+            new = new_table.get(role, frozenset())
+            changes += [f"policy.{table}.{role.value}+{a.value}" for a in sorted(new - old)]
+            changes += [f"policy.{table}.{role.value}-{a.value}" for a in sorted(old - new)]
+    for name in ("reviewer_enabled", "small_group_threshold", "signoffs_required"):
+        was, now = getattr(before, name), getattr(after, name)
+        if was != now:
+            changes.append(f"policy.{name}:{_code(was)}>{_code(now)}")
+    return changes
+
+
+def fee_rate_changes(before: FeeRates, after: FeeRates) -> list[str]:
+    """What a fee-rate change did, in basis points and cents (review T8):
+    ``fee_rates.card.pct_bp:290>350``, ``fee_rates.bank.cap_cents:500>none``."""
+    changes: list[str] = []
+    for method in ("card", "bank"):
+        was, now = getattr(before, method).to_json(), getattr(after, method).to_json()
+        changes += [
+            f"fee_rates.{method}.{key}:{_code(was[key])}>{_code(now[key])}"
+            for key in ("pct_bp", "fixed_cents", "cap_cents")
+            if was[key] != now[key]
+        ]
+    return changes
 
 
 def switches_from_rows(rows: Iterable[tuple[str, bool]]) -> Switches:
