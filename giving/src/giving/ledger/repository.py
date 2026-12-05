@@ -13,6 +13,8 @@ from collections.abc import Sequence
 from typing import Any, Final
 
 from giving.contracts.ledger import (
+    AdjustmentKind,
+    AdjustmentRecord,
     AttemptKind,
     AttemptRecord,
     AttemptStatus,
@@ -23,6 +25,7 @@ from giving.contracts.ledger import (
 )
 from giving.contracts.provider import FailureCode, MethodKind
 from giving.core.ids import (
+    AdjustmentId,
     AttemptId,
     FundId,
     GiftId,
@@ -31,7 +34,7 @@ from giving.core.ids import (
     ProviderAccountId,
     ScheduleId,
 )
-from giving.core.money import Cents
+from giving.core.money import Cents, SignedCents
 
 type Row = Sequence[Any]
 
@@ -117,14 +120,14 @@ GIFTS_FOR_GIVER_AFTER: Final = (
     " order by created_at desc, id desc limit %s"
 )
 FUND_STATUS: Final = "select status from funds where id = %s"
-# set_checkout_ref and set_next_attempt are given no time (contracts.ledger), and no column
-# may take the database clock, so these two leave updated_at as it was.
-SET_GIFT_CHECKOUT_REF: Final = "update gifts set checkout_ref = %s where id = %s"
+SET_GIFT_CHECKOUT_REF: Final = "update gifts set checkout_ref = %s, updated_at = %s where id = %s"
+# Every open checkout attempt of the gift, whatever it names: one that already names another
+# page is refused by gift_attempts_guard (review ledger M4), never skipped.
 SET_OPEN_ATTEMPT_CHECKOUT_REF: Final = (
     "update gift_attempts set checkout_ref = %s where gift_id = %s and kind = 'checkout'"
-    " and status in ('started', 'unknown', 'processing') and checkout_ref is null"
+    " and status in ('started', 'unknown', 'processing')"
 )
-SET_NEXT_ATTEMPT: Final = "update gifts set next_attempt_on = %s where id = %s"
+SET_NEXT_ATTEMPT: Final = "update gifts set next_attempt_on = %s, updated_at = %s where id = %s"
 MOVE_GIFT: Final = (
     "update gifts set status = %s, updated_at = %s, next_attempt_on = null, payment_ref = %s,"
     " method_kind = %s, payment_method_id = %s, funding = %s, card_brand = %s,"
@@ -158,9 +161,21 @@ def gift_record(row: Row) -> GiftRecord:
 # --- Attempts -------------------------------------------------------------------------------
 
 
-OPEN_ATTEMPT_OF_GIFT: Final = (
+OPEN_ATTEMPTS_OF_GIFT: Final = (
     "select id from gift_attempts where gift_id = %s"
-    " and status in ('started', 'unknown', 'processing')"
+    " and status in ('started', 'unknown', 'processing') order by attempt_no"
+)
+# An attempt that took the money, or carries a payment that might still take it (review
+# ledger M2): after one, a new attempt would be a second key and a second charge.
+MONEY_ATTEMPT_OF_GIFT: Final = (
+    "select 1 from gift_attempts where gift_id = %s and (status = 'succeeded'"
+    " or (payment_ref is not null and status not in ('failed', 'not_sent', 'expired')))"
+    " limit 1"
+)
+# The gift's payment is spent once an attempt that carried it ended without money.
+SPENT_PAYMENT_OF_GIFT: Final = (
+    "select 1 from gift_attempts where gift_id = %s and payment_ref = %s"
+    " and status in ('failed', 'not_sent', 'expired') limit 1"
 )
 LAST_ATTEMPT_NO: Final = "select coalesce(max(attempt_no), 0) from gift_attempts where gift_id = %s"
 INSERT_ATTEMPT: Final = (
@@ -177,7 +192,28 @@ ATTEMPT_BY_ID_FOR_UPDATE: Final = (
     " finished_at, next_check_at, check_count, needs_person, processor_code from"
     " gift_attempts where id = %s for update"
 )
-ATTEMPT_OF_GIFT: Final = "select 1 from gift_attempts where id = %s and gift_id = %s"
+ATTEMPT_BY_ID: Final = (
+    "select"
+    " id, gift_id, attempt_no, kind, provider_account_id, amount_cents, idempotency_key,"
+    " status, checkout_ref, payment_ref, failure_code, started_at, finished_at,"
+    " next_check_at, check_count, needs_person from gift_attempts"
+    " where id = %s"
+)
+LATEST_ATTEMPT: Final = (
+    "select"
+    " id, gift_id, attempt_no, kind, provider_account_id, amount_cents, idempotency_key,"
+    " status, checkout_ref, payment_ref, failure_code, started_at, finished_at,"
+    " next_check_at, check_count, needs_person from gift_attempts"
+    " where gift_id = %s order by attempt_no desc limit 1"
+)
+LATEST_ATTEMPT_OF_KIND: Final = (
+    "select"
+    " id, gift_id, attempt_no, kind, provider_account_id, amount_cents, idempotency_key,"
+    " status, checkout_ref, payment_ref, failure_code, started_at, finished_at,"
+    " next_check_at, check_count, needs_person from gift_attempts"
+    " where gift_id = %s and kind = %s order by attempt_no desc limit 1"
+)
+ATTEMPT_STATUS_OF_GIFT: Final = "select status from gift_attempts where id = %s and gift_id = %s"
 FINISH_ATTEMPT: Final = (
     "update gift_attempts set status = %s, payment_ref = %s, failure_code = %s,"
     " processor_code = %s, finished_at = %s, next_check_at = null, needs_person = false"
@@ -198,7 +234,7 @@ UNKNOWN_ATTEMPTS_DUE: Final = (
     " finished_at, next_check_at, check_count, needs_person from gift_attempts where"
     " status = 'unknown'"
     " and (next_check_at <= %s or (next_check_at is null and not needs_person))"
-    " order by started_at, id"
+    " order by started_at, id limit %s"
 )
 
 
@@ -233,6 +269,34 @@ INSERT_ADJUSTMENT: Final = (
 ADJUSTMENT_BY_REF: Final = (
     "select gift_id, amount_cents from adjustments where kind = %s and processor_ref = %s"
 )
+# Cast back to bigint: sum(bigint) is numeric (decision D7).
+ADJUSTMENTS_SUM_OF_GIFT: Final = (
+    "select coalesce(sum(amount_cents), 0)::bigint from adjustments where gift_id = %s"
+)
+ADJUSTMENTS_OF_GIFT: Final = (
+    "select a.id, a.gift_id, a.kind, a.amount_cents, a.processor_ref, a.effective_date,"
+    " a.recorded_at from adjustments a where a.gift_id = %s order by a.recorded_at, a.id"
+)
+ADJUSTMENTS_OF_PAYMENT: Final = (
+    "select a.id, a.gift_id, a.kind, a.amount_cents, a.processor_ref, a.effective_date,"
+    " a.recorded_at from adjustments a"
+    " join gifts g on g.tenant_id = a.tenant_id and g.id = a.gift_id"
+    " where g.payment_ref = %s order by a.recorded_at, a.id"
+)
+
+
+def adjustment_record(row: Row) -> AdjustmentRecord:
+    return AdjustmentRecord(
+        id=AdjustmentId(row[0]),
+        gift_id=GiftId(row[1]),
+        kind=AdjustmentKind(row[2]),
+        amount_cents=SignedCents(row[3]),
+        processor_ref=row[4],
+        effective_date=row[5],
+        recorded_at=row[6],
+    )
+
+
 INSERT_UNMATCHED: Final = (
     "insert into unmatched_payments (tenant_id, provider_account_id, payment_ref,"
     " amount_cents, claimed_gift_id, reason_code, status, seen_at)"
@@ -301,4 +365,53 @@ from gifts g
 where g.giver_id = %(giver)s and g.status = 'succeeded'
   and g.effective_date >= %(start)s and g.effective_date < %(end)s
 order by g.effective_date, g.created_at, g.id
+"""
+
+# The standard breakdown (decision 12; contracts.ledger.breakdown): what was recorded in
+# (after, until], by the local month it was recorded in. A gift counts by its move to
+# succeeded (the event's occurred_at), a correction by its recorded_at. One row per fund,
+# month and giver, so the caller can keep the exact set of givers behind each cell.
+BREAKDOWN: Final = """
+with recorded as (
+  select g.fund_id, g.giver_id, e.occurred_at as at, g.total_cents as amount
+  from gift_events e
+  join gifts g on g.tenant_id = e.tenant_id and g.id = e.gift_id
+  where e.to_status = 'succeeded'
+    and e.occurred_at >= %(year_start)s and e.occurred_at < %(year_end)s
+    and (%(after)s::timestamptz is null or e.occurred_at > %(after)s::timestamptz)
+    and e.occurred_at <= %(until)s
+  union all
+  select g.fund_id, g.giver_id, a.recorded_at as at, a.amount_cents as amount
+  from adjustments a
+  join gifts g on g.tenant_id = a.tenant_id and g.id = a.gift_id
+  where a.recorded_at >= %(year_start)s and a.recorded_at < %(year_end)s
+    and (%(after)s::timestamptz is null or a.recorded_at > %(after)s::timestamptz)
+    and a.recorded_at <= %(until)s
+)
+select fund_id, extract(month from at at time zone %(zone)s)::integer as month, giver_id,
+       sum(amount)::bigint
+from recorded
+group by fund_id, month, giver_id
+order by fund_id, month, giver_id
+"""
+
+# Gifts not yet settled that could still be dated in a year (decision 11). The money of an
+# unsettled gift is taken by its latest attempt (or, with none yet, the gift as made): a
+# card on the moment the processor takes it, a bank debit on the day it is initiated, a
+# hosted page within its lifetime. So its date lies within UNSETTLED_SLACK of when that
+# attempt started, and the gift counts for every year that window touches: more gifts hold
+# a statement back, never fewer. A created or failed gift whose attempt is open is being
+# charged at this moment, so it counts too.
+UNSETTLED_IN_YEAR: Final = """
+select count(*) from (
+  select coalesce((select max(a.started_at) from gift_attempts a
+                   where a.tenant_id = g.tenant_id and a.gift_id = g.id),
+                  g.created_at) as anchor
+  from gifts g
+  where g.status in ('pending', 'processing', 'unknown')
+     or exists (select 1 from gift_attempts o
+                where o.tenant_id = g.tenant_id and o.gift_id = g.id
+                  and o.status in ('started', 'unknown', 'processing'))
+) unsettled
+where anchor - %(slack)s < %(year_end)s and anchor + %(slack)s >= %(year_start)s
 """

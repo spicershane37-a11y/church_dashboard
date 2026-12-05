@@ -11,6 +11,9 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import threading
+import time
+from collections.abc import Callable
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -144,7 +147,9 @@ class World:
             zone=ZONE,
             payment=payment
             if payment is not None or to is not GiftStatus.SUCCEEDED
-            else card_payment(self.clock.now()),
+            else card_payment(
+                self.clock.now(), amount=self.ledger.get_gift(conn, gift_id).total_cents
+            ),
         )
 
     def start(self, conn: Conn, gift_id: GiftId) -> AttemptRecord:
@@ -226,3 +231,36 @@ def events_of(conn: Conn, gift_id: GiftId) -> list[tuple[object, ...]]:
 
 
 A_DATE = date(2026, 12, 1)
+
+
+def two_at_once(
+    world: World, first: Callable[[Conn], object], second: Callable[[Conn], object]
+) -> list[object]:
+    """Run ``first`` and ``second`` in two overlapping transactions of the church: the first
+    holds its transaction open until the second has begun its call (and is waiting, if it
+    waits), then commits. Returns what each returned, or the exception it raised."""
+    started = threading.Event()
+    results: list[object] = [None, None]
+
+    def one() -> None:
+        with world.tx() as conn:
+            results[0] = first(conn)
+            started.wait(10)
+            time.sleep(0.5)  # the second is now inside its call
+
+    def two() -> None:
+        try:
+            with world.tx() as conn:
+                started.set()
+                results[1] = second(conn)
+        except Exception as exc:  # noqa: BLE001 - the test inspects it
+            results[1] = exc
+
+    a = threading.Thread(target=one)
+    a.start()
+    time.sleep(0.3)
+    b = threading.Thread(target=two)
+    b.start()
+    a.join(20)
+    b.join(20)
+    return results

@@ -15,6 +15,7 @@ from giving.contracts.common import PageRequest
 from giving.contracts.ledger import (
     GIFT_TRANSITIONS,
     AttemptKind,
+    AttemptStatus,
     GiftStatus,
     NewGift,
     PaymentFacts,
@@ -206,6 +207,7 @@ def test_each_move_writes_its_event_and_the_gift_always_matches_its_last_event(
             provider_event_id="evt_FAKE1",
         )
         assert moved.status is S.PENDING
+        world.finish(conn, attempt, AttemptStatus.FAILED)
         moved = world.move(conn, gift.id, S.FAILED)
         moved = world.move(conn, gift.id, S.UNKNOWN)
         moved = world.ledger.move_gift(
@@ -230,13 +232,83 @@ def test_each_move_writes_its_event_and_the_gift_always_matches_its_last_event(
 
 def test_moving_to_the_status_it_has_changes_nothing(world: World) -> None:
     with world.tx() as conn:
-        gift_id = gift_in(world, conn, S.SUCCEEDED)
+        gift_id = world.new_gift(conn).id
+        paid = card_payment(world.clock.now(), "pi_FAKE_same")
+        world.move(conn, gift_id, S.SUCCEEDED, payment=paid)
         before, events = gift_row(conn, gift_id), events_of(conn, gift_id)
         world.clock.advance(timedelta(hours=1))
-        again = world.move(conn, gift_id, S.SUCCEEDED)
+        again = world.move(conn, gift_id, S.SUCCEEDED, payment=paid)
         assert again.status is S.SUCCEEDED
+        again = world.ledger.move_gift(
+            conn,
+            gift_id,
+            S.SUCCEEDED,
+            reason=GiftEventReason.PAYMENT_SUCCEEDED,
+            at=world.clock.now(),
+            zone=ZONE,
+        )
+        assert again.payment_ref == "pi_FAKE_same"
         assert gift_row(conn, gift_id) == before
         assert events_of(conn, gift_id) == events
+
+
+@pytest.mark.parametrize("status", [S.SUCCEEDED, S.PROCESSING], ids=lambda s: s.value)
+def test_another_payment_is_refused_even_when_the_status_would_not_change(
+    world: World, status: GiftStatus
+) -> None:
+    """Review ledger M1: the early return for "already there" never swallows a different
+    payment; the caller records it as unmatched."""
+    pay = card_payment if status is S.SUCCEEDED else bank_payment
+    with world.tx() as conn:
+        gift = world.new_gift(conn)
+        world.move(conn, gift.id, status, payment=pay(world.clock.now(), "pi_FAKE_A"))
+        before = gift_row(conn, gift.id)
+        with pytest.raises(Conflict, match="another payment") as refused:
+            world.move(conn, gift.id, status, payment=pay(world.clock.now(), "pi_FAKE_B"))
+        assert refused.value.__cause__ is None
+        assert gift_row(conn, gift.id) == before
+        assert world.ledger.gift_by_payment_ref(conn, "pi_FAKE_B") is None
+
+
+def test_a_payment_spent_by_a_failed_attempt_gives_way_to_the_retrys(world: World) -> None:
+    """A payment counts as the gift's only while it may still take money: once the attempt
+    that carried it failed, a retry's payment is the gift's (a pending retry by hosted
+    checkout here, so the gift itself is not ``failed`` when the new payment comes)."""
+    with world.tx() as conn:
+        gift = world.new_gift(conn)
+        first = world.ledger.start_attempt(
+            conn, gift.id, kind=AttemptKind.CHECKOUT, at=world.clock.now()
+        )
+        world.move(conn, gift.id, S.PENDING)
+        world.finish(conn, first, AttemptStatus.FAILED, payment_ref="pi_FAKE_old")
+        world.move(conn, gift.id, S.FAILED, payment=card_payment(world.clock.now(), "pi_FAKE_old"))
+        second = world.ledger.start_attempt(
+            conn, gift.id, kind=AttemptKind.CHECKOUT, at=world.clock.now()
+        )
+        world.move(conn, gift.id, S.PENDING)
+        assert world.ledger.get_gift(conn, gift.id).payment_ref == "pi_FAKE_old"
+        world.finish(conn, second, AttemptStatus.SUCCEEDED, payment_ref="pi_FAKE_new")
+        done = world.ledger.move_gift(
+            conn,
+            gift.id,
+            S.SUCCEEDED,
+            reason=GiftEventReason.PAYMENT_SUCCEEDED,
+            at=world.clock.now(),
+            zone=ZONE,
+            attempt_id=second.id,
+            payment=card_payment(world.clock.now(), "pi_FAKE_new"),
+        )
+        assert done.payment_ref == "pi_FAKE_new"
+
+
+def test_a_pending_gifts_live_payment_is_not_replaced(world: World) -> None:
+    """A pending gift whose payment's attempt has not ended without money keeps it."""
+    with world.tx() as conn:
+        gift = world.new_gift(conn)
+        world.move(conn, gift.id, S.FAILED, payment=card_payment(world.clock.now(), "pi_FAKE_x"))
+        world.move(conn, gift.id, S.PENDING)
+        with pytest.raises(Conflict, match="another payment"):
+            world.move(conn, gift.id, S.SUCCEEDED, payment=card_payment(world.clock.now(), "pi_y"))
 
 
 def test_a_card_gift_succeeds_with_how_it_was_paid_dated_in_the_church_zone(
@@ -345,7 +417,7 @@ def test_a_second_payment_for_a_gift_in_flight_is_refused(world: World) -> None:
     with world.tx() as conn:
         gift = world.new_gift(conn)
         world.move(conn, gift.id, S.PROCESSING, payment=bank_payment(world.clock.now(), "pi_A"))
-        with pytest.raises(Conflict, match="in flight"):
+        with pytest.raises(Conflict, match="another payment"):
             world.move(conn, gift.id, S.SUCCEEDED, payment=bank_payment(world.clock.now(), "pi_B"))
         assert world.ledger.get_gift(conn, gift.id).payment_ref == "pi_A"
 
@@ -473,7 +545,8 @@ def test_every_illegal_move_is_refused_by_the_database_too(
             (world.tenant_id, gift_id, current.value, to.value, world.clock.now()),
         ),
     ):
-        with world.tx() as conn, pytest.raises(errors.RaiseException):
+        refused = f"cannot move from {current.value} to {to.value}"
+        with world.tx() as conn, pytest.raises(errors.RaiseException, match=refused):
             conn.execute(statement, args)
 
 
@@ -493,9 +566,12 @@ def test_only_move_gift_changes_a_gifts_status() -> None:
     ]
     api = (LEDGER_SRC / "api.py").read_text(encoding="utf-8")
     assert setting_status == ["MOVE_GIFT"]
-    assert re.findall(r"def (\w+)\((?:(?!\n    def ).)*sql\.MOVE_GIFT", api, re.S) == ["move_gift"]
+    assert re.findall(r"def (\w+)\((?:(?!\n    def ).)*sql\.MOVE_GIFT", api, re.S) == ["_move"]
     users = re.findall(r"def (\w+)\((?:(?!\n    def ).)*sql\.INSERT_EVENT", api, re.S)
-    assert sorted(users) == ["create_gift", "move_gift"]
+    assert sorted(users) == ["_move", "create_gift"]
+    # Only the two public ways to move a gift reach _move.
+    movers = re.findall(r"def (\w+)\((?:(?!\n    def ).)*self\._move\(", api, re.S)
+    assert sorted(movers) == ["move_gift", "settle_unknown"]
     # Every statement lives in the repository module (decision D4), so the scan above sees
     # them all.
     assert not re.search(r'"\s*(insert into|update \w+ set|delete from|select )', api)
@@ -511,10 +587,18 @@ def test_gifts_are_found_by_id_payment_and_checkout_or_not_at_all(world: World) 
             world.ledger.get_gift(conn, GiftId(new_uuid()))
         assert world.ledger.gift_by_payment_ref(conn, "pi_none") is None
         assert world.ledger.gift_by_checkout_ref(conn, "cs_none") is None
-        world.ledger.set_checkout_ref(conn, gift.id, "cs_FAKE_1")
+        world.ledger.set_checkout_ref(conn, gift.id, "cs_FAKE_1", at=world.clock.now())
         assert world.ledger.gift_by_checkout_ref(conn, "cs_FAKE_1") == world.ledger.get_gift(
             conn, gift.id
         )
+
+
+def attempt_checkout_ref(conn: Conn, attempt_id: object) -> object:
+    row = conn.execute(
+        "select checkout_ref from gift_attempts where id = %s", (attempt_id,)
+    ).fetchone()
+    assert row is not None
+    return row[0]
 
 
 def test_a_checkout_names_the_gift_and_its_open_checkout_attempt(world: World) -> None:
@@ -523,36 +607,109 @@ def test_a_checkout_names_the_gift_and_its_open_checkout_attempt(world: World) -
         attempt = world.ledger.start_attempt(
             conn, gift.id, kind=AttemptKind.CHECKOUT, at=world.clock.now()
         )
-        before = gift_row(conn, gift.id)
-        world.ledger.set_checkout_ref(conn, gift.id, "cs_FAKE_2")
-        world.ledger.set_checkout_ref(conn, gift.id, "cs_FAKE_2")  # again: nothing changes
-        row = conn.execute(
-            "select checkout_ref from gift_attempts where id = %s", (attempt.id,)
-        ).fetchone()
-        assert row is not None
-        assert row[0] == "cs_FAKE_2"
+        world.clock.advance(timedelta(minutes=1))
+        world.ledger.set_checkout_ref(conn, gift.id, "cs_FAKE_2", at=world.clock.now())
+        named = gift_row(conn, gift.id)
+        world.clock.advance(timedelta(minutes=1))
+        world.ledger.set_checkout_ref(conn, gift.id, "cs_FAKE_2", at=world.clock.now())  # again
+        assert attempt_checkout_ref(conn, attempt.id) == "cs_FAKE_2"
         after = gift_row(conn, gift.id)
         assert after["checkout_ref"] == "cs_FAKE_2"
-        assert after["updated_at"] == before["updated_at"]  # no time was given to write
+        assert after == named  # naming the same page again changes nothing
+        assert world.ledger.get_attempt(conn, attempt.id).checkout_ref == "cs_FAKE_2"
         other = world.new_gift(conn)
         with pytest.raises(Conflict):
-            world.ledger.set_checkout_ref(conn, other.id, "cs_FAKE_2")
+            world.ledger.set_checkout_ref(conn, other.id, "cs_FAKE_2", at=world.clock.now())
         done = gift_in(world, conn, S.CANCELLED)
         with pytest.raises(Conflict, match="final"):
-            world.ledger.set_checkout_ref(conn, done, "cs_FAKE_3")
+            world.ledger.set_checkout_ref(conn, done, "cs_FAKE_3", at=world.clock.now())
         with pytest.raises(NotFound):
-            world.ledger.set_checkout_ref(conn, GiftId(new_uuid()), "cs_FAKE_4")
+            world.ledger.set_checkout_ref(
+                conn, GiftId(new_uuid()), "cs_FAKE_4", at=world.clock.now()
+            )
+        with pytest.raises(InvalidInput):
+            world.ledger.set_checkout_ref(
+                conn,
+                other.id,
+                "cs_FAKE_5",
+                at=datetime(2026, 12, 1),  # noqa: DTZ001
+            )
+
+
+def test_naming_a_page_stamps_the_gifts_time(world: World) -> None:
+    """Contract-gaps 63: ``at`` is written to ``updated_at``."""
+    with world.tx() as conn:
+        gift = world.new_gift(conn)
+        later = world.clock.advance(timedelta(minutes=7))
+        world.ledger.set_checkout_ref(conn, gift.id, "cs_FAKE_t", at=later)
+        row = conn.execute("select updated_at from gifts where id = %s", (gift.id,)).fetchone()
+        assert row is not None
+        assert row[0] == later
+
+
+def test_a_succeeded_gift_named_again_with_its_own_page_changes_nothing(world: World) -> None:
+    with world.tx() as conn:
+        gift = world.new_gift(conn)
+        world.ledger.set_checkout_ref(conn, gift.id, "cs_FAKE_s", at=world.clock.now())
+        world.move(conn, gift.id, S.SUCCEEDED)
+        before = gift_row(conn, gift.id)
+        world.ledger.set_checkout_ref(conn, gift.id, "cs_FAKE_s", at=world.clock.now())
+        assert gift_row(conn, gift.id) == before
+
+
+def test_a_second_page_never_replaces_a_live_one(world: World) -> None:
+    """Review ledger M4: two tabs. The first page stays the gift's, so a payment on it is
+    still found by its checkout reference."""
+    with world.tx() as conn:
+        gift = world.new_gift(conn)
+        attempt = world.ledger.start_attempt(
+            conn, gift.id, kind=AttemptKind.CHECKOUT, at=world.clock.now()
+        )
+        world.ledger.set_checkout_ref(conn, gift.id, "cs_FAKE_tab1", at=world.clock.now())
+        before = gift_row(conn, gift.id)
+        with pytest.raises(Conflict, match="another checkout page") as refused:
+            world.ledger.set_checkout_ref(conn, gift.id, "cs_FAKE_tab2", at=world.clock.now())
+        assert refused.value.__cause__ is None
+        assert gift_row(conn, gift.id) == before
+        assert attempt_checkout_ref(conn, attempt.id) == "cs_FAKE_tab1"
+        assert world.ledger.gift_by_checkout_ref(conn, "cs_FAKE_tab1") is not None
+
+
+def test_a_page_named_on_the_gift_before_its_attempt_is_given_to_the_attempt(
+    world: World,
+) -> None:
+    """The attempt's ``checkout_ref`` setter (contract-gaps 69) also fills an attempt
+    started after the gift was named."""
+    with world.tx() as conn:
+        gift = world.new_gift(conn)
+        world.ledger.set_checkout_ref(conn, gift.id, "cs_FAKE_early", at=world.clock.now())
+        attempt = world.ledger.start_attempt(
+            conn, gift.id, kind=AttemptKind.CHECKOUT, at=world.clock.now()
+        )
+        world.ledger.set_checkout_ref(conn, gift.id, "cs_FAKE_early", at=world.clock.now())
+        assert attempt_checkout_ref(conn, attempt.id) == "cs_FAKE_early"
 
 
 def test_only_a_failed_gift_has_a_next_try_and_moving_on_clears_it(world: World) -> None:
     with world.tx() as conn:
         gift = world.new_gift(conn)
         with pytest.raises(Conflict):
-            world.ledger.set_next_attempt(conn, gift.id, date(2026, 12, 4))
-        world.ledger.set_next_attempt(conn, gift.id, None)
+            world.ledger.set_next_attempt(conn, gift.id, date(2026, 12, 4), at=world.clock.now())
+        world.ledger.set_next_attempt(conn, gift.id, None, at=world.clock.now())
         world.move(conn, gift.id, S.FAILED)
-        world.ledger.set_next_attempt(conn, gift.id, date(2026, 12, 4))
+        later = world.clock.advance(timedelta(minutes=3))
+        world.ledger.set_next_attempt(conn, gift.id, date(2026, 12, 4), at=later)
         assert world.ledger.get_gift(conn, gift.id).next_attempt_on == date(2026, 12, 4)
+        row = conn.execute("select updated_at from gifts where id = %s", (gift.id,)).fetchone()
+        assert row is not None
+        assert row[0] == later
+        with pytest.raises(InvalidInput):
+            world.ledger.set_next_attempt(
+                conn,
+                gift.id,
+                None,
+                at=datetime(2026, 12, 1),  # noqa: DTZ001
+            )
         assert world.move(conn, gift.id, S.SUCCEEDED).next_attempt_on is None
 
 

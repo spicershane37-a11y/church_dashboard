@@ -21,7 +21,7 @@ from giving.core.ids import TenantId
 from giving.db.pool import Conn
 
 # The one statement outside repository.py: the ledger's own church (see church_of).
-CHURCH_OF: Final = "select id from tenants"
+CHURCH_OF: Final = "select id from tenants where not app_is_service()"
 
 
 def church_of(conn: Conn) -> TenantId:
@@ -29,7 +29,9 @@ def church_of(conn: Conn) -> TenantId:
 
     A church's own transaction sees exactly its own ``tenants`` row (decision D31), so the
     answer comes from row-level security, not from anything the caller passes. Anything else
-    (no church set: no row; a service transaction: possibly many) is refused.
+    is refused: no church set (no row), or a service transaction, which sees every church
+    and so, on a deployment with one church, would otherwise pass for that church's own
+    (review ledger L5).
     """
     rows = conn.execute(CHURCH_OF).fetchall()
     if len(rows) != 1:
