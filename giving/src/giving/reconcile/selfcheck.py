@@ -1,0 +1,177 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""The continuous self-check (ENGINEERING-STANDARDS M7): the ledger against itself and
+against the processor.
+
+Each check returns ``Finding`` values: a code and the id of what is wrong, never a name, an
+email or an amount tied to a person. ``service.Reconciler.run_self_check`` runs them all in
+one church transaction and alerts the officers if any real finding is made.
+
+**The ledger against itself** (SQL over the church's own rows; most repeat a rule the
+database already enforces, so that a row changed behind the program's back is still found):
+
+* ``adjustments_exceed_gift``: the corrections of a gift add up to more than its total, or
+  to more than was ever taken back (a reversal larger than what it reverses). The
+  database checks each adjustment alone; the sum is checked only here, because the
+  processor reports overlapping corrections in either order (review H3, L11). A gift whose
+  latest correction is younger than ``ADJUSTMENT_SETTLE`` is left until the rest arrive.
+* ``reversal_exceeds_original``: a refund reversal or dispute reversal larger than the
+  refund or dispute of the same processor id, settled as above.
+* ``adjustment_on_unsucceeded_gift``: a correction of a gift that never succeeded.
+* ``gift_status_not_latest_event``, ``gift_events_broken``: a gift whose status is not its
+  latest event, or whose events skip a number or do not follow one another.
+* ``matched_payout_does_not_add_up``: a payout marked matched whose lines no longer add up.
+* ``counted_twice``: a gift or adjustment that explains more than one payout line.
+* ``line_link_wrong``: a charge line linked to a gift of another payment or another total,
+  or a correction line linked to an adjustment of another amount.
+
+**The ledger against the processor** (``service``): every gift that succeeded in the last
+``LOOKBACK`` is still a succeeded payment of the same amount at the processor, and a
+returned bank debit has its ``return`` adjustment; every payout the processor made in that
+time is recorded, with the same amount and date.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from enum import StrEnum
+from typing import Final
+
+from giving.db.pool import Conn
+
+ADJUSTMENT_SETTLE: Final = timedelta(hours=24)
+"""How long after a gift's latest correction its corrections are expected to be complete."""
+
+LOOKBACK: Final = timedelta(days=35)
+"""How far back the self-check compares gifts and payouts with the processor."""
+
+PAYOUT_SETTLE: Final = timedelta(hours=24)
+"""A processor payout younger than this may not have been pulled yet."""
+
+
+class FindingCode(StrEnum):
+    ADJUSTMENTS_EXCEED_GIFT = "adjustments_exceed_gift"
+    REVERSAL_EXCEEDS_ORIGINAL = "reversal_exceeds_original"
+    ADJUSTMENT_ON_UNSUCCEEDED_GIFT = "adjustment_on_unsucceeded_gift"
+    GIFT_STATUS_NOT_LATEST_EVENT = "gift_status_not_latest_event"
+    GIFT_EVENTS_BROKEN = "gift_events_broken"
+    MATCHED_PAYOUT_DOES_NOT_ADD_UP = "matched_payout_does_not_add_up"
+    COUNTED_TWICE = "counted_twice"
+    LINE_LINK_WRONG = "line_link_wrong"
+    PROCESSOR_DISAGREES = "processor_disagrees"  # a succeeded gift is not so at the processor
+    RETURN_NOT_RECORDED = "return_not_recorded"
+    PAYOUT_NOT_RECORDED = "payout_not_recorded"
+    PAYOUT_DIFFERS = "payout_differs"
+    PROCESSOR_UNREACHABLE = "processor_unreachable"  # could not compare; no alert on its own
+
+
+QUIET: Final = frozenset({FindingCode.PROCESSOR_UNREACHABLE})
+"""Findings that make the check fail but do not, alone, alert the officers: an outage is
+not a discrepancy, and the next run compares again."""
+
+
+@dataclass(frozen=True, slots=True, order=True)
+class Finding:
+    code: FindingCode
+    subject_id: str  # our id (or the processor's id for a payout we never recorded)
+
+
+@dataclass(frozen=True, slots=True)
+class SelfCheckReport:
+    findings: tuple[Finding, ...]
+
+    @property
+    def ok(self) -> bool:
+        return not self.findings
+
+    @property
+    def alarming(self) -> bool:
+        return any(f.code not in QUIET for f in self.findings)
+
+
+def _found(
+    conn: Conn, code: FindingCode, sql: str, params: tuple[object, ...] = ()
+) -> list[Finding]:
+    return [Finding(code, str(row[0])) for row in conn.execute(sql, params).fetchall()]
+
+
+def ledger_findings(conn: Conn, *, now: datetime) -> list[Finding]:
+    """Every check of the ledger against itself, for the church of ``conn``."""
+    settled = now - ADJUSTMENT_SETTLE
+    found: list[Finding] = []
+    found += _found(
+        conn,
+        FindingCode.ADJUSTMENTS_EXCEED_GIFT,
+        "select g.id from gifts g join adjustments a on a.gift_id = g.id"
+        " group by g.id, g.total_cents"
+        " having max(a.recorded_at) <= %s"
+        " and (sum(a.amount_cents) < -g.total_cents or sum(a.amount_cents) > 0)"
+        " order by g.id",
+        (settled,),
+    )
+    found += _found(
+        conn,
+        FindingCode.REVERSAL_EXCEEDS_ORIGINAL,
+        "select min(a.gift_id::text) from adjustments a"
+        " group by a.processor_ref,"
+        "   case when a.kind in ('refund', 'refund_reversal') then 'refund'"
+        "        when a.kind in ('dispute', 'dispute_reversal') then 'dispute'"
+        "        else a.kind end"
+        " having max(a.recorded_at) <= %s and sum(a.amount_cents) > 0"
+        " order by 1",
+        (settled,),
+    )
+    found += _found(
+        conn,
+        FindingCode.ADJUSTMENT_ON_UNSUCCEEDED_GIFT,
+        "select a.id from adjustments a join gifts g on g.id = a.gift_id"
+        " where g.status <> 'succeeded' order by a.id",
+    )
+    found += _found(
+        conn,
+        FindingCode.GIFT_STATUS_NOT_LATEST_EVENT,
+        "select g.id from gifts g"
+        " left join lateral (select e.to_status from gift_events e where e.gift_id = g.id"
+        "   order by e.seq desc limit 1) last on true"
+        " where last.to_status is distinct from g.status order by g.id",
+    )
+    found += _found(
+        conn,
+        FindingCode.GIFT_EVENTS_BROKEN,
+        "select distinct gift_id from ("
+        "  select e.gift_id, e.seq, e.from_status,"
+        "    lag(e.to_status) over w as previous_to,"
+        "    row_number() over w as expected_seq"
+        "  from gift_events e window w as (partition by e.gift_id order by e.seq)"
+        ") s where s.seq <> s.expected_seq"
+        "   or s.from_status is distinct from s.previous_to order by gift_id",
+    )
+    found += _found(
+        conn,
+        FindingCode.MATCHED_PAYOUT_DOES_NOT_ADD_UP,
+        "select p.id from payouts p left join payout_lines l"
+        "   on l.payout_id = p.id and l.category <> 'payout'"
+        " where p.reconcile_status = 'matched'"
+        " group by p.id, p.amount_cents"
+        " having coalesce(sum(l.net_cents), 0) <> p.amount_cents order by p.id",
+    )
+    found += _found(
+        conn,
+        FindingCode.COUNTED_TWICE,
+        "select coalesce(gift_id, adjustment_id) from payout_lines"
+        " where gift_id is not null or adjustment_id is not null"
+        " group by coalesce(gift_id, adjustment_id) having count(*) > 1 order by 1",
+    )
+    found += _found(
+        conn,
+        FindingCode.LINE_LINK_WRONG,
+        "select l.id from payout_lines l"
+        " left join gifts g on g.id = l.gift_id"
+        " left join adjustments a on a.id = l.adjustment_id"
+        " where (l.gift_id is not null and (l.category <> 'charge'"
+        "          or g.payment_ref is distinct from l.payment_ref"
+        "          or g.total_cents <> l.gross_cents))"
+        "    or (l.adjustment_id is not null and a.amount_cents <> l.gross_cents)"
+        " order by l.id",
+    )
+    return found
