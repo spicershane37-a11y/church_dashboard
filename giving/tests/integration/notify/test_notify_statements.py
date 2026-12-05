@@ -397,14 +397,17 @@ def test_printing_is_refused_from_a_transaction_of_no_one_church(env: Env) -> No
 
 
 def test_a_kept_statement_opens_only_with_a_decision_bound_to_it(env: Env) -> None:
-    _, statement_id = made_and_sent(env)
+    giver, statement_id = made_and_sent(env)
     env.deliver()
     (msg,) = env.sender.sent
     with env.tx() as conn:
         second = env.giver(conn)
         env.gift(conn, second, env.fund(conn), succeeded=datetime(2026, 6, 1, tzinfo=UTC))
+        env.gift(conn, giver, env.fund(conn), succeeded=datetime(2025, 6, 1, tzinfo=UTC))
         issue(env, conn)
+        issue(env, conn, 2025)
         another = latest(conn, second).id
+        own_other_year = latest(conn, giver, 2025).id
     with env.tx() as conn:
         assert (
             env.statements.open_statement(
@@ -417,6 +420,7 @@ def test_a_kept_statement_opens_only_with_a_decision_bound_to_it(env: Env) -> No
             may_open(env, statement_id, redact=frozenset({Field.INDIVIDUAL_AMOUNT})),
             may_open(env, statement_id, redact=frozenset({Field.GIVER_NAME})),
             may_open(env, another),  # made for another giver's statement (decision 14)
+            may_open(env, own_other_year),  # the same giver, but another statement
             allowed_decision(tenant_id=env.tid),  # a giver record, not this statement
         ):
             with pytest.raises(PermissionDenied):
