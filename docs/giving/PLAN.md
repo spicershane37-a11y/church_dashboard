@@ -31,6 +31,15 @@ Shane's direction, 2026-12-05:
 | 2026-12-05 | **Two stages.** Stage one: Lakeland Family Church only, its own copy, Shane pays. Stage two, only if stage one works: offer it free to other churches. How (open source that each church runs itself, or a shared service run by a small nonprofit) is decided then, with an attorney. Shane wants nothing from it; the aim is that more of each gift reaches the church. | Shane |
 | 2026-12-05 | Build so stage two is not blocked: every record is tagged with its church from day one, so the same code can run as one copy per church or as a shared service. | Shane |
 
+| 2026-12-05 | **Open source, plus a free shared service.** All code is open source. Churches may use one free shared service (one system, many churches) or run their own copy. This replaces "each church gets its own copy" as the main offer. Lakeland Family Church is still first. | Shane |
+| 2026-12-05 | **Built to the standard of the best long-established open source projects**, because it is open to everyone and others will build on it: code, notes, security, testing. Slower and more careful than the CRM. The standard is being written from a study of such projects: `docs/giving/ENGINEERING-STANDARDS.md` (in progress). | Shane |
+
+Open items the shared-service decision creates (parts 1.4 and 1.6 below were written before it and will be
+revised): who the operator is in law (Shane personally, or a small nonprofit or a sponsor organization); how
+each church's Stripe key and records are sealed from the others and, as far as possible, from the operator;
+the California and Hawaii platform laws; and terms between the service and each church. The money rule is
+unchanged: each church has its own Stripe account and bank, and no key can move money.
+
 What "Shane pays for hosting" and "hand it to them" mean for the design: the hosting account is set up so it
 can be handed over without rebuilding anything. Either it is opened in the church's name from the start with
 Shane's card on it, or it is opened by Shane and transferred at handover. The first is simpler and means the
