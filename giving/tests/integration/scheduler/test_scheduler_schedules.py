@@ -60,12 +60,37 @@ def _new(world: World, **overrides: object) -> NewSchedule:
         {"anchor_day_1": None},
         {"cadence": Cadence.WEEKLY},  # the weekly anchor must be the start's weekday
         {"start_date": D - timedelta(days=1), "anchor_day_1": 30},
+        # Review L3: a start date off the rule (monthly on the 15th starting the 14th).
+        {"start_date": date(2026, 12, 14), "anchor_day_1": 15},
+        {"cadence": Cadence.SEMIMONTHLY, "start_date": date(2026, 12, 2), "anchor_day_2": 16},
+        # Review L4: a start more than a year ahead; an amount outside the church's limits.
+        {"start_date": date(2027, 12, 3), "anchor_day_1": 3},
+        {"amount_cents": Cents(499)},
+        {"amount_cents": Cents(1_000_001)},
     ],
 )
 def test_a_schedule_that_does_not_add_up_is_refused(
     world: World, overrides: dict[str, object]
 ) -> None:
     with world.tx() as conn, pytest.raises(InvalidInput):
+        world.scheduler.create_pending_schedule(
+            conn, _new(world, **overrides), at=world.clock.now()
+        )
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"start_date": date(2027, 2, 28), "anchor_day_1": 31},  # the 31st's February date
+        {"cadence": Cadence.SEMIMONTHLY, "start_date": date(2026, 12, 16), "anchor_day_2": 16},
+        {"start_date": date(2027, 12, 1)},  # a year ahead, the last day allowed
+        {"amount_cents": Cents(500)},
+    ],
+)
+def test_a_schedule_on_its_rule_within_a_year_and_its_limits_is_accepted(
+    world: World, overrides: dict[str, object]
+) -> None:
+    with world.tx() as conn:
         world.scheduler.create_pending_schedule(
             conn, _new(world, **overrides), at=world.clock.now()
         )
@@ -343,7 +368,8 @@ def test_a_change_cancels_a_retry_under_the_old_terms(world: World) -> None:
     world.provider.queue(Scripted(Step.DECLINE, FailureCode.INSUFFICIENT_FUNDS))
     world.run()
     auth = world.authorize(giver[0], giver[1], sid)
-    _change(world, sid, payment_method_id=giver[1], authorization_id=auth, amount_cents=Cents(100))
+    _change(world, sid, payment_method_id=giver[1], authorization_id=auth,
+            amount_cents=Cents(2500))  # fmt: skip
     assert world.gifts(sid) == [(D, "cancelled")]
     assert (
         world.one("select reason_code from gift_events where to_status = 'cancelled'")
@@ -369,10 +395,15 @@ def test_changes_that_do_not_fit_are_refused(world: World) -> None:
     with pytest.raises(InvalidInput):
         _change(world, sid, authorization_id=fresh, amount_cents=Cents(-1),
                 payment_method_id=giver[1])  # fmt: skip
+    with pytest.raises(InvalidInput):  # review L4: outside the church's limits
+        _change(world, sid, authorization_id=fresh, amount_cents=Cents(400),
+                payment_method_id=giver[1])  # fmt: skip
     for dates in (
         {"cadence": Cadence.MONTHLY},
         {"cadence": Cadence.MONTHLY, "start_date": D - timedelta(days=1), "anchor_day_1": 30},
         {"cadence": Cadence.MONTHLY, "start_date": D, "anchor_day_1": None},
+        {"cadence": Cadence.MONTHLY, "start_date": D, "anchor_day_1": 2},  # review L3
+        {"cadence": Cadence.MONTHLY, "start_date": date(2028, 1, 1), "anchor_day_1": 1},  # L4
     ):
         with pytest.raises(InvalidInput):
             _change(world, sid, authorization_id=fresh, **base, **dates)
@@ -380,3 +411,59 @@ def test_changes_that_do_not_fit_are_refused(world: World) -> None:
         world.scheduler.cancel_schedule(conn, sid, at=world.clock.now())
     with pytest.raises(Conflict):
         _change(world, sid, authorization_id=fresh, **base)
+
+
+@pytest.mark.parametrize("status", ["blocked", "removed"])
+def test_resume_or_change_onto_a_method_that_cannot_be_used_is_a_conflict(
+    world: World, status: str
+) -> None:
+    """Review L5: refused with ``Conflict``, never the database rule's raw error."""
+    giver = world.new_giver()
+    sid = world.schedule(start=D + timedelta(days=1), giver=giver)
+    other = world.schedule(start=D + timedelta(days=1))
+    with world.tx() as conn:
+        world.scheduler.pause_schedule(conn, sid, at=world.clock.now())
+        conn.execute("update payment_methods set status = %s where id = %s", (status, giver[1]))
+    with world.tx() as conn, pytest.raises(Conflict):
+        world.scheduler.resume_schedule(conn, sid, at=world.clock.now())
+    auth = world.authorize(giver[0], giver[1], sid)
+    with pytest.raises(Conflict):
+        _change(world, sid, payment_method_id=giver[1], authorization_id=auth,
+                amount_cents=Cents(5000))  # fmt: skip
+    assert _status(world, sid) == "paused"
+    assert _status(world, other) == "active"
+
+
+def test_resume_after_the_authorization_ended_is_a_conflict(world: World) -> None:
+    from giving.contracts.reasons import RevocationReason
+
+    sid = world.schedule(start=D + timedelta(days=1))
+    auth = world.one("select authorization_id from schedules where id = %s", sid)
+    with world.tx() as conn:
+        world.scheduler.pause_schedule(conn, sid, at=world.clock.now())
+        world.ledger.revoke_authorization(
+            conn, auth, reason=RevocationReason.GIVER_STOPPED, at=world.clock.now()
+        )
+    with world.tx() as conn, pytest.raises(Conflict):
+        world.scheduler.resume_schedule(conn, sid, at=world.clock.now())
+
+
+def test_a_schedule_names_its_set_up_page_once(world: World) -> None:
+    """Contract-gaps 15 (``set_setup_checkout``), on a pending schedule only, once."""
+    with world.tx() as conn:
+        sid = world.scheduler.create_pending_schedule(conn, _new(world), at=world.clock.now())
+        world.scheduler.set_setup_checkout(
+            conn, sid, checkout_ref="cs_FAKE_SETUP1", account_id=world.account_id,
+            at=world.clock.now(),
+        )  # fmt: skip
+        with pytest.raises(Conflict):
+            world.scheduler.set_setup_checkout(
+                conn, sid, checkout_ref="cs_FAKE_SETUP2", account_id=world.account_id,
+                at=world.clock.now(),
+            )  # fmt: skip
+    active = world.schedule(start=D)
+    with world.tx() as conn, pytest.raises(Conflict):
+        world.scheduler.set_setup_checkout(
+            conn, active, checkout_ref="cs_FAKE_SETUP3", account_id=world.account_id,
+            at=world.clock.now(),
+        )  # fmt: skip

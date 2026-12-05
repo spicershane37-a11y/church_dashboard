@@ -13,8 +13,9 @@ changes (March and November) cannot move a due date or make one happen twice.
   past its end. When both land on the same last day (30 and 31 in February) that month has
   one due date, not two: a schedule can never have two gifts on one date.
 
-``start_date`` is always the first due date, even when it is not on the rule (a monthly gift
-on the 31st that starts on February 28).
+``start_date`` is always the first due date. It must be one of the rule's dates
+(``check_start_on_rule``, review L3), counting a day past a month's end as that month's last
+day (a monthly gift on the 31st may start on February 28).
 """
 
 from __future__ import annotations
@@ -58,6 +59,25 @@ def check_anchors(
         return
     if anchor_day_2 is None or not anchor_day_1 < anchor_day_2 <= 31:
         raise InvalidInput("a semimonthly schedule has two days of the month, first < second")
+
+
+def check_start_on_rule(
+    cadence: Cadence,
+    *,
+    start_date: date,
+    anchor_day_1: int | None,
+    anchor_day_2: int | None,
+) -> None:
+    """Refuse a monthly or twice-monthly start date that is not one of the rule's own dates
+    (review L3: monthly on the 15th starting the 14th would charge the 14th and the 15th).
+    A day past the month's end counts on the last day (the 31st's rule starts on February 28
+    in a year without a February 29). Weekly and two-weekly anchors are the start's weekday,
+    which ``check_anchors`` already holds."""
+    if cadence in _STEP_DAYS:
+        return
+    days = tuple(day for day in (anchor_day_1, anchor_day_2) if day is not None)
+    if start_date not in _month_days(start_date.year, start_date.month, days):
+        raise InvalidInput("a schedule starts on one of its own due dates")
 
 
 def _month_days(year: int, month: int, anchors: tuple[int, ...]) -> list[date]:

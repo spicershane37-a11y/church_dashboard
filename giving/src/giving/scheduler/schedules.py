@@ -10,16 +10,16 @@ schedule is ``active`` only with its own unrevoked authorization for an active m
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Final
 
 from giving.contracts.email import TemplateKind
-from giving.contracts.ledger import Cadence, ScheduleStatus
+from giving.contracts.ledger import Cadence, PaymentMethodStatus, ScheduleStatus
 from giving.contracts.reasons import GiftEventReason, RevocationReason
 from giving.contracts.scheduler import ScheduleChange
 from giving.core.clock import local_date
 from giving.core.errors import Conflict, InvalidInput
 from giving.scheduler import repository as repo
-from giving.scheduler.calendar import check_anchors, next_due_date
+from giving.scheduler.calendar import check_anchors, check_start_on_rule, next_due_date
 from giving.scheduler.charging import (
     SchedulerDeps,
     block_schedules,
@@ -40,13 +40,58 @@ if TYPE_CHECKING:
 _S = ScheduleStatus
 
 
+MAX_START_AHEAD: Final = timedelta(days=366)
+"""How far ahead a schedule may start (review L4; the same bound checkout offers)."""
+
+
 def _check_money(
-    amount: Cents, fee_cover: Cents, fee_rate: FeeRate | None, method_kind: MethodKind | None
+    deps: SchedulerDeps,
+    conn: Conn,
+    amount: Cents,
+    fee_cover: Cents,
+    fee_rate: FeeRate | None,
+    method_kind: MethodKind | None,
 ) -> None:
     if amount <= 0 or not 0 <= fee_cover <= amount:
         raise InvalidInput("a schedule's gift is above zero and its covered fee at most the gift")
     if fee_cover and (fee_rate is None or method_kind is None):
         raise InvalidInput("a covered fee needs the rate and the one method it was for")
+    if not deps.tenancy.get_settings(conn).limits.allows(amount):
+        raise InvalidInput("the gift is outside the church's limits")  # review L4
+
+
+def _check_dates(
+    cadence: Cadence,
+    *,
+    start_date: date,
+    anchor_weekday: int | None,
+    anchor_day_1: int | None,
+    anchor_day_2: int | None,
+    today: date,
+) -> None:
+    """Anchors that fit the cadence, a start date on the rule (review L3), from today and
+    within a year (review L4)."""
+    check_anchors(
+        cadence,
+        start_date=start_date,
+        anchor_weekday=anchor_weekday,
+        anchor_day_1=anchor_day_1,
+        anchor_day_2=anchor_day_2,
+    )
+    check_start_on_rule(
+        cadence, start_date=start_date, anchor_day_1=anchor_day_1, anchor_day_2=anchor_day_2
+    )
+    if not today <= start_date <= today + MAX_START_AHEAD:
+        raise InvalidInput("a schedule starts from today and within a year")
+
+
+def _check_usable(deps: SchedulerDeps, conn: Conn, method_id: PaymentMethodId | None) -> None:
+    """A ``Conflict`` for a method that can no longer be charged, before the database's own
+    rule would refuse it with a raw error (review L5)."""
+    if method_id is None:
+        raise Conflict("the schedule has no payment method")
+    if deps.givers.get_payment_method(conn, method_id).status is not PaymentMethodStatus.ACTIVE:
+        raise Conflict("that payment method can no longer be used")
 
 
 def _today(deps: SchedulerDeps, conn: Conn) -> date:
@@ -84,16 +129,15 @@ def _next_from(
 def create_pending_schedule(
     deps: SchedulerDeps, conn: Conn, new: NewSchedule, *, at: datetime
 ) -> ScheduleId:
-    _check_money(new.amount_cents, new.fee_cover_cents, new.fee_rate, new.method_kind)
-    check_anchors(
+    _check_money(deps, conn, new.amount_cents, new.fee_cover_cents, new.fee_rate, new.method_kind)
+    _check_dates(
         new.cadence,
         start_date=new.start_date,
         anchor_weekday=new.anchor_weekday,
         anchor_day_1=new.anchor_day_1,
         anchor_day_2=new.anchor_day_2,
+        today=_today(deps, conn),
     )
-    if new.start_date < _today(deps, conn):
-        raise InvalidInput("a schedule cannot start in the past")
     tenant_id = deps.tenancy.get_tenant(conn).id
     return repo.insert_schedule(conn, tenant_id, new, at=at)
 
@@ -166,6 +210,9 @@ def resume_schedule(
         return
     if s.status is not _S.PAUSED:
         raise Conflict("only a paused schedule can be resumed")
+    _check_usable(deps, conn, s.payment_method_id)
+    if s.authorization_id is None or repo.authorization_revoked(conn, s.authorization_id):
+        raise Conflict("the schedule's authorization has ended")
     upcoming = _next_from(
         conn,
         schedule_id,
@@ -226,8 +273,11 @@ def change_schedule(
         raise Conflict("only a set-up, uncancelled schedule can be changed")
     if change.authorization_id == s.authorization_id:
         raise Conflict("a change needs the giver's new authorization")
-    _check_money(change.amount_cents, change.fee_cover_cents, change.fee_rate, change.method_kind)
+    _check_money(
+        deps, conn, change.amount_cents, change.fee_cover_cents, change.fee_rate, change.method_kind
+    )
     method = deps.givers.get_payment_method(conn, change.payment_method_id)
+    _check_usable(deps, conn, change.payment_method_id)
     if change.fee_cover_cents and change.method_kind is not method.kind:
         raise InvalidInput("the covered fee was worked out for another kind of method")
     if not repo.authorization_fits(
@@ -239,16 +289,17 @@ def change_schedule(
         cadence, start = s.cadence, s.start_date
         anchors = (s.anchor_weekday, s.anchor_day_1, s.anchor_day_2)
     else:
-        if change.start_date is None or change.start_date < today:
-            raise InvalidInput("new dates need a start date from today on")
+        if change.start_date is None:
+            raise InvalidInput("new dates need a start date")
         cadence, start = change.cadence, change.start_date
         anchors = (change.anchor_weekday, change.anchor_day_1, change.anchor_day_2)
-        check_anchors(
+        _check_dates(
             cadence,
             start_date=start,
             anchor_weekday=anchors[0],
             anchor_day_1=anchors[1],
             anchor_day_2=anchors[2],
+            today=today,
         )
     upcoming = _next_from(
         conn,
