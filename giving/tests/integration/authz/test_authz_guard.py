@@ -227,7 +227,7 @@ def test_no_look_up_without_the_role_a_reason_and_a_fresh_code(
     app_pool: Pool, clock: FakeClock, who: object, error: type[Exception]
 ) -> None:
     tid = make_church(app_pool, clock).tenant_id
-    givers = FakeGivers()
+    givers = FakeGivers(enforce=False)
     with pytest.raises(error), tenant_tx(app_pool, tid) as conn:
         look_up_giver(
             conn,
@@ -250,7 +250,7 @@ def test_a_role_widened_to_look_up_still_never_opens_a_name(
     tid = make_church(app_pool, clock).tenant_id
     policy = ChurchPolicy(widen={Role.LEADER: frozenset({Action.LOOK_UP_GIVER})})
     leader = church_user(tid, Role.LEADER, code=AccessReason.BOARD_REVIEW)
-    givers = FakeGivers()
+    givers = FakeGivers(enforce=False)  # P10 alone must refuse
     with pytest.raises(PermissionDenied), tenant_tx(app_pool, tid) as conn:
         look_up_giver(
             conn,

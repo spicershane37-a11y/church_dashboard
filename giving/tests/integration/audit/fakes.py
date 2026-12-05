@@ -57,14 +57,17 @@ class FakeSeal:
 
 @dataclass
 class FakeGivers:
-    """Just ``read_identity``, applying P02's documented rule."""
+    """Just ``read_identity``, applying P02's documented rule; ``enforce=False`` plays a
+    P02 that forgot it, to show P10 does not rely on it."""
 
     opened: list[GiverId] = field(default_factory=list)
+    enforce: bool = True
 
     def read_identity(
         self, conn: Conn, giver_id: GiverId, *, decision: Decision, vault: KeyVault
     ) -> GiverIdentity:
-        if not decision.allowed or decision.redact & {Field.GIVER_NAME, Field.GIVER_EMAIL}:
+        denied = not decision.allowed or decision.redact & {Field.GIVER_NAME, Field.GIVER_EMAIL}
+        if self.enforce and denied:
             raise PermissionDenied("not_permitted")
         self.opened.append(giver_id)
         return GiverIdentity(name=giver_name(1), email=giver_email(1))
