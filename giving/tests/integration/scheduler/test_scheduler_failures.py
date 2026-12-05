@@ -34,6 +34,14 @@ def _attempts(world: World, gift_id: object) -> list[tuple[int, str, str | None]
     ]
 
 
+def _alerts(world: World, code: str) -> list[str]:
+    return [
+        str(q.params["subject_id"])
+        for q in world.outbox.of(TemplateKind.OFFICER_ALERT)
+        if q.params["alert"] == code
+    ]
+
+
 def _next_attempt(world: World, gift_id: object) -> date | None:
     value: date | None = world.one("select next_attempt_on from gifts where id = %s", gift_id)
     return value
@@ -56,8 +64,10 @@ def test_a_card_soft_decline_is_tried_on_days_1_3_and_5_then_no_more(world: Worl
     assert _next_attempt(world, gift) is None
     assert world.gifts(sid) == [(D, "failed")]
     assert [a[1] for a in _attempts(world, gift)] == ["failed"] * 4
-    # An email after every failure, each about its own attempt.
+    # An email after every failure, each about its own attempt; the officers are told once
+    # the gift will not be tried again (R1).
     assert len(world.outbox.of(TemplateKind.GIFT_FAILED)) == 4
+    assert _alerts(world, "gift_failed_final") == [str(gift)]
     world.go_to(D + timedelta(days=20))
     world.run()
     assert len(_attempts(world, gift)) == 4
@@ -103,6 +113,7 @@ def test_a_failure_that_allows_no_retry_ends_the_gift(
     assert _next_attempt(world, gift) is None
     assert world.one("select status from schedules where id = %s", sid) == "active"
     assert len(world.outbox.of(TemplateKind.GIFT_FAILED)) == 1
+    assert _alerts(world, "gift_failed_final") == [str(gift)]  # R1
 
 
 def test_an_authentication_request_off_session_fails_the_gift_without_retry(world: World) -> None:
@@ -299,6 +310,7 @@ def test_a_gift_never_sent_for_days_is_not_charged_late(world: World) -> None:
     world.run()
     assert world.gifts(sid) == [(D, "cancelled")]
     assert world.provider.payments == []
+    assert [q.params["day"] for q in world.outbox.of(TemplateKind.GIFT_SKIPPED)] == [D.isoformat()]
 
 
 def test_a_gift_never_sent_too_many_times_is_given_up(world: World) -> None:
@@ -363,6 +375,7 @@ def test_a_schedule_whose_method_became_unusable_is_blocked_not_charged(
 ) -> None:
     giver = world.new_giver()
     sid = world.schedule(start=D, giver=giver)
+    later = world.schedule(start=D + timedelta(days=5), giver=giver)
     with world.tx() as conn:
         if what == "method_blocked":
             conn.execute("update payment_methods set status = 'blocked' where id = %s", (giver[1],))
@@ -376,6 +389,21 @@ def test_a_schedule_whose_method_became_unusable_is_blocked_not_charged(
     assert world.gifts(sid) == []
     assert world.one("select status from schedules where id = %s", sid) == "blocked"
     assert world.provider.calls == []
+    # Review M3: blocked properly, never silently: the authorization revoked, and the giver
+    # told (the method's email, or the skipped date when only the authorization ended).
+    assert world.one(
+        "select revoked_at is not null from authorizations where schedule_id = %s", sid
+    )
+    if what == "method_blocked":
+        assert world.one("select status from schedules where id = %s", later) == "blocked"
+        assert [q.params for q in world.outbox.of(TemplateKind.PAYMENT_METHOD_BLOCKED)] == [
+            {"payment_method_id": str(giver[1]), "failure_code": "other"}
+        ]
+        assert world.outbox.of(TemplateKind.GIFT_SKIPPED) == []
+    else:
+        assert world.one("select status from schedules where id = %s", later) == "active"
+        assert len(world.outbox.of(TemplateKind.GIFT_SKIPPED)) == 1
+    assert _alerts(world, "gift_skipped") == [str(sid)]
 
 
 @pytest.mark.parametrize("what", ["disabled", "no_customer"])
@@ -395,6 +423,9 @@ def test_a_giver_who_cannot_be_charged_has_the_date_skipped(world: World, what: 
         "active",
         D + timedelta(days=7),
     )
+    # Skipped and told (R1): the officers always; the giver unless no longer active.
+    assert _alerts(world, "gift_skipped") == [str(sid)]
+    assert len(world.outbox.of(TemplateKind.GIFT_SKIPPED)) == (0 if what == "disabled" else 1)
 
 
 def test_a_gift_listed_for_the_run_but_settled_since_is_left_alone(

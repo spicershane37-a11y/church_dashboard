@@ -532,3 +532,35 @@ def test_a_found_failure_that_blocks_a_method_already_blocked(world: World) -> N
     assert world.one("select status from payment_methods where id = %s", giver[1]) == "blocked"
     assert len(world.outbox.of(TemplateKind.PAYMENT_METHOD_BLOCKED)) == 1
     assert _alerts(world, "gift_failed_final") == [str(gift)]
+
+
+def test_a_replay_whose_payment_is_not_the_one_asked_for_goes_to_a_person(world: World) -> None:
+    """Decision 6: a replayed success is read back like a first answer, and never applied
+    if the payment is not exactly ours."""
+    sid = _unknown(world, Step.TIMEOUT_AFTER_CHARGE)
+    world.provider.fetches.append(lambda s: dataclasses.replace(s, amount_cents=Cents(1)))
+    world.clock.advance(FIRST_UNKNOWN_CHECK)
+    report = world.resolve()
+    assert (report.replayed, report.needs_person, report.resolved) == (1, 1, 0)
+    assert world.gifts(sid) == [(D, "unknown")]
+    assert _attempt(world, sid)[3] is True
+
+
+def test_an_attempt_that_errors_but_was_settled_meanwhile_is_not_touched(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sid = _unknown(world, Step.TIMEOUT_AFTER_CHARGE)
+
+    def settle_then_fail(conn: object, gift_id: object) -> object:
+        with world.tx() as other:  # a webhook settles it, then this read breaks
+            other.execute(
+                "update gift_attempts set status = 'failed', failure_code = 'other',"
+                " finished_at = %s, next_check_at = null where status = 'unknown'",
+                (world.clock.now(),),
+            )
+        raise NotFound("no such gift")
+
+    monkeypatch.setattr(world.ledger, "get_gift", settle_then_fail)
+    world.clock.advance(FIRST_UNKNOWN_CHECK)
+    assert world.resolve().errors == 1
+    assert _attempt(world, sid)[:2] == ("failed", 1)  # no check counted on a settled attempt

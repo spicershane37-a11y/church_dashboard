@@ -88,9 +88,10 @@ def _check_dates(
 def _check_usable(deps: SchedulerDeps, conn: Conn, method_id: PaymentMethodId | None) -> None:
     """A ``Conflict`` for a method that can no longer be charged, before the database's own
     rule would refuse it with a raw error (review L5)."""
-    if method_id is None:
-        raise Conflict("the schedule has no payment method")
-    if deps.givers.get_payment_method(conn, method_id).status is not PaymentMethodStatus.ACTIVE:
+    if (
+        method_id is None
+        or deps.givers.get_payment_method(conn, method_id).status is not PaymentMethodStatus.ACTIVE
+    ):
         raise Conflict("that payment method can no longer be used")
 
 

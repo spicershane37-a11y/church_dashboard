@@ -333,13 +333,14 @@ def orphaned_attempts(
     return [(r[0], r[1]) for r in rows]
 
 
-def expired_retries(conn: Conn, due_on_or_before: date) -> list[GiftId]:
-    """Scheduled gifts still waiting for a retry whose due date is on or before the given
-    day (``RETRY_EXPIRES_AFTER`` before today): they expire (decision 4)."""
+def expired_retries(conn: Conn, due_before: date) -> list[GiftId]:
+    """Scheduled gifts still waiting for a retry whose due date is before the given day
+    (``RETRY_EXPIRES_AFTER`` before today, the last day a retry may be made): they expire
+    (decision 4)."""
     rows = conn.execute(
         "select id from gifts where schedule_id is not null and status = 'failed'"
-        " and next_attempt_on is not null and due_date <= %s order by due_date, id",
-        (due_on_or_before,),
+        " and next_attempt_on is not null and due_date < %s order by due_date, id",
+        (due_before,),
     ).fetchall()
     return [r[0] for r in rows]
 
