@@ -38,6 +38,7 @@ Fonts load from Fontshare/Google Fonts, so you need an internet connection for t
 - `DESIGN.md` — breakdown of the template's design system and page patterns.
 
 ## Mock-up behaviour
-- Forms don't submit anywhere (they show a "mock-up — not sent" message).
+- Forms don't submit anywhere yet (they show a "mock-up — not sent" message). They are already wired to the
+  backend contract in `../docs/WEBSITE-BACKEND.md`: set `apiBase` in `assets/js/config.js` to turn them on.
 - Giving / registration buttons link to LFC's real Breeze ChMS pages.
 - Videos are click-to-load YouTube embeds.

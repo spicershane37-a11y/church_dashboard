@@ -10,13 +10,15 @@
       <div class="split__body reveal">
         <h1>We’re so excited to meet you!</h1>
         <h2>Tell us you're coming!</h2>
-        <form class="form" data-mock name="wf-form-Website-Message-Request" style="margin-top:14px">
-          <label>First Name<input type="text" name="first-name" placeholder="First Name" required autocomplete="given-name"></label>
-          <label>Last Name<input type="text" name="last-name" placeholder="Last Name" autocomplete="family-name"></label>
+        <form class="form" name="visit-message" data-form="visit" style="margin-top:14px">
+          <label>First Name<input type="text" name="first_name" placeholder="First Name" required autocomplete="given-name"></label>
+          <label>Last Name<input type="text" name="last_name" placeholder="Last Name" autocomplete="family-name"></label>
           <label>Phone<input type="tel" name="phone" placeholder="Phone" autocomplete="tel"></label>
           <label>Email<input type="email" name="email" placeholder="Email" required autocomplete="email"></label>
           <label class="full">Message<textarea name="message" placeholder="Message - How can we help you?"></textarea></label>
+          <label class="form__hp" aria-hidden="true">Website<input type="text" name="website" tabindex="-1" autocomplete="off"></label>
           <div class="full"><button class="btn" type="submit">Submit Message</button></div>
+          <p class="form__status full" role="status" aria-live="polite" hidden></p>
         </form>
       </div>
     </div>

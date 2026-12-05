@@ -409,3 +409,9 @@ body.menu-open { overflow: hidden; }
   *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
   .reveal { opacity: 1; transform: none; }
 }
+
+/* ---------- Form status + honeypot ---------- */
+.form__hp { position: absolute !important; left: -9999px; width: 1px; height: 1px; overflow: hidden; }
+.form__status { margin: 4px 0 0; padding: 12px 14px; border-radius: 8px; font-size: 15px; line-height: 1.4; }
+.form__status--ok { background: #e9f6ee; color: #14532d; }
+.form__status--err { background: #fdecec; color: #8a1c1c; }

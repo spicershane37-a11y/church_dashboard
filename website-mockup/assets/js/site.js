@@ -89,13 +89,64 @@
     });
   });
 
-  /* Mock-up forms: don't submit anywhere */
-  document.querySelectorAll('form[data-mock]').forEach(function (f) {
+  /* Forms: one intake contract for every form on the site (docs/WEBSITE-BACKEND.md).
+     POST {apiBase}/api/v1/public/lfc/forms/{form}  JSON in, {"ok": true, "message": "..."} out.
+     With no apiBase set (assets/js/config.js) the forms stay in mock-up mode and send nothing. */
+  const cfg = window.LFC_CONFIG || {};
+  const apiBase = String(cfg.apiBase || '').replace(/\/+$/, '');
+  const contactEmail = cfg.contactEmail || 'admin@lakelandfamilychurch.com';
+  document.querySelectorAll('form[data-form]').forEach(function (f) {
+    const btn = f.querySelector('[type=submit]');
+    const status = f.querySelector('.form__status');
+    const label = btn ? btn.textContent.trim() : '';
+    function setButton(text, disabled) {
+      if (!btn) return;
+      const span = btn.querySelector('.btn__label');
+      if (span) { span.textContent = text; span.setAttribute('data-label', text); } else btn.textContent = text;
+      btn.disabled = disabled;
+    }
+    function show(kind, text) {
+      if (!status) return;
+      status.hidden = false; status.textContent = text;
+      status.className = 'form__status full form__status--' + kind;
+    }
+    function done(text) {
+      setButton('Sent', true);
+      f.querySelectorAll('input, textarea').forEach(function (el) { el.readOnly = true; });
+      show('ok', text);
+    }
     f.addEventListener('submit', function (e) {
       e.preventDefault();
-      const b = f.querySelector('[type=submit]');
-      if (b) { b.textContent = 'Thanks! (mock-up — not sent)'; b.disabled = true; }
-      f.querySelectorAll('input, textarea').forEach(function (el) { el.readOnly = true; });
+      if (btn && btn.disabled) return;
+      const fd = new FormData(f);
+      const val = function (k) { return String(fd.get(k) || '').trim(); };
+      const thanks = 'Thank you! We got your message.';
+      /* Honeypot: people never see this field. A bot that fills it gets a quiet "thanks". */
+      if (val('website')) { done(thanks); return; }
+      if (!apiBase) { done('Thanks! (mock-up — not sent)'); return; }
+      const payload = {
+        form: f.getAttribute('data-form'),
+        first_name: val('first_name'), last_name: val('last_name'),
+        phone: val('phone'), email: val('email'), message: val('message'),
+        page: location.pathname
+      };
+      setButton('Sending…', true);
+      if (status) status.hidden = true;
+      const ctl = 'AbortController' in window ? new AbortController() : null;
+      const timer = setTimeout(function () { ctl && ctl.abort(); }, 10000);
+      fetch(apiBase + '/api/v1/public/lfc/forms/' + encodeURIComponent(payload.form), {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload), signal: ctl ? ctl.signal : undefined
+      }).then(function (res) {
+        return res.json().catch(function () { return null; }).then(function (body) {
+          /* Only a real {"ok": true} counts. A 200 with an HTML page is a failure. */
+          if (!res.ok || !body || body.ok !== true) throw new Error('not accepted');
+          done(body.message || thanks);
+        });
+      }).catch(function () {
+        setButton(label, false);
+        show('err', 'Sorry, that did not go through. Please email ' + contactEmail + ' and we will get right back to you.');
+      }).then(function () { clearTimeout(timer); });
     });
   });
 
