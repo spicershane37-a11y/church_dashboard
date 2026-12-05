@@ -1,6 +1,6 @@
 # 0014. One function decides who may see what
 
-Status: Accepted, 2026-12-05 (D17 in `docs/giving/BUILD.md` section 1).
+Status: Accepted, 2026-12-05 (D17 in `docs/giving/BUILD.md` section 1). Amended by 0034 (decisions bound to what they allow) and 0035 (totals).
 
 ## Context
 

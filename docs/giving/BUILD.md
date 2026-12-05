@@ -63,6 +63,15 @@ Made by Fable on Shane's instruction. Any of them can be changed by Shane before
 | D35 | pip-tools and pre-commit stay unlocked developer tools at the versions in `giving/docs/dev/setup.md`. `opentelemetry-api` stays: FastAPI requires it. | Phase 0 questions 7, 9 |
 | D36 | One restricted key per processor account, able to take gifts and read deposits, unable to move money. | Review M12; PLAN 1.3 |
 | D37 | Payouts and month sign-off share one lock per church; nothing about a signed month's payouts changes. | Review H4 |
+| D38 | **Seven rules for every change after the Phase 1 reviews** (R1-R7): nothing fails silently; one stuck item never blocks the rest (set aside, alerted); a double charge is worse than a missed gift; record the money first; no transaction open across a processor call; tests use the real neighbour; every protection proved by removal. | `build-notes/DECISIONS-AFTER-REVIEW.md`; note 0032 |
+| D39 | **Money and dates:** a gift's date is the processor's time of success; the amount taken must equal the gift's total; an unknown charge not found 48 hours either side is failed and never retried automatically; the scheduler runs only for today, at most 3 days late; retries expire 10 days after the due date; one owner of late-failure rules; fee rates capped; statements wait for unsettled gifts and are re-issued on any correction. | Decisions 1-11; note 0033 (replaces part of 0027) |
+| D40 | A `Decision` is bound to church, principal, action and resource and minted only by `authz`; roles and audit entries are written only by database functions; a steward takes effect after 24 hours, cancellable; the officers' settings, off switch and roles cannot be removed by policy. | Decisions 14-19; note 0034 |
+| D41 | **Totals only from published snapshots** of one standard breakdown (fund by month, quarter, year), with hiding rules that make every difference between shown figures cover at least the threshold of givers. | Decision 12; note 0035 |
+| D42 | Deposits are shown by fund, never gift by gift; lines are the steward's only, with a reason; officers acknowledge unexplained processor lines with a code and a sealed note. | Decisions 8, 13; note 0036 |
+| D43 | Sign-in: token replaced at code confirmation; five wrong codes lock 15 minutes; link requests queued; another officer resets a lost authenticator; cookie path `/c/<slug>`. | Decisions 20-25; note 0037 |
+| D44 | A church's first keys are made with it; activation needs an active officer and keys; jobs visit suspended churches without charging; the probe must see every money route refused; webhook signatures are checked before any key is opened or audited. | Decisions 26-35; note 0038 |
+| D45 | One registry of audit actions and their data keys, in `contracts.audit`, checked by a source scan. | Decision 39; note 0039 |
+| D46 | "Kept as new gift" removed; one-time bank gifts use the processor's mandate wording (attorney to confirm); card wording matches the retry rules. | Decisions 36-38; note 0040 |
 
 Open for Shane (none blocks the build): the licence (D2); whether the code moves to its own repository (D1).
 
@@ -223,7 +232,10 @@ class PaymentProvider(Protocol):
         # raises OutcomeUnknown when the call may or may not have happened
     def fetch_payment(self, ref: str) -> PaymentState
     def find_payment_for_attempt(self, attempt_reference: str, *, customer_ref, created_after) -> PaymentLookup
-        # found(payment) | not_found | cannot_tell; how each is used is decision D32
+        # found(payment) | not_found | cannot_tell; how each is used is D32 as revised by D39:
+        # created_after = started_at - 48 hours; not found after the window = never confirmed,
+        # never retried automatically
+    def fetch_payment_method(self, ref: str) -> PaymentMethodState
     def verify_webhook(self, raw_body: bytes, headers: Mapping[str, str]) -> ProviderEvent
     def fetch_event_object(self, event: ProviderEvent) -> ProviderObject
     def list_events_since(self, cursor: str | None) -> Iterable[ProviderEvent]
@@ -247,8 +259,12 @@ every line type, fees billed separately. It takes the same `Clock`.
 def decide(principal: Principal, action: Action, resource: Resource, policy: ChurchPolicy) -> Decision
     # Decision: allow | deny, plus redactions (which fields must be withheld)
 def audit(conn, *, actor: Principal, action: str, subject: SubjectRef, data: Mapping, occurred_at, vault) -> int
-    # appends to the church's hash chain inside the caller's transaction; the reason is the
-    # principal's reason code, and their own words, if any, are sealed (D27)
+    # appends to the church's hash chain inside the caller's transaction, through the database
+    # function append_audit (D40); the action and its data keys come from the one registry
+    # contracts.audit.AUDIT_ACTIONS (D45); the reason is the principal's reason code, and
+    # their own words, if any, are sealed (D27)
+# A Decision that allows is bound to church, principal, action and resource, and only authz
+# makes one (D40). Totals are shown only from published snapshots (D41); deposits by fund (D42).
 ```
 
 Roles: `giver`, `officer`, `steward`, `bookkeeper`, `leader`, `reviewer`. Defaults are the table in `PLAN.md`
@@ -261,7 +277,8 @@ class EmailSender(Protocol):
     def send(self, msg: OutgoingEmail) -> None      # this build: outbox + console only
 
 def enqueue_email(conn, *, kind, recipient, params, vault, at, send_after=None) -> OutboxEmailId | None
-    # every package queues email this way, in the transaction of the change it is about
+    # every package queues email this way, in the transaction of the change it is about;
+    # enqueue_email is the one notify.Outbox object built at start-up, not a module function
 ```
 
 ---
@@ -278,7 +295,7 @@ both reading and writing, and per-church uniqueness. Ids are `uuid`. Money colum
 | `tenants` | The churches. `slug` unique. `status`: pending, active, suspended, closed. A `service_tx` reads all; a church's own transaction reads only its own row. Rows are made and statuses changed only by the owner functions `create_tenant` and `set_tenant_status` (D31). |
 | `tenant_settings` | One row per church, made by `create_tenant`: profile, **policy**, features, fee rates, limits (typed JSON with a version, D26), time zone (checked), `giving_enabled`, `recurring_paused`. |
 | `service_switches` | Global off switches, readable in any transaction, changed only in `service_tx`; reason as a code. |
-| `tenant_keys` | Per-church data keys, wrapped. `version`, `created_at`, `retired_at`. |
+| `tenant_keys` | Per-church data keys, wrapped. `version`, `created_at`, `retired_at`. Versions added in order, retired once and never the newest; re-wrap allowed (0002). The first two are made with the church (D44). |
 | `provider_accounts` | Processor, mode (test or live), sealed key, sealed webhook secret, key version, capabilities as last probed, `status`, the event catch-up cursor. An `active` account must be probed restricted, unable to refund, pay out, transfer or edit a bank, and able to take payments (`CHECK`); `fake` only in test mode. An active church always keeps an active account. |
 | `funds` | `name` unique per church (case-insensitive). `status`: active, archived. |
 | `givers` | Random id, processor customer reference, `email_bidx` unique per church, sealed identity, `status`. |
@@ -295,16 +312,21 @@ both reading and writing, and per-church uniqueness. Ids are `uuid`. Money colum
 | `payout_lines` | Each line of a payout: category, gross, fee, net, linked gift or adjustment. Processor reference unique per church. Frozen once the month is signed. |
 | `month_signoffs` | Church, month, who signed, when, totals. Cannot be created while any payout in the month is `pending` or `mismatch`, and takes the same lock as payouts (trigger). |
 | `users` | Church people who are not givers: sealed identity, `email_bidx`, sealed TOTP secret, `totp_last_step` (only goes up, so a code works once), `status`. |
-| `user_roles` | User, role, who granted it. Nobody grants themselves `steward` (D34). |
+| `user_roles` | User, role, who granted it, when it takes effect. Nobody grants themselves `steward` (D34); a steward takes effect after 24 hours; written only by `role_grant`/`role_remove`, which audit in the same statement (D40). |
 | `login_tokens` | Hash of a single-use sign-in token, purpose, expiry, used-at. The token itself is never stored. |
-| `sessions` | Hash of the session token, principal, expiry, `stepped_up_at`, `revoked_at`. |
-| `audit_log` | Per church: `seq` (unique per church, no gaps), actor (an id or label), action, subject (an id), reason code, sealed reason note, data (ids and codes only), `prev_hash`, `hash`. **Append-only.** `giving_app` has INSERT and SELECT only. |
+| `sessions` | Hash of the session token, principal, expiry, `code_confirmed_at`, `stepped_up_at`, `revoked_at`. |
+| `audit_log` | Per church: `seq` (unique per church, no gaps), actor (an id or label), action, subject (an id), reason code, sealed reason note, data (ids and codes only), `prev_hash`, `hash`, the database's `recorded_at`. **Append-only.** `giving_app` has SELECT only and appends through `append_audit` (D40). |
 | `outbox_emails` | What was to be sent and when: kind, template version, sealed recipient, sealed parameters, `dedupe_key` (ids and codes) unique per church, status. |
 | `statements` | Giver, year, version, total, content hash, sealed content; sent-at, by email (with the outbox row, whose sealed recipient is the address) or print, set once. |
 | `rate_check` | The nonprofit rate state for the church: state, dates, expected rate, count of clean matches, last mismatch. |
 | `rate_buckets` | Counters for rate limits, per church, keyed by a keyed hash. |
 | `rate_buckets_global` | Counters for limits across churches (service scope only), keyed by the vault's service-wide MAC. |
 | `scheduler_runs` | Each run: when, how many, how it ended. At most one running per church. |
+| `sign_in_requests` | Queued link requests: kind and the email's blind index only (D43). Migration 0002. |
+| `stuck_items` | Items that keep failing, set aside after their tries and alerted (D38). Migration 0002. |
+| `payout_status_changes` | A payout whose status changed after its month was signed, until an officer acknowledges it (D42). Migration 0002. |
+| `rate_check_payments` | Each payment the rate check counted, once (D39). Migration 0002. |
+| `totals_snapshots`, `totals_snapshot_cells` | Published totals; append-only; no giver ids (D41). Migration 0002. |
 
 Indexes are Phase 0's to choose; every foreign key and every `tenant_id` gets one.
 

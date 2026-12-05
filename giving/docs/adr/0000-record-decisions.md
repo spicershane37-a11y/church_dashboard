@@ -8,7 +8,7 @@ Most of this code is written by AI sessions that do not remember earlier session
 
 ## Decision
 
-Every design decision is a short numbered note in `docs/adr/`, in the form Context, Decision, Consequences, Status. Notes are never deleted; a replaced note is marked "Replaced by NNNN". Notes 0001 to 0019 record decisions D1 to D23 of `docs/giving/BUILD.md` section 1; closely related decisions share a note. Note 0020 onwards record choices made while building; notes 0021 to 0031 record the decisions taken after the Phase 0 review (D24 to D37).
+Every design decision is a short numbered note in `docs/adr/`, in the form Context, Decision, Consequences, Status. Notes are never deleted; a replaced note is marked "Replaced by NNNN". Notes 0001 to 0019 record decisions D1 to D23 of `docs/giving/BUILD.md` section 1; closely related decisions share a note. Note 0020 onwards record choices made while building; notes 0021 to 0031 record the decisions taken after the Phase 0 review (D24 to D37); notes 0032 to 0040 record the decisions taken after the Phase 1 reviews (D38 to D46).
 
 ## Consequences
 

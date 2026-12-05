@@ -1,6 +1,8 @@
 # 0027. Resolving a charge whose outcome is unknown
 
-Status: Accepted, 2026-12-05 (D32). Phase 0 review B9. Replaces the
+Status: Accepted, 2026-12-05 (D32). Phase 0 review B9. **Partly replaced by 0033**: "not
+found" after the window is now `NEVER_CONFIRMED` (failed, never retried automatically) and the
+lookup reaches 48 hours either side of our clock. Replaces the
 `find_payment_by_idempotency_key` method of note 0010's interface.
 
 ## Context

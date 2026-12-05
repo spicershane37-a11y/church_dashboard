@@ -1,6 +1,6 @@
 # 0013. Givers sign in by link; church users by link and authenticator code
 
-Status: Accepted, 2026-12-05 (D16 in `docs/giving/BUILD.md` section 1).
+Status: Accepted, 2026-12-05 (D16 in `docs/giving/BUILD.md` section 1). Amended by 0037 (code confirmation, lockout, queued link requests).
 
 ## Context
 
