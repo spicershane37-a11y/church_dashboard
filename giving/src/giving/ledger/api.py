@@ -349,7 +349,7 @@ class Ledger:
         if attempt.status is not AttemptStatus.UNKNOWN:
             raise Conflict("only an attempt whose outcome is unknown is settled by a person")
         with conn.transaction():
-            self.finish_attempt(conn, attempt_id, outcome, at=at)
+            self.finish_attempt(conn, attempt_id, outcome, at=at, expect=AttemptStatus.UNKNOWN)
             return self._move(
                 conn,
                 attempt.gift_id,
@@ -428,7 +428,7 @@ class Ledger:
             and new is AttemptStatus.NOT_SENT
             and expect is not AttemptStatus.UNKNOWN
         ):
-            raise Conflict("an unknown attempt is never confirmed only by whoever resolved it")
+            raise Conflict("an unknown attempt is set not_sent only by whoever resolved it")
         if outcome.payment_ref is not None and attempt.payment_ref not in {
             None,
             outcome.payment_ref,

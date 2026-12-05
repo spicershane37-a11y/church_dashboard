@@ -512,7 +512,7 @@ class FakeLedger:
         if (attempt.status, outcome.status) == (AttemptStatus.UNKNOWN, AttemptStatus.NOT_SENT) and (
             expect is not AttemptStatus.UNKNOWN
         ):
-            raise Conflict("an unknown attempt is never confirmed only by whoever resolved it")
+            raise Conflict("an unknown attempt is set not_sent only by whoever resolved it")
         if (attempt.status, outcome.status) not in ATTEMPT_TRANSITIONS:
             raise Conflict(f"attempt cannot move from {attempt.status} to {outcome.status}")
         if attempt.payment_ref not in {None, outcome.payment_ref}:
