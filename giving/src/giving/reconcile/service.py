@@ -299,7 +299,12 @@ class Reconciler:
 
     def payout_verdict(self, conn: Conn, payout_id: PayoutId) -> PayoutVerdict:
         """The verdict on a recorded payout, worked out again from the rows: which lines
-        are off and why, for the officers' page and the alert email (codes only)."""
+        are off and why, for the officers' page and the alert email (codes only).
+
+        It sees only what is recorded. A payout found off for a reason the rows cannot show
+        (the processor later reported a line or the payout differently: ``LINE_CHANGED``,
+        ``LINE_GONE``, ``FACTS_CHANGED``) keeps ``mismatch`` as its stored status, which is
+        the authority; this may then show no line at fault."""
         stored = repository.payout_by_id(conn, payout_id)
         lines = [s.line for s in repository.lines_of(conn, payout_id).values()]
         return match_payout(

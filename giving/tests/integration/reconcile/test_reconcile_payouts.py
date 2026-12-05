@@ -176,43 +176,70 @@ def test_a_failed_payout_is_a_mismatch(world: World) -> None:
     assert stored(world, church, summary.payout_ref).reconcile_status.value == "mismatch"
 
 
-def test_changed_payout_facts_make_a_mismatch(world: World) -> None:
+@pytest.mark.parametrize(
+    "change", [{"amount": 1}, {"arrival": date(2026, 11, 10)}], ids=["amount", "arrival"]
+)
+def test_changed_payout_facts_make_a_mismatch(world: World, change: dict[str, object]) -> None:
     church = world.church()
     _, pay = world.gift(church, 1_000)
     lines = [pl(C.CHARGE, 1_000, 59, payment=pay)]
     summary = church.processor.add_payout(lines, arrival=date(2026, 11, 9))
     world.reconciler.pull_payouts(church.tenant_id, since=SINCE)
     assert stored(world, church, summary.payout_ref).reconcile_status.value == "matched"
-    # The processor now reports another amount for the same payout.
-    church.processor.add_payout(lines, arrival=date(2026, 11, 9), ref=summary.payout_ref, amount=1)
-    world.reconciler.pull_payouts(church.tenant_id, since=SINCE)
-    payout = stored(world, church, summary.payout_ref)
-    assert payout.amount_cents == 941  # never changes
-    assert payout.reconcile_status.value == "mismatch"
-
-
-def test_a_changed_line_and_a_vanished_line_make_a_mismatch(world: World) -> None:
-    church = world.church()
-    _, pay = world.gift(church, 1_000)
-    first = pl(C.CHARGE, 1_000, 59, payment=pay)
-    fee = pl(C.FEE, -10)
-    summary = church.processor.add_payout([first, fee], arrival=date(2026, 11, 10), amount=0)
-    world.reconciler.pull_payouts(church.tenant_id, since=SINCE)
-    assert stored(world, church, summary.payout_ref).reconcile_status.value == "mismatch"
-    changed = replace(first, fee_cents=SignedCents(58), net_cents=SignedCents(942))
+    # The processor now reports the same payout differently. A changed date alone still
+    # adds up, so only the comparison with the record sees it.
     church.processor.add_payout(
-        [changed], arrival=date(2026, 11, 10), ref=summary.payout_ref, amount=0
+        lines, ref=summary.payout_ref, **{"arrival": date(2026, 11, 9), **change}
     )
     world.reconciler.pull_payouts(church.tenant_id, since=SINCE)
     payout = stored(world, church, summary.payout_ref)
-    with tenant_tx(world.pool, church.tenant_id) as conn:
-        verdict = world.reconciler.payout_verdict(conn, payout.id)
+    assert (payout.amount_cents, payout.arrival_date) == (941, date(2026, 11, 9))  # never change
     assert payout.reconcile_status.value == "mismatch"
-    # The recorded line keeps its first numbers.
+    assert world.outbox.alerts() == [("deposit_mismatch", str(payout.id))]
+
+
+def _in_transit_then_paid(
+    world: World, church: Church, before: list, after: list, amount: int
+) -> repository.StoredPayout:  # type: ignore[type-arg]
+    """A payout first seen in transit with ``before``, then paid, reported with ``after``.
+    The amount is the same both times, so only the lines differ."""
+    summary = church.processor.add_payout(
+        before, arrival=date(2026, 11, 10), amount=amount, status=PayoutStatus.IN_TRANSIT
+    )
+    world.reconciler.pull_payouts(church.tenant_id, since=SINCE)
+    assert stored(world, church, summary.payout_ref).reconcile_status.value == "pending"
+    church.processor.add_payout(
+        after, arrival=date(2026, 11, 10), ref=summary.payout_ref, amount=amount
+    )
+    world.reconciler.pull_payouts(church.tenant_id, since=SINCE)
+    return stored(world, church, summary.payout_ref)
+
+
+def test_a_line_the_processor_now_reports_differently_is_a_mismatch(world: World) -> None:
+    church = world.church()
+    _, pay = world.gift(church, 1_000)
+    first, fee = pl(C.CHARGE, 1_000, 59, payment=pay), pl(C.FEE, -10)
+    # The new numbers add up to the same amount: only the comparison with the record sees it.
+    changed = replace(first, fee_cents=SignedCents(58), net_cents=SignedCents(942))
+    payout = _in_transit_then_paid(
+        world,
+        church,
+        [first, fee],
+        [changed, replace(fee, gross_cents=SignedCents(-11), net_cents=SignedCents(-11))],
+        931,
+    )
+    assert payout.reconcile_status.value == "mismatch"
     with tenant_tx(world.pool, church.tenant_id) as conn:
         kept = repository.lines_of(conn, payout.id)[first.line_ref].line
-    assert kept.fee_cents == 59
-    assert verdict.status.value == "mismatch"
+    assert kept.fee_cents == 59  # the recorded line keeps its first numbers
+
+
+def test_a_recorded_line_the_processor_no_longer_reports_is_a_mismatch(world: World) -> None:
+    church = world.church()
+    _, pay = world.gift(church, 1_000)
+    charge, fee = pl(C.CHARGE, 1_000, 59, payment=pay), pl(C.FEE, 0)
+    payout = _in_transit_then_paid(world, church, [charge, fee], [charge], 941)
+    assert payout.reconcile_status.value == "mismatch"
 
 
 def test_a_line_reported_under_a_second_payout_is_not_counted_again(world: World) -> None:
@@ -315,6 +342,7 @@ def test_a_signed_months_payouts_are_left_alone(world: World) -> None:
     payout = stored(world, church, summary.payout_ref)
     assert payout.processor_status is PayoutStatus.PAID
     assert payout.reconcile_status.value == "matched"
+    assert world.outbox.sent == []  # not even tried: the database would have refused
 
 
 def test_the_database_keeps_a_signed_months_lines_frozen(world: World) -> None:
