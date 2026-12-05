@@ -195,6 +195,17 @@ def test_a_disabled_user_loses_every_session_and_cannot_sign_in(kit: Kit) -> Non
     with tenant_tx(kit.pool, church.tenant_id) as conn:
         assert kit.auth.disable_user(conn, user.user_id, at=kit.now()) == 1
     assert kit.principal(church, user.session.token) is None
+    # The session itself is revoked, not merely refused while the user is disabled: it
+    # stays dead if the user is made active again.
+    with tenant_tx(kit.pool, church.tenant_id) as conn:
+        conn.execute("update users set status = 'active' where id = %s", (user.user_id,))
+        assert conn.execute(
+            "select count(*) from sessions where user_id = %s and revoked_at is null",
+            (user.user_id,),
+        ).fetchone() == (0,)
+    assert kit.principal(church, user.session.token) is None
+    with tenant_tx(kit.pool, church.tenant_id) as conn:
+        conn.execute("update users set status = 'disabled' where id = %s", (user.user_id,))
     with pytest.raises(NotFound):
         kit.redeem(church, unused_link)
     sent = len(kit.outbox.queued)

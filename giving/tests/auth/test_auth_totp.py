@@ -9,7 +9,7 @@ from datetime import timedelta
 
 import pytest
 
-from giving.auth import totp
+from giving.auth import repo, totp
 from giving.contracts.auth import LOGIN_LINK_LIFETIME, STEP_UP_MAX_AGE, TOTP_STEP_SECONDS
 from giving.contracts.authz import PrincipalKind, Role
 from giving.contracts.email import RecipientKind, TemplateKind
@@ -38,6 +38,32 @@ def test_a_link_alone_never_signs_a_church_user_in(kit: Kit) -> None:
     assert kit.principal(church, session.token) is None
     with tenant_tx(kit.pool, church.tenant_id) as conn:
         assert kit.auth.pending_user_for(conn, session.token, at=kit.now()) == user_id
+
+
+def test_a_link_alone_is_not_enough_even_for_an_enrolled_active_user(kit: Kit) -> None:
+    church = kit.church()
+    user = kit.signed_in_user(church)  # active, with a working authenticator
+    session = kit.user_link_session(church, user.email)
+    assert kit.principal(church, session.token) is None
+    assert kit.confirm(church, session.token, kit.code(user.secret, offset=1))
+    assert kit.principal(church, session.token) is not None
+
+
+def test_the_database_update_accepts_only_a_greater_step(kit: Kit) -> None:
+    """The last line of the replay guard: even if a stale read let an old step through,
+    the update that records it matches only a greater step (and the trigger refuses a
+    lower one), so it reports False and the code is refused."""
+    church = kit.church()
+    user = kit.signed_in_user(church)
+    with tenant_tx(kit.pool, church.tenant_id) as conn:
+        row = conn.execute(
+            "select totp_last_step from users where id = %s", (user.user_id,)
+        ).fetchone()
+        assert row is not None
+        last = int(row[0])
+        assert not repo.advance_totp_step(conn, church.tenant_id, user.user_id, last, kit.now())
+        assert not repo.advance_totp_step(conn, church.tenant_id, user.user_id, last - 1, kit.now())
+        assert repo.advance_totp_step(conn, church.tenant_id, user.user_id, last + 1, kit.now())
 
 
 def test_the_first_code_enrols_the_user_and_makes_the_session_usable(kit: Kit) -> None:
