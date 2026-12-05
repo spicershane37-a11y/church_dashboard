@@ -127,11 +127,11 @@ a.tag:hover { filter: brightness(1.1); }
 .mobile-menu {
   position: fixed; inset: 66px 0 0 0; z-index: 49; background: var(--white);
   padding: 24px 20px 40px; display: flex; flex-direction: column; gap: 4px;
-  transform: translateY(-8px); opacity: 0; pointer-events: none; transition: opacity .25s, transform .25s;
+  transform: translateY(-8px); opacity: 0; pointer-events: none; visibility: hidden; transition: opacity .25s, transform .25s, visibility 0s .25s;
 }
 .mobile-menu a:not(.btn) { font-size: 30px; font-weight: 600; letter-spacing: -0.03em; color: var(--ink); padding: 8px 0; border-bottom: 1px solid #eee; }
 .mobile-menu .btn { margin-top: 24px; }
-body.menu-open .mobile-menu { opacity: 1; transform: none; pointer-events: auto; }
+body.menu-open .mobile-menu { opacity: 1; transform: none; pointer-events: auto; visibility: visible; transition: opacity .25s, transform .25s; }
 body.menu-open { overflow: hidden; }
 .nav.is-open .nav__toggle span:nth-child(1) { transform: translateY(8px) rotate(45deg); }
 .nav.is-open .nav__toggle span:nth-child(2) { opacity: 0; }

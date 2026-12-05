@@ -23,6 +23,9 @@
       nav.classList.toggle('is-open', open);
       toggle.setAttribute('aria-expanded', String(open));
     });
+    document.addEventListener('keydown', function (e) {
+      if (e.key === 'Escape' && document.body.classList.contains('menu-open') && toggle) toggle.click();
+    });
   }
 
   /* Hero slideshow: crossfade + slow zoom */
@@ -71,7 +74,10 @@
   }
 
   /* Marquee: duplicate track content for seamless loop */
-  document.querySelectorAll('.marquee__track').forEach(function (t) { t.innerHTML += t.innerHTML; });
+  document.querySelectorAll('.marquee__track').forEach(function (t) {
+    t.querySelectorAll('img').forEach(function (img) { img.loading = 'eager'; }); // off-screen copies must not pop in blank
+    t.innerHTML += t.innerHTML;
+  });
 
   /* Click-to-load YouTube (keeps page light) */
   document.querySelectorAll('[data-youtube]').forEach(function (box) {
@@ -89,6 +95,7 @@
       e.preventDefault();
       const b = f.querySelector('[type=submit]');
       if (b) { b.textContent = 'Thanks! (mock-up — not sent)'; b.disabled = true; }
+      f.querySelectorAll('input, textarea').forEach(function (el) { el.readOnly = true; });
     });
   });
 

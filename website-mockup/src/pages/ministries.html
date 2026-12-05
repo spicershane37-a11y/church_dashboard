@@ -76,11 +76,11 @@
         <h2 class="h-display prayer__title">Let us pray for you</h2>
         <p>Our prayer team will take your need before the Lord believing in faith for an answer to your need.<br><br>Let us know how we can pray with you. We will not share your information publicly.</p>
         <form class="form" name="wf-form-Prayer-Request-Form" data-mock>
-          <label>First Name<input type="text" name="First-Name" placeholder="First Name" autocomplete="given-name"></label>
+          <label>First Name<input type="text" name="First-Name" placeholder="First Name" required autocomplete="given-name"></label>
           <label>Last Name<input type="text" name="Last-Name" placeholder="Last Name" autocomplete="family-name"></label>
           <label>Phone<input type="tel" name="Phone" placeholder="Phone" autocomplete="tel"></label>
-          <label>Email<input type="email" name="Email" placeholder="Email" autocomplete="email"></label>
-          <label class="full">Prayer<textarea name="Prayer" placeholder="Prayer Reqest - How can we pray for you?"></textarea></label>
+          <label>Email<input type="email" name="Email" placeholder="Email" required autocomplete="email"></label>
+          <label class="full">Prayer<textarea name="Prayer" required placeholder="Prayer Reqest - How can we pray for you?"></textarea></label>
           <button class="btn btn--block full" type="submit">Submit Prayer Request</button>
         </form>
       </div>

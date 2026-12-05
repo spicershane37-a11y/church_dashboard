@@ -11,10 +11,10 @@
         <h1>We’re so excited to meet you!</h1>
         <h2>Tell us you're coming!</h2>
         <form class="form" data-mock name="wf-form-Website-Message-Request" style="margin-top:14px">
-          <label>First Name<input type="text" name="first-name" placeholder="First Name" autocomplete="given-name"></label>
+          <label>First Name<input type="text" name="first-name" placeholder="First Name" required autocomplete="given-name"></label>
           <label>Last Name<input type="text" name="last-name" placeholder="Last Name" autocomplete="family-name"></label>
           <label>Phone<input type="tel" name="phone" placeholder="Phone" autocomplete="tel"></label>
-          <label>Email<input type="email" name="email" placeholder="Email" autocomplete="email"></label>
+          <label>Email<input type="email" name="email" placeholder="Email" required autocomplete="email"></label>
           <label class="full">Message<textarea name="message" placeholder="Message - How can we help you?"></textarea></label>
           <div class="full"><button class="btn" type="submit">Submit Message</button></div>
         </form>
@@ -63,8 +63,8 @@
     <div class="info-cols">
       <div class="contact-card reveal">
         <h3>Talk With Our Team</h3>
-        <!-- live site: phone link tel:+18636063896 exists here but has no visible text -->
-        <a href="tel:+18636063896" aria-label="Call (863) 606-3896"></a>
+        <!-- live site: phone link tel:+18636063896 exists here but has no visible text; shown here so the link is usable -->
+        <p><a class="text-link" href="tel:+18636063896">(863) 606-3896</a></p>
         <p><a class="text-link" href="mailto:admin@lakelandfamilychurch.com?subject=New%20Website%20Inquiry">admin@lakelandfamilychurch.com</a></p>
       </div>
       <div class="contact-card reveal">

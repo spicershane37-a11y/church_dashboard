@@ -179,7 +179,7 @@ function footer() {
           </ul>
         </div>
       </div>
-      <p class="footer__bottom">© 2026 Lakeland Family Church. All right reserved.</p>
+      <p class="footer__bottom">© <span data-year>2026</span> Lakeland Family Church. All right reserved.</p>
     </div>
   </footer>`;
 }
