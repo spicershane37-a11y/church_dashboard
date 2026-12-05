@@ -110,6 +110,21 @@ def test_a_damaged_identity_is_refused(plaintext: bytes) -> None:
         parse_identity(plaintext)
 
 
+@pytest.mark.parametrize(
+    "plaintext",
+    [b'{"email": "giver001@example.test", "name": "Test Giver 001"', b"Test Giver 001 \xff"],
+    ids=["broken-json", "not-utf8"],
+)
+def test_a_damaged_identity_refusal_carries_no_plaintext_in_its_chain(plaintext: bytes) -> None:
+    """Review F13: the decoding error's ``doc``/``object`` is the opened plaintext; the
+    refusal must not keep it as its cause or context."""
+    with pytest.raises(InvalidInput) as info:
+        parse_identity(plaintext)
+    assert info.value.__cause__ is None
+    assert info.value.__context__ is None
+    assert "Test Giver" not in f"{info.value!s} {info.value!r}"
+
+
 def test_identity_is_hidden_from_repr() -> None:
     identity = parse_identity(identity_bytes("Test Giver 001", "giver001@example.test"))
     assert "Test Giver" not in repr(identity)

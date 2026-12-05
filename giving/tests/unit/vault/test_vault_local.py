@@ -13,13 +13,17 @@ import secrets
 import uuid
 
 import pytest
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from hypothesis import given
 from hypothesis import strategies as st
 
+from giving.contracts.tenancy import FirstChurchKeys
 from giving.contracts.vault import WrappedKey
 from giving.core.errors import ConfigError, InvalidInput
 from giving.core.ids import TenantId
 from giving.vault.crypto import new_data_key
+from giving.vault.keys import first_church_keys
 from giving.vault.local import LOCAL_KEK_ID, LocalKeyVault, WrappedKeyDoesNotOpen
 
 
@@ -197,3 +201,88 @@ def test_the_vault_never_shows_or_gives_up_its_master_key() -> None:
     assert not hasattr(vault, "__dict__")
     wrapped = vault.wrap(new_data_key(), _tenant())
     assert wrapped.blob.hex() not in repr(wrapped)
+
+
+# --- After the Phase 1 review (reviews/vault-givers.md) ------------------------------------
+
+
+def test_every_wrap_has_a_fresh_nonce() -> None:
+    """Review F6 (removal M2): two wraps of one key for one church differ in nonce and
+    blob; a repeated nonce under one master key would give away the GCM key stream."""
+    tenant, key = _tenant(), new_data_key()
+    first, second = VAULT.wrap(key, tenant), VAULT.wrap(key, tenant)
+    assert first.blob[:12] != second.blob[:12]
+    assert first.blob != second.blob
+    assert VAULT.unwrap(first, tenant) == VAULT.unwrap(second, tenant) == key
+
+
+@given(st.integers(min_value=2, max_value=60))
+def test_wrap_nonces_never_repeat(count: int) -> None:
+    tenant, key = _tenant(), new_data_key()
+    nonces = {VAULT.wrap(key, tenant).blob[:12] for _ in range(count)}
+    assert len(nonces) == count
+
+
+def test_the_wrap_format_is_fixed() -> None:
+    """The stored format (``vault.local`` docstring): nonce, then AES-256-GCM under the
+    master key with associated data naming the key service, the master version and the
+    church (review F9, removal M17: dropping the key service from it is noticed)."""
+    master, tenant, key = _master(), _tenant(), new_data_key()
+    wrapped = LocalKeyVault({7: master}).wrap(key, tenant)
+    nonce, sealed = wrapped.blob[:12], wrapped.blob[12:]
+    aad = f"giving-wrap-v1|{LOCAL_KEK_ID}|7|{tenant}".encode()
+    assert AESGCM(master).decrypt(nonce, sealed, aad) == key
+    for other in (f"giving-wrap-v1|7|{tenant}", f"giving-wrap-v1|other|7|{tenant}"):
+        with pytest.raises(InvalidTag):
+            AESGCM(master).decrypt(nonce, sealed, other.encode())
+
+
+def test_the_service_mac_survives_adding_a_master_key() -> None:
+    """Review F12: the service MAC comes from the lowest master version, so adding a new
+    version (or a process that has it and one that does not yet) keeps every global
+    rate-limit key the same."""
+    m1, m2 = _master(), _master()
+    message = b"203.0.113.7"
+    mac = LocalKeyVault({1: m1}).service_mac(message)
+    assert LocalKeyVault({1: m1, 2: m2}).service_mac(message) == mac
+    assert LocalKeyVault({2: m2}).service_mac(message) != mac
+
+
+def test_first_church_keys_are_two_fresh_keys_wrapped_for_the_church() -> None:
+    """Decision 26, contract-gaps 3: ``vault.first_church_keys`` is the ``FirstChurchKeys``
+    ``Tenancy`` is built with; pure."""
+    tenant = _tenant()
+    make: FirstChurchKeys = first_church_keys(VAULT)
+    kek_id, kek_version, seal_blob, index_blob = make(tenant)
+    seal_key = VAULT.unwrap(WrappedKey(kek_id, kek_version, seal_blob), tenant)
+    index_key = VAULT.unwrap(WrappedKey(kek_id, kek_version, index_blob), tenant)
+    assert (kek_id, kek_version) == (LOCAL_KEK_ID, 1)
+    assert len(seal_key) == len(index_key) == 32
+    assert seal_key != index_key
+    assert make(tenant)[2] != seal_blob
+    with pytest.raises(WrappedKeyDoesNotOpen):
+        VAULT.unwrap(WrappedKey(kek_id, kek_version, seal_blob), _tenant())
+
+
+class _VaultThatRotatesMidway:
+    """A vault whose master version changes between two wraps."""
+
+    def __init__(self) -> None:
+        self.versions = iter([1, 2])
+
+    def wrap(self, data_key: bytes, tenant_id: TenantId) -> WrappedKey:
+        version = next(self.versions)
+        return LocalKeyVault({version: _master()}).wrap(data_key, tenant_id)
+
+    def unwrap(self, wrapped: WrappedKey, tenant_id: TenantId) -> bytes:
+        raise AssertionError("not used")
+
+    def service_mac(self, message: bytes) -> bytes:
+        raise AssertionError("not used")
+
+
+def test_first_church_keys_refuse_two_keys_under_different_master_keys() -> None:
+    """The database stores one master version for both first keys: a vault that changed
+    its master key between the two wraps would leave the index key unopenable."""
+    with pytest.raises(InvalidInput):
+        first_church_keys(_VaultThatRotatesMidway())(_tenant())

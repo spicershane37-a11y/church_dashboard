@@ -6,35 +6,48 @@ from __future__ import annotations
 
 import threading
 import uuid
+from collections.abc import Callable
 from dataclasses import replace
 from datetime import timedelta
 
 import pytest
 from psycopg import errors
 
-from giving.contracts.authz import Decision, DenyReason, Effect
+from giving.authz import decide
+from giving.contracts.authz import (
+    Action,
+    ChurchPolicy,
+    Decision,
+    DenyReason,
+    Effect,
+    Field,
+    Principal,
+    PrincipalKind,
+    ResourceKind,
+    Role,
+)
 from giving.contracts.givers import GiversApi
 from giving.contracts.ledger import GiverStatus, PaymentMethodStatus
 from giving.contracts.provider import CardBrand, Funding, MethodKind
+from giving.contracts.reasons import AccessReason
 from giving.contracts.vault import Sealed, SealPurpose
 from giving.core.clock import FakeClock
 from giving.core.errors import Conflict, InvalidInput, NotFound, PermissionDenied
-from giving.core.ids import GiverId, PaymentMethodId, TenantId
+from giving.core.ids import GiverId, PaymentMethodId, TenantId, UserId
 from giving.db.pool import Pool
 from giving.db.tx import service_tx, tenant_tx
 from giving.givers import Givers
 from giving.givers.api import METHOD_TRANSITIONS, church_of
 from giving.vault import open_sealed
 from tests.fixtures.factories import fake_ref, giver_email, giver_name, make_church
+from tests.fixtures.strict import allowed_decision
 from tests.integration.vault.support import (
-    ALLOW,
-    ALLOW_AUDITED,
-    REDACT_AMOUNT,
-    REDACT_EMAIL,
-    REDACT_NAME,
     bank_state,
     card_state,
+    giver_record,
     new_vault,
+    send_to,
+    steward_looks_up,
 )
 
 VAULT = new_vault()
@@ -82,7 +95,7 @@ def test_a_giver_is_created_once_and_found_by_any_spelling_of_the_email(
             conn, email=f"  {email.upper()} ", name="Test Giver 999", vault=VAULT, at=clock.now()
         )
         found = API.find_by_email(conn, email=email.upper(), vault=VAULT)
-        identity = API.read_identity(conn, made.id, decision=ALLOW, vault=VAULT)
+        identity = API.read_identity(conn, made.id, decision=send_to(tenant, made.id), vault=VAULT)
         row = conn.execute(
             "select email_bidx_key_version, updated_at from givers where id = %s", (made.id,)
         ).fetchone()
@@ -126,7 +139,7 @@ def test_the_same_email_is_two_givers_in_two_churches(app_pool: Pool, clock: Fak
         with pytest.raises(NotFound):
             API.get_giver(conn, made[1].id)
         with pytest.raises(NotFound):
-            API.read_identity(conn, made[1].id, decision=ALLOW, vault=VAULT)
+            API.read_identity(conn, made[1].id, decision=send_to(a, made[1].id), vault=VAULT)
     with tenant_tx(app_pool, b) as conn:
         second = conn.execute(
             "select email_bidx from givers where id = %s", (made[1].id,)
@@ -202,42 +215,113 @@ def test_a_method_cannot_be_pointed_at_a_service_transaction(app_pool: Pool) -> 
 # --- Identity behind a decision -----------------------------------------------------------
 
 
-@pytest.mark.parametrize("decision", [ALLOW, ALLOW_AUDITED, REDACT_AMOUNT])
-def test_identity_opens_with_an_allowing_decision(
-    app_pool: Pool, clock: FakeClock, decision: Decision
+MakeDecision = Callable[[TenantId, GiverId, GiverId], Decision]
+"""``(church, the giver opened, another giver of the church) -> decision``."""
+
+
+def _by(role: Role, action: Action, owner: Callable[[GiverId, GiverId], GiverId]) -> MakeDecision:
+    """A real ``authz.decide`` answer for a church user holding ``role``."""
+
+    def make(tenant: TenantId, giver: GiverId, other: GiverId) -> Decision:
+        user = Principal(
+            kind=PrincipalKind.USER, tenant_id=tenant, user_id=UserId(uuid.uuid4()),
+            roles=frozenset({role}), stepped_up=True, reason_code=AccessReason.GIVER_ASKED,
+        )  # fmt: skip
+        return decide(user, action, giver_record(tenant, owner(giver, other)), ChurchPolicy())
+
+    return make
+
+
+def _own_record(tenant: TenantId, giver: GiverId, other: GiverId) -> Decision:
+    """The giver themselves, viewing their own giving: allowed, nothing withheld, but not an
+    action that opens a name."""
+    del other
+    me = Principal(kind=PrincipalKind.GIVER, tenant_id=tenant, giver_id=giver,
+                   roles=frozenset({Role.GIVER}))  # fmt: skip
+    return decide(me, Action.VIEW_OWN_GIVING, giver_record(tenant, giver), ChurchPolicy())
+
+
+OPENS: dict[str, MakeDecision] = {
+    "system-sends-to-this-giver": lambda t, g, o: send_to(t, g),
+    "steward-looks-up-this-giver": lambda t, g, o: steward_looks_up(t, g),
+    "amounts-withheld": lambda t, g, o: allowed_decision(
+        tenant_id=t, owner_giver_id=g, redact=frozenset({Field.INDIVIDUAL_AMOUNT})
+    ),
+}
+
+STAYS_SHUT: dict[str, MakeDecision] = {
+    "deny": lambda t, g, o: Decision(effect=Effect.DENY, deny_reason=DenyReason.NOT_PERMITTED),
+    "decided-for-another-giver": lambda t, g, o: send_to(t, o),
+    "steward-looked-up-another-giver": lambda t, g, o: steward_looks_up(t, o),
+    "decided-in-another-church": lambda t, g, o: send_to(TenantId(uuid.uuid4()), g),
+    "view-totals-unredacted": lambda t, g, o: allowed_decision(
+        Action.VIEW_TOTALS, tenant_id=t, owner_giver_id=g
+    ),
+    "view-totals-by-a-leader": _by(Role.LEADER, Action.VIEW_TOTALS, lambda g, o: g),
+    "steward-denied-a-look-up-as-treasurer": _by(
+        Role.BOOKKEEPER, Action.LOOK_UP_GIVER, lambda g, o: g
+    ),
+    "the-giver-own-record": _own_record,
+    "not-a-giver-record": lambda t, g, o: allowed_decision(
+        tenant_id=t, owner_giver_id=g, kind=ResourceKind.GIFT
+    ),
+    "name-withheld": lambda t, g, o: allowed_decision(
+        tenant_id=t, owner_giver_id=g, redact=frozenset({Field.GIVER_NAME})
+    ),
+    "email-withheld": lambda t, g, o: allowed_decision(
+        tenant_id=t, owner_giver_id=g, redact=frozenset({Field.GIVER_EMAIL})
+    ),
+}
+
+
+@pytest.mark.parametrize("make", OPENS.values(), ids=OPENS.keys())
+def test_identity_opens_with_a_decision_made_for_this_giver(
+    app_pool: Pool, clock: FakeClock, make: MakeDecision
 ) -> None:
     tenant = _church(app_pool, clock)
     giver_id, name, email = _giver(app_pool, tenant, clock)
+    other_id, _, _ = _giver(app_pool, tenant, clock)
     with tenant_tx(app_pool, tenant) as conn:
-        identity = API.read_identity(conn, giver_id, decision=decision, vault=VAULT)
+        identity = API.read_identity(
+            conn, giver_id, decision=make(tenant, giver_id, other_id), vault=VAULT
+        )
     assert (identity.name, identity.email) == (name, email)
 
 
-@pytest.mark.parametrize(
-    "decision",
-    [
-        Decision(effect=Effect.DENY, deny_reason=DenyReason.NOT_PERMITTED),
-        Decision(effect=Effect.DENY, deny_reason=DenyReason.WRONG_CHURCH),
-        REDACT_NAME,
-        REDACT_EMAIL,
-    ],
-    ids=["deny", "wrong-church", "redact-name", "redact-email"],
-)
-def test_identity_stays_shut_without_a_decision_that_allows_it(
-    app_pool: Pool, clock: FakeClock, decision: Decision
+@pytest.mark.parametrize("make", STAYS_SHUT.values(), ids=STAYS_SHUT.keys())
+def test_identity_stays_shut_without_a_decision_made_for_this_giver(
+    app_pool: Pool, clock: FakeClock, make: MakeDecision
 ) -> None:
+    """Decision 14, review F1: a decision for giver X never opens giver Y; one made in
+    another church, for another action or kind, or withholding the name or email, opens
+    nothing."""
     tenant = _church(app_pool, clock)
     giver_id, name, email = _giver(app_pool, tenant, clock)
+    other_id, _, _ = _giver(app_pool, tenant, clock)
+    decision = make(tenant, giver_id, other_id)
     with tenant_tx(app_pool, tenant) as conn, pytest.raises(PermissionDenied) as info:
         API.read_identity(conn, giver_id, decision=decision, vault=VAULT)
     assert name not in str(info.value)
     assert email not in str(info.value)
 
 
+def test_a_hand_made_or_re_pointed_decision_cannot_exist(app_pool: Pool, clock: FakeClock) -> None:
+    """The review's demonstration (a hand-made ``Decision(ALLOW)``) is refused when it is
+    built, and so is a real decision copied and pointed at another giver."""
+    tenant = _church(app_pool, clock)
+    giver_id, _, _ = _giver(app_pool, tenant, clock)
+    other_id, _, _ = _giver(app_pool, tenant, clock)
+    with pytest.raises(InvalidInput):
+        Decision(effect=Effect.ALLOW)
+    with pytest.raises(InvalidInput):
+        replace(send_to(tenant, other_id), resource=giver_record(tenant, giver_id))
+
+
 def test_identity_of_an_unknown_giver_is_not_found(app_pool: Pool, clock: FakeClock) -> None:
     tenant = _church(app_pool, clock)
+    unknown = GiverId(uuid.uuid4())
     with tenant_tx(app_pool, tenant) as conn, pytest.raises(NotFound):
-        API.read_identity(conn, GiverId(uuid.uuid4()), decision=ALLOW, vault=VAULT)
+        API.read_identity(conn, unknown, decision=send_to(tenant, unknown), vault=VAULT)
 
 
 def test_the_identity_is_sealed_as_the_contract_says(app_pool: Pool, clock: FakeClock) -> None:
@@ -297,7 +381,7 @@ def test_an_erased_giver_cannot_be_found_or_read_and_a_new_gift_makes_a_new_give
         assert API.get_giver(conn, giver_id).status is GiverStatus.ERASED
         assert API.find_by_email(conn, email=email, vault=VAULT) is None
         with pytest.raises(NotFound):
-            API.read_identity(conn, giver_id, decision=ALLOW, vault=VAULT)
+            API.read_identity(conn, giver_id, decision=send_to(tenant, giver_id), vault=VAULT)
         bank = conn.execute(
             "select bank_name_sealed from payment_methods where id = %s", (method.id,)
         ).fetchone()

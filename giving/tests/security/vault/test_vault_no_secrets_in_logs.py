@@ -32,7 +32,7 @@ from giving.vault import (
 )
 from giving.vault.keys import list_keys, load_key
 from tests.fixtures.factories import make_church, restricted_key
-from tests.integration.vault.support import ALLOW, bank_state, card_state
+from tests.integration.vault.support import bank_state, card_state, send_to
 
 
 def _forms(secret: bytes) -> Iterator[str]:
@@ -73,7 +73,9 @@ def test_no_identity_or_key_reaches_a_log_or_an_error(
             vault=vault,
             conn=conn,
         )
-        identity = api.read_identity(conn, giver.id, decision=ALLOW, vault=vault)
+        identity = api.read_identity(
+            conn, giver.id, decision=send_to(tenant, giver.id), vault=vault
+        )
         assert identity.email == email
         logging.getLogger("test").info("read %r and %r", identity, sealed_key)
         # Every refusal, with the secrets in hand.

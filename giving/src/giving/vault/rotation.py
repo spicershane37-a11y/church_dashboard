@@ -7,11 +7,19 @@
    transaction. From its commit, everything new is sealed under the new key; the old key
    still opens what it sealed.
 2. ``reseal_all`` re-seals old values in small batches, one transaction per batch, through
-   the ``Resealer`` each owning package supplies for its own columns (one writer per table).
-   Progress is the data itself: a value still under an old key version is simply picked up
-   by the next batch. A batch that fails rolls back whole, so nothing is ever half-written;
-   running it again carries on. Each value is replaced only if it has not changed since it
-   was read (compare and swap), so a concurrent writer is never overwritten.
+   the ``Resealer`` each owning package supplies for its own columns (one writer per table;
+   the protocols live in ``contracts.vault``). Progress is the data itself: a value still
+   under an old key version is simply picked up by the next batch. A batch that fails rolls
+   back whole, so nothing is ever half-written; running it again carries on. P02's
+   resealers replace each value only if it has not changed since it was read (compare and
+   swap, review F4), so a concurrent writer is never overwritten even if it does not hold
+   the shared key lock; every other package's resealer must do the same or its writers must
+   hold ``share_church_keys`` (the ``Resealer`` contract). A value that will not open is
+   skipped and logged by row id, never stops the run (review F11); ``rotation_status``
+   keeps showing it under its old version.
+
+A new **master** key does not touch sealed values: ``vault.keys.rewrap_church_keys``
+re-wraps the church's data keys (contract-gaps 61).
 
 Columns in append-only tables (``authorizations.text_sealed``, ``audit_log.reason_sealed``,
 ``statements.content_sealed``, ``outbox_emails.recipient_sealed``) can never be rewritten,
@@ -31,12 +39,12 @@ import logging
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Final, Protocol
+from typing import Final
 
 from psycopg import sql
 
 from giving.contracts.states import DataKeyKind
-from giving.contracts.vault import KeyVault
+from giving.contracts.vault import KeyVault, Reindexer, Resealer
 from giving.core.errors import Conflict
 from giving.core.ids import TenantId
 from giving.db.pool import Conn, Pool
@@ -79,30 +87,19 @@ index rotation the old buckets simply stop matching and expire.)"""
 DEFAULT_BATCH: Final = 100
 
 
-class Resealer(Protocol):
-    """Re-seals one package's own sealed columns under the church's current seal key."""
-
-    @property
-    def name(self) -> str: ...
-
-    def reseal_batch(
-        self, conn: Conn, tenant_id: TenantId, *, vault: KeyVault, version: int, limit: int
-    ) -> int:
-        """Re-seal at most ``limit`` values sealed under a version below ``version``, in
-        ``conn`` (the church's ``tenant_tx``). Returns how many it re-sealed."""
-        ...
-
-
-class Reindexer(Protocol):
-    """Recomputes one package's own blind indexes under a new index key."""
-
-    @property
-    def name(self) -> str: ...
-
-    def reindex(self, conn: Conn, tenant_id: TenantId, *, vault: KeyVault, version: int) -> int:
-        """Recompute every index made under a version other than ``version``. Returns how
-        many rows it changed."""
-        ...
+__all__ = [
+    "DEFAULT_BATCH",
+    "INDEXED_COLUMNS",
+    "SEALED_COLUMNS",
+    "ColumnStatus",
+    "Reindexer",  # contracts.vault (contract-gaps 40), re-exported for old imports
+    "Resealer",
+    "reseal_all",
+    "reseal_step",
+    "rotate_index_key",
+    "rotate_seal_key",
+    "rotation_status",
+]
 
 
 @dataclass(frozen=True, slots=True)
@@ -119,17 +116,19 @@ def _column_counts(
 ) -> dict[int, int]:
     expr: sql.Composable = sql.Identifier(column)
     if sealed:
-        expr = sql.SQL("sealed_key_version({})").format(expr)
+        # Version 0: a stored value that is not a sealed value at all (review F11).
+        expr = sql.SQL("coalesce(sealed_key_version({}), 0)").format(expr)
     query = sql.SQL(
         "select {expr} as v, count(*) from {table}"
-        " where tenant_id = %s and {expr} is not null group by v order by v"
-    ).format(expr=expr, table=sql.Identifier(table))
+        " where tenant_id = %s and {column} is not null group by v order by v"
+    ).format(expr=expr, table=sql.Identifier(table), column=sql.Identifier(column))
     rows = conn.execute(query, (tenant_id,)).fetchall()
     return {int(version): int(count) for version, count in rows}
 
 
 def rotation_status(conn: Conn, tenant_id: TenantId) -> list[ColumnStatus]:
-    """For every sealed and indexed column, how many values each key version holds."""
+    """For every sealed and indexed column, how many values each key version holds (version
+    0: stored bytes that are not a sealed value)."""
     sealed = [
         ColumnStatus(t, c, _column_counts(conn, tenant_id, t, c, sealed=True))
         for t, c in SEALED_COLUMNS

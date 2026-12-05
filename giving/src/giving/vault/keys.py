@@ -8,28 +8,39 @@ what it sealed: append-only tables (authorizations, the audit log, statements) c
 re-sealed, so an old seal key is needed for as long as they are kept.
 
 Keys are stored only wrapped by the ``KeyVault``. Unwrapped keys live in local variables for
-the length of one call and are never cached, returned to other packages, or logged.
+the length of one call and are never returned to other packages or logged. Within one call
+that handles many values (a re-seal batch, a re-index) a ``KeyRing`` unwraps each version
+once and forgets it when the call ends (review vault-givers F7): with a remote key service
+every unwrap is a network call, made while the church's key lock is held.
 
 Every change to a church's keys takes a transaction-level advisory lock for that church
-(``giving.vault.keys:<tenant uuid>``), so two workers can never both make "version 2".
+(``LockName.VAULT_KEYS``, ``giving.vault.keys:<tenant uuid>``), so two workers can never
+both make "version 2". Migration 0002's ``tenant_keys_guard`` refuses a version out of
+order, a retired key un-retired, the newest key retired and any change but a re-wrap.
+
+**Erasure and backups (review F15).** A church's data keys are never destroyed (retired keys
+still open old rows), so erasing a giver is not crypto-shredding: a backup, the write-ahead
+log or an append-only row made before the erasure still holds the old sealed identity, and
+the church's keys still open it. Erasure makes the live row unreadable and unfindable; the
+backups keep the old value until they expire under the operator's retention.
 """
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Final
 
+from giving.contracts.scheduler import LockName, lock_text
 from giving.contracts.states import DataKeyKind
+from giving.contracts.tenancy import FirstChurchKeys
 from giving.contracts.vault import KeyVault, WrappedKey
-from giving.core.errors import NotFound
+from giving.core.errors import InvalidInput, NotFound
 from giving.core.ids import TenantId
 from giving.db.pool import Conn
 from giving.vault.crypto import new_data_key
 
-KEYS_LOCK_NAME: Final = "giving.vault.keys"
-"""Advisory lock name (with ``:<tenant uuid>``) held while a church's keys change. No other
-package may use it."""
+log = logging.getLogger(__name__)
 
 _LOCK = "select pg_advisory_xact_lock(hashtextextended(%s, 0))"
 _SHARE = "select pg_advisory_xact_lock_shared(hashtextextended(%s, 0))"
@@ -37,7 +48,7 @@ _SHARE = "select pg_advisory_xact_lock_shared(hashtextextended(%s, 0))"
 
 class NoDataKey(NotFound):
     """The church has no data key of that family or version. A new church gets its first
-    keys from ``ensure_church_keys``."""
+    keys from ``create_church`` (``first_church_keys``) or ``ensure_church_keys``."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,17 +64,21 @@ class DataKeyInfo:
     wrapped: WrappedKey = field(repr=False)
 
 
+def _lock_text(tenant_id: TenantId) -> str:
+    return lock_text(LockName.VAULT_KEYS, tenant_id)
+
+
 def lock_church_keys(conn: Conn, tenant_id: TenantId) -> None:
     """Hold the church's key lock, exclusively, until the transaction ends: taken by
     everything that adds a key or rewrites sealed values or blind indexes."""
-    conn.execute(_LOCK, (f"{KEYS_LOCK_NAME}:{tenant_id}",))
+    conn.execute(_LOCK, (_lock_text(tenant_id),))
 
 
 def share_church_keys(conn: Conn, tenant_id: TenantId) -> None:
     """Hold the church's key lock in shared mode until the transaction ends: taken by code
     that computes a blind index or seal with the current key and then stores or looks it
     up, so that a rotation cannot commit in between and leave a row under a retired key."""
-    conn.execute(_SHARE, (f"{KEYS_LOCK_NAME}:{tenant_id}",))
+    conn.execute(_SHARE, (_lock_text(tenant_id),))
 
 
 def list_keys(conn: Conn, tenant_id: TenantId) -> list[DataKeyInfo]:
@@ -118,11 +133,43 @@ def load_key(
 def current_key(
     conn: Conn, tenant_id: TenantId, kind: DataKeyKind, *, vault: KeyVault
 ) -> tuple[int, bytes]:
-    """The current version of a family and its unwrapped key."""
-    version = current_version(conn, tenant_id, kind)
-    if version is None:
+    """The current version of a family and its unwrapped key, read in one statement, so the
+    version returned is the version of the key returned (contract-gaps 39)."""
+    row = conn.execute(
+        "select version, kek_id, kek_version, wrapped_key from tenant_keys"
+        " where tenant_id = %s and kind = %s and retired_at is null"
+        " order by version desc limit 1",
+        (tenant_id, kind.value),
+    ).fetchone()
+    if row is None:
         raise NoDataKey("the church has no data key yet")
-    return version, load_key(conn, tenant_id, kind, version, vault=vault)
+    version, kek_id, kek_version, blob = row
+    wrapped = WrappedKey(kek_id=kek_id, kek_version=kek_version, blob=bytes(blob))
+    return int(version), vault.unwrap(wrapped, tenant_id)
+
+
+class KeyRing:
+    """One church's data keys, each version unwrapped at most once, for the length of one
+    call (review F7). Made inside that call and dropped when it returns; never returned."""
+
+    __slots__ = ("_conn", "_keys", "_tenant_id", "_vault")
+
+    def __init__(self, conn: Conn, tenant_id: TenantId, *, vault: KeyVault) -> None:
+        self._conn = conn
+        self._tenant_id = tenant_id
+        self._vault = vault
+        self._keys: dict[tuple[DataKeyKind, int], bytes] = {}
+
+    def key(self, kind: DataKeyKind, version: int) -> bytes:
+        """The unwrapped key ``version`` of ``kind`` (``NoDataKey`` if the church has none)."""
+        found = self._keys.get((kind, version))
+        if found is None:
+            found = load_key(self._conn, self._tenant_id, kind, version, vault=self._vault)
+            self._keys[(kind, version)] = found
+        return found
+
+    def __repr__(self) -> str:
+        return f"KeyRing({len(self._keys)} keys, <hidden>)"
 
 
 def _insert_key(
@@ -145,7 +192,9 @@ def _insert_key(
 def ensure_church_keys(conn: Conn, tenant_id: TenantId, *, vault: KeyVault, at: datetime) -> None:
     """Give the church version 1 of each key family it does not have yet. Safe to call any
     number of times and from several workers at once. Takes the exclusive lock only when a
-    family is missing, so once the church has its keys it costs one query."""
+    family is missing, so once the church has its keys it costs one query.
+    (``contracts.vault.EnsureChurchKeys``; new churches get their keys from
+    ``create_church`` through ``first_church_keys``, decision 26.)"""
     row = conn.execute(
         "select count(distinct kind) from tenant_keys where tenant_id = %s", (tenant_id,)
     ).fetchone()
@@ -162,6 +211,23 @@ def ensure_church_keys(conn: Conn, tenant_id: TenantId, *, vault: KeyVault, at: 
             _insert_key(conn, tenant_id, kind, 1, vault=vault, at=at)
 
 
+def first_church_keys(vault: KeyVault) -> FirstChurchKeys:
+    """The ``contracts.tenancy.FirstChurchKeys`` that ``Tenancy`` is built with (decision 26,
+    contract-gaps 3): for a new church, one fresh seal key and one fresh index key, each
+    wrapped by ``vault`` for that church, as ``(kek_id, kek_version, seal_wrapped,
+    index_wrapped)`` for the database's ``add_first_church_keys``. Pure: no database. Wire
+    it as ``Tenancy(..., first_keys=first_church_keys(vault))``."""
+
+    def make(tenant_id: TenantId) -> tuple[str, int, bytes, bytes]:
+        seal_key = vault.wrap(new_data_key(), tenant_id)
+        index_key = vault.wrap(new_data_key(), tenant_id)
+        if (seal_key.kek_id, seal_key.kek_version) != (index_key.kek_id, index_key.kek_version):
+            raise InvalidInput("the vault changed its master key between two wraps")
+        return seal_key.kek_id, seal_key.kek_version, seal_key.blob, index_key.blob
+
+    return make
+
+
 def add_key_version(
     conn: Conn, tenant_id: TenantId, kind: DataKeyKind, *, vault: KeyVault, at: datetime
 ) -> int:
@@ -175,7 +241,7 @@ def add_key_version(
     (highest,) = row or (0,)  # an aggregate always returns one row
     version = int(highest) + 1
     # Migration 0002's tenant_keys_guard refuses retiring the newest version of a kind, so the
-    # new key is added first and then the older ones retired.
+    # new key is added first and then the older ones retired (contract-gaps 62).
     _insert_key(conn, tenant_id, kind, version, vault=vault, at=at)
     conn.execute(
         "update tenant_keys set retired_at = %s"
@@ -183,3 +249,25 @@ def add_key_version(
         (at, tenant_id, kind.value, version),
     )
     return version
+
+
+def rewrap_church_keys(conn: Conn, tenant_id: TenantId, *, vault: KeyVault, at: datetime) -> int:
+    """Re-wrap every data key of the church that ``vault`` would now wrap differently (a new
+    master key version, or a new key service), so an old master key can be dropped
+    (contract-gaps 61; migration 0002 grants exactly ``wrapped_key``, ``kek_id`` and
+    ``kek_version``). The data keys themselves do not change, so nothing sealed or indexed
+    changes. Holds the church's key lock exclusively. Returns how many keys it re-wrapped;
+    run again, it re-wraps none."""
+    lock_church_keys(conn, tenant_id)
+    done = 0
+    for info in list_keys(conn, tenant_id):
+        fresh = vault.wrap(vault.unwrap(info.wrapped, tenant_id), tenant_id)
+        if (fresh.kek_id, fresh.kek_version) == (info.kek_id, info.kek_version):
+            continue
+        done += conn.execute(
+            "update tenant_keys set wrapped_key = %s, kek_id = %s, kek_version = %s"
+            " where tenant_id = %s and kind = %s and version = %s",
+            (fresh.blob, fresh.kek_id, fresh.kek_version, tenant_id, info.kind.value, info.version),
+        ).rowcount
+    log.info("re-wrapped %d data keys for church %s at %s", done, tenant_id, at.isoformat())
+    return done
