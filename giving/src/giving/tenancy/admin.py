@@ -306,7 +306,7 @@ class ChurchAdmin:
         self._record(
             conn,
             actor,
-            Action.MANAGE_PROCESSOR.value,
+            "manage_processor",
             "processor_account",
             account_id,
             at,
