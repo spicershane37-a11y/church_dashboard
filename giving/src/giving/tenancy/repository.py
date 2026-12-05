@@ -18,6 +18,7 @@ from typing import Any, Final
 from psycopg import sql
 from psycopg.types.json import Jsonb
 
+from giving.contracts.scheduler import ADVISORY_XACT_LOCK, LockName, lock_text
 from giving.core.ids import TenantId
 from giving.db.pool import Conn
 
@@ -52,11 +53,6 @@ def own_tenant(conn: Conn) -> Row | None:
     ).fetchone()
 
 
-def own_status(conn: Conn) -> str | None:
-    row = conn.execute("select status from tenants where id = app_tenant_id()").fetchone()
-    return None if row is None else str(row[0])
-
-
 def tenant_by_slug(conn: Conn, slug: str) -> Row | None:
     return conn.execute(
         "select id, slug, display_name, status, created_at from tenants where slug = %s",
@@ -64,9 +60,20 @@ def tenant_by_slug(conn: Conn, slug: str) -> Row | None:
     ).fetchone()
 
 
-def active_tenant_ids(conn: Conn) -> list[Any]:
+def tenant_by_id(conn: Conn, tenant_id: TenantId) -> Row | None:
+    return conn.execute(
+        "select id, slug, display_name, status, created_at from tenants where id = %s",
+        (tenant_id,),
+    ).fetchone()
+
+
+def church_ids_for_jobs(conn: Conn, *, charging: bool) -> list[Any]:
+    """``charging``: ``active`` churches. Otherwise every church except a ``pending`` one
+    that has never moved (``updated_at = created_at``: only ``set_tenant_status`` moves
+    ``updated_at``, so such a church was never active and can have no money in flight)."""
+    where = "status = 'active'" if charging else "status <> 'pending' or updated_at <> created_at"
     rows = conn.execute(
-        "select id from tenants where status = 'active' order by created_at, id"
+        sql.SQL("select id from tenants where {} order by created_at, id").format(sql.SQL(where))
     ).fetchall()
     return [row[0] for row in rows]
 
@@ -74,6 +81,24 @@ def active_tenant_ids(conn: Conn) -> list[Any]:
 def settings(conn: Conn) -> Row | None:
     query = sql.SQL("select {} from tenant_settings").format(_SETTINGS_LIST)
     return conn.execute(query).fetchone()
+
+
+def settings_and_status_for_share(conn: Conn) -> Row | None:
+    """The church's settings row, locked ``for share`` to the end of the transaction, and its
+    status (review T7). A change to the church's switches waits for the transaction that
+    passed the gate; the church's row (``tenants``) cannot be locked by ``giving_app``, so a
+    status change is guarded by the status lock instead (``set_status``)."""
+    query = sql.SQL(
+        "select {}, t.status from tenant_settings s join tenants t on t.id = s.tenant_id"
+        " where t.id = app_tenant_id() for share of s"
+    ).format(sql.SQL(", ").join(sql.Identifier("s", name) for name in SETTINGS_COLUMNS))
+    return conn.execute(query).fetchone()
+
+
+def has_succeeded_gift(conn: Conn) -> bool:
+    """Whether this church has any succeeded gift (``succeeded`` is final; review T9)."""
+    row = conn.execute("select exists (select 1 from gifts where status = 'succeeded')")
+    return bool(row.fetchall()[0][0])
 
 
 def profile(conn: Conn) -> Row | None:
@@ -141,15 +166,27 @@ def create_tenant(
     return rows[0][0]
 
 
-STATUS_LOCK: Final = "giving.tenant_status"
-"""Advisory lock name (``<name>:<tenant uuid>``, like ``contracts.scheduler.lock_text``),
-held to the end of the transaction by every ``Tenancy.set_status``."""
-
-
 def lock_status(conn: Conn, tenant_id: TenantId) -> None:
-    conn.execute(
-        "select pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"{STATUS_LOCK}:{tenant_id}",)
-    )
+    """``LockName.TENANT_STATUS`` for this church, held to the end of the transaction by
+    every ``Tenancy.set_status``."""
+    conn.execute(ADVISORY_XACT_LOCK, (lock_text(LockName.TENANT_STATUS, tenant_id),))
+
+
+def add_first_church_keys(
+    conn: Conn,
+    tenant_id: TenantId,
+    *,
+    kek_id: str,
+    kek_version: int,
+    seal_wrapped: bytes,
+    index_wrapped: bytes,
+    at: datetime,
+) -> None:
+    with conn.transaction():
+        conn.execute(
+            "select add_first_church_keys(%s, %s, %s, %s, %s, %s)",
+            (tenant_id, kek_id, kek_version, seal_wrapped, index_wrapped, at),
+        )
 
 
 def set_tenant_status(conn: Conn, tenant_id: TenantId, status: str, at: datetime) -> None:

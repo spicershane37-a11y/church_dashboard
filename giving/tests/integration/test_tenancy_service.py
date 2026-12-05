@@ -19,7 +19,8 @@ from giving.contracts.provider import Capabilities, KeyKind
 from giving.contracts.reasons import SwitchReason
 from giving.contracts.settings import ChurchProfile, Features, FeeRate, FeeRates, Limits
 from giving.contracts.states import GlobalSwitch, TenantStatus
-from giving.contracts.tenancy import Switches, TenancyApi, TenantSettings
+from giving.contracts.tenancy import FirstChurchKeys, Switches, TenancyApi, TenantSettings
+from giving.contracts.vault import SealPurpose
 from giving.core.clock import FakeClock
 from giving.core.errors import Conflict, InvalidInput, NotFound, PermissionDenied, SwitchedOff
 from giving.core.ids import TenantId, new_uuid
@@ -29,6 +30,8 @@ from giving.db.pool import Conn, Pool
 from giving.tenancy import Tenancy
 from giving.tenancy import repository as repo
 from giving.tenancy import service as service_module
+from giving.vault import LocalKeyVault, ensure_church_keys, open_sealed, seal
+from giving.vault.crypto import new_data_key
 from tests.fixtures.factories import (
     SAFE_CAPABILITIES,
     account_for,
@@ -37,6 +40,7 @@ from tests.fixtures.factories import (
     fake_sealed,
     make_church,
     next_church_number,
+    populate_church,
     prepare_for_activation,
 )
 
@@ -221,6 +225,85 @@ def test_the_databases_own_check_is_the_last_word(
         assert T.tenant_by_slug(conn, "test-church-dbcheck") is None
 
 
+# --- A new church's first keys (decision 26) -------------------------------------------------
+
+
+def first_keys_from(vault: LocalKeyVault) -> FirstChurchKeys:
+    """``FirstChurchKeys`` as P02 will supply it (``vault.first_church_keys``): two fresh
+    data keys wrapped by the real ``LocalKeyVault`` for the new church."""
+
+    def make(tenant_id: TenantId) -> tuple[str, int, bytes, bytes]:
+        seal_key = vault.wrap(new_data_key(), tenant_id)
+        index_key = vault.wrap(new_data_key(), tenant_id)
+        assert (seal_key.kek_id, seal_key.kek_version) == (index_key.kek_id, index_key.kek_version)
+        return seal_key.kek_id, seal_key.kek_version, seal_key.blob, index_key.blob
+
+    return make
+
+
+def create_with(tenancy: Tenancy, pool: Pool, clock: FakeClock) -> TenantId:
+    n = next_church_number()
+    with service_tx(pool) as conn:
+        return tenancy.create_church(
+            conn,
+            slug=f"test-church-{n:03d}",
+            display_name=church_name(n),
+            time_zone="America/Chicago",
+            at=clock.now(),
+        )
+
+
+def test_a_new_church_has_its_first_keys_from_the_same_transaction(
+    app_pool: Pool, clock: FakeClock
+) -> None:
+    vault = LocalKeyVault.from_spec(LocalKeyVault.generate_spec())
+    tenant_id = create_with(Tenancy(first_keys_from(vault)), app_pool, clock)
+    with tenant_tx(app_pool, tenant_id) as conn:
+        rows = conn.execute(
+            "select kind, version, created_at from tenant_keys order by kind"
+        ).fetchall()
+        sealed = seal(
+            b"test-value",
+            tenant_id=tenant_id,
+            purpose=SealPurpose.OUTBOX_PARAMS,
+            vault=vault,
+            conn=conn,
+        )
+        opened = open_sealed(
+            sealed, tenant_id=tenant_id, purpose=SealPurpose.OUTBOX_PARAMS, vault=vault, conn=conn
+        )
+        ensure_church_keys(conn, tenant_id, vault=vault, at=clock.now())
+        assert conn.execute("select count(*) from tenant_keys").fetchone() == (2,)
+    assert rows == [("index", 1, clock.now()), ("seal", 1, clock.now())]
+    assert opened == b"test-value"
+
+
+def test_no_church_is_left_without_its_keys_when_making_them_fails(
+    app_pool: Pool, clock: FakeClock
+) -> None:
+    def broken(tenant_id: TenantId) -> tuple[str, int, bytes, bytes]:
+        raise RuntimeError("the vault is unreachable")
+
+    n = next_church_number()
+    with pytest.raises(RuntimeError), service_tx(app_pool) as conn:
+        Tenancy(broken).create_church(
+            conn,
+            slug=f"test-church-{n:03d}",
+            display_name=church_name(n),
+            time_zone="UTC",
+            at=clock.now(),
+        )
+    with service_tx(app_pool) as conn:
+        assert T.tenant_by_slug(conn, f"test-church-{n:03d}") is None
+
+
+def test_a_church_made_without_first_keys_has_none(app_pool: Pool, clock: FakeClock) -> None:
+    """Only tests build ``Tenancy()`` so; such a church cannot be activated (see below)."""
+    tenant_id = create_with(Tenancy(), app_pool, clock)
+    with tenant_tx(app_pool, tenant_id) as conn:
+        assert conn.execute("select count(*) from tenant_keys").fetchone() == (0,)
+
+
 # --- Finding churches ------------------------------------------------------------------------
 
 
@@ -251,7 +334,50 @@ def test_only_active_churches_are_visited_by_the_jobs(app_pool: Pool, clock: Fak
         assert active[1] not in T.active_tenants(conn)
 
 
-@pytest.mark.parametrize("call", ["tenant_by_slug", "active_tenants", "set_global_switch"])
+def test_the_jobs_visit_every_church_with_money_that_could_be_in_flight(
+    app_pool: Pool, clock: FakeClock
+) -> None:
+    """Decision 28 (review T5): only the daily run is limited to ``active`` churches. The
+    other jobs also visit suspended and closed churches and a church that stepped back to
+    ``pending``; never a church that has never left ``pending``."""
+    active, suspended, closed, stepped_back = (ready_church(app_pool, clock) for _ in range(4))
+    clock.advance(timedelta(minutes=1))
+    with service_tx(app_pool) as conn:
+        T.set_status(conn, suspended, TenantStatus.SUSPENDED, at=clock.now())
+        T.set_status(conn, closed, TenantStatus.CLOSED, at=clock.now())
+    with tenant_tx(app_pool, stepped_back) as conn:
+        T.set_status(conn, stepped_back, TenantStatus.PENDING, at=clock.now())
+    never = make_church(app_pool, clock).tenant_id
+    with service_tx(app_pool) as conn:
+        charging = T.churches_for_jobs(conn, charging=True)
+        visiting = T.churches_for_jobs(conn, charging=False)
+        assert T.active_tenants(conn) == charging
+        with pytest.raises(InvalidInput):
+            T.churches_for_jobs(conn, charging=1)  # type: ignore[arg-type]
+    assert active in charging
+    assert not {suspended, closed, stepped_back, never} & set(charging)
+    assert {active, suspended, closed, stepped_back} <= set(visiting)
+    assert never not in visiting
+
+
+def test_finding_a_church_by_its_id_whatever_its_status(app_pool: Pool, clock: FakeClock) -> None:
+    """Contract-gaps 6 (for ``SlugLookup``)."""
+    church = make_church(app_pool, clock)
+    with service_tx(app_pool) as conn:
+        found = T.tenant_by_id(conn, church.tenant_id)
+        assert T.tenant_by_id(conn, TenantId(new_uuid())) is None
+    assert found is not None
+    assert (found.id, found.slug, found.status) == (
+        church.tenant_id,
+        church.slug,
+        TenantStatus.PENDING,
+    )
+
+
+@pytest.mark.parametrize(
+    "call",
+    ["tenant_by_slug", "tenant_by_id", "active_tenants", "churches_for_jobs", "set_global_switch"],
+)
 def test_service_functions_refuse_a_churchs_transaction(
     app_pool: Pool, clock: FakeClock, call: str
 ) -> None:
@@ -259,8 +385,12 @@ def test_service_functions_refuse_a_churchs_transaction(
     with pytest.raises(PermissionDenied), tenant_tx(app_pool, church.tenant_id) as conn:
         if call == "tenant_by_slug":
             T.tenant_by_slug(conn, church.slug)
+        elif call == "tenant_by_id":
+            T.tenant_by_id(conn, church.tenant_id)
         elif call == "active_tenants":
             T.active_tenants(conn)
+        elif call == "churches_for_jobs":
+            T.churches_for_jobs(conn, charging=False)
         else:
             T.set_global_switch(
                 conn,
@@ -318,6 +448,18 @@ def test_each_setting_changes_alone(app_pool: Pool, clock: FakeClock) -> None:
         unchanged = T.update_settings(conn, at=clock.now())
     assert unchanged == settings_of(app_pool, church.tenant_id)
     assert {key: getattr(unchanged, key) for key in new} == new
+
+
+def test_the_time_zone_is_fixed_once_the_church_has_a_succeeded_gift(
+    app_pool: Pool, clock: FakeClock
+) -> None:
+    """Review T9: the day and year of every gift already given would move."""
+    church = populate_church(app_pool, clock).church
+    with pytest.raises(Conflict, match="time zone"), tenant_tx(app_pool, church.tenant_id) as conn:
+        T.update_settings(conn, at=clock.now(), time_zone="America/Los_Angeles")
+    with tenant_tx(app_pool, church.tenant_id) as conn:
+        same = T.update_settings(conn, at=clock.now(), time_zone="America/New_York")
+    assert same.time_zone == "America/New_York"  # giving the same zone again is no change
 
 
 def settings_of(pool: Pool, tenant_id: TenantId) -> TenantSettings:
@@ -481,6 +623,64 @@ def test_a_church_cannot_change_another_churchs_status(app_pool: Pool, clock: Fa
     assert b_now.status is TenantStatus.PENDING
 
 
+@pytest.mark.parametrize(
+    ("start", "target"),
+    [
+        ("suspended", TenantStatus.ACTIVE),
+        ("suspended", TenantStatus.CLOSED),
+        ("active", TenantStatus.SUSPENDED),
+        ("active", TenantStatus.CLOSED),
+        ("pending", TenantStatus.CLOSED),
+    ],
+)
+def test_the_database_refuses_a_churchs_own_operator_move_as_permission_denied(
+    app_pool: Pool,
+    clock: FakeClock,
+    monkeypatch: pytest.MonkeyPatch,
+    start: str,
+    target: TenantStatus,
+) -> None:
+    """Review T6, contract-gaps 55: with this class's own check gone, migration 0002 still
+    refuses, and the caller sees ``PermissionDenied``, not a raw database error."""
+    tenant_id = ready_church(app_pool, clock) if start != "pending" else new_church(app_pool, clock)
+    if start == "suspended":
+        with service_tx(app_pool) as conn:
+            T.set_status(conn, tenant_id, TenantStatus.SUSPENDED, at=clock.now())
+    every_move = frozenset((a, b) for a in TenantStatus for b in TenantStatus)
+    monkeypatch.setattr(service_module, "CHURCH_STATUS_MOVES", every_move)
+    with (
+        pytest.raises(PermissionDenied, match="only the operator"),
+        tenant_tx(app_pool, tenant_id) as conn,
+    ):
+        T.set_status(conn, tenant_id, target, at=clock.now())
+    with service_tx(app_pool) as conn:
+        found = T.tenant_by_id(conn, tenant_id)
+    assert found is not None
+    assert found.status.value == start
+
+
+def test_the_church_is_refused_before_the_database_is_asked(
+    app_pool: Pool, clock: FakeClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The check here stands on its own (review T6 asks for both)."""
+    tenant_id = ready_church(app_pool, clock)
+    asked: list[str] = []
+    monkeypatch.setattr(
+        repo, "set_tenant_status", lambda conn, tid, status, at: asked.append(status)
+    )
+    for target in (TenantStatus.SUSPENDED, TenantStatus.CLOSED):
+        with pytest.raises(PermissionDenied), tenant_tx(app_pool, tenant_id) as conn:
+            T.set_status(conn, tenant_id, target, at=clock.now())
+    assert asked == []
+
+
+def test_bad_status_values_are_invalid_input(app_pool: Pool, clock: FakeClock) -> None:
+    """Review T10."""
+    church = make_church(app_pool, clock)
+    with pytest.raises(InvalidInput, match="unknown church status"), service_tx(app_pool) as conn:
+        T.set_status(conn, church.tenant_id, "deleted", at=clock.now())  # type: ignore[arg-type]
+
+
 def _wait_until_blocked(pool_conninfo: str, marker: str) -> None:
     with psycopg.Connection.connect(pool_conninfo, autocommit=True) as watcher:
         deadline = time.monotonic() + 10
@@ -581,6 +781,56 @@ def test_giving_needs_an_active_church_with_giving_switched_on(
             T.require_giving_enabled(conn, recurring=True)
         T.set_church_switches(conn, at=clock.now(), recurring_paused=False)
         assert T.require_giving_enabled(conn, recurring=True).tenant_id == tenant_id
+
+
+def test_the_church_switch_waits_for_a_transaction_that_passed_the_gate(
+    app_pool: Pool, test_db: object, clock: FakeClock
+) -> None:
+    """Review T7: the gate locks the settings row ``for share``. Switching giving off while a
+    gift's transaction that already passed the gate is open waits until it ends, so "off"
+    returns only once nothing that saw "on" is still in flight."""
+    tenant_id = ready_church(app_pool, clock)
+    app_url: str = test_db.app_url  # type: ignore[attr-defined]
+    done: list[BaseException | None] = []
+    with tenant_tx(app_pool, tenant_id) as gift:
+        T.require_giving_enabled(gift)
+
+        def switch_off() -> None:
+            with psycopg.Connection.connect(
+                app_url, autocommit=True, application_name="tenancy-gate"
+            ) as raw:
+                try:
+                    with tenant_tx(_OneConnection(raw), tenant_id) as conn:  # type: ignore[arg-type]
+                        T.set_church_switches(conn, at=clock.now(), giving_enabled=False)
+                    done.append(None)
+                except BaseException as exc:  # noqa: BLE001 - handed to the test thread
+                    done.append(exc)
+
+        worker = threading.Thread(target=switch_off)
+        worker.start()
+        _wait_until_blocked(app_url, "tenancy-gate")
+        assert done == []  # still waiting while the gift's transaction is open
+    worker.join(10)
+    assert done == [None]
+    with pytest.raises(SwitchedOff), tenant_tx(app_pool, tenant_id) as conn:
+        T.require_giving_enabled(conn)
+
+
+@pytest.mark.usefixtures("global_switches")
+def test_bad_global_switch_values_are_invalid_input(app_pool: Pool, clock: FakeClock) -> None:
+    """Review T10: the operator's command line passes plain text."""
+    for switch, reason in (("everything", "incident"), ("all_giving", "boredom")):
+        with pytest.raises(InvalidInput, match="unknown switch"), service_tx(app_pool) as conn:
+            T.set_global_switch(
+                conn,
+                switch,  # type: ignore[arg-type]
+                off=True,
+                reason=reason,  # type: ignore[arg-type]
+                changed_by="operator",
+                at=clock.now(),
+            )
+    with service_tx(app_pool) as conn:
+        assert T.switches(conn) == Switches(False, False)
 
 
 @pytest.mark.usefixtures("global_switches")

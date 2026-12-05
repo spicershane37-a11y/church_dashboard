@@ -7,8 +7,21 @@ caller of ``Tenancy``'s writers, behind ``authz.decide`` and the audit log. ``ru
 the pure checks; ``repository`` holds every SQL statement.
 """
 
-from giving.tenancy.admin import ChurchAdmin, ProcessorConnected
+from giving.tenancy.admin import (
+    SWITCH_OFF_WORDING,
+    ChurchAdmin,
+    ProcessorAdded,
+    ProcessorConnected,
+)
 from giving.tenancy.rules import CHURCH_STATUS_MOVES, BlockReason
 from giving.tenancy.service import Tenancy
 
-__all__ = ["CHURCH_STATUS_MOVES", "BlockReason", "ChurchAdmin", "ProcessorConnected", "Tenancy"]
+__all__ = [
+    "CHURCH_STATUS_MOVES",
+    "SWITCH_OFF_WORDING",
+    "BlockReason",
+    "ChurchAdmin",
+    "ProcessorAdded",
+    "ProcessorConnected",
+    "Tenancy",
+]
