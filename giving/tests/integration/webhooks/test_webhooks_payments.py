@@ -225,7 +225,7 @@ def test_a_failure_that_closes_the_account_blocks_the_method_and_its_schedule(
     world: World,
 ) -> None:
     """The scheduler's rules, not ours (decision 7): the method and every schedule using it
-    are blocked and the giver is told."""
+    are blocked, the giver is told, and the final failure is alerted (R1)."""
     gift = world.charged_gift(method=MethodKind.BANK)
     pay = _pay(world, gift, PaymentStatus.FAILED, method=MethodKind.BANK,
                failure_code=FailureCode.ACCOUNT_CLOSED)  # fmt: skip
@@ -234,17 +234,21 @@ def test_a_failure_that_closes_the_account_blocks_the_method_and_its_schedule(
     assert world.one("select status from schedules where id = (select schedule_id from gifts"
                      " where id = %s)", gift.id) == "blocked"  # fmt: skip
     assert world.one("select next_attempt_on from gifts where id = %s", gift.id) is None
-    assert world.outbox.kinds() == ["gift_failed", "payment_method_blocked"]
+    assert world.outbox.kinds() == ["gift_failed", "payment_method_blocked", "officer_alert"]
+    assert world.outbox.alerts() == [("gift_failed_final", str(gift.id))]
 
 
 def test_a_one_time_bank_gift_that_fails_later_is_not_retried(world: World) -> None:
+    """Never retried; the giver and the officers are told (R1). A closed account can never
+    be charged again, so the scheduler blocks the method (decision 7: its rules alone)."""
     gift = world.charged_gift(method=MethodKind.BANK, recurring=False, attempt_kind="checkout")
     pay = _pay(world, gift, PaymentStatus.FAILED, method=MethodKind.BANK,
                failure_code=FailureCode.ACCOUNT_CLOSED)  # fmt: skip
     world.receive(world.processor.emit("payment_intent.payment_failed", pay))
     assert world.gift_status(gift.id) == "failed"
-    assert world.outbox.kinds() == ["gift_failed"]  # the giver is told all the same
-    assert world.method_status(gift) == "active"
+    assert world.outbox.kinds() == ["gift_failed", "payment_method_blocked", "officer_alert"]
+    assert world.outbox.alerts() == [("gift_failed_final", str(gift.id))]
+    assert world.method_status(gift) == "blocked"
     assert "set_next_attempt" not in world.ledger.calls
 
 
@@ -255,7 +259,9 @@ def test_a_failure_with_no_method_known_is_left_to_the_scheduler(world: World) -
     world.receive(world.processor.emit("payment_intent.payment_failed", pay))
     assert world.gift_status(gift.id) == "failed"
     assert world.one("select next_attempt_on from gifts where id = %s", gift.id) is None
-    assert world.outbox.kinds() == ["gift_failed"]
+    # No method to retry with: final, so the officers are told too (R1).
+    assert world.outbox.kinds() == ["gift_failed", "officer_alert"]
+    assert world.outbox.alerts() == [("gift_failed_final", str(gift.id))]
 
 
 def test_a_card_failure_uses_the_gifts_own_method_kind_when_the_payment_does_not_say(

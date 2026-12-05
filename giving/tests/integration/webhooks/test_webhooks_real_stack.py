@@ -3,9 +3,8 @@
 packages on P04's ``FakeProvider`` and ``DefaultProviderFactory``, and the events here are the
 ones that ``FakeProvider`` signs exactly as the processor would.
 
-Several neighbours are being fixed at the same time as P07 (brief rule 5). A test that needs a
-member a neighbour has not built yet is marked ``xfail(strict=True)`` with the package it waits
-for; the integrator removes the marks once the eleven fixes are merged.
+The service is the stack's own ``WebhookService``, wired with the scheduler as the wiring map
+says (the fix-phase marks waiting for neighbours are gone since the integration).
 """
 
 from __future__ import annotations
@@ -37,21 +36,6 @@ from tests.fixtures.real_stack import ReadyChurch, RealStack, ready_church
 
 pytestmark = pytest.mark.db
 
-NEEDS_PROVIDERS = "needs providers fix (verifier_for_account, FakeProvider controls)"
-NEEDS_LEDGER_GIVERS = "needs ledger fix (get_attempt) and vault-givers fix (payment_method_by_ref)"
-NEEDS_OFFICER = "needs ready_church to make an officer whose email the real outbox can open"
-
-
-def webhooks_for(stack: RealStack) -> WebhookService:
-    """P07 as the wiring map builds it, with the scheduler (``real_stack`` does not pass it
-    yet: see the hand-back's shared problems)."""
-    return WebhookService(
-        pool=stack.pool, providers=stack.factory, clock=stack.clock, vault=stack.vault,
-        ledger=stack.ledger, checkout=stack.checkout, givers=stack.givers,
-        reconcile=stack.reconciler, tenancy=stack.tenancy, enqueue_email=stack.outbox,
-        scheduler=stack.scheduler,
-    )  # fmt: skip
-
 
 def _one(stack: RealStack, church: ReadyChurch, sql: str, *args: Any) -> Any:
     with tenant_tx(stack.pool, church.tenant_id) as conn:
@@ -82,7 +66,7 @@ def _deliver(stack: RealStack, church: ReadyChurch, service: WebhookService,
 def test_catch_up_of_a_church_with_no_events_finds_its_place(real_stack: RealStack) -> None:
     """Runs today on the real factory, FakeProvider and accounts."""
     church = ready_church(real_stack)
-    service = webhooks_for(real_stack)
+    service = real_stack.webhooks
     assert service.catch_up(church.tenant_id) == 0
     caught_up = _one(real_stack, church,
                      "select events_caught_up_at from provider_accounts where id = %s",
@@ -90,11 +74,10 @@ def test_catch_up_of_a_church_with_no_events_finds_its_place(real_stack: RealSta
     assert caught_up == real_stack.clock.now()
 
 
-@pytest.mark.xfail(strict=True, reason=NEEDS_PROVIDERS)
 def test_unsigned_posts_open_no_key_and_write_no_audit_entry(real_stack: RealStack) -> None:
     """Review F5, decision 32: five garbage posts give five 400s and no ``key_opened``."""
     church = ready_church(real_stack)
-    service = webhooks_for(real_stack)
+    service = real_stack.webhooks
     before = _key_openings(real_stack, church)
     replies = [
         service.receive(church.tenant_id, church.account_id, b"garbage", {}) for _ in range(5)
@@ -103,12 +86,11 @@ def test_unsigned_posts_open_no_key_and_write_no_audit_entry(real_stack: RealSta
     assert _key_openings(real_stack, church) == before
 
 
-@pytest.mark.xfail(strict=True, reason=f"{NEEDS_PROVIDERS}; {NEEDS_LEDGER_GIVERS}; checkout fix")
 def test_a_one_time_card_gift_completes_in_any_order_through_the_real_packages(
     real_stack: RealStack,
 ) -> None:
     stack, church = real_stack, ready_church(real_stack)
-    service = webhooks_for(stack)
+    service = stack.webhooks
     with tenant_tx(stack.pool, church.tenant_id) as conn:
         fund = insert_fund(conn, church.tenant_id, stack.clock)
     redirect = stack.checkout.start(  # type: ignore[call-arg, arg-type]
@@ -131,14 +113,13 @@ def test_a_one_time_card_gift_completes_in_any_order_through_the_real_packages(
     assert "failed" not in _all(stack, church, "select outcome from provider_events")
 
 
-@pytest.mark.xfail(strict=True, reason=f"{NEEDS_PROVIDERS}; {NEEDS_LEDGER_GIVERS}")
 def test_a_recurring_bank_debit_that_closes_the_account_days_later_blocks_the_schedule(
     real_stack: RealStack,
 ) -> None:
     """Review F1/F6, decision 7: the real scheduler's ``record_failure`` blocks the method
     and its schedule and tells the giver; the gift is failed (the money is recorded first)."""
     stack, church = real_stack, ready_church(real_stack)
-    service = webhooks_for(stack)
+    service = stack.webhooks
     zone = ZoneInfo("America/New_York")
     stack.clock.set(datetime(START_DATE.year, START_DATE.month, START_DATE.day, 9, tzinfo=zone)
                     .astimezone(UTC))  # fmt: skip
@@ -168,11 +149,10 @@ def test_a_recurring_bank_debit_that_closes_the_account_days_later_blocks_the_sc
     assert {"gift_failed", "payment_method_blocked"} <= set(kinds)
 
 
-@pytest.mark.xfail(strict=True, reason=NEEDS_PROVIDERS)
 def test_an_event_whose_object_has_no_id_is_skipped(real_stack: RealStack) -> None:
     """Decision 31 with the processor's own shape of such an event."""
     church = ready_church(real_stack)
-    service = webhooks_for(real_stack)
+    service = real_stack.webhooks
     fake = real_stack.fakes.get(church.tenant_id, church.account_id)
     event_id = fake.emit_objectless_event()
     assert [r.outcome for r in _deliver(real_stack, church, service)] == ["skipped"]
@@ -180,10 +160,9 @@ def test_an_event_whose_object_has_no_id_is_skipped(real_stack: RealStack) -> No
                 event_id) == "skipped"  # fmt: skip
 
 
-@pytest.mark.xfail(strict=True, reason=f"{NEEDS_PROVIDERS}; {NEEDS_OFFICER}")
 def test_an_expired_cursor_is_reset_and_alerted(real_stack: RealStack) -> None:
     church = ready_church(real_stack)
-    service = webhooks_for(real_stack)
+    service = real_stack.webhooks
     fake = real_stack.fakes.get(church.tenant_id, church.account_id)
     fake.emit_objectless_event()
     service.catch_up(church.tenant_id)

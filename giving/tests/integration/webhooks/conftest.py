@@ -17,6 +17,7 @@ from giving.core.clock import FakeClock
 from giving.core.ids import AttemptId, FundId, GiftId, GiverId, ProviderAccountId, TenantId
 from giving.db.pool import Conn, Pool
 from giving.db.tx import tenant_tx
+from giving.givers import Givers
 from giving.scheduler import Scheduler, SchedulerDeps
 from giving.tenancy import Tenancy
 from giving.vault import open_sealed, seal
@@ -40,12 +41,11 @@ from tests.fixtures.factories import (
     webhook_secret,
 )
 from tests.integration.webhooks.fakes import (
-    ContractGivers,
-    ContractLedger,
     Delivery,
     FakeCheckout,
     FakeFactory,
     FakeProcessor,
+    RecordingLedger,
     SpyOutbox,
     SpyReconcile,
     ref,
@@ -74,10 +74,10 @@ class World:
     giver_id: GiverId
     processor: FakeProcessor
     factory: FakeFactory
-    ledger: ContractLedger
+    ledger: RecordingLedger
     checkout: FakeCheckout
     outbox: SpyOutbox
-    givers: ContractGivers
+    givers: Givers
     reconcile: SpyReconcile
     tenancy: Tenancy
     scheduler: Scheduler
@@ -257,9 +257,9 @@ def build_world(pool: Pool, clock: FakeClock) -> World:
     factory = FakeFactory()
     processor = FakeProcessor(clock, webhook_secret(church.number))
     factory.processors[account_id] = processor
-    ledger = ContractLedger(seal=seal, open_sealed=open_sealed)
+    ledger = RecordingLedger(seal=seal, open_sealed=open_sealed)
     checkout = FakeCheckout(ledger, factory)
-    outbox, givers, reconcile, tenancy = SpyOutbox(), ContractGivers(), SpyReconcile(), Tenancy()
+    outbox, givers, reconcile, tenancy = SpyOutbox(), Givers(), SpyReconcile(), Tenancy()
     scheduler = Scheduler(
         SchedulerDeps(
             pool=pool,

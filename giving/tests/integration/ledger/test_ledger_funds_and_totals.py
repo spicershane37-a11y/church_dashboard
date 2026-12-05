@@ -276,6 +276,17 @@ def test_the_breakdown_counts_what_was_recorded_by_month_with_exact_givers(
     assert next_year == {(world.fund_id, 1): (6000, frozenset({me}))}
 
 
+def test_a_cell_that_nets_to_zero_is_still_a_cell_with_its_givers(world: World) -> None:
+    """P10's region rule needs every fund-month with anything recorded, even when a gift and
+    its full refund cancel out in the month (fix-authz-audit section 4): a net-zero group
+    left out would not be counted against the threshold."""
+    with world.tx() as conn:
+        gift = give(world, conn, 800, utc(2))
+        refund(world, conn, gift, 800, utc(3), "re_FAKE_z1")
+        found = cells(world, conn, 2026, None, utc(31, hour=23))
+    assert found == {(world.fund_id, 12): (0, frozenset({world.giver_id}))}
+
+
 def test_a_late_success_counts_when_it_was_recorded_not_when_it_is_dated(world: World) -> None:
     """Totals by recorded time (``TotalsApi``): a month stops changing when it ends."""
     with world.tx() as conn:

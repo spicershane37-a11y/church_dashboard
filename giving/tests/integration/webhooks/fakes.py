@@ -11,14 +11,9 @@
 * ``FakeFactory``: ``verifier_for_account`` and ``provider_for_account``, finding the account
   **through the church's own transaction** (so row-level security is really exercised). It
   counts each key opening (``opened``), which P04's factory audits.
-* ``ContractLedger``: **P03's real ``Ledger``**, with only what its fix adds stood in exactly as
-  ``contracts.ledger`` says (``get_attempt``, ``latest_attempt``; ``record_unmatched_payment``
-  returning the row's id; ``move_gift``'s refusals of a payment of another amount, of another
-  payment while the gift has one, and of success while another attempt is open; a correction
-  beyond what is left of the gift).
-* ``ContractGivers``: **P02's real ``Givers``** with ``payment_method_by_ref`` stood in.
-* The scheduler and tenancy are **the real ``Scheduler`` and ``Tenancy``** (built in
-  ``conftest.py``).
+* ``RecordingLedger``: **P03's real ``Ledger``**, unchanged, remembering the calls P07 made.
+* The givers, and tenancy are **the real ``Scheduler`` and ``Tenancy``** (built in
+  ``conftest.py``): P02's ``Givers``, P06's ``Scheduler``, P01's ``Tenancy``.
 * ``FakeCheckout``: P05's one completion path, reduced to moving the gift and its attempt
   with the reasons the real ledger accepts (review F14).
 * ``SpyOutbox`` checks parameters and de-duplicates as P11 does; ``SpyReconcile`` refuses
@@ -41,11 +36,8 @@ from typing import Any
 
 from giving.contracts.checkout import Completed
 from giving.contracts.email import check_params, dedupe_key_for
-from giving.contracts.givers import PaymentMethodRecord
 from giving.contracts.ledger import (
-    OPEN_ATTEMPT_STATUSES,
     AdjustmentKind,
-    AttemptKind,
     AttemptOutcome,
     AttemptRecord,
     AttemptStatus,
@@ -71,7 +63,7 @@ from giving.contracts.provider import (
 from giving.contracts.reasons import GiftEventReason, UnmatchedReason
 from giving.contracts.states import ProcessorName, ProviderMode
 from giving.core.clock import FakeClock
-from giving.core.errors import ConfigError, Conflict, InvalidInput, NotFound
+from giving.core.errors import ConfigError, InvalidInput, NotFound
 from giving.core.ids import (
     AdjustmentId,
     AttemptId,
@@ -80,11 +72,9 @@ from giving.core.ids import (
     TenantId,
     UnmatchedPaymentId,
 )
-from giving.core.money import Cents, SignedCents
+from giving.core.money import Cents
 from giving.db.pool import Conn
-from giving.givers import Givers
 from giving.ledger import Ledger
-from giving.ledger import repository as ledger_sql
 
 SIGNATURE_HEADER = "Fake-Signature"
 TOLERANCE = timedelta(minutes=5)
@@ -380,117 +370,50 @@ class FakeFactory:
         raise AssertionError("webhooks never start anything new")
 
 
-# --- The ledger: P03's own, with its fix-phase members stood in by the contract ------------
-
-_ATTEMPT = (
-    "select id, gift_id, attempt_no, kind, provider_account_id, amount_cents,"
-    " idempotency_key, status, checkout_ref, payment_ref, failure_code, started_at,"
-    " finished_at, next_check_at, check_count, needs_person from gift_attempts"
-)
+# --- The ledger: P03's own, recording what P07 asks of it ----------------------------------
 
 
-class ContractLedger(Ledger):
-    """The real ``Ledger`` plus the ``LedgerApi`` members and refusals its fix adds, exactly
-    as ``contracts.ledger`` states them (module docstring). ``calls`` records what P07
-    asked for, in order."""
+class RecordingLedger(Ledger):
+    """The real ``Ledger``, unchanged, remembering in ``calls`` what P07 asked for, in order.
+    (Until the merge this stood in for the members P03's fix added; they are real now.)"""
 
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
         self.calls: list[str] = []
 
-    def get_attempt(
-        self, conn: Conn, attempt_id: AttemptId, *, for_update: bool = False
-    ) -> AttemptRecord:
-        lock = " for update" if for_update else ""
-        row = conn.execute(_ATTEMPT + " where id = %s" + lock, (attempt_id,)).fetchone()
-        if row is None:
-            raise NotFound("no such attempt")
-        return ledger_sql.attempt_record(row)
-
-    def latest_attempt(
-        self, conn: Conn, gift_id: GiftId, *, kind: AttemptKind | None = None
-    ) -> AttemptRecord | None:
-        row = conn.execute(
-            _ATTEMPT + " where gift_id = %s and (%s::text is null or kind = %s)"
-            " order by attempt_no desc limit 1",
-            (gift_id, None if kind is None else kind.value, None if kind is None else kind.value),
-        ).fetchone()
-        return None if row is None else ledger_sql.attempt_record(row)
-
     def move_gift(self, conn: Conn, gift_id: GiftId, to: GiftStatus, **kwargs: Any) -> Any:
         self.calls.append(f"move_gift:{to.value}")
-        payment: PaymentFacts | None = kwargs.get("payment")
-        gift = self.get_gift(conn, gift_id)
-        if payment is not None:
-            if gift.payment_ref is not None and gift.payment_ref != payment.payment_ref:
-                raise Conflict("the gift already has another payment")
-            if to is GiftStatus.SUCCEEDED and payment.amount_cents != gift.total_cents:
-                raise Conflict("the payment is not the gift's total")
-        attempt_id = kwargs.get("attempt_id")
-        if to is GiftStatus.SUCCEEDED and attempt_id is not None and gift.status is not to:
-            latest = self.latest_attempt(conn, gift_id)
-            if (
-                latest is not None
-                and latest.id != attempt_id
-                and latest.status in OPEN_ATTEMPT_STATUSES
-            ):
-                raise Conflict("another attempt of the gift is open")
         return super().move_gift(conn, gift_id, to, **kwargs)
 
     def finish_attempt(
-        self, conn: Conn, attempt_id: AttemptId, outcome: AttemptOutcome, *, at: datetime
+        self,
+        conn: Conn,
+        attempt_id: AttemptId,
+        outcome: AttemptOutcome,
+        *,
+        at: datetime,
+        expect: AttemptStatus | None = None,
     ) -> AttemptRecord:
         self.calls.append(f"finish_attempt:{outcome.status.value}")
-        return super().finish_attempt(conn, attempt_id, outcome, at=at)
+        return super().finish_attempt(conn, attempt_id, outcome, at=at, expect=expect)
 
     def record_adjustment(
         self, conn: Conn, gift_id: GiftId, *, kind: AdjustmentKind, **kwargs: Any
     ) -> AdjustmentId | None:
         self.calls.append(f"record_adjustment:{kind.value}")
-        amount: SignedCents = kwargs["amount_cents"]
-        if amount < 0:
-            row = conn.execute(
-                "select coalesce(sum(amount_cents), 0) from adjustments where gift_id = %s",
-                (gift_id,),
-            ).fetchone()
-            assert row is not None
-            gift = self.get_gift(conn, gift_id)
-            known = conn.execute(
-                "select 1 from adjustments where kind = %s and processor_ref = %s",
-                (kind.value, kwargs["processor_ref"]),
-            ).fetchone()
-            if known is None and gift.total_cents + int(row[0]) + amount < 0:
-                raise Conflict("the corrections would take back more than the gift")
         return super().record_adjustment(conn, gift_id, kind=kind, **kwargs)
 
-    def record_unmatched_payment(  # type: ignore[override]
+    def record_unmatched_payment(
         self, conn: Conn, *, payment_ref: str, reason: UnmatchedReason, **kwargs: Any
     ) -> UnmatchedPaymentId | None:
         self.calls.append(f"record_unmatched_payment:{reason.value}")
-        new = super().record_unmatched_payment(
+        return super().record_unmatched_payment(
             conn, payment_ref=payment_ref, reason=reason, **kwargs
         )
-        if not new:
-            return None
-        row = conn.execute(
-            "select id from unmatched_payments where payment_ref = %s", (payment_ref,)
-        ).fetchone()
-        assert row is not None
-        return UnmatchedPaymentId(row[0])
 
     def set_next_attempt(self, conn: Conn, gift_id: GiftId, on: Any, **kwargs: Any) -> None:
         self.calls.append("set_next_attempt")
         super().set_next_attempt(conn, gift_id, on, **kwargs)
-
-
-class ContractGivers(Givers):
-    """The real ``Givers`` plus ``payment_method_by_ref`` as ``contracts.givers`` states it."""
-
-    def payment_method_by_ref(self, conn: Conn, processor_ref: str) -> PaymentMethodRecord | None:
-        row = conn.execute(
-            "select id from payment_methods where processor_ref = %s", (processor_ref,)
-        ).fetchone()
-        return None if row is None else self.get_payment_method(conn, row[0])
 
 
 # --- Checkout (P05's completion path, reduced) ----------------------------------------------
@@ -500,7 +423,7 @@ class FakeCheckout:
     """Completes a checkout the way P05 does: from the fetched result, idempotently, with
     the reasons the real ledger accepts."""
 
-    def __init__(self, ledger: ContractLedger, processors: FakeFactory) -> None:
+    def __init__(self, ledger: RecordingLedger, processors: FakeFactory) -> None:
         self.ledger = ledger
         self.processors = processors
         self.calls: list[str] = []

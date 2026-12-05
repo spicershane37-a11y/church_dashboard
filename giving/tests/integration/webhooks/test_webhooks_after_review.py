@@ -72,7 +72,8 @@ def test_a_blocking_failure_after_the_giver_removed_the_method_still_fails_the_g
 ) -> None:
     """Review F1 demonstrated: the gift stayed ``processing`` for good. Now the gift and its
     attempt are failed, the giver is told, and the scheduler's rules leave a removed method
-    alone and block the schedule."""
+    alone and block the schedule. The gift's failure is final, so the officers are told too
+    (R1; the scheduler's ``record_failure`` raises it)."""
     gift = world.charged_gift(method=MethodKind.BANK)
     with tenant_tx(world.pool, world.tenant_id) as conn:
         conn.execute("update payment_methods set status = 'removed' where id = %s",
@@ -85,7 +86,7 @@ def test_a_blocking_failure_after_the_giver_removed_the_method_still_fails_the_g
         "failed", "failed")  # fmt: skip
     assert world.method_status(gift) == "removed"
     assert "gift_failed" in world.outbox.kinds()
-    assert world.outbox.alerts() == []
+    assert world.outbox.alerts() == [("gift_failed_final", str(gift.id))]
 
 
 def test_a_refusal_by_the_retry_rules_is_alerted_and_never_undoes_the_gifts_move(
@@ -231,7 +232,9 @@ def test_a_late_success_of_an_old_attempt_while_another_is_open_is_unmatched(
     assert world.gift_status(gift.id) == "processing"
     assert world.attempt_status(second) == "processing"
     assert world.unmatched() == [(late.ref, "duplicate_payment", gift.id)]
-    assert [a for a, _ in world.outbox.alerts()] == ["unmatched_payment"]
+    # The first attempt's ``requires_action`` was a final failure for the scheduler (its
+    # payment blocks a new attempt, ledger M2), alerted under R1; then the unmatched payment.
+    assert [a for a, _ in world.outbox.alerts()] == ["gift_failed_final", "unmatched_payment"]
 
 
 def test_a_late_success_of_the_only_attempt_still_succeeds_the_gift(world: World) -> None:

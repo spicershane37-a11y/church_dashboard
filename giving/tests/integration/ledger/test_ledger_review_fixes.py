@@ -168,6 +168,28 @@ def test_an_attempt_that_took_or_is_taking_the_money_moves_its_gift_to_success(
         assert done.status is S.SUCCEEDED  # type: ignore[attr-defined]
 
 
+def test_a_payment_that_needed_the_giver_and_succeeds_late_is_recorded(world: World) -> None:
+    """Integration (webhooks F9 against ledger M3): an attempt that ended ``requires_action``
+    carrying a payment may still take that money when the giver authenticates late; its
+    success is recorded through the attempt (R4), even after the gift was failed. Another
+    payment through the same attempt is still refused."""
+    with world.tx() as conn:
+        gift = world.new_gift(conn)
+        attempt = world.start(conn, gift.id)
+        world.finish(conn, attempt, A.REQUIRES_ACTION, payment_ref="pi_FAKE_late")
+        world.move(conn, gift.id, S.FAILED)
+        with pytest.raises(Conflict, match="did not take the money"):
+            succeed(
+                world, conn, gift.id, card_payment(world.clock.now(), "pi_FAKE_other"),
+                attempt_id=attempt.id,
+            )  # fmt: skip
+        done = succeed(
+            world, conn, gift.id, card_payment(world.clock.now(), "pi_FAKE_late"),
+            attempt_id=attempt.id,
+        )  # fmt: skip
+        assert done.status is S.SUCCEEDED  # type: ignore[attr-defined]
+
+
 def test_no_success_while_an_attempt_is_still_open(world: World) -> None:
     with world.tx() as conn:
         gift = world.new_gift(conn)

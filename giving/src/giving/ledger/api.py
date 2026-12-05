@@ -402,10 +402,18 @@ class Ledger:
         return sql.attempt_record(row)
 
     def finish_attempt(
-        self, conn: Conn, attempt_id: AttemptId, outcome: AttemptOutcome, *, at: datetime
+        self,
+        conn: Conn,
+        attempt_id: AttemptId,
+        outcome: AttemptOutcome,
+        *,
+        at: datetime,
+        expect: AttemptStatus | None = None,
     ) -> AttemptRecord:
         """Record what became of an attempt. The same outcome recorded again changes
-        nothing; any other move outside ``ATTEMPT_TRANSITIONS`` is ``Conflict``."""
+        nothing; any other move outside ``ATTEMPT_TRANSITIONS`` is ``Conflict``, and so is an
+        attempt no longer in ``expect`` or an ``unknown`` one set ``not_sent`` without
+        ``expect=unknown`` (the contract)."""
         require_aware(at, "at")
         row = conn.execute(sql.ATTEMPT_BY_ID_FOR_UPDATE, (attempt_id,)).fetchone()
         if row is None:
@@ -413,6 +421,14 @@ class Ledger:
         attempt = sql.attempt_record(row)
         processor_code = row[16]
         new = outcome.status
+        if expect is not None and attempt.status is not expect:
+            raise Conflict(f"the attempt is {attempt.status.value}, not {expect.value}")
+        if (
+            attempt.status is AttemptStatus.UNKNOWN
+            and new is AttemptStatus.NOT_SENT
+            and expect is not AttemptStatus.UNKNOWN
+        ):
+            raise Conflict("an unknown attempt is never confirmed only by whoever resolved it")
         if outcome.payment_ref is not None and attempt.payment_ref not in {
             None,
             outcome.payment_ref,
@@ -856,7 +872,7 @@ class Ledger:
             )
         elif payment is not None and to in _NO_PAYMENT_FOR:
             raise InvalidInput(f"a move to {to.value} carries no payment")
-        self._check_attempts(conn, gift_id, to, attempt_id)
+        self._check_attempts(conn, gift_id, to, attempt_id, payment)
         values = self._paid_by(conn, gift, payment)
         church = church_of(conn)
         with savepoint(conn, "the gift's move"):
@@ -898,18 +914,32 @@ class Ledger:
         return spent is None
 
     def _check_attempts(
-        self, conn: Conn, gift_id: GiftId, to: GiftStatus, attempt_id: AttemptId | None
+        self,
+        conn: Conn,
+        gift_id: GiftId,
+        to: GiftStatus,
+        attempt_id: AttemptId | None,
+        payment: PaymentFacts | None,
     ) -> None:
         """A move agrees with the gift's attempts (review ledger M3, webhooks F9): money
         taken only through an attempt that took it, with no other attempt still open; an
         attempt that took money moves its gift nowhere but ``succeeded``; and a gift does
-        not fail or stop while an attempt of it may still take money."""
+        not fail or stop while an attempt of it may still take money.
+
+        An attempt that ended ``requires_action`` carrying a payment may still take money
+        (the giver authenticates late; this is why it blocks a new attempt, M2): when that
+        very payment succeeds, the money is recorded through it (R4), never refused."""
         if attempt_id is not None:
             row = conn.execute(sql.ATTEMPT_STATUS_OF_GIFT, (attempt_id, gift_id)).fetchone()
             if row is None:
                 raise NotFound("no such attempt of this gift")
             status = AttemptStatus(row[0])
-            if to is GiftStatus.SUCCEEDED and status not in _TOOK_MONEY:
+            late = (
+                status is AttemptStatus.REQUIRES_ACTION
+                and payment is not None
+                and row[1] == payment.payment_ref
+            )
+            if to is GiftStatus.SUCCEEDED and status not in _TOOK_MONEY and not late:
                 raise Conflict(f"a {status.value} attempt did not take the money")
             if to is not GiftStatus.SUCCEEDED and status is AttemptStatus.SUCCEEDED:
                 raise Conflict("the attempt took the money; the gift succeeded")

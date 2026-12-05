@@ -213,7 +213,9 @@ LATEST_ATTEMPT_OF_KIND: Final = (
     " next_check_at, check_count, needs_person from gift_attempts"
     " where gift_id = %s and kind = %s order by attempt_no desc limit 1"
 )
-ATTEMPT_STATUS_OF_GIFT: Final = "select status from gift_attempts where id = %s and gift_id = %s"
+ATTEMPT_STATUS_OF_GIFT: Final = (
+    "select status, payment_ref from gift_attempts where id = %s and gift_id = %s"
+)
 FINISH_ATTEMPT: Final = (
     "update gift_attempts set status = %s, payment_ref = %s, failure_code = %s,"
     " processor_code = %s, finished_at = %s, next_check_at = null, needs_person = false"
