@@ -469,10 +469,9 @@ class Outbox:
     def forget_giver(self, conn: Conn, giver_id: GiverId, *, vault: KeyVault) -> int:
         """Cancel every queued email about this giver's records and wipe its parameters
         (review N6). I1 calls it in the same transaction as ``GiversApi.erase``; delivery
-        also cancels any it meets later. Returns how many were cancelled.
-
-        The sealed address (``recipient_sealed``) cannot be wiped: the program's login may
-        not update that column (migration 0001; see the hand-back, shared problems)."""
+        also cancels any it meets later. Returns how many were cancelled. The sealed address
+        of each is wiped too (replaced by a sealed empty value; migration 0003 allows exactly
+        this for a cancelled email)."""
         tenant_id = repo.current_church(conn)
         cancelled = 0
         for row in repo.queued_of_kinds(conn, GIVER_KINDS):
@@ -488,6 +487,9 @@ class Outbox:
                     error_code="giver_erased",
                     params_sealed=self.seal(
                         conn, tenant_id, b"{}", SealPurpose.OUTBOX_PARAMS, vault
+                    ),
+                    recipient_sealed=self.seal(
+                        conn, tenant_id, b"", SealPurpose.OUTBOX_RECIPIENT, vault
                     ),
                 )
                 cancelled += 1

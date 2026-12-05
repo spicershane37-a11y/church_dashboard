@@ -226,10 +226,14 @@ class Delivery:
         code: str | None,
         now: datetime,
     ) -> None:
-        wiped = None
+        wiped = no_address = None
         if row.kind in SIGN_IN_KINDS or code == "giver_erased":
             wiped = self._outbox.seal(
                 conn, tenant_id, b"{}", SealPurpose.OUTBOX_PARAMS, self._vault
+            )
+        if code == "giver_erased":  # cancelled: the erased giver's address goes too (N6)
+            no_address = self._outbox.seal(
+                conn, tenant_id, b"", SealPurpose.OUTBOX_RECIPIENT, self._vault
             )
         repo.finish_outbox(
             conn,
@@ -239,6 +243,7 @@ class Delivery:
             error_code=code,
             sent_at=now if status is OutboxStatus.SENT else None,
             params_sealed=wiped,
+            recipient_sealed=no_address,
         )
 
     def _problem(

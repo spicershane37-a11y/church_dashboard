@@ -25,6 +25,7 @@ from tests.integration.notify.fakes import VAULT, params_of
 
 pytestmark = pytest.mark.db
 
+RECIPIENT = SealPurpose.OUTBOX_RECIPIENT
 T = TemplateKind
 
 
@@ -95,6 +96,8 @@ def test_an_erased_givers_queued_email_is_cancelled_and_its_parameters_wiped(env
     (row,) = rows(env)
     assert (row["status"], row["last_error_code"]) == ("cancelled", "giver_erased")
     assert params_of(env.sealer, env.tid, bytes(row["params_sealed"])) == {}
+    # The address is wiped too (migration 0003 lets a cancelled row's address be wiped).
+    assert env.sealer.open_text(bytes(row["recipient_sealed"]), env.tid, RECIPIENT) == ""
 
 
 def test_forget_giver_cancels_every_queued_email_about_that_giver_only(env: Env) -> None:
@@ -124,6 +127,11 @@ def test_forget_giver_cancels_every_queued_email_about_that_giver_only(env: Env)
             for r in env.outbox_rows(conn)
             if r["status"] == "cancelled"
         ]
+        addresses = {
+            r["status"]: env.sealer.open_text(bytes(r["recipient_sealed"]), env.tid, RECIPIENT)
+            for r in env.outbox_rows(conn)
+            if r["kind"] != "operator_access_notice"
+        }
     assert by_status == {
         ("gift_receipt", "cancelled"),
         ("gift_receipt", "queued"),
@@ -131,6 +139,8 @@ def test_forget_giver_cancels_every_queued_email_about_that_giver_only(env: Env)
         ("operator_access_notice", "queued"),
     }
     assert wiped == [{}, {}]
+    assert addresses["cancelled"] == ""  # the erased giver's address is gone
+    assert addresses["queued"] != ""  # the other giver's stays
 
 
 def test_forget_giver_passes_over_a_row_about_nothing(env: Env) -> None:

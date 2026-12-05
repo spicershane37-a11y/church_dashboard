@@ -21,7 +21,11 @@ from typing import TYPE_CHECKING
 from giving.notify.delivery import ConsoleSender, Delivery, DeliveryReport
 from giving.notify.deps import BaseUrlLinks, LinkBuilder, NotifyDeps
 from giving.notify.outbox import Outbox
-from giving.notify.rotation import OutboxParamsResealer
+from giving.notify.rotation import (
+    OutboxParamsResealer,
+    OutboxRecipientResealer,
+    outbox_resealers,
+)
 from giving.notify.statements import PreparedStatement, Statements, YearReport
 from giving.notify.summary import iso_week, queue_monthly_summary, queue_weekly_digest
 
@@ -34,8 +38,9 @@ if TYPE_CHECKING:  # mypy --strict proves each class meets its frozen contract
         statements: Statements,
         sender: ConsoleSender,
         resealer: OutboxParamsResealer,
-    ) -> tuple[EnqueueEmail, StatementsApi, EmailSender, Resealer]:
-        return outbox, statements, sender, resealer
+        recipients: OutboxRecipientResealer,
+    ) -> tuple[EnqueueEmail, StatementsApi, EmailSender, Resealer, Resealer]:
+        return outbox, statements, sender, resealer, recipients
 
 
 __all__ = [
@@ -47,10 +52,12 @@ __all__ = [
     "NotifyDeps",
     "Outbox",
     "OutboxParamsResealer",
+    "OutboxRecipientResealer",
     "PreparedStatement",
     "Statements",
     "YearReport",
     "iso_week",
+    "outbox_resealers",
     "queue_monthly_summary",
     "queue_weekly_digest",
 ]

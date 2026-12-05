@@ -14,7 +14,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date, datetime
+from typing import Final
 from uuid import UUID
+
+from psycopg import sql
 
 from giving.contracts.email import OutboxStatus, TemplateKind
 from giving.contracts.ledger import Cadence, GiverStatus, ScheduleStatus
@@ -131,13 +134,17 @@ def finish_outbox(
     error_code: str | None,
     sent_at: datetime | None,
     params_sealed: bytes | None,
+    recipient_sealed: bytes | None = None,
 ) -> None:
     """Record the end of a sending (sent, failed or cancelled). ``params_sealed``, when
-    given, replaces the parameters (a sign-in link's token is wiped this way)."""
+    given, replaces the parameters (a sign-in link's token is wiped this way);
+    ``recipient_sealed``, when given, replaces the address of a **cancelled** row (an erased
+    giver's is wiped this way; the database allows nothing else, migration 0003)."""
     conn.execute(
         "update outbox_emails set status = %s, tries = %s, last_error_code = %s, sent_at = %s,"
-        " params_sealed = coalesce(%s, params_sealed) where id = %s and status = 'queued'",
-        (status.value, tries, error_code, sent_at, params_sealed, outbox_id),
+        " params_sealed = coalesce(%s, params_sealed),"
+        " recipient_sealed = coalesce(%s, recipient_sealed) where id = %s and status = 'queued'",
+        (status.value, tries, error_code, sent_at, params_sealed, recipient_sealed, outbox_id),
     )
 
 
@@ -199,33 +206,50 @@ def queued_of_kinds(conn: Conn, kinds: frozenset[TemplateKind]) -> list[QueuedRo
 
 
 def cancel_with_params(
-    conn: Conn, outbox_id: OutboxEmailId, *, error_code: str, params_sealed: bytes
+    conn: Conn,
+    outbox_id: OutboxEmailId,
+    *,
+    error_code: str,
+    params_sealed: bytes,
+    recipient_sealed: bytes | None = None,
 ) -> None:
+    """Cancel a queued row, replacing its parameters (and, when given, wiping its address:
+    an erased giver's, review N6)."""
     conn.execute(
         "update outbox_emails set status = 'cancelled', last_error_code = %s,"
-        " params_sealed = %s where id = %s and status = 'queued'",
-        (error_code, params_sealed, outbox_id),
+        " params_sealed = %s, recipient_sealed = coalesce(%s, recipient_sealed)"
+        " where id = %s and status = 'queued'",
+        (error_code, params_sealed, recipient_sealed, outbox_id),
     )
 
 
-def params_below_version(
-    conn: Conn, version: int, limit: int, leave_out: list[OutboxEmailId]
+_RESEALABLE: Final = {c: sql.Identifier(c) for c in ("params_sealed", "recipient_sealed")}
+"""The outbox's two sealed columns a resealer may rewrite (only these names reach SQL)."""
+
+
+def sealed_below_version(
+    conn: Conn, column: str, version: int, limit: int, leave_out: list[OutboxEmailId]
 ) -> list[tuple[OutboxEmailId, bytes]]:
-    """Rows whose sealed parameters were sealed under a key version below ``version``, but
-    for ``leave_out``."""
+    """Rows whose ``column`` (``params_sealed`` or ``recipient_sealed``) was sealed under a
+    key version below ``version``, but for ``leave_out``."""
+    names = {"c": _RESEALABLE[column]}
     rows = conn.execute(
-        "select id, params_sealed from outbox_emails where sealed_key_version(params_sealed) < %s"
-        " and not (id = any(%s)) order by id limit %s",
+        sql.SQL(
+            "select id, {c} from outbox_emails where sealed_key_version({c}) < %s"
+            " and not (id = any(%s)) order by id limit %s"
+        ).format(**names),
         (version, leave_out, limit),
     ).fetchall()
     return [(OutboxEmailId(r[0]), bytes(r[1])) for r in rows]
 
 
-def swap_params(conn: Conn, outbox_id: OutboxEmailId, old: bytes, new: bytes) -> bool:
-    """Replace the sealed parameters only if they are still ``old`` (compare and swap)."""
+def swap_sealed(conn: Conn, column: str, outbox_id: OutboxEmailId, old: bytes, new: bytes) -> bool:
+    """Replace ``column`` only if it is still ``old`` (compare and swap)."""
+    names = {"c": _RESEALABLE[column]}
     row = conn.execute(
-        "update outbox_emails set params_sealed = %s where id = %s and params_sealed = %s"
-        " returning id",
+        sql.SQL("update outbox_emails set {c} = %s where id = %s and {c} = %s returning id").format(
+            **names
+        ),
         (new, outbox_id, old),
     ).fetchone()
     return row is not None

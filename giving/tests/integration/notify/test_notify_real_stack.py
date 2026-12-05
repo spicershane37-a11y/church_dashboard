@@ -44,6 +44,7 @@ from giving.notify import (
     NotifyDeps,
     OutboxParamsResealer,
     Statements,
+    outbox_resealers,
     queue_weekly_digest,
 )
 from giving.notify import repository as repo
@@ -336,15 +337,20 @@ def test_the_outbox_parameters_are_resealed_under_a_new_key(real_stack: RealStac
                           params={"gift_id": str(made)}, vault=real_stack.vault,
                           at=w.now())  # fmt: skip
         new = rotate_seal_key(conn, church.tenant_id, vault=real_stack.vault, at=w.now())
-    resealer = OutboxParamsResealer(seal=seal, open_sealed=open_sealed)
-    reseal_all(real_stack.pool, church.tenant_id, vault=real_stack.vault, resealers=[resealer])
+    resealers = outbox_resealers(seal=seal, open_sealed=open_sealed)
+    reseal_all(real_stack.pool, church.tenant_id, vault=real_stack.vault, resealers=resealers)
     with w.tx() as conn:
-        (version,) = conn.execute(
-            "select sealed_key_version(params_sealed) from outbox_emails"
-        ).fetchone()  # type: ignore[misc]
-    assert version == new
-    assert resealer.name == "outbox_emails.params_sealed"
-    assert resealer.skipped == {church.tenant_id: set()}
+        versions = conn.execute(
+            "select sealed_key_version(params_sealed), sealed_key_version(recipient_sealed)"
+            " from outbox_emails"
+        ).fetchone()
+    # Both sealed columns, the address included (migration 0003 allows the re-seal).
+    assert versions == (new, new)
+    assert [r.name for r in resealers] == [
+        "outbox_emails.params_sealed",
+        "outbox_emails.recipient_sealed",
+    ]
+    assert [r.skipped for r in resealers] == [{church.tenant_id: set()}] * 2
     assert real_stack.delivery.deliver_due(real_stack.pool, church.tenant_id).sent == 1
 
 
