@@ -1,0 +1,624 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Every word a person reads in an email, in one place (ENGINEERING-STANDARDS 3.4: "Words
+givers see live in one place and are approved by the church").
+
+**All of it is DRAFT.** No wording here has been approved by the church, its attorney or its
+CPA (BUILD.md "What this build is not"). Every subject starts with ``[DRAFT]`` and every
+body with ``DRAFT_LINE``; a test checks both. The giver-facing texts follow the drafts in
+``docs/giving/PLAN.md`` part 4.4 and its rules: plain words, short sentences, no em dashes.
+
+**Versions.** Each kind has a template version (``TEMPLATE_VERSIONS``), stored on the
+outbox row when the email is queued. When a wording changes, its version changes; a row
+queued under an older version is not rendered with words it was never queued for: it is
+given up with ``unknown_template_version`` (``RenderProblem``). Keep the old renderer here
+if old rows must still go out.
+
+Everything in this module is pure: no database, no clock, no input or output. The views it
+renders are filled by ``giving.notify.delivery`` from the current rows.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import date
+from typing import Final
+
+from giving.contracts.email import AlertCode, TemplateKind
+from giving.contracts.ledger import Cadence
+from giving.contracts.provider import CardBrand, FailureCode, MethodKind
+from giving.contracts.settings import ChurchProfile
+from giving.core.errors import InvalidInput
+
+DRAFT_LINE: Final = "DRAFT: this wording is not yet approved by the church."
+SUBJECT_PREFIX: Final = "[DRAFT] "
+
+TEMPLATE_VERSIONS: Final[Mapping[TemplateKind, str]] = dict.fromkeys(TemplateKind, "draft-1")
+"""The current template version of each kind (``outbox_emails.template_version``)."""
+
+REQUIRED_SENTENCE: Final = (
+    "No goods or services were provided in exchange for these gifts, "
+    "other than intangible religious benefits."
+)
+"""The sentence every year-end statement carries (PLAN 4.5, 6.7). Wording for the CPA."""
+
+RECEIPT_SENTENCE: Final = (
+    "No goods or services were provided in exchange for this gift, "
+    "other than intangible religious benefits."
+)
+"""The same sentence on each receipt (PLAN 4.4)."""
+
+LINK_MINUTES: Final = 15  # contracts.auth.LOGIN_LINK_LIFETIME, in words
+
+_MONTHS: Final = (
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+)
+_WEEKDAYS: Final = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
+_CONTROL = re.compile("[\\x00-\\x1f\\x7f\\u2028\\u2029]+")
+_MONTH_TEXT = re.compile(r"^(\d{4})-(\d{2})$")
+
+
+class RenderProblem(Exception):  # noqa: N818 - "raise RenderProblem" reads as a sentence
+    """An email that cannot be rendered now. ``code`` goes in ``last_error_code``.
+    ``final``: give it up (``failed``), or with ``cancel`` mark it ``cancelled`` because it
+    is no longer wanted (a statement replaced by a newer version, a sign-in link past its
+    lifetime). Otherwise wait and try again later (the church profile is not complete)."""
+
+    def __init__(self, code: str, *, final: bool, cancel: bool = False) -> None:
+        super().__init__(code)
+        self.code = code
+        self.final = final or cancel
+        self.cancel = cancel
+
+
+@dataclass(frozen=True, slots=True)
+class Rendered:
+    subject: str
+    text: str
+
+
+# --- Small pieces --------------------------------------------------------------------------
+
+
+def clean(value: str) -> str:
+    """One line of text from data (a fund's name, a person's name): control characters and
+    line breaks become a space, so a value can never add a line or a header."""
+    return _CONTROL.sub(" ", value).strip()
+
+
+def format_cents(amount: int) -> str:
+    """``123456`` -> ``$1,234.56``. Whole-number arithmetic only (M1)."""
+    if isinstance(amount, bool) or not isinstance(amount, int):
+        raise InvalidInput("an amount is a whole number of cents")
+    sign = "-" if amount < 0 else ""
+    dollars, cents = divmod(abs(amount), 100)
+    return f"{sign}${dollars:,}.{cents:02d}"
+
+
+def format_date(day: date) -> str:
+    """``December 31, 2026``."""
+    return f"{_MONTHS[day.month - 1]} {day.day}, {day.year}"
+
+
+def format_month(month: str) -> str:
+    """``2026-11`` -> ``November 2026``."""
+    found = _MONTH_TEXT.match(month)
+    if not found or not 1 <= int(found.group(2)) <= 12:
+        raise InvalidInput("a month is YYYY-MM")
+    return f"{_MONTHS[int(found.group(2)) - 1]} {found.group(1)}"
+
+
+def ordinal(day: int) -> str:
+    """``1`` -> ``1st``, ``22`` -> ``22nd``, ``13`` -> ``13th``."""
+    suffix = "th" if 11 <= day % 100 <= 13 else {1: "st", 2: "nd", 3: "rd"}.get(day % 10, "th")
+    return f"{day}{suffix}"
+
+
+def weekday_name(iso_weekday: int) -> str:
+    return _WEEKDAYS[iso_weekday - 1]
+
+
+def describe_cadence(
+    cadence: Cadence, *, weekday: int | None, day_1: int | None, day_2: int | None
+) -> str:
+    """How often, in words: ``every week on Sunday``, ``every month on the 31st (or the last
+    day of a shorter month)``."""
+    if cadence is Cadence.WEEKLY and weekday is not None:
+        return f"every week on {weekday_name(weekday)}"
+    if cadence is Cadence.BIWEEKLY and weekday is not None:
+        return f"every two weeks on {weekday_name(weekday)}"
+    if cadence is Cadence.MONTHLY and day_1 is not None:
+        return f"every month on the {ordinal(day_1)}{_month_end_note(day_1)}"
+    if cadence is Cadence.SEMIMONTHLY and day_1 is not None and day_2 is not None:
+        return (
+            f"twice a month, on the {ordinal(day_1)} and the {ordinal(day_2)}"
+            f"{_month_end_note(day_2)}"
+        )
+    raise InvalidInput("the schedule's anchors do not match its cadence")
+
+
+def _month_end_note(day: int) -> str:
+    return " (or the last day of a shorter month)" if day >= 29 else ""
+
+
+def church_name(profile: ChurchProfile) -> str:
+    return clean(profile.legal_name) if profile.legal_name else "your church"
+
+
+def contact_footer(profile: ChurchProfile) -> str:
+    """``[Legal name], [address]. Questions: [phone], [email].`` (PLAN 4.4)."""
+    address = ", ".join(clean(line) for line in profile.address_lines)
+    return (
+        f"{church_name(profile)}, {address}. "
+        f"Questions: {clean(profile.phone or '')}, {clean(profile.contact_email or '')}."
+    )
+
+
+def require_complete(profile: ChurchProfile) -> None:
+    """No giver-facing email before the church's details are complete (package contract:
+    "never render a receipt before the church profile is complete")."""
+    if not profile.is_complete():
+        raise RenderProblem("profile_incomplete", final=False)
+
+
+def _email(subject: str, lines: Sequence[str]) -> Rendered:
+    return Rendered(
+        subject=SUBJECT_PREFIX + clean(subject), text="\n".join([DRAFT_LINE, "", *lines]) + "\n"
+    )
+
+
+def _paid_by(kind: MethodKind | None) -> str:
+    return kind.value if kind else "online"
+
+
+_BRAND_NAMES: Final[Mapping[CardBrand, str]] = {
+    CardBrand.VISA: "Visa card",
+    CardBrand.MASTERCARD: "Mastercard",
+    CardBrand.AMEX: "American Express card",
+    CardBrand.DISCOVER: "Discover card",
+    CardBrand.DINERS: "Diners Club card",
+    CardBrand.JCB: "JCB card",
+    CardBrand.UNIONPAY: "UnionPay card",
+    CardBrand.OTHER: "card",
+}
+
+
+# --- Failure reasons, in plain words --------------------------------------------------------
+
+FAILURE_WORDS: Final[Mapping[FailureCode, tuple[str, str]]] = {
+    FailureCode.INSUFFICIENT_FUNDS: (
+        "There was not enough money in the account.",
+        "No need to do anything if the money is there before the next try.",
+    ),
+    FailureCode.GENERIC_DECLINE: (
+        "Your card company said no. They did not tell us why.",
+        "Please call your card company, or use another card.",
+    ),
+    FailureCode.DO_NOT_HONOR: (
+        "Your card company said no. They did not tell us why.",
+        "Please call your card company, or use another card.",
+    ),
+    FailureCode.TRY_AGAIN_LATER: (
+        "Your card company could not answer in time.",
+        "No need to do anything. If it keeps happening, please call your card company.",
+    ),
+    FailureCode.PROCESSING_ERROR: (
+        "Something went wrong while the payment was being made.",
+        "No need to do anything. If it keeps happening, please call the church.",
+    ),
+    FailureCode.EXPIRED_CARD: (
+        "The card has expired.",
+        "Please add your new card in Manage My Giving.",
+    ),
+    FailureCode.INCORRECT_DETAILS: (
+        "Some of the card details were not right.",
+        "Please check the card in Manage My Giving, or add it again.",
+    ),
+    FailureCode.LOST_OR_STOLEN: (
+        "Your card company said this card can no longer be used.",
+        "Please add another card in Manage My Giving.",
+    ),
+    FailureCode.FRAUD_SUSPECTED: (
+        "Your card company stopped the payment to keep you safe.",
+        "Please call your card company, then add the card again in Manage My Giving.",
+    ),
+    FailureCode.AUTHENTICATION_REQUIRED: (
+        "Your card company wants you to confirm the payment yourself.",
+        "Please give this gift again in Manage My Giving, so you can confirm it.",
+    ),
+    FailureCode.CARD_NOT_SUPPORTED: (
+        "This card cannot be used for this gift.",
+        "Please add another card or a bank account in Manage My Giving.",
+    ),
+    FailureCode.ACCOUNT_CLOSED: (
+        "The bank account is closed.",
+        "Please add another bank account or a card in Manage My Giving.",
+    ),
+    FailureCode.NO_ACCOUNT: (
+        "The bank could not find this account.",
+        "Please check the account in Manage My Giving, or add it again.",
+    ),
+    FailureCode.INVALID_ACCOUNT: (
+        "The account number was not right.",
+        "Please check the account in Manage My Giving, or add it again.",
+    ),
+    FailureCode.DEBIT_NOT_AUTHORIZED: (
+        "Your bank said this payment was not allowed.",
+        "Please call your bank, or add another account in Manage My Giving.",
+    ),
+    FailureCode.AUTHORIZATION_REVOKED: (
+        "Your bank says you took back your permission for this gift.",
+        "If you want to keep giving, please set the gift up again in Manage My Giving.",
+    ),
+    FailureCode.PAYMENT_STOPPED: (
+        "Your bank stopped this payment, as asked.",
+        "If you want to keep giving, please set the gift up again in Manage My Giving.",
+    ),
+    FailureCode.ACCOUNT_FROZEN: (
+        "Your bank has frozen the account.",
+        "Please call your bank, or add another account in Manage My Giving.",
+    ),
+    FailureCode.OTHER: (
+        "The payment did not go through.",
+        "Please check your details in Manage My Giving, or call the church.",
+    ),
+}
+"""Why a gift failed, and what the giver can do, for every ``FailureCode`` (a test checks
+that none is missing)."""
+
+
+ALERT_WORDS: Final[Mapping[AlertCode, tuple[str, str]]] = {
+    AlertCode.DAILY_CEILING_REACHED: (
+        "Daily limit reached",
+        "Today's repeating gifts stopped at the church's daily limit. The rest will wait.",
+    ),
+    AlertCode.DEPOSIT_MISMATCH: (
+        "A deposit does not match",
+        "A deposit from the processor does not match our records to the cent.",
+    ),
+    AlertCode.RATE_MISMATCH: (
+        "The fee rate does not match",
+        "A fee did not match the nonprofit rate the church expects.",
+    ),
+    AlertCode.SELF_CHECK_FAILED: (
+        "The self-check found a problem",
+        "The daily check of the records found something that does not add up.",
+    ),
+    AlertCode.UNMATCHED_PAYMENT: (
+        "A payment needs a decision",
+        "A payment came in that belongs to no gift. It may need a refund in the processor's site.",
+    ),
+    AlertCode.UNKNOWN_NEEDS_PERSON: (
+        "A gift needs a person to check it",
+        "We could not learn whether a payment went through. A person must look at it.",
+    ),
+    AlertCode.SWITCH_CHANGED: (
+        "An off switch changed",
+        "Someone turned giving on or off, or paused repeating gifts.",
+    ),
+    AlertCode.PROVIDER_KEY_UNSAFE: (
+        "The processor key is not safe",
+        "The church's processor key can do more than take gifts."
+        " Giving is stopped until it is replaced.",
+    ),
+}
+"""What each officer alert says (a test checks that none is missing)."""
+
+
+# --- Views: what each template needs, read from the current rows ----------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class GiftView:
+    amount_cents: int  # the gift's total: one total on the receipt (PLAN 4.3)
+    fund_name: str
+    day: date | None  # effective date for a receipt, due date for a failure
+    method_kind: MethodKind | None
+    next_try_on: date | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ScheduleView:
+    amount_cents: int  # gift plus covered fee: what is taken each time
+    fund_name: str
+    how_often: str  # describe_cadence(...)
+    start_date: date
+    next_date: date | None
+
+
+@dataclass(frozen=True, slots=True)
+class MethodView:
+    kind: MethodKind
+    card_brand: CardBrand | None
+    last4: str | None
+
+
+# --- The templates -------------------------------------------------------------------------
+
+
+def gift_receipt(profile: ChurchProfile, gift: GiftView, manage_url: str) -> Rendered:
+    require_complete(profile)
+    if gift.day is None:
+        raise RenderProblem("gift_not_succeeded", final=True)
+    church = church_name(profile)
+    return _email(
+        f"Thank you for your gift to {church}",
+        [
+            f"Thank you. {church} received your gift.",
+            f"Date: {format_date(gift.day)}. Amount: {format_cents(gift.amount_cents)}. "
+            f"Fund: {clean(gift.fund_name)}. Paid by: {_paid_by(gift.method_kind)}.",
+            RECEIPT_SENTENCE,
+            "",
+            f"See or change your giving: {manage_url}",
+            contact_footer(profile),
+        ],
+    )
+
+
+def gift_failed(
+    profile: ChurchProfile, gift: GiftView, failure: FailureCode, manage_url: str
+) -> Rendered:
+    require_complete(profile)
+    why, what_to_do = FAILURE_WORDS[failure]
+    due = f", due {format_date(gift.day)}," if gift.day else ""
+    next_try = (
+        f"We will try again on {format_date(gift.next_try_on)}."
+        if gift.next_try_on
+        else "We will not try this gift again."
+    )
+    return _email(
+        "Your gift did not go through",
+        [
+            f"Your gift of {format_cents(gift.amount_cents)} to {clean(gift.fund_name)}{due}"
+            " did not go through. No money was taken.",
+            f"Why: {why}",
+            f"What to do: {what_to_do}",
+            next_try,
+            "",
+            f"Manage My Giving: {manage_url}",
+            contact_footer(profile),
+        ],
+    )
+
+
+AUTHORIZATION_START: Final = "----- Your permission, exactly as you saw it -----"
+AUTHORIZATION_END: Final = "----- End of your permission -----"
+
+
+def schedule_confirmation(
+    profile: ChurchProfile,
+    schedule: ScheduleView,
+    authorization_text: str,
+    manage_url: str,
+    *,
+    changed: bool,
+) -> Rendered:
+    """The confirmation of a new (or changed) repeating gift, with a copy of exactly what
+    the giver agreed to (PLAN 4.2: "A copy is emailed and can be printed")."""
+    require_complete(profile)
+    opening = "Your repeating gift has changed." if changed else "Your repeating gift is set up."
+    first = (
+        f"Next gift: {format_date(schedule.next_date)}."
+        if changed and schedule.next_date
+        else f"First gift: {format_date(schedule.start_date)}."
+    )
+    return _email(
+        "Your repeating gift has changed" if changed else "Your repeating gift is set up",
+        [
+            opening,
+            f"Amount: {format_cents(schedule.amount_cents)}. Fund: {clean(schedule.fund_name)}. "
+            f"How often: {schedule.how_often}. {first}",
+            "Here is a copy of what you agreed to. Please keep it.",
+            "",
+            AUTHORIZATION_START,
+            authorization_text.rstrip("\n"),
+            AUTHORIZATION_END,
+            "",
+            f"To stop or change this gift, use Manage My Giving: {manage_url}",
+            f"You can ask for a paper copy. Call {clean(profile.phone or '')}.",
+            contact_footer(profile),
+        ],
+    )
+
+
+def schedule_cancelled(profile: ChurchProfile, schedule: ScheduleView, manage_url: str) -> Rendered:
+    require_complete(profile)
+    return _email(
+        "Your repeating gift is stopped",
+        [
+            f"Your repeating gift of {format_cents(schedule.amount_cents)} to "
+            f"{clean(schedule.fund_name)} is stopped. No more gifts will be taken.",
+            "Gifts already made are not changed.",
+            "If you did not ask for this, please call the church.",
+            "",
+            f"Manage My Giving: {manage_url}",
+            contact_footer(profile),
+        ],
+    )
+
+
+def payment_method_blocked(
+    profile: ChurchProfile, method: MethodView, failure: FailureCode, manage_url: str
+) -> Rendered:
+    require_complete(profile)
+    ending = f" ending in {clean(method.last4)}" if method.last4 else ""
+    if method.kind is MethodKind.CARD:
+        what = f"your {_BRAND_NAMES[method.card_brand or CardBrand.OTHER]}{ending}"
+    else:
+        what = f"your bank account{ending}"
+    why, _ = FAILURE_WORDS[failure]
+    return _email(
+        "We can no longer use your saved payment",
+        [
+            f"We can no longer use {what}.",
+            f"Why: {why}",
+            "Your repeating gifts that use it are on hold. No money will be taken.",
+            "To start them again, add a new card or bank account in Manage My Giving.",
+            "",
+            f"Manage My Giving: {manage_url}",
+            contact_footer(profile),
+        ],
+    )
+
+
+def statement_email(
+    profile: ChurchProfile, year: int, content: str, *, corrected: bool
+) -> Rendered:
+    """The email body **is** the statement content, byte for byte, so the sealed copy is
+    exactly what was sent (PLAN 4.5)."""
+    require_complete(profile)
+    church = church_name(profile)
+    subject = (
+        f"Corrected: your {year} giving statement from {church}"
+        if corrected
+        else f"Your {year} giving statement from {church}"
+    )
+    return Rendered(subject=SUBJECT_PREFIX + clean(subject), text=content)
+
+
+def giver_sign_in_link(profile: ChurchProfile, link: str) -> Rendered:
+    return _email(
+        "Your sign-in link",
+        [
+            f"Here is your link to sign in to Manage My Giving at {church_name(profile)}.",
+            f"It works once, for {LINK_MINUTES} minutes.",
+            "",
+            link,
+            "",
+            "If you did not ask for this, you can ignore this email.",
+            "Nobody can sign in without the link.",
+        ],
+    )
+
+
+def user_sign_in_link(profile: ChurchProfile, link: str) -> Rendered:
+    return _email(
+        "Your sign-in link",
+        [
+            f"Here is your link to sign in to the giving pages of {church_name(profile)}.",
+            f"It works once, for {LINK_MINUTES} minutes.",
+            "You will also need the code from your authenticator app.",
+            "",
+            link,
+            "",
+            "If you did not ask for this, please tell another officer.",
+        ],
+    )
+
+
+def officer_alert(
+    profile: ChurchProfile, alert: AlertCode, subject_id: str, day: date, church_url: str
+) -> Rendered:
+    title, sentence = ALERT_WORDS[alert]
+    return _email(
+        f"Giving alert: {title}",
+        [
+            sentence,
+            f"About: {clean(subject_id)}. Day: {format_date(day)}.",
+            "",
+            f"Sign in to see more: {church_url}",
+            f"This alert is for {church_name(profile)}.",
+        ],
+    )
+
+
+def audit_monthly_summary(
+    profile: ChurchProfile, month: str, head_seq: int, head_hash: str, church_url: str
+) -> Rendered:
+    """The officers' copy of the record's latest fingerprint, held outside the database
+    (review L7). If anyone changes a past entry, the record will no longer match it."""
+    return _email(
+        f"Monthly record check for {format_month(month)}",
+        [
+            f"This is the monthly copy of {church_name(profile)}'s record of who did what.",
+            "Please keep this email. If an old entry in the record is ever changed,"
+            " it will no longer match this copy.",
+            "",
+            f"Month: {format_month(month)}.",
+            f"Latest entry number: {head_seq}.",
+            f"Latest entry fingerprint: {head_hash}",
+            "",
+            f"To check the record, sign in: {church_url}",
+        ],
+    )
+
+
+def operator_access_notice(profile: ChurchProfile, audit_seq: int, church_url: str) -> Rendered:
+    """S15: the church is told of any access by the service operator."""
+    return _email(
+        "The service operator opened your church's data",
+        [
+            f"The service operator opened data of {church_name(profile)}.",
+            f"It is entry number {audit_seq} in your church's record of who did what.",
+            "If you did not expect this, please ask the operator why.",
+            "",
+            f"See the record: {church_url}",
+        ],
+    )
+
+
+# --- Statements ----------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class StatementRow:
+    day: date
+    amount_cents: int
+    fund_name: str
+
+
+def statement_content(
+    profile: ChurchProfile,
+    *,
+    year: int,
+    giver_name: str,
+    rows: Sequence[StatementRow],
+    corrected: bool,
+) -> str:
+    """A year-end statement (PLAN 4.5): every gift with date, amount and fund, the total and
+    the required sentence. Deterministic: the same rows give the same bytes, so a statement
+    whose content has not changed is not made again."""
+    require_complete(profile)
+    total = sum(row.amount_cents for row in rows)
+    count = len(rows)
+    heading = (
+        f"Corrected giving statement for {year}" if corrected else f"Giving statement for {year}"
+    )
+    lines = [DRAFT_LINE, "", heading, church_name(profile)]
+    lines += [clean(line) for line in profile.address_lines]
+    if profile.tax_id:
+        lines.append(f"Tax id: {profile.tax_id}")
+    lines += ["", f"For: {clean(giver_name)}"]
+    if corrected:
+        lines += [
+            "This statement replaces the one we sent before.",
+            "A gift was refunded or returned, or a record was corrected, so the total changed.",
+        ]
+    lines += ["", f"Your gifts in {year}:"]
+    lines += [
+        f"{format_date(row.day)}. {format_cents(row.amount_cents)}. {clean(row.fund_name)}."
+        for row in rows
+    ]
+    if not rows:
+        lines.append("None.")
+    lines += [
+        "",
+        f"Total: {format_cents(total)} ({count} {'gift' if count == 1 else 'gifts'}).",
+        "",
+        REQUIRED_SENTENCE,
+        "",
+        f"Questions: {clean(profile.phone or '')}, {clean(profile.contact_email or '')}.",
+    ]
+    return "\n".join(lines) + "\n"
