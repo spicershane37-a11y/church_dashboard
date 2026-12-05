@@ -36,6 +36,8 @@ Shane's direction, 2026-12-05:
 
 | 2026-12-05 | **Build our own, from the ground up.** ChurchApps does good work and Shane is glad to support it, but he is not copying it and it does not change the plan: there is room for more than one free tool, and building it himself lets him think it through and build it better. A friendly conversation with ChurchApps is welcome at any point but is not a gate. | Shane |
 
+| 2026-12-05 | **Build with about ten Opus builders at once**, from a build document written by Fable, which makes the decisions and does the final review. `docs/giving/BUILD.md`. Pretend money only; nothing goes live. | Shane |
+
 Open items the shared-service decision creates (parts 1.4 and 1.6 below were written before it and will be
 revised): who the operator is in law (Shane personally, or a small nonprofit or a sponsor organization); how
 each church's Stripe key and records are sealed from the others and, as far as possible, from the operator;
