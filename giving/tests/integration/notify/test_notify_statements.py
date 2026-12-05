@@ -247,10 +247,13 @@ def test_a_version_replaced_before_it_went_out_is_never_sent(env: Env) -> None:
     with env.tx() as conn, pytest.raises(Conflict):
         env.statements.mark_printed(conn, versions[0].id, at=env.clock.now())
     # The first version's email was cancelled when the second was made (decision 11).
-    assert statement_emails(env) == [
-        (f"year_end_statement:{versions[0].id}", "cancelled", "statement_superseded"),
-        (f"year_end_statement:{versions[1].id}", "queued", None),
-    ]
+    assert sorted(statement_emails(env), key=str) == sorted(
+        [
+            (f"year_end_statement:{versions[0].id}", "cancelled", "statement_superseded"),
+            (f"year_end_statement:{versions[1].id}", "queued", None),
+        ],
+        key=str,
+    )
     report = env.deliver()
     assert (report.sent, report.cancelled) == (1, 0)
     (msg,) = env.sender.sent

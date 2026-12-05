@@ -357,15 +357,36 @@ class Outbox:
     def _officer_targets(
         self, conn: Conn, tenant_id: TenantId, key: str, vault: KeyVault, at: datetime
     ) -> list[tuple[str, str]]:
-        """One row per active officer; with none, the church's contact address (decision
-        27). With no contact address either, the failure is recorded, never silent."""
-        officers = repo.active_officers(conn)
-        if officers:
-            return [
-                (f"{key}:{officer.id}", self._user_address(conn, tenant_id, officer, vault))
-                for officer in officers
-                if not repo.outbox_key_exists(conn, f"{key}:{officer.id}")
-            ]
+        """One row per active officer; with none whose address opens, the church's contact
+        address (decision 27). An officer whose sealed identity will not open is recorded
+        (``address_unreadable``) and passed over, so one damaged row never stops an alert
+        to the others or the caller's change (R2). With no contact address either, the
+        failure is recorded, never silent. A ``PermissionDenied`` from ``decide`` is not
+        passed over: that is a policy, not damage."""
+        targets: list[tuple[str, str]] = []
+        readable = 0
+        for officer in repo.active_officers(conn):
+            row_key = f"{key}:{officer.id}"
+            if repo.outbox_key_exists(conn, row_key):
+                readable += 1  # queued for this officer already
+                continue
+            try:
+                address = self._user_address(conn, tenant_id, officer, vault)
+            except PermissionDenied:
+                raise
+            except (GivingError, ValueError):
+                stuck_items.record_failure(
+                    conn,
+                    kind=StuckKind.OUTBOX_EMAIL,
+                    subject_id=row_key,
+                    error_code="address_unreadable",
+                    at=at,
+                )
+                continue
+            readable += 1
+            targets.append((row_key, address))
+        if readable:
+            return targets
         contact_key = f"{key}:{CONTACT_SUFFIX}"
         if repo.outbox_key_exists(conn, contact_key):
             return []
