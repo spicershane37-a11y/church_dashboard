@@ -40,6 +40,9 @@ select = [
 "datetime.datetime.utcnow".msg = "Read time from the injected Clock (giving.core.clock). Decision D8."
 "datetime.date.today".msg = "Use giving.core.clock.local_date(clock.now(), zone). Decision D8."
 "time.time".msg = "Read time from the injected Clock (giving.core.clock). Decision D8."
+"time.time_ns".msg = "Read time from the injected Clock (giving.core.clock). Decision D8."
+"time.gmtime".msg = "Read time from the injected Clock (giving.core.clock). Decision D8."
+"time.localtime".msg = "Read time from the injected Clock (giving.core.clock). Decision D8."
 "random".msg = "Use the secrets module for anything security related; tests use fixed seeds."
 
 [tool.ruff.lint.per-file-ignores]
