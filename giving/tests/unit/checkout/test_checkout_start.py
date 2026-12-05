@@ -719,3 +719,22 @@ def test_a_first_gift_refused_by_the_processor_cancels_its_schedule_too(world: W
     assert gift.status is GiftStatus.CANCELLED
     assert schedule.status is ScheduleStatus.CANCELLED
     assert world.outbox.emails == []  # the giver saw the refusal on our page
+
+
+def test_two_starts_at_once_make_one_customer_at_the_processor(world: World) -> None:
+    """Decision 5: the key is the giver's, so a second start that asks for a customer while the
+    first is still asking (neither stored yet) gets the same one: no stray customer is made."""
+    real = world.provider.create_customer
+    nested: list[str] = []
+
+    def second_start_meanwhile(*, reference: str, idempotency_key: str) -> str:
+        if not nested:
+            nested.append("second")
+            world.service.start(world.tenant_id, one_time(world), at=EPOCH)
+        return real(reference=reference, idempotency_key=idempotency_key)
+
+    world.provider.create_customer = second_start_meanwhile  # type: ignore[method-assign]
+    world.service.start(world.tenant_id, one_time(world), at=EPOCH)
+    made = {customer for _, customer in world.provider.customers.values()}
+    assert len(made) == 1
+    assert {s.request.customer_ref for s in world.provider.sessions.values()} == made

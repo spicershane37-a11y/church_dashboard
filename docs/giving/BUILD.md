@@ -309,14 +309,14 @@ both reading and writing, and per-church uniqueness. Ids are `uuid`. Money colum
 | `unmatched_payments` | A payment that can be no gift's (for example paid twice in two tabs): reference, amount, the gift it names, a reason code, and what an officer decided. |
 | `provider_events` | Event id (unique per church), type, object reference, the event's own time, received, processed, outcome. **No body.** |
 | `payouts` | Processor account, payout reference (unique per church), amount, arrival date, `reconcile_status`: pending, matched, mismatch; `mismatch_cents`. Reference, amount and date never change; nothing changes once its month is signed (D37). |
-| `payout_lines` | Each line of a payout: category, gross, fee, net, linked gift or adjustment. Processor reference unique per church. Frozen once the month is signed. |
+| `payout_lines` | Each line of a payout: category, gross, fee, net, linked gift or adjustment, an officer's acknowledgement (once; its sealed note may only be re-sealed under the current key, 0003). Processor reference unique per church. Frozen once the month is signed. |
 | `month_signoffs` | Church, month, who signed, when, totals. Cannot be created while any payout in the month is `pending` or `mismatch`, and takes the same lock as payouts (trigger). |
-| `users` | Church people who are not givers: sealed identity, `email_bidx`, sealed TOTP secret, `totp_last_step` (only goes up, so a code works once), `status`. |
+| `users` | Church people who are not givers: sealed identity, `email_bidx` (one live account per address; a disabled one stays disabled and a new invitation is a new account: 0003), sealed TOTP secret, `totp_last_step` (only goes up, so a code works once), `status`. |
 | `user_roles` | User, role, who granted it, when it takes effect. Nobody grants themselves `steward` (D34); a steward takes effect after 24 hours; written only by `role_grant`/`role_remove`, which audit in the same statement (D40). |
 | `login_tokens` | Hash of a single-use sign-in token, purpose, expiry, used-at. The token itself is never stored. |
 | `sessions` | Hash of the session token, principal, expiry, `code_confirmed_at`, `stepped_up_at`, `revoked_at`. |
 | `audit_log` | Per church: `seq` (unique per church, no gaps), actor (an id or label), action, subject (an id), reason code, sealed reason note, data (ids and codes only), `prev_hash`, `hash`, the database's `recorded_at`. **Append-only.** `giving_app` has SELECT only and appends through `append_audit` (D40). |
-| `outbox_emails` | What was to be sent and when: kind, template version, sealed recipient, sealed parameters, `dedupe_key` (ids and codes) unique per church, status. |
+| `outbox_emails` | What was to be sent and when: kind, template version, sealed recipient, sealed parameters, `dedupe_key` (ids and codes) unique per church, status (final once not queued). The recipient changes only to wipe a cancelled email's address or to re-seal it under the church's current key (0003). |
 | `statements` | Giver, year, version, total, content hash, sealed content; sent-at, by email (with the outbox row, whose sealed recipient is the address) or print, set once. |
 | `rate_check` | The nonprofit rate state for the church: state, dates, expected rate, count of clean matches, last mismatch. |
 | `rate_buckets` | Counters for rate limits, per church, keyed by a keyed hash. |
@@ -327,6 +327,7 @@ both reading and writing, and per-church uniqueness. Ids are `uuid`. Money colum
 | `payout_status_changes` | A payout whose status changed after its month was signed, until an officer acknowledges it (D42). Migration 0002. |
 | `rate_check_payments` | Each payment the rate check counted, once (D39). Migration 0002. |
 | `totals_snapshots`, `totals_snapshot_cells` | Published totals; append-only; no giver ids (D41). Migration 0002. |
+| `payout_pulls` | Each account's complete payout pull (account, from which day, when): month sign-off needs one after the month settled. Append-only. Migration 0003. |
 
 Indexes are Phase 0's to choose; every foreign key and every `tenant_id` gets one.
 

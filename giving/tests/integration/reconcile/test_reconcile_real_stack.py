@@ -302,7 +302,7 @@ def _notes(stack: RealStack, church: ReadyChurch) -> dict[str, tuple[int, bytes]
 def test_both_acknowledgement_notes_are_resealed_under_a_new_key_even_in_a_signed_month(
     real_stack: RealStack,
 ) -> None:
-    """The FIX-PHASE marker in ``vault/rotation.py``, finished: migration 0003 lets an
+    """The reconcile marker once in ``vault/rotation.py``, finished: migration 0003 lets an
     acknowledged note be re-sealed under the church's current key (and nothing else), in a
     signed month too, and P08's resealer does it with P02's real rotation."""
     stack = real_stack
