@@ -1,17 +1,24 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Small in-test stand-ins for the packages the scheduler calls (P01, P02, P03, P04, P11),
-and a world to run it in.
+"""A world to run the scheduler in, built from the **real** neighbouring packages
+(DECISIONS-AFTER-REVIEW R6): P01 ``Tenancy``, P02 ``Givers``, P03 ``Ledger`` and P11
+``Outbox``, wired by ``tests.fixtures.real_stack`` on a church made by ``ready_church``.
 
-The other packages are being built at the same time, so the scheduler's tests use these.
-They follow the contracts' docstrings and write through ``giving_app`` with the real schema,
-so the database's own rules (one gift per schedule and date, one open attempt per gift, the
-status machines, an active schedule needs its authorization) are exercised for real.
+Only the processor is a stand-in. ``ScriptedProvider`` stands in for Stripe for the calls the
+scheduler makes, so a test can script what Stripe does at each step (time out after taking
+the money, answer a day late, die mid-call):
 
-``ScriptedProvider`` is a minimal processor following the ``PaymentProvider`` contract for
-the two calls the scheduler makes: ``charge_saved`` keeps each idempotency key's first
-result and returns it again for an identical request, as Stripe documents (decision D32),
-and raises ``OutcomeUnknown`` when scripted to; ``find_payment_for_attempt`` searches the
-payments it made by attempt reference.
+* ``charge_saved`` keeps each idempotency key's first result and returns it again for an
+  identical request, as Stripe documents (decision D32), and refuses a different request with
+  the same key;
+* ``fetch_payment`` returns the payment as the processor sees it, with the processor's own
+  times;
+* ``find_payment_for_attempt`` honours ``created_after`` against **the processor's clock**
+  (``StripeProvider`` filters on Stripe's ``created``), and the processor's clock can be set
+  apart from ours (``processor_skew``), so a lookup window too narrow for clock skew is
+  caught (review scheduler B1).
+
+``FakeFactory`` hands it out for the church's one account and refuses any other. The real
+P04 ``FakeProvider`` through the real factory is exercised in ``test_scheduler_real_stack``.
 
 ``SimulatedCrash`` is a ``BaseException``: like a killed process, nothing in the program
 catches it, every open transaction rolls back, and the pool takes the connection back.
@@ -20,6 +27,7 @@ catches it, every open transaction rolls back, and the pool takes the connection
 from __future__ import annotations
 
 import itertools
+import json
 import threading
 from collections import deque
 from collections.abc import Callable, Iterator, Mapping
@@ -27,33 +35,20 @@ from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from enum import StrEnum
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import pytest
-from psycopg import errors as pg_errors
 
-from giving.contracts.authz import ChurchPolicy
-from giving.contracts.email import (
-    Recipient,
-    TemplateKind,
-    check_params,
-    dedupe_key_for,
-)
-from giving.contracts.givers import GiverRecord, PaymentMethodRecord
+from giving.contracts.email import Recipient, TemplateKind, dedupe_key_for
 from giving.contracts.ledger import (
     AttemptKind,
     AttemptOutcome,
     AttemptRecord,
-    AttemptStatus,
+    AuthorizationKind,
     Cadence,
     GiftRecord,
     GiftStatus,
-    GiverStatus,
     NewGift,
-    PaymentFacts,
-    PaymentMethodStatus,
-    effective_date_for,
-    gift_transition_allowed,
-    idempotency_key_for,
 )
 from giving.contracts.provider import (
     BoundProvider,
@@ -66,23 +61,17 @@ from giving.contracts.provider import (
     MethodKind,
     OutcomeUnknown,
     PaymentLookup,
+    PaymentMethodState,
     PaymentState,
     PaymentStatus,
     ProviderError,
     ProviderUnavailable,
     SavedChargeRequest,
 )
-from giving.contracts.reasons import GiftEventReason, RevocationReason
 from giving.contracts.scheduler import NewSchedule
-from giving.contracts.settings import (
-    STANDARD_CARD_RATE,
-    ChurchProfile,
-    Features,
-    FeeRates,
-    Limits,
-)
-from giving.contracts.states import ProcessorName, ProviderMode, TenantStatus
-from giving.contracts.tenancy import Switches, TenantRecord, TenantSettings
+from giving.contracts.settings import STANDARD_CARD_RATE, Limits
+from giving.contracts.states import ProcessorName, ProviderMode
+from giving.contracts.vault import SealPurpose
 from giving.core.clock import FakeClock, local_date
 from giving.core.errors import Conflict, NotFound, SwitchedOff
 from giving.core.ids import (
@@ -99,16 +88,14 @@ from giving.core.ids import (
 from giving.core.money import Cents
 from giving.db.pool import Conn, Pool
 from giving.db.tx import service_tx, tenant_tx
+from giving.givers import Givers
+from giving.ledger import Ledger
+from giving.notify import Outbox
 from giving.scheduler import Scheduler, SchedulerDeps
-from tests.fixtures.factories import (
-    account_for,
-    insert_authorization,
-    insert_fund,
-    insert_giver,
-    insert_payment_method,
-    make_church,
-    prepare_for_activation,
-)
+from giving.tenancy import Tenancy
+from giving.vault import seal
+from tests.fixtures.factories import fake_ref, giver_email, giver_name
+from tests.fixtures.real_stack import RealStack, build_real_stack, ready_church
 
 ZONE = "America/New_York"
 
@@ -117,141 +104,27 @@ class SimulatedCrash(BaseException):
     """The process died here."""
 
 
-# --- P01 ---------------------------------------------------------------------------------------
+# --- P03 and P11: the real packages, with kill points and a record ---------------------------
 
 
-class FakeTenancy:
-    def get_tenant(self, conn: Conn) -> TenantRecord:
-        row = conn.execute(
-            "select id, slug, display_name, status, created_at from tenants"
-        ).fetchone()
-        assert row is not None
-        return TenantRecord(row[0], row[1], row[2], TenantStatus(row[3]), row[4])
+class CrashingLedger:
+    """The real P03 ``Ledger`` with kill points. A test can make one of the scheduler's
+    ledger calls die (``crash_on``, a ``SimulatedCrash``) or refuse (``fail_on``, a
+    ``Conflict``) at its n-th call; everything else goes to the real ledger, so its rules
+    (status machines, reasons, one open attempt) are the real ones.
 
-    def get_settings(self, conn: Conn) -> TenantSettings:
-        row = conn.execute(
-            "select tenant_id, time_zone, profile, policy, features, fee_rates, limits,"
-            " giving_enabled, recurring_paused, updated_at from tenant_settings"
-        ).fetchone()
-        assert row is not None
-        return TenantSettings(
-            tenant_id=row[0],
-            time_zone=row[1],
-            profile=ChurchProfile.from_json(row[2]),
-            policy=ChurchPolicy.from_json(row[3]),
-            features=Features.from_json(row[4]),
-            fee_rates=FeeRates.from_json(row[5]),
-            limits=Limits.from_json(row[6]),
-            giving_enabled=row[7],
-            recurring_paused=row[8],
-            updated_at=row[9],
-        )
+    ``create_gift`` dies **after** the gift is written, inside its transaction (review L7);
+    ``start_attempt`` before the attempt (``start_attempt``) or just after it
+    (``after_start_attempt``); ``finish_attempt``, ``move_gift`` and ``set_next_attempt``
+    before they write."""
 
-    def switches(self, conn: Conn) -> Switches:
-        rows = dict(conn.execute("select name, is_off from service_switches").fetchall())
-        return Switches(
-            all_giving_off=rows["all_giving"], recurring_runs_off=rows["recurring_runs"]
-        )
-
-    def require_giving_enabled(self, conn: Conn, *, recurring: bool = False) -> TenantSettings:
-        switches = self.switches(conn)
-        settings = self.get_settings(conn)
-        if (
-            switches.all_giving_off
-            or self.get_tenant(conn).status is not TenantStatus.ACTIVE
-            or not settings.giving_enabled
-            or (recurring and (switches.recurring_runs_off or settings.recurring_paused))
-        ):
-            raise SwitchedOff("giving is switched off")
-        return settings
-
-
-# --- P02 ---------------------------------------------------------------------------------------
-
-
-class FakeGivers:
-    def get_giver(self, conn: Conn, giver_id: GiverId) -> GiverRecord:
-        row = conn.execute(
-            "select id, status, processor_customer_ref, created_at from givers where id = %s",
-            (giver_id,),
-        ).fetchone()
-        if row is None:
-            raise NotFound("no such giver")
-        return GiverRecord(row[0], GiverStatus(row[1]), row[2], row[3])
-
-    def get_payment_method(self, conn: Conn, method_id: PaymentMethodId) -> PaymentMethodRecord:
-        row = conn.execute(
-            "select id, giver_id, kind, processor_ref, card_brand, last4, funding, mandate_ref,"
-            " status from payment_methods where id = %s",
-            (method_id,),
-        ).fetchone()
-        if row is None:
-            raise NotFound("no such payment method")
-        return PaymentMethodRecord(
-            id=row[0],
-            giver_id=row[1],
-            kind=MethodKind(row[2]),
-            processor_ref=row[3],
-            card_brand=None if row[4] is None else CardBrand(row[4]),
-            last4=row[5],
-            funding=Funding(row[6]),
-            mandate_ref=row[7],
-            status=PaymentMethodStatus(row[8]),
-        )
-
-    def set_payment_method_status(
-        self, conn: Conn, method_id: PaymentMethodId, status: PaymentMethodStatus, *, at: datetime
-    ) -> PaymentMethodRecord:
-        conn.execute(
-            "update payment_methods set status = %s, updated_at = %s where id = %s",
-            (status.value, at, method_id),
-        )
-        return self.get_payment_method(conn, method_id)
-
-
-# --- P03 ---------------------------------------------------------------------------------------
-
-_GIFT_COLUMNS = (
-    "id, giver_id, fund_id, schedule_id, due_date, provider_account_id, amount_cents,"
-    " fee_cover_cents, total_cents, method_kind, payment_method_id, status, checkout_ref,"
-    " payment_ref, next_attempt_on, effective_date, created_at"
-)
-_ATTEMPT_COLUMNS = (
-    "id, gift_id, attempt_no, kind, provider_account_id, amount_cents, idempotency_key, status,"
-    " checkout_ref, payment_ref, failure_code, started_at, finished_at, next_check_at,"
-    " check_count, needs_person"
-)
-_GIFT_BY_ID = "select " + _GIFT_COLUMNS + " from gifts where id = %s"  # noqa: S608
-_ATTEMPT_BY_ID = "select " + _ATTEMPT_COLUMNS + " from gift_attempts where id = %s"  # noqa: S608
-_UNKNOWN_DUE = (
-    "select " + _ATTEMPT_COLUMNS + " from gift_attempts"  # noqa: S608
-    " where status = 'unknown' and next_check_at <= %s order by next_check_at, id"
-)
-_OPEN = {AttemptStatus.STARTED, AttemptStatus.UNKNOWN, AttemptStatus.PROCESSING}
-
-
-def _gift(row: tuple[Any, ...]) -> GiftRecord:
-    values = list(row)
-    values[9] = None if values[9] is None else MethodKind(values[9])
-    values[11] = GiftStatus(values[11])
-    return GiftRecord(*values)
-
-
-def _attempt(row: tuple[Any, ...]) -> AttemptRecord:
-    values = list(row)
-    values[3] = AttemptKind(values[3])
-    values[7] = AttemptStatus(values[7])
-    values[10] = None if values[10] is None else FailureCode(values[10])
-    return AttemptRecord(*values)
-
-
-class FakeLedger:
-    """The ledger functions the scheduler calls, written as P03's contract describes. A test
-    can make any of them die with ``crash_on`` (once, at the n-th call)."""
-
-    def __init__(self) -> None:
+    def __init__(self, real: Ledger) -> None:
+        self.real = real
         self.crash_on: dict[str, int] = {}
         self.fail_on: dict[str, int] = {}
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.real, name)
 
     def _maybe_crash(self, name: str) -> None:
         for table, error in ((self.crash_on, SimulatedCrash), (self.fail_on, Conflict)):
@@ -262,205 +135,99 @@ class FakeLedger:
                     raise error(f"simulated at {name}")
 
     def create_gift(self, conn: Conn, gift: NewGift, *, at: datetime) -> GiftRecord:
+        made = self.real.create_gift(conn, gift, at=at)
         self._maybe_crash("create_gift")
-        rate = gift.fee_rate
-        row = conn.execute(
-            "insert into gifts (tenant_id, giver_id, fund_id, schedule_id, due_date,"
-            " provider_account_id, amount_cents, fee_cover_cents, fee_rate_pct_bp,"
-            " fee_rate_fixed_cents, fee_rate_cap_cents, payment_method_id, method_kind,"
-            " created_at, updated_at)"
-            " select tenant_id, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s"
-            " from provider_accounts where id = %s returning id",
-            (
-                gift.giver_id, gift.fund_id, gift.schedule_id, gift.due_date,
-                gift.provider_account_id, gift.amount_cents, gift.fee_cover_cents,
-                None if rate is None else rate.pct, None if rate is None else rate.fixed,
-                None if rate is None else rate.cap, gift.payment_method_id,
-                None if gift.method_kind is None else gift.method_kind.value, at, at,
-                gift.provider_account_id,
-            ),
-        ).fetchone()  # fmt: skip
-        assert row is not None
-        self._event(conn, row[0], None, GiftStatus.CREATED, GiftEventReason.GIFT_CREATED, at)
-        return self.get_gift(conn, row[0])
-
-    def _event(
-        self,
-        conn: Conn,
-        gift_id: GiftId,
-        from_status: GiftStatus | None,
-        to: GiftStatus,
-        reason: GiftEventReason,
-        at: datetime,
-        attempt_id: AttemptId | None = None,
-    ) -> None:
-        conn.execute(
-            "insert into gift_events (tenant_id, gift_id, from_status, to_status, occurred_at,"
-            " reason_code, attempt_id) select tenant_id, id, %s, %s, %s, %s, %s from gifts"
-            " where id = %s",
-            (
-                None if from_status is None else from_status.value,
-                to.value,
-                at,
-                reason.value,
-                attempt_id,
-                gift_id,
-            ),
-        )
+        return made
 
     def get_gift(self, conn: Conn, gift_id: GiftId) -> GiftRecord:
-        row = conn.execute(
-            _GIFT_BY_ID,
-            (gift_id,),
-        ).fetchone()
-        if row is None:
-            raise NotFound("no such gift")
-        return _gift(row)
+        self._maybe_crash("get_gift")
+        return self.real.get_gift(conn, gift_id)
 
-    def move_gift(
-        self,
-        conn: Conn,
-        gift_id: GiftId,
-        to: GiftStatus,
-        *,
-        reason: GiftEventReason,
-        at: datetime,
-        zone: str,
-        attempt_id: AttemptId | None = None,
-        provider_event_id: str | None = None,
-        payment: PaymentFacts | None = None,
-    ) -> GiftRecord:
+    def move_gift(self, conn: Conn, gift_id: GiftId, to: GiftStatus, **kwargs: Any) -> GiftRecord:
         self._maybe_crash("move_gift")
-        conn.execute("select 1 from gifts where id = %s for update", (gift_id,))
-        gift = self.get_gift(conn, gift_id)
-        if gift.status is to:
-            return gift
-        if not gift_transition_allowed(gift.status, to):
-            raise Conflict(f"gift cannot move from {gift.status} to {to}")
-        self._event(conn, gift_id, gift.status, to, reason, at, attempt_id)
-        if to is GiftStatus.SUCCEEDED:
-            assert payment is not None
-            conn.execute(
-                "update gifts set status = 'succeeded', succeeded_at = %s, effective_date = %s,"
-                " payment_ref = %s, method_kind = %s, payment_method_id = %s, funding = %s,"
-                " card_brand = %s, updated_at = %s where id = %s",
-                (
-                    at,
-                    effective_date_for(payment.method_kind, payment.payment_created_at, at, zone),
-                    payment.payment_ref,
-                    payment.method_kind.value,
-                    payment.payment_method_id,
-                    None if payment.funding is None else payment.funding.value,
-                    None if payment.card_brand is None else payment.card_brand.value,
-                    at,
-                    gift_id,
-                ),
-            )
-        else:
-            conn.execute(
-                "update gifts set status = %s, updated_at = %s where id = %s",
-                (to.value, at, gift_id),
-            )
-        return self.get_gift(conn, gift_id)
-
-    def set_next_attempt(
-        self, conn: Conn, gift_id: GiftId, on: date | None, *, at: object = None
-    ) -> None:
-        conn.execute("update gifts set next_attempt_on = %s where id = %s", (on, gift_id))
+        return self.real.move_gift(conn, gift_id, to, **kwargs)
 
     def start_attempt(
         self, conn: Conn, gift_id: GiftId, *, kind: AttemptKind, at: datetime
     ) -> AttemptRecord:
         self._maybe_crash("start_attempt")
-        gift = self.get_gift(conn, gift_id)
-        row = conn.execute(
-            "select coalesce(max(attempt_no), 0) + 1 from gift_attempts where gift_id = %s",
-            (gift_id,),
-        ).fetchone()
-        assert row is not None
-        number = int(row[0])
-        try:
-            with conn.transaction():
-                made = conn.execute(
-                    "insert into gift_attempts (tenant_id, gift_id, attempt_no, kind,"
-                    " provider_account_id, amount_cents, idempotency_key, started_at)"
-                    " select tenant_id, id, %s, %s, provider_account_id, total_cents, %s, %s"
-                    " from gifts where id = %s returning id",
-                    (number, kind.value, idempotency_key_for(gift.id, number), at, gift_id),
-                ).fetchone()
-        except pg_errors.UniqueViolation as exc:
-            raise Conflict("an attempt is already open") from exc
-        assert made is not None
+        made = self.real.start_attempt(conn, gift_id, kind=kind, at=at)
         self._maybe_crash("after_start_attempt")
-        return self.get_attempt(conn, made[0])
-
-    def get_attempt(self, conn: Conn, attempt_id: AttemptId) -> AttemptRecord:
-        row = conn.execute(
-            _ATTEMPT_BY_ID,
-            (attempt_id,),
-        ).fetchone()
-        assert row is not None
-        return _attempt(row)
+        return made
 
     def finish_attempt(
         self, conn: Conn, attempt_id: AttemptId, outcome: AttemptOutcome, *, at: datetime
     ) -> AttemptRecord:
         self._maybe_crash("finish_attempt")
-        open_ = outcome.status in _OPEN
-        conn.execute(
-            "update gift_attempts set status = %s, payment_ref = coalesce(%s, payment_ref),"
-            " failure_code = %s, processor_code = %s, finished_at = %s,"
-            " next_check_at = case when %s = 'unknown' then next_check_at end"
-            " where id = %s",
-            (
-                outcome.status.value,
-                outcome.payment_ref,
-                None if outcome.failure_code is None else outcome.failure_code.value,
-                outcome.processor_code,
-                None if open_ else at,
-                outcome.status.value,
-                attempt_id,
-            ),
-        )
-        return self.get_attempt(conn, attempt_id)
+        return self.real.finish_attempt(conn, attempt_id, outcome, at=at)
 
-    def record_unknown_check(
-        self,
-        conn: Conn,
-        attempt_id: AttemptId,
-        *,
-        next_check_at: datetime | None,
-        needs_person: bool,
-    ) -> AttemptRecord:
-        conn.execute(
-            "update gift_attempts set check_count = check_count + 1, next_check_at = %s,"
-            " needs_person = %s where id = %s",
-            (next_check_at, needs_person, attempt_id),
-        )
-        return self.get_attempt(conn, attempt_id)
-
-    def unknown_attempts_due(self, conn: Conn, *, now: datetime) -> list[AttemptRecord]:
-        rows = conn.execute(
-            _UNKNOWN_DUE,
-            (now,),
-        ).fetchall()
-        return [_attempt(r) for r in rows]
-
-    def revoke_authorization(
-        self,
-        conn: Conn,
-        authorization_id: AuthorizationId,
-        *,
-        reason: RevocationReason,
-        at: datetime,
+    def set_next_attempt(
+        self, conn: Conn, gift_id: GiftId, on: date | None, *, at: datetime
     ) -> None:
-        conn.execute(
-            "update authorizations set revoked_at = %s, revoked_reason_code = %s where id = %s",
-            (at, reason.value, authorization_id),
-        )
+        self._maybe_crash("set_next_attempt")
+        self.real.set_next_attempt(conn, gift_id, on, at=at)
 
 
-# --- P04 ---------------------------------------------------------------------------------------
+@dataclass(frozen=True)
+class Queued:
+    kind: TemplateKind
+    recipient: Recipient
+    params: Mapping[str, object]
+
+
+@dataclass
+class RecordingOutbox:
+    """The real P11 ``Outbox`` (it checks the parameters, the recipient kind, that a giver is
+    sent only their own records, and de-duplicates by key in the database), remembering the
+    parameters of each email it queued so a test can read what was asked for. ``of`` lists
+    only emails whose outbox row exists (committed), once each."""
+
+    real: Outbox
+    pool: Pool
+    tenant_id: TenantId | None = None
+    sent: list[Queued] = field(default_factory=list)
+
+    def __call__(
+        self,
+        conn: Conn,
+        *,
+        kind: TemplateKind,
+        recipient: Recipient,
+        params: Mapping[str, Any],
+        vault: Any,
+        at: datetime,
+        send_after: datetime | None = None,
+    ) -> object:
+        made = self.real(
+            conn, kind=kind, recipient=recipient, params=params, vault=vault, at=at,
+            send_after=send_after,
+        )  # fmt: skip
+        if made is not None:
+            self.sent.append(Queued(kind, recipient, dict(params)))
+        return made
+
+    def _keys(self) -> set[str]:
+        assert self.tenant_id is not None
+        with tenant_tx(self.pool, self.tenant_id) as conn:
+            rows = conn.execute("select dedupe_key from outbox_emails").fetchall()
+        keys = {str(r[0]) for r in rows}
+        # An officers' alert is one row per officer, its key ending ":<user id>".
+        return keys | {k.rsplit(":", 1)[0] for k in keys if k.startswith("officer_alert:")}
+
+    def of(self, kind: TemplateKind) -> list[Queued]:
+        keys, seen, out = self._keys(), set[str](), []
+        for q in self.sent:
+            key = dedupe_key_for(q.kind, q.params)
+            if q.kind is kind and key in keys and key not in seen:
+                seen.add(key)
+                out.append(q)
+        return out
+
+    def alerts(self) -> list[str]:
+        return [str(q.params["alert"]) for q in self.of(TemplateKind.OFFICER_ALERT)]
+
+
+# --- P04: the processor stand-in ---------------------------------------------------------------
 
 
 class Step(StrEnum):
@@ -490,21 +257,50 @@ class Payment:
     ref: str
     request: SavedChargeRequest
     status: PaymentStatus
-    created_at: datetime
-    visible_from: datetime
+    created_at: datetime  # by the processor's clock
+    visible_from: datetime  # by our clock: when its search shows it
     failure_code: FailureCode | None = None
+    amount_cents: int | None = None  # what it took, if not what was asked
+
+    @property
+    def taken(self) -> int:
+        return self.request.amount_cents if self.amount_cents is None else self.amount_cents
+
+    def state(self) -> PaymentState:
+        card = self.request.method_kind is MethodKind.CARD
+        succeeded = self.status is PaymentStatus.SUCCEEDED
+        return PaymentState(
+            payment_ref=self.ref,
+            status=self.status,
+            amount_cents=Cents(self.taken),
+            reference=self.request.reference,
+            attempt_reference=self.request.attempt_reference,
+            customer_ref=self.request.customer_ref,
+            payment_method_ref=self.request.payment_method_ref,
+            method_kind=self.request.method_kind,
+            created_at=self.created_at,
+            failure_code=self.failure_code,
+            succeeded_at=self.created_at + timedelta(seconds=2) if succeeded else None,
+            card_brand=CardBrand.VISA if card else None,
+            funding=Funding.CREDIT if card else None,
+        )
 
 
 @dataclass
 class ScriptedProvider:
-    """A minimal processor for the scheduler's two calls."""
+    """A minimal processor for the scheduler's calls (module docstring)."""
 
     clock: FakeClock
     script: deque[Scripted] = field(default_factory=deque)
     lookups: deque[LookupResult | type[ProviderError]] = field(default_factory=deque)
+    fetches: deque[type[ProviderError] | Callable[[PaymentState], PaymentState]] = field(
+        default_factory=deque
+    )
     payments: list[Payment] = field(default_factory=list)
     calls: list[str] = field(default_factory=list)
+    lookups_asked: list[datetime] = field(default_factory=list)
     before_call: Callable[[], None] | None = None
+    processor_skew: timedelta = timedelta(0)  # the processor's clock minus ours
     _answers: dict[str, tuple[SavedChargeRequest, ChargeResult]] = field(default_factory=dict)
     _lock: threading.Lock = field(default_factory=threading.Lock)
     _numbers: Iterator[int] = field(default_factory=lambda: itertools.count(1))
@@ -513,10 +309,14 @@ class ScriptedProvider:
         for step in steps:
             self.script.append(step if isinstance(step, Scripted) else Scripted(step))
 
+    def processor_now(self) -> datetime:
+        return self.clock.now() + self.processor_skew
+
     def _pay(self, req: SavedChargeRequest, status: PaymentStatus, *, visible: datetime,
              code: FailureCode | None = None) -> Payment:  # fmt: skip
-        now = self.clock.now()
-        payment = Payment(f"pi_FAKE{next(self._numbers):06d}", req, status, now, visible, code)
+        payment = Payment(
+            f"pi_FAKE{next(self._numbers):06d}", req, status, self.processor_now(), visible, code
+        )
         self.payments.append(payment)
         return payment
 
@@ -564,12 +364,28 @@ class ScriptedProvider:
                 raise SimulatedCrash("while waiting for the answer")
             return result
 
+    def fetch_payment(self, ref: str) -> PaymentState:
+        if self.before_call is not None:
+            self.before_call()
+        self.calls.append(f"fetch_payment:{ref}")
+        (payment,) = [p for p in self.payments if p.ref == ref]
+        state = payment.state()
+        if self.fetches:
+            scripted = self.fetches.popleft()
+            if isinstance(scripted, type):
+                raise scripted("fetch failed")
+            return scripted(state)
+        return state
+
     def find_payment_for_attempt(
         self, attempt_reference: str, *, customer_ref: str | None, created_after: datetime
     ) -> PaymentLookup:
+        """As ``StripeProvider`` does: the customer's payments created at or after
+        ``created_after`` **by the processor's clock**, carrying this attempt reference."""
         if self.before_call is not None:
             self.before_call()
         self.calls.append(f"find_payment_for_attempt:{attempt_reference}")
+        self.lookups_asked.append(created_after)
         if self.lookups:
             scripted = self.lookups.popleft()
             if isinstance(scripted, LookupResult):
@@ -577,22 +393,13 @@ class ScriptedProvider:
             raise scripted("lookup failed")
         now = self.clock.now()
         for p in self.payments:
-            if p.request.attempt_reference == attempt_reference and p.visible_from <= now:
-                state = PaymentState(
-                    payment_ref=p.ref,
-                    status=p.status,
-                    amount_cents=p.request.amount_cents,
-                    reference=p.request.reference,
-                    attempt_reference=p.request.attempt_reference,
-                    customer_ref=p.request.customer_ref,
-                    payment_method_ref=p.request.payment_method_ref,
-                    method_kind=p.request.method_kind,
-                    created_at=p.created_at,
-                    failure_code=p.failure_code,
-                    card_brand=CardBrand.VISA if p.request.method_kind is MethodKind.CARD else None,
-                    funding=Funding.CREDIT if p.request.method_kind is MethodKind.CARD else None,
-                )
-                return PaymentLookup(LookupResult.FOUND, state)
+            if (
+                p.request.attempt_reference == attempt_reference
+                and p.visible_from <= now
+                and p.created_at >= created_after
+                and (customer_ref is None or p.request.customer_ref == customer_ref)
+            ):
+                return PaymentLookup(LookupResult.FOUND, p.state())
         return PaymentLookup(LookupResult.NOT_FOUND)
 
     def money_taken(self, gift_id: object) -> list[Payment]:
@@ -635,62 +442,25 @@ class FakeFactory:
         return self._bound()
 
 
-# --- P11 ---------------------------------------------------------------------------------------
-
-
-@dataclass(frozen=True)
-class Queued:
-    kind: TemplateKind
-    recipient: Recipient
-    params: Mapping[str, object]
-
-
-@dataclass
-class FakeOutbox:
-    """``enqueue_email``: checks the parameters and de-duplicates by key, as P11 will."""
-
-    sent: list[Queued] = field(default_factory=list)
-    keys: set[str] = field(default_factory=set)
-
-    def __call__(
-        self,
-        conn: Conn,
-        *,
-        kind: TemplateKind,
-        recipient: Recipient,
-        params: Mapping[str, Any],
-        vault: object,
-        at: datetime,
-        send_after: datetime | None = None,
-    ) -> object:
-        check_params(kind, params)
-        key = dedupe_key_for(kind, params)
-        if key in self.keys:
-            return None
-        self.keys.add(key)
-        self.sent.append(Queued(kind, recipient, dict(params)))
-        return key
-
-    def of(self, kind: TemplateKind) -> list[Queued]:
-        return [q for q in self.sent if q.kind is kind]
-
-
 # --- The world ---------------------------------------------------------------------------------
+
+_people = itertools.count(1)
 
 
 @dataclass
 class World:
     pool: Pool
     clock: FakeClock
+    stack: RealStack
     tenant_id: TenantId
     account_id: ProviderAccountId
     fund_id: FundId
     provider: ScriptedProvider
     factory: FakeFactory
-    ledger: FakeLedger
-    givers: FakeGivers
-    tenancy: FakeTenancy
-    outbox: FakeOutbox
+    ledger: CrashingLedger
+    givers: Givers
+    tenancy: Tenancy
+    outbox: RecordingOutbox
     scheduler: Scheduler
 
     # Time and days.
@@ -699,8 +469,6 @@ class World:
 
     def at_local(self, day: date, hour: int = 9) -> datetime:
         """``hour`` o'clock on ``day`` in the church's zone, as UTC."""
-        from zoneinfo import ZoneInfo
-
         return datetime(day.year, day.month, day.day, hour, tzinfo=ZoneInfo(ZONE)).astimezone(UTC)
 
     def go_to(self, day: date, hour: int = 9) -> None:
@@ -725,24 +493,49 @@ class World:
         assert len(rows) == 1, rows
         return rows[0][0] if len(rows[0]) == 1 else rows[0]
 
-    # Set-up.
+    # Set-up, through the real packages.
     def new_giver(self, *, kind: str = "card") -> tuple[GiverId, PaymentMethodId]:
+        n = next(_people)
         with self.tx() as conn:
-            giver_id = insert_giver(conn, self.tenant_id, self.clock)
-            pm = insert_payment_method(conn, self.tenant_id, giver_id, self.clock, kind=kind)
-        return giver_id, pm
+            giver = self.givers.find_or_create_by_email(
+                conn, email=giver_email(10_000 + n), name=giver_name(n),
+                vault=self.stack.vault, at=self.clock.now(),
+            )  # fmt: skip
+            self.givers.set_customer_ref(conn, giver.id, fake_ref("cus"))
+        return giver.id, self.new_method(giver.id, kind=kind)
 
     def new_method(self, giver_id: GiverId, *, kind: str = "card") -> PaymentMethodId:
+        card = kind == "card"
         with self.tx() as conn:
-            return insert_payment_method(conn, self.tenant_id, giver_id, self.clock, kind=kind)
+            customer = self.givers.get_giver(conn, giver_id).processor_customer_ref
+            method = self.givers.save_payment_method(
+                conn,
+                giver_id,
+                PaymentMethodState(
+                    payment_method_ref=fake_ref("pm"),
+                    customer_ref=customer,
+                    kind=MethodKind(kind),
+                    card_brand=CardBrand.VISA if card else None,
+                    bank_name=None,
+                    last4="4242" if card else "6789",
+                    funding=Funding.CREDIT if card else Funding.UNKNOWN,
+                    mandate_ref=None if card else fake_ref("mandate"),
+                    usable=True,
+                ),
+                vault=self.stack.vault,
+                at=self.clock.now(),
+            )
+        return method.id
 
     def authorize(
         self, giver_id: GiverId, pm: PaymentMethodId, schedule_id: ScheduleId, kind: str = "card"
     ) -> AuthorizationId:
         with self.tx() as conn:
-            return insert_authorization(
-                conn, self.tenant_id, giver_id, pm, self.clock, schedule_id=schedule_id,
-                kind=f"recurring_{kind}",
+            return self.ledger.record_authorization(  # type: ignore[no-any-return]
+                conn, giver_id, kind=AuthorizationKind(f"recurring_{kind}"),
+                wording_version="draft-1", text="I agree to give every period (test wording).",
+                schedule_id=schedule_id, payment_method_id=pm, accepted_at=self.clock.now(),
+                vault=self.stack.vault,
             )  # fmt: skip
 
     def schedule(
@@ -806,6 +599,14 @@ class World:
             )
         ]
 
+    def last_reason(self, gift_id: GiftId) -> str:
+        return str(
+            self.one(
+                "select reason_code from gift_events where gift_id = %s order by seq desc limit 1",
+                gift_id,
+            )
+        )
+
     def assert_never_charged_twice(self) -> None:
         """No gift has more than one payment that takes money, and every schedule has at
         most one gift per date (the database also refuses a second)."""
@@ -835,38 +636,44 @@ class World:
 
 
 def make_world(pool: Pool, clock: FakeClock, *, ceiling_cents: int | None = None) -> World:
-    church = make_church(pool, clock, time_zone=ZONE)
+    stack = build_real_stack(pool, clock)
+    church = ready_church(stack, time_zone=ZONE)
     tid = church.tenant_id
     with tenant_tx(pool, tid) as conn:
-        account = account_for(conn, tid, clock)
-        fund = insert_fund(conn, tid, clock)
-        prepare_for_activation(conn, tid, clock)
-        conn.execute("select set_tenant_status(%s, 'active', %s)", (tid, clock.now()))
-        limits = Limits() if ceiling_cents is None else Limits(
-            daily_run_ceiling_cents=Cents(ceiling_cents)
+        # ready_church's officer has a placeholder identity the real outbox cannot open
+        # (fix-scheduler.md, shared problems): give it a real one, sealed as P09 would.
+        identity = json.dumps({"name": "Test Officer", "email": "officer@example.test"})
+        sealed = seal(
+            identity.encode(), tenant_id=tid, purpose=SealPurpose.USER_IDENTITY,
+            vault=stack.vault, conn=conn,
         )  # fmt: skip
-        import json
-
         conn.execute(
-            "update tenant_settings set giving_enabled = true, limits = %s, updated_at = %s",
-            (json.dumps(limits.to_json()), clock.now()),
+            "update users set identity_sealed = %s where id = %s", (sealed.encode(), church.officer)
         )
+        fund = stack.ledger.create_fund(conn, name="General", description=None, at=clock.now())
+        if ceiling_cents is not None:
+            limits = Limits(daily_run_ceiling_cents=Cents(ceiling_cents))
+            conn.execute(
+                "update tenant_settings set limits = %s, updated_at = %s",
+                (json.dumps(limits.to_json()), clock.now()),
+            )
     provider = ScriptedProvider(clock)
-    factory = FakeFactory(account, provider)
-    ledger, givers, tenancy, outbox = FakeLedger(), FakeGivers(), FakeTenancy(), FakeOutbox()
+    factory = FakeFactory(church.account_id, provider)
+    ledger = CrashingLedger(stack.ledger)
+    outbox = RecordingOutbox(stack.outbox, pool, tid)
     deps = SchedulerDeps(
         pool=pool,
         clock=clock,
-        vault=object(),  # type: ignore[arg-type] - only handed on to enqueue_email
-        tenancy=tenancy,  # type: ignore[arg-type]
+        vault=stack.vault,
+        tenancy=stack.tenancy,
         ledger=ledger,  # type: ignore[arg-type]
-        givers=givers,  # type: ignore[arg-type]
+        givers=stack.givers,
         providers=factory,  # type: ignore[arg-type]
         enqueue_email=outbox,  # type: ignore[arg-type]
     )
     return World(
-        pool, clock, tid, account, fund, provider, factory, ledger, givers, tenancy, outbox,
-        Scheduler(deps),
+        pool, clock, stack, tid, church.account_id, fund, provider, factory, ledger,
+        stack.givers, stack.tenancy, outbox, Scheduler(deps),
     )  # fmt: skip
 
 
