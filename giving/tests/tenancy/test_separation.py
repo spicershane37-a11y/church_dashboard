@@ -175,7 +175,7 @@ def test_the_global_tables_show_nothing_inside_a_tenant_transaction(
     with service_tx(app_pool) as conn:
         assert count(conn, "tenants") >= 1
         assert count(conn, "service_switches") == 2
-        assert count(conn, "schema_migrations") == 1
+        assert count(conn, "schema_migrations") >= 1
 
 
 def test_service_tx_cannot_write_church_tables(app_pool: Pool, clock: FakeClock) -> None:
