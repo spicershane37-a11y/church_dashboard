@@ -9,13 +9,22 @@ HTTP status, Stripe's codes, and the PaymentIntent a card error names.
 
 ``LibraryStripeApi`` is the real one: a ``stripe.StripeClient`` per church key, with the
 library's own retries **off** (``max_network_retries=0``), because a retried charge with no
-answer is decided by our resolver (decision D32), not by a library loop that sleeps. Tests
-build it with a stub ``stripe.HTTPClient`` so the library's real request encoding and error
-parsing run, without a network.
+answer is decided by our resolver (decision D32), not by a library loop that sleeps, and with
+the API version **pinned** (``API_VERSION``, review P04-18), so a library upgrade cannot
+silently change the shapes we read. Tests build it with a stub ``stripe.HTTPClient`` so the
+library's real request encoding and error parsing run, without a network.
+
+**The library's own logs (decision 30, review P04-5).** The library writes whole response
+bodies (which can hold a giver's name and email) to the ``stripe`` logger at DEBUG and INFO,
+whatever our settings. ``quiet_stripe_logs`` fixes that logger at WARNING with
+``propagate=False`` and refuses to start if ``STRIPE_LOG`` asks the library to print bodies
+to the console; it runs whenever a client is made and when the factory is built.
 """
 
 from __future__ import annotations
 
+import logging
+import os
 import re
 from collections.abc import Mapping
 from enum import StrEnum
@@ -23,11 +32,30 @@ from typing import Any, Final, Literal, Protocol, cast
 
 import stripe
 
+from giving.core.errors import ConfigError
 from giving.providers import _json as j
 
 type Method = Literal["get", "post", "delete"]
 
 DEFAULT_TIMEOUT_SECONDS: Final = 30
+
+# VERIFY-WITH-STRIPE: 10 - every shape we read is that of this version (library 17.1.0).
+API_VERSION: Final = "2026-11-18.endive"
+"""The Stripe API version every request names (``Stripe-Version``), review P04-18."""
+
+STRIPE_LOGGER: Final = "stripe"
+
+
+def quiet_stripe_logs() -> None:
+    """Fix the library's logger at WARNING, not passed on to ours, and refuse the library's
+    console logging (module docstring). Safe to call any number of times."""
+    # VERIFY-WITH-STRIPE: 22 - the library logs bodies only at DEBUG/INFO on this logger,
+    # or prints them when STRIPE_LOG (read at import) or stripe.log is "debug"/"info".
+    if os.environ.get("STRIPE_LOG") or stripe.log is not None:
+        raise ConfigError("STRIPE_LOG must not be set: the library would print giver details")
+    logger = logging.getLogger(STRIPE_LOGGER)
+    logger.setLevel(logging.WARNING)
+    logger.propagate = False
 
 
 class FailureKind(StrEnum):
@@ -55,6 +83,7 @@ class ApiFailure(Exception):  # noqa: N818 - "raise ApiFailure" reads plainly
         error_type: str | None = None,
         payment_intent: j.Json | None = None,
         account_in_message: str | None = None,
+        permission_missing: bool = False,
     ) -> None:
         super().__init__(f"stripe call failed: {kind.value} (status {status}, code {code})")
         self.kind = kind
@@ -64,9 +93,21 @@ class ApiFailure(Exception):  # noqa: N818 - "raise ApiFailure" reads plainly
         self.error_type = error_type
         self.payment_intent = payment_intent
         self.account_in_message = account_in_message
+        self.permission_missing = permission_missing
 
 
 _ACCOUNT_IN_MESSAGE: Final = re.compile(r"\bacct_[0-9A-Za-z]{1,64}\b")
+# VERIFY-WITH-STRIPE: 2 - a restricted key's refusal says "does not have the required
+# permissions" and names the permission ("Having the 'rak_...' permission would allow ...").
+_PERMISSION_MISSING: Final = re.compile(
+    r"does not have the required permissions|having the 'rak_[a-z_]+' permission", re.IGNORECASE
+)
+
+
+def permission_missing(message: object) -> bool:
+    """Whether a Stripe error message states that the key lacks a permission (decision 29).
+    Only this yes or no is kept from the message."""
+    return isinstance(message, str) and _PERMISSION_MISSING.search(message) is not None
 
 
 def account_in_message(message: object) -> str | None:
@@ -108,6 +149,7 @@ def _error_fields(exc: stripe.StripeError) -> dict[str, Any]:
         "error_type": text("type"),
         "payment_intent": intent if isinstance(intent, Mapping) else None,
         "account_in_message": account_in_message(error.get("message")),
+        "permission_missing": permission_missing(error.get("message")),
     }
 
 
@@ -151,8 +193,16 @@ class LibraryStripeApi:
     ) -> LibraryStripeApi:
         """The production client for one church's key. ``http_client`` is the library's
         requests-based client with a timeout unless a test passes its stub."""
+        quiet_stripe_logs()
         transport = http_client or stripe.RequestsClient(timeout=DEFAULT_TIMEOUT_SECONDS)
-        return cls(stripe.StripeClient(api_key, http_client=transport, max_network_retries=0))
+        return cls(
+            stripe.StripeClient(
+                api_key,
+                http_client=transport,
+                max_network_retries=0,
+                stripe_version=API_VERSION,
+            )
+        )
 
     def __repr__(self) -> str:
         return "LibraryStripeApi(<key hidden>)"

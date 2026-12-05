@@ -6,9 +6,11 @@ Each function reads only the fields it names, so a giver's name, email, address 
 Stripe object: there is nowhere for it to go. ``tests/unit/providers`` feeds fixtures that
 carry such fields and checks that none of them comes out.
 
-Every assumption about Stripe's shapes is listed in ``docs/build-notes/providers.md`` for the
-live-sandbox pass; the field names are checked against the pinned library's own type
-definitions by ``test_providers_stripe_fields.py``.
+Every assumption about Stripe's shapes is listed in ``docs/dev/verify-with-stripe.md`` for
+the live-sandbox pass and marked ``VERIFY-WITH-STRIPE`` where the code relies on it; the
+field names are checked against the pinned library's own type definitions by
+``test_providers_stripe_fields.py``. Every object Stripe always sends with a currency must
+carry ``usd`` (review P04-20).
 """
 
 from __future__ import annotations
@@ -46,6 +48,7 @@ STRIPE_METHOD_TYPES: Final = {MethodKind.CARD: "card", MethodKind.BANK: "us_bank
 _METHOD_KINDS: Final = {value: kind for kind, value in STRIPE_METHOD_TYPES.items()}
 
 # Card decline codes and error codes (Stripe "Decline codes" and "Error codes" pages).
+# VERIFY-WITH-STRIPE: 18 - card decline codes and brands as on Stripe's pages.
 _CARD_CODES: Final = {
     "insufficient_funds": FailureCode.INSUFFICIENT_FUNDS,
     "generic_decline": FailureCode.GENERIC_DECLINE,
@@ -71,6 +74,7 @@ _CARD_CODES: Final = {
     "currency_not_supported": FailureCode.CARD_NOT_SUPPORTED,
 }
 # US bank debit failures: Stripe's ACH failure codes and the NACHA return codes behind them.
+# VERIFY-WITH-STRIPE: 7 - the words Stripe puts on charge.failure_code for each return.
 _BANK_CODES: Final = {
     "insufficient_funds": FailureCode.INSUFFICIENT_FUNDS,
     "R01": FailureCode.INSUFFICIENT_FUNDS,
@@ -95,25 +99,40 @@ _BANK_CODES: Final = {
 _BRANDS: Final = {brand.value: brand for brand in CardBrand if brand is not CardBrand.OTHER}
 _FUNDING: Final = {"debit": Funding.DEBIT, "credit": Funding.CREDIT}
 
+# VERIFY-WITH-STRIPE: 12 - the reporting categories of each kind of payout line (contract-gaps
+# 33: a failed refund, a failed payout's money re-sent, reserved funds).
 _REPORTING_CATEGORIES: Final = {
     "charge": PayoutLineCategory.CHARGE,
     "refund": PayoutLineCategory.REFUND,
-    "refund_failure": PayoutLineCategory.REFUND,
+    "refund_failure": PayoutLineCategory.REFUND_FAILURE,
     "dispute": PayoutLineCategory.DISPUTE,
     "dispute_reversal": PayoutLineCategory.DISPUTE_REVERSAL,
     "charge_failure": PayoutLineCategory.RETURN,
     "fee": PayoutLineCategory.FEE,
     "payout": PayoutLineCategory.PAYOUT,
-    "payout_reversal": PayoutLineCategory.PAYOUT,
+    "payout_reversal": PayoutLineCategory.PAYOUT_REVERSAL,
+    "risk_reserved_funds": PayoutLineCategory.RESERVE,
     "other_adjustment": PayoutLineCategory.ADJUSTMENT,
     "partial_capture_reversal": PayoutLineCategory.ADJUSTMENT,
 }
 
+# VERIFY-WITH-STRIPE: 6 - warning_* are inquiries (no money taken), prevented closes with no
+# money moved, appeal_* follow a lost dispute; funds moved show on balance_transactions.
 _DISPUTE_STATUSES: Final = {
+    "needs_response": DisputeStatus.OPEN,
+    "under_review": DisputeStatus.OPEN,
+    "appeal_needs_response": DisputeStatus.OPEN,
+    "appeal_under_review": DisputeStatus.OPEN,
     "won": DisputeStatus.WON,
-    "warning_closed": DisputeStatus.WON,  # an inquiry closed without a chargeback
     "lost": DisputeStatus.LOST,
+    "warning_needs_response": DisputeStatus.INQUIRY,
+    "warning_under_review": DisputeStatus.INQUIRY,
+    "warning_closed": DisputeStatus.WON,  # an inquiry closed without a chargeback
+    "prevented": DisputeStatus.PREVENTED,
 }
+_NO_FUNDS_MOVED: Final = frozenset(
+    {"warning_needs_response", "warning_under_review", "warning_closed", "prevented"}
+)
 
 
 def method_kind(stripe_type: str | None) -> MethodKind | None:
@@ -147,8 +166,8 @@ def processor_code(code: str | None, decline_code: str | None) -> str | None:
 
 
 def _usd(data: j.Json) -> None:
-    currency = data.get("currency")
-    if currency is not None and currency != "usd":
+    """The object's currency, which Stripe always sends on it, is US dollars."""
+    if data.get("currency") != "usd":
         raise j.BadShape("only US dollars are supported")
 
 
@@ -198,11 +217,16 @@ def _intent_status(intent: j.Json, charge: j.Json | None) -> PaymentStatus:
 def _failure(
     intent: j.Json, charge: j.Json | None, kind: MethodKind | None
 ) -> tuple[FailureCode | None, str | None]:
+    """Why the payment failed. For a bank debit the charge's ``failure_code`` comes first:
+    the PaymentIntent's error can be generic for a debit that failed days later (P04-9)."""
     error = j.opt_obj(intent, "last_payment_error")
-    if error is not None:
+    charge_code = None if charge is None else j.opt_text(charge, "failure_code")
+    code: str | None
+    decline: str | None
+    if charge_code is not None and (kind is MethodKind.BANK or error is None):
+        code, decline = charge_code, None
+    elif error is not None:
         code, decline = j.opt_text(error, "code"), j.opt_text(error, "decline_code")
-    elif charge is not None and charge.get("failure_code") is not None:
-        code, decline = j.opt_text(charge, "failure_code"), None
     else:
         return None, None
     if kind is MethodKind.BANK:
@@ -210,14 +234,32 @@ def _failure(
     return card_failure(code, decline), processor_code(code, decline)
 
 
+def _returned_after_success(kind: MethodKind | None, charge: j.Json | None) -> bool:
+    """A bank debit that **had succeeded** and came back (review P04-1). The failure balance
+    transaction alone does not say so: a debit credited to the pending balance and then
+    failed before success carries one too. Only a charge Stripe marked ``paid`` (it
+    succeeded) that is now ``failed`` with that reversal is a return after success."""
+    # VERIFY-WITH-STRIPE: 1 - a return after success: charge failed, paid true, with a
+    # failure_balance_transaction; a failure before success: paid false (with or without one).
+    return (
+        kind is MethodKind.BANK
+        and charge is not None
+        and charge.get("status") == "failed"
+        and charge.get("paid") is True
+        and charge.get("failure_balance_transaction") is not None
+    )
+
+
 def payment_state(intent: j.Json) -> PaymentState:
     """A PaymentIntent, retrieved with ``expand[]=latest_charge.balance_transaction``.
 
     The card's brand, country and funding, the bank or card kind and the fee are read from
-    the latest charge. A bank debit that succeeded and was later returned is recognised by
-    its charge's ``failure_balance_transaction`` (the reversal of money already credited):
-    its status stays ``succeeded`` and ``returned_after_success`` is set, so the ledger
-    records an adjustment and never changes the gift.
+    the latest charge. A bank debit that succeeded and was later returned
+    (``_returned_after_success``) keeps the status ``succeeded`` with
+    ``returned_after_success`` set, so the ledger records an adjustment and never changes the
+    gift. A bank debit that failed **before** it succeeded is ``failed`` with its code, even
+    when its charge carries a failure balance transaction (contract ``PaymentState``).
+    ``succeeded_at`` is the charge's time (decision 1).
     """
     if intent.get("object") != "payment_intent":
         raise j.BadShape("not a payment intent")
@@ -226,11 +268,7 @@ def payment_state(intent: j.Json) -> PaymentState:
     kind = _charge_kind(charge, intent)
     status = _intent_status(intent, charge)
     failure_code, raw_code = _failure(intent, charge, kind)
-    returned = (
-        kind is MethodKind.BANK
-        and charge is not None
-        and charge.get("failure_balance_transaction") is not None
-    )
+    returned = _returned_after_success(kind, charge)
     if returned:
         status = PaymentStatus.SUCCEEDED
     elif status is not PaymentStatus.FAILED:
@@ -245,6 +283,12 @@ def payment_state(intent: j.Json) -> PaymentState:
         country = j.opt_text(card, "country")
         card_funding = funding(j.opt_text(card, "funding"))
     metadata = j.metadata(intent)
+    created = j.instant(intent, "created")
+    succeeded_at = None
+    if status is PaymentStatus.SUCCEEDED:
+        # The charge's time; for a bank debit the time it was made (Stripe states no
+        # separate time of settling; the ledger dates bank gifts by created_at anyway).
+        succeeded_at = created if charge is None else j.instant(charge, "created")
     return PaymentState(
         payment_ref=j.text(intent, "id"),
         status=status,
@@ -254,10 +298,11 @@ def payment_state(intent: j.Json) -> PaymentState:
         customer_ref=j.ref(intent, "customer"),
         payment_method_ref=j.ref(intent, "payment_method"),
         method_kind=kind,
-        created_at=j.instant(intent, "created"),
+        created_at=created,
         failure_code=failure_code,
         processor_code=raw_code,
         returned_after_success=returned,
+        succeeded_at=succeeded_at,
         fee_cents=fee,
         fee_billed_separately=separately,
         card_brand=brand,
@@ -270,6 +315,8 @@ def _fee(charge: j.Json | None) -> tuple[Cents | None, bool]:
     """The fee on the charge's balance transaction. ``None`` while Stripe has not set it
     (no balance transaction yet, or not expanded); zero means billed separately, never
     free (PLAN 3.2)."""
+    # VERIFY-WITH-STRIPE: 11 - the fee is on the expanded balance transaction, null while
+    # late (charge.updated follows), zero when fees are billed separately.
     transaction = None if charge is None else j.expanded(charge, "balance_transaction")
     if transaction is None:
         return None, False
@@ -293,15 +340,32 @@ def _pm_kind(container: j.Json | None) -> MethodKind | None:
     return None if method is None else method_kind(j.opt_text(method, "type"))
 
 
+_READY_INTENT: Final = frozenset({"succeeded", "processing"})
+
+
+def _ready(container: j.Json | None, ready: frozenset[str]) -> bool:
+    """Whether an expanded Payment or SetupIntent is in a state that makes its method
+    usable; an unexpanded one cannot show it, so it is not."""
+    return container is not None and container.get("status") in ready
+
+
 def checkout_result(session: j.Json) -> CheckoutResult:
     """A Checkout Session, retrieved with ``expand[]=payment_intent.payment_method``,
-    ``expand[]=payment_intent.latest_charge`` and ``expand[]=setup_intent.payment_method``."""
+    ``expand[]=payment_intent.latest_charge`` and ``expand[]=setup_intent.payment_method``.
+
+    ``method_ready`` (decision 33, contract-gaps 11) is true only for a complete session
+    whose PaymentIntent is ``succeeded``/``processing`` (payment mode) or whose SetupIntent
+    is ``succeeded`` (set-up mode): a bank account awaiting micro-deposits leaves its intent
+    ``requires_action``, so it is not ready."""
+    # VERIFY-WITH-STRIPE: 13 - these expansions; the mandate on the charge or SetupIntent,
+    # not on the PaymentMethod; one PaymentIntent per session across the giver's retries.
     if session.get("object") != "checkout.session":
         raise j.BadShape("not a checkout session")
-    _usd(session)
     if session.get("mode") not in {"payment", "setup"}:
         raise j.BadShape("a checkout session in a mode we never create")
     mode = CheckoutMode(j.text(session, "mode"))
+    if mode is CheckoutMode.PAYMENT or session.get("currency") is not None:
+        _usd(session)  # a set-up session may have no currency
     status = _CHECKOUT_STATUSES.get(j.text(session, "status"))
     if status is None:
         raise j.BadShape("unknown checkout status")
@@ -317,11 +381,13 @@ def checkout_result(session: j.Json) -> CheckoutResult:
         payment_ref = (
             j.ref(session, "payment_intent") if status is CheckoutStatus.COMPLETE else None
         )
+        ready = _ready(intent, _READY_INTENT)
     else:
         kind = _pm_kind(setup)
         method_ref = None if setup is None else j.ref(setup, "payment_method")
         mandate = None if setup is None else j.ref(setup, "mandate")
         payment_ref = None
+        ready = _ready(setup, frozenset({"succeeded"}))
     return CheckoutResult(
         checkout_ref=j.text(session, "id"),
         reference=j.text(session, "client_reference_id"),
@@ -333,6 +399,7 @@ def checkout_result(session: j.Json) -> CheckoutResult:
         customer_ref=j.ref(session, "customer"),
         method_kind=kind if status is CheckoutStatus.COMPLETE else None,
         mandate_ref=mandate if status is CheckoutStatus.COMPLETE else None,
+        method_ready=status is CheckoutStatus.COMPLETE and ready,
     )
 
 
@@ -341,7 +408,15 @@ def checkout_result(session: j.Json) -> CheckoutResult:
 
 def payment_method_state(method: j.Json) -> PaymentMethodState:
     """A PaymentMethod. Only kind, brand, last four, funding and (sealed later by P02) the
-    bank's name are read; ``billing_details`` never is."""
+    bank's name are read; ``billing_details`` never is.
+
+    A PaymentMethod carries no mandate (it is on the charge or SetupIntent), so
+    ``mandate_ref`` is always ``None`` (contract-gaps 10). A bank account is ``verified`` only
+    when it was linked through instant verification (it names its Financial Connections
+    account); any other bank account may still await micro-deposits, so it is not (decision
+    33). A method Stripe has blocked is not usable."""
+    # VERIFY-WITH-STRIPE: 16 - an instantly verified bank account names its
+    # financial_connections_account; one awaiting micro-deposits does not.
     if method.get("object") != "payment_method":
         raise j.BadShape("not a payment method")
     kind = method_kind(j.opt_text(method, "type"))
@@ -362,6 +437,8 @@ def payment_method_state(method: j.Json) -> PaymentMethodState:
             usable=customer is not None,
         )
     bank = j.obj(method.get("us_bank_account"), "us_bank_account")
+    details = j.opt_obj(bank, "status_details")
+    blocked = details is not None and details.get("blocked") is not None
     return PaymentMethodState(
         payment_method_ref=j.text(method, "id"),
         customer_ref=customer,
@@ -371,7 +448,8 @@ def payment_method_state(method: j.Json) -> PaymentMethodState:
         last4=j.opt_text(bank, "last4"),
         funding=Funding.UNKNOWN,
         mandate_ref=None,
-        usable=customer is not None,
+        usable=customer is not None and not blocked,
+        verified=j.opt_text(bank, "financial_connections_account") is not None,
     )
 
 
@@ -384,6 +462,8 @@ _REFUND_STATUSES: Final = {
 }
 
 
+# VERIFY-WITH-STRIPE: 17 - refund statuses (requires_action is pending); a refund names its
+# payment_intent; a bank refund is pending first.
 def refund_state(refund: j.Json) -> RefundState:
     if refund.get("object") != "refund":
         raise j.BadShape("not a refund")
@@ -408,13 +488,28 @@ def dispute_state(dispute: j.Json) -> DisputeState:
     payment = j.ref(dispute, "payment_intent")
     if payment is None:
         raise j.BadShape("a dispute we cannot place")
+    raw_status = j.text(dispute, "status")
+    status = _DISPUTE_STATUSES.get(raw_status)
+    if status is None:
+        raise j.BadShape("a dispute status we do not know")
     return DisputeState(
         dispute_ref=j.text(dispute, "id"),
         payment_ref=payment,
         amount_cents=_cents(dispute, "amount"),
-        status=_DISPUTE_STATUSES.get(j.text(dispute, "status"), DisputeStatus.OPEN),
+        status=status,
         created_at=j.instant(dispute, "created"),
+        funds_withdrawn=_funds_withdrawn(dispute, raw_status),
     )
+
+
+def _funds_withdrawn(dispute: j.Json, raw_status: str) -> bool:
+    """Whether Stripe took money for the dispute (review P04-8): a negative balance
+    transaction on it, or, if it lists none we can read, its status (an inquiry or a
+    prevented dispute moves none; a chargeback does)."""
+    transactions = dispute.get("balance_transactions")
+    if isinstance(transactions, list) and all(isinstance(t, dict) for t in transactions):
+        return any(j.integer(t, "amount") < 0 for t in transactions)
+    return raw_status not in _NO_FUNDS_MOVED
 
 
 # --- Payouts -------------------------------------------------------------------------------
@@ -423,6 +518,7 @@ def dispute_state(dispute: j.Json) -> DisputeState:
 _PAYOUT_STATUSES: Final = {status.value: status for status in PayoutStatus}
 
 
+# VERIFY-WITH-STRIPE: 15 - a payout's arrival_date is midnight UTC of its day.
 def payout_summary(payout: j.Json) -> PayoutSummary:
     if payout.get("object") != "payout":
         raise j.BadShape("not a payout")
@@ -451,7 +547,8 @@ def _line_payment(source: j.Json | None) -> str | None:
 
 
 def payout_line(transaction: j.Json, payout_ref: str) -> PayoutLine:
-    """A balance transaction listed with ``payout=<ref>`` and ``expand[]=data.source``."""
+    """A balance transaction listed with ``payout=<ref>`` and ``expand[]=data.source``. Its
+    net is checked by ``PayoutLine`` itself (a ``ProviderError`` through the caller)."""
     if transaction.get("object") != "balance_transaction":
         raise j.BadShape("not a balance transaction")
     _usd(transaction)
@@ -460,8 +557,6 @@ def payout_line(transaction: j.Json, payout_ref: str) -> PayoutLine:
     )
     source_obj = j.expanded(transaction, "source")
     gross, fee, net = (j.integer(transaction, key) for key in ("amount", "fee", "net"))
-    if net != gross - fee:
-        raise j.BadShape("a balance transaction whose net is not gross minus fee")
     return PayoutLine(
         line_ref=j.text(transaction, "id"),
         payout_ref=payout_ref,

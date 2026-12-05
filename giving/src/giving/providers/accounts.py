@@ -8,18 +8,26 @@ Callers (P01's settings screen, I1's command line) have already had ``decide`` a
 
 **Which church?** The contract's methods take the transaction but not the church's id. A
 church's transaction can read exactly one ``tenants`` row, its own (decision D31), so the
-id is read from there and anything else is refused (see "Contract problems" in
-``docs/build-notes/providers.md``).
+id is read from there and anything else is refused; every statement also names the church
+(``tenant_id = %s``), so none relies on row security alone (review P04-17).
 
 The rules, each also enforced by the database where it can be:
 
 * only a restricted key of the account's mode is stored (``keys.check_api_key``), sealed
-  with the church's key; the webhook secret likewise; neither is logged or returned;
-* an account becomes ``active`` only when the probe proves it safe and able to take gifts
-  **and** its mode matches the account's (the ``provider_accounts`` CHECKs);
+  with the church's key; the webhook secret likewise, at once or later, once, while the
+  account is pending (``set_webhook_secret``: Stripe issues it only after the endpoint,
+  whose address holds the account's id, is registered; contract-gaps 14); neither is logged
+  or returned;
+* an account becomes ``active`` only when the probe proves it safe on every money route and
+  able to take gifts **and** its mode matches the account's (the ``provider_accounts``
+  CHECKs); the probe's network calls are made before the account's row is locked, and the
+  row is re-checked under the lock afterwards (review P04-16, as far as the contract's
+  ``conn`` allows: see the hand-back);
 * activating disables the church's previous active account in the same transaction (one
   active account per church, a unique index);
-* an active church keeps an active account (a deferred trigger, checked at commit).
+* an active church keeps an active account (a deferred trigger, checked at commit);
+* ``reprobe`` checks an active account again; if its key can now do more, the account and
+  the church go back to ``pending`` and the officers are alerted (review P04-6).
 """
 
 from __future__ import annotations
@@ -27,17 +35,29 @@ from __future__ import annotations
 import json
 from datetime import datetime
 
-from giving.contracts.provider import Capabilities, ProviderFactory
-from giving.contracts.states import ProcessorName, ProviderAccountStatus, ProviderMode
+from giving.contracts.email import AlertCode, EnqueueEmail, Recipient, RecipientKind, TemplateKind
+from giving.contracts.provider import Capabilities, PaymentProvider, ProviderFactory
+from giving.contracts.states import (
+    ProcessorName,
+    ProviderAccountStatus,
+    ProviderMode,
+    TenantStatus,
+)
+from giving.contracts.tenancy import TenancyApi
 from giving.contracts.vault import KeyVault, SealFunction, SealPurpose
-from giving.core.errors import Conflict, InvalidInput, NotFound
+from giving.core.clock import local_date
+from giving.core.errors import ConfigError, Conflict, InvalidInput, NotFound
 from giving.core.ids import ProviderAccountId, TenantId, new_uuid
 from giving.db.pool import Conn
+from giving.providers.fake import FakeProvider
 from giving.providers.keys import check_api_key, check_webhook_secret
+from giving.providers.stripe_provider import StripeProvider, probed_account_ref
 
 _ACTIVE = ProviderAccountStatus.ACTIVE.value
 _PENDING = ProviderAccountStatus.PENDING.value
 _DISABLED = ProviderAccountStatus.DISABLED.value
+_SELECT = "select status, mode from provider_accounts where tenant_id = %s and id = %s"
+_SELECT_LOCKED = _SELECT + " for update"
 
 
 def church_of(conn: Conn) -> TenantId:
@@ -48,15 +68,34 @@ def church_of(conn: Conn) -> TenantId:
     return TenantId(rows[0][0])
 
 
-# FIX-PHASE(providers): implement ProviderAccountsApi.set_webhook_secret (webhook_secret optional
-#   in add_account) and reprobe.
-class ProviderAccounts:
-    """``contracts.provider.ProviderAccountsApi``."""
+def account_ref_of(provider: PaymentProvider) -> str | None:
+    """The processor's own id for the account the provider reached, as its last probe found
+    it (contract-gaps 72); ``None`` if it cannot say."""
+    if isinstance(provider, StripeProvider):
+        return probed_account_ref(provider)
+    if isinstance(provider, FakeProvider):
+        return provider.account_ref
+    return None
 
-    def __init__(self, *, vault: KeyVault, seal: SealFunction, factory: ProviderFactory) -> None:
+
+class ProviderAccounts:
+    """``contracts.provider.ProviderAccountsApi``. ``tenancy`` and ``enqueue_email`` are
+    needed by ``reprobe`` only (to set the church pending and alert its officers)."""
+
+    def __init__(
+        self,
+        *,
+        vault: KeyVault,
+        seal: SealFunction,
+        factory: ProviderFactory,
+        tenancy: TenancyApi | None = None,
+        enqueue_email: EnqueueEmail | None = None,
+    ) -> None:
         self._vault = vault
         self._seal = seal
         self._factory = factory
+        self._tenancy = tenancy
+        self._enqueue_email = enqueue_email
 
     def add_account(
         self,
@@ -65,28 +104,23 @@ class ProviderAccounts:
         processor: ProcessorName,
         mode: ProviderMode,
         api_key: str,
-        webhook_secret: str,
+        webhook_secret: str | None = None,
         at: datetime,
     ) -> ProviderAccountId:
         check_api_key(api_key, mode)
-        check_webhook_secret(webhook_secret)
+        if webhook_secret is not None:
+            check_webhook_secret(webhook_secret)
         if processor is ProcessorName.FAKE and mode is not ProviderMode.TEST:
             raise InvalidInput("the fake processor exists in test mode only")
         tenant_id = church_of(conn)
         account_id = ProviderAccountId(new_uuid())
-        key_sealed = self._seal(
-            api_key.encode("ascii"),
-            tenant_id=tenant_id,
-            purpose=SealPurpose.PROVIDER_API_KEY,
-            vault=self._vault,
-            conn=conn,
-        )
-        secret_sealed = self._seal(
-            webhook_secret.encode("ascii"),
-            tenant_id=tenant_id,
-            purpose=SealPurpose.PROVIDER_WEBHOOK_SIGNING_KEY,
-            vault=self._vault,
-            conn=conn,
+        key_sealed = self._seal_text(conn, tenant_id, api_key, SealPurpose.PROVIDER_API_KEY)
+        secret_sealed = (
+            None
+            if webhook_secret is None
+            else self._seal_text(
+                conn, tenant_id, webhook_secret, SealPurpose.PROVIDER_WEBHOOK_SIGNING_KEY
+            )
         )
         conn.execute(
             "insert into provider_accounts (id, tenant_id, processor, mode, key_sealed,"
@@ -97,8 +131,8 @@ class ProviderAccounts:
                 tenant_id,
                 processor.value,
                 mode.value,
-                key_sealed.encode(),
-                secret_sealed.encode(),
+                key_sealed,
+                secret_sealed,
                 _PENDING,
                 at,
                 at,
@@ -106,50 +140,162 @@ class ProviderAccounts:
         )
         return account_id
 
+    def set_webhook_secret(
+        self, conn: Conn, account_id: ProviderAccountId, secret: str, *, at: datetime
+    ) -> None:
+        """Once, while the account is pending (``Conflict`` otherwise)."""
+        check_webhook_secret(secret)
+        tenant_id = church_of(conn)
+        row = conn.execute(
+            "select status, webhook_secret_sealed is not null from provider_accounts"
+            " where tenant_id = %s and id = %s for update",
+            (tenant_id, account_id),
+        ).fetchone()
+        if row is None:
+            raise NotFound("no such processor account")
+        if row[0] != _PENDING or row[1]:
+            raise Conflict("a webhook secret is set once, while the account is pending")
+        sealed = self._seal_text(conn, tenant_id, secret, SealPurpose.PROVIDER_WEBHOOK_SIGNING_KEY)
+        conn.execute(
+            "update provider_accounts set webhook_secret_sealed = %s, updated_at = %s"
+            " where tenant_id = %s and id = %s",
+            (sealed, at, tenant_id, account_id),
+        )
+
     def probe_and_activate(
         self, conn: Conn, account_id: ProviderAccountId, *, at: datetime
     ) -> Capabilities:
-        """Only a ``pending`` account is probed: an active one is replaced by adding and
-        activating a new one, and a disabled one stays disabled (``Conflict``)."""
+        """Only a ``pending`` account with its webhook secret is probed: an active one is
+        replaced by adding and activating a new one, a disabled one stays disabled, and one
+        without a secret could not hear from the processor (``Conflict`` for each)."""
         tenant_id = church_of(conn)
-        status, mode = self._status_and_mode(conn, account_id)
-        if status != _PENDING:
-            raise Conflict(f"only a pending account can be probed and activated, not {status}")
-        bound = self._factory.provider_for_account(tenant_id, conn, account_id)
-        capabilities = bound.provider.probe_capabilities()
-        conn.execute(
-            "update provider_accounts set capabilities = %s, capabilities_probed_at = %s,"
-            " updated_at = %s where id = %s",
-            (json.dumps(capabilities.to_json()), at, at, account_id),
-        )
-        if capabilities.is_usable() and capabilities.livemode == (mode is ProviderMode.LIVE):
+        self._require_status(conn, tenant_id, account_id, _PENDING, lock=False)
+        has_secret = conn.execute(
+            "select webhook_secret_sealed is not null from provider_accounts"
+            " where tenant_id = %s and id = %s",
+            (tenant_id, account_id),
+        ).fetchone()
+        if has_secret != (True,):
+            raise Conflict("set the account's webhook signing secret before activating it")
+        capabilities, account_ref = self._probe(conn, tenant_id, account_id)
+        mode = self._require_status(conn, tenant_id, account_id, _PENDING, lock=True)
+        self._store(conn, tenant_id, account_id, capabilities, account_ref, at)
+        if _usable(capabilities, mode):
             conn.execute(
                 "update provider_accounts set status = %s, updated_at = %s"
-                " where status = %s and id <> %s",
-                (_DISABLED, at, _ACTIVE, account_id),
+                " where tenant_id = %s and status = %s and id <> %s",
+                (_DISABLED, at, tenant_id, _ACTIVE, account_id),
             )
-            conn.execute(
-                "update provider_accounts set status = %s, updated_at = %s where id = %s",
-                (_ACTIVE, at, account_id),
-            )
+            self._set_status(conn, tenant_id, account_id, _ACTIVE, at)
+        return capabilities
+
+    def reprobe(self, conn: Conn, account_id: ProviderAccountId, *, at: datetime) -> Capabilities:
+        """Probe an ``active`` account again. If it is no longer usable it goes back to
+        ``pending``, an active church goes ``pending`` with it (it has no active account
+        left), and the officers are alerted (``AlertCode.PROVIDER_KEY_UNSAFE``)."""
+        if self._tenancy is None or self._enqueue_email is None:
+            raise ConfigError("reprobe needs the tenancy and email packages")
+        tenant_id = church_of(conn)
+        self._require_status(conn, tenant_id, account_id, _ACTIVE, lock=False)
+        capabilities, account_ref = self._probe(conn, tenant_id, account_id)
+        mode = self._require_status(conn, tenant_id, account_id, _ACTIVE, lock=True)
+        if _usable(capabilities, mode):
+            self._store(conn, tenant_id, account_id, capabilities, account_ref, at)
+            return capabilities
+        # Pending first: the database refuses an active account recorded as unsafe.
+        self._set_status(conn, tenant_id, account_id, _PENDING, at)
+        self._store(conn, tenant_id, account_id, capabilities, account_ref, at)
+        if self._tenancy.get_tenant(conn).status is TenantStatus.ACTIVE:
+            self._tenancy.set_status(conn, tenant_id, TenantStatus.PENDING, at=at)
+        zone = self._tenancy.get_settings(conn).time_zone
+        self._enqueue_email(
+            conn,
+            kind=TemplateKind.OFFICER_ALERT,
+            recipient=Recipient(RecipientKind.OFFICERS),
+            params={
+                "alert": AlertCode.PROVIDER_KEY_UNSAFE.value,
+                "subject_id": str(account_id),
+                "day": local_date(at, zone).isoformat(),
+            },
+            vault=self._vault,
+            at=at,
+        )
         return capabilities
 
     def disable_account(self, conn: Conn, account_id: ProviderAccountId, *, at: datetime) -> None:
         """Disabling twice is not an error. If the church is active and this was its active
         account, the database refuses at commit unless another was activated meanwhile."""
-        church_of(conn)
-        status, _mode = self._status_and_mode(conn, account_id)
+        tenant_id = church_of(conn)
+        status, _mode = self._status_and_mode(conn, tenant_id, account_id, lock=True)
         if status != _DISABLED:
-            conn.execute(
-                "update provider_accounts set status = %s, updated_at = %s where id = %s",
-                (_DISABLED, at, account_id),
-            )
+            self._set_status(conn, tenant_id, account_id, _DISABLED, at)
+
+    # --- internals -------------------------------------------------------------------------
+
+    def _seal_text(self, conn: Conn, tenant_id: TenantId, text: str, purpose: SealPurpose) -> bytes:
+        sealed = self._seal(
+            text.encode("ascii"), tenant_id=tenant_id, purpose=purpose, vault=self._vault, conn=conn
+        )
+        return sealed.encode()
+
+    def _probe(
+        self, conn: Conn, tenant_id: TenantId, account_id: ProviderAccountId
+    ) -> tuple[Capabilities, str | None]:
+        """Open the key (audited by the factory) and probe it, with the account's row not
+        locked: the probe makes network calls."""
+        bound = self._factory.provider_for_account(tenant_id, conn, account_id)
+        capabilities = bound.provider.probe_capabilities()
+        return capabilities, account_ref_of(bound.provider)
+
+    def _require_status(
+        self,
+        conn: Conn,
+        tenant_id: TenantId,
+        account_id: ProviderAccountId,
+        wanted: str,
+        *,
+        lock: bool,
+    ) -> ProviderMode:
+        status, mode = self._status_and_mode(conn, tenant_id, account_id, lock=lock)
+        if status != wanted:
+            raise Conflict(f"only a {wanted} account can be probed here, not {status}")
+        return mode
 
     @staticmethod
-    def _status_and_mode(conn: Conn, account_id: ProviderAccountId) -> tuple[str, ProviderMode]:
-        row = conn.execute(
-            "select status, mode from provider_accounts where id = %s for update", (account_id,)
-        ).fetchone()
+    def _store(
+        conn: Conn,
+        tenant_id: TenantId,
+        account_id: ProviderAccountId,
+        capabilities: Capabilities,
+        account_ref: str | None,
+        at: datetime,
+    ) -> None:
+        conn.execute(
+            "update provider_accounts set capabilities = %s, capabilities_probed_at = %s,"
+            " account_ref = coalesce(%s, account_ref), updated_at = %s"
+            " where tenant_id = %s and id = %s",
+            (json.dumps(capabilities.to_json()), at, account_ref, at, tenant_id, account_id),
+        )
+
+    @staticmethod
+    def _set_status(
+        conn: Conn, tenant_id: TenantId, account_id: ProviderAccountId, status: str, at: datetime
+    ) -> None:
+        conn.execute(
+            "update provider_accounts set status = %s, updated_at = %s"
+            " where tenant_id = %s and id = %s",
+            (status, at, tenant_id, account_id),
+        )
+
+    @staticmethod
+    def _status_and_mode(
+        conn: Conn, tenant_id: TenantId, account_id: ProviderAccountId, *, lock: bool
+    ) -> tuple[str, ProviderMode]:
+        row = conn.execute(_SELECT_LOCKED if lock else _SELECT, (tenant_id, account_id)).fetchone()
         if row is None:
             raise NotFound("no such processor account")
         return str(row[0]), ProviderMode(row[1])
+
+
+def _usable(capabilities: Capabilities, mode: ProviderMode) -> bool:
+    return capabilities.is_usable() and capabilities.livemode == (mode is ProviderMode.LIVE)

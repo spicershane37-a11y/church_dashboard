@@ -5,15 +5,30 @@ It implements ``contracts.provider.PaymentProvider`` and ``contracts.fake_provid
 FakeProviderControl`` and behaves like Stripe wherever our program could notice the
 difference:
 
-* **Idempotency.** A repeated ``charge_saved`` or ``create_checkout`` with the same key and
-  the identical request returns the first answer and charges nothing; the same key with a
-  different request is refused (``ProviderError``); a key is forgotten
-  ``IDEMPOTENCY_KEPT`` (24 hours) after first use, after which a replay **charges again**,
-  as Stripe may. A key whose first request is still running (``slow_answer``) answers
-  ``OutcomeUnknown``. A request that never arrived (``unavailable``, ``timeout_no_charge``)
-  leaves no key behind, so its replay performs it, consuming the next queued script.
+* **Idempotency** (``FAKE_BEHAVES_LIKE_STRIPE``). Keys are kept per account, across every
+  endpoint, for ``IDEMPOTENCY_KEPT`` (24 hours) after first use. A repeated ``charge_saved``
+  or ``create_checkout`` with the same key and the identical request returns the first
+  answer and charges nothing. The same key with a different request, or a key first used
+  on the other endpoint, is refused by the processor; for a charge that reads as
+  ``OutcomeUnknown`` (the first request did run, as ``StripeProvider`` reads Stripe's
+  ``idempotency_error``), for a checkout as ``ProviderError``. A ``server_error`` is stored
+  under its key and replayed (``OutcomeUnknown`` again) until the key is forgotten. After
+  that a replay **charges again**, as Stripe may. A key whose first request is still
+  running (``slow_answer``) answers ``OutcomeUnknown``. A request that never arrived
+  (``unavailable``, ``timeout_no_charge``) leaves no key behind, so its replay performs it,
+  consuming the next queued script.
 * **Every payment carries its attempt** (``attempt_reference``) and is found by it with
-  ``find_payment_for_attempt``; a payment that has not landed yet is not found.
+  ``find_payment_for_attempt``, only if it was created at or after ``created_after``; a
+  payment that has not landed yet is not found.
+* **Shapes as Stripe sends them.** A saved method's state has no mandate (the checkout
+  result has it, contract-gaps 10); an object it does not have is ``ObjectGone``; detaching
+  a method it never saw is ``ProviderError`` (Stripe's 404); a bank refund is ``pending``
+  before it succeeds; a bank debit that fails before it succeeded
+  (``bank_fails_before_success``) is ``failed`` although a credit and its reversal were
+  booked; a dispute inquiry takes no money; an event about an object with no id is ``other``
+  (``emit_objectless_event``); a catch-up cursor it does not know is ``CursorExpired``.
+* **Faults** (``inject``): the next calls of one kind fail the way Stripe's would
+  (``contracts.fake_provider.Fault``).
 * **Events** are Stripe-shaped bodies, signed with the account's webhook secret in Stripe's
   scheme (``providers.signature``) at the moment they are taken, and verified the same way.
   They carry ids only, so a handler must fetch the object, as with Stripe.
@@ -38,10 +53,11 @@ a bank account respectively; ``unavailable``, ``timeout_*`` and ``slow_answer`` 
 call, so they cannot script a hosted page. A script that cannot happen raises
 ``InvalidInput``: a test mistake, not a processor answer.
 
-**Adopted payment methods.** A saved charge or detach naming a payment method the fake has
-never seen adopts it as the named customer's (so rows built by the test factories work); a
-known method must belong to the customer, match the kind and mandate, and not be detached,
-or the call is refused like Stripe's ``400``.
+**Adopted payment methods.** A saved charge naming a payment method the fake has never seen
+adopts it as the named customer's (so rows built by the test factories work); a known
+method must belong to the customer, match the kind and mandate, and not be detached, or the
+call is refused like Stripe's ``400``. A detach does not adopt: Stripe answers 404 for a
+method it does not have.
 """
 
 from __future__ import annotations
@@ -67,6 +83,7 @@ from giving.contracts.provider import (
     CheckoutRequest,
     CheckoutResult,
     CheckoutStatus,
+    CursorExpired,
     DisputeState,
     DisputeStatus,
     FailureCode,
@@ -74,6 +91,7 @@ from giving.contracts.provider import (
     KeyKind,
     LookupResult,
     MethodKind,
+    ObjectGone,
     OutcomeUnknown,
     PaymentLookup,
     PaymentMethodState,
@@ -98,6 +116,8 @@ from giving.core.money import BasisPoints, Cents, SignedCents, fee_for
 from giving.providers import signature
 from giving.providers.events import event_from_json, parse_event_body
 
+# VERIFY-WITH-STRIPE: 21 - Stripe keeps a key at least this long, beyond the 20-hour replay
+# window the resolver uses.
 IDEMPOTENCY_KEPT: Final = timedelta(hours=24)
 CHECKOUT_LIFETIME: Final = timedelta(hours=24)
 PAYOUT_ARRIVES_AFTER: Final = timedelta(days=2)
@@ -113,12 +133,22 @@ _CALL_ONLY: Final = frozenset(
         Scenario.TIMEOUT_AFTER_CHARGE,
         Scenario.TIMEOUT_NO_CHARGE,
         Scenario.SLOW_ANSWER,
+        Scenario.SERVER_ERROR,
     }
 )
 _BANK_ONLY: Final = frozenset(
-    {Scenario.BANK_SETTLES, Scenario.BANK_FAILS, Scenario.SUCCEEDS_THEN_RETURNED}
+    {
+        Scenario.BANK_SETTLES,
+        Scenario.BANK_FAILS,
+        Scenario.BANK_FAILS_BEFORE_SUCCESS,
+        Scenario.SUCCEEDS_THEN_RETURNED,
+    }
 )
-_CARD_ONLY: Final = frozenset({Scenario.REQUIRES_ACTION})
+_CARD_ONLY: Final = frozenset({Scenario.REQUIRES_ACTION, Scenario.SUCCEEDS_THEN_INQUIRY})
+_BANK_FAILURES: Final = frozenset({Scenario.BANK_FAILS, Scenario.BANK_FAILS_BEFORE_SUCCESS})
+_FETCHES: Final = frozenset(
+    {"fetch_checkout", "fetch_payment", "fetch_payment_method", "fetch_event_object"}
+)
 _NACHA: Final = {
     FailureCode.INSUFFICIENT_FUNDS: "R01",
     FailureCode.ACCOUNT_CLOSED: "R02",
@@ -164,8 +194,11 @@ class _Method:
     funding: Funding
     mandate_ref: str | None
     attached: bool
+    verified: bool = True
 
     def state(self) -> PaymentMethodState:
+        """As Stripe's PaymentMethod: no mandate (it lives on the checkout's payment or
+        SetupIntent, contract-gaps 10)."""
         bank = self.kind is MethodKind.BANK
         return PaymentMethodState(
             payment_method_ref=self.ref,
@@ -175,8 +208,9 @@ class _Method:
             bank_name="FAKE TEST BANK" if bank else None,
             last4="6789" if bank else "4242",
             funding=Funding.UNKNOWN if bank else self.funding,
-            mandate_ref=self.mandate_ref,
+            mandate_ref=None,
             usable=self.attached,
+            verified=self.verified,
         )
 
 
@@ -198,6 +232,7 @@ class _Payment:
     returned: bool = False
     fee: Cents | None = None
     fee_separately: bool = False
+    succeeded_at: datetime | None = None
 
     def state(self) -> PaymentState:
         card = self.method.kind is MethodKind.CARD
@@ -214,6 +249,7 @@ class _Payment:
             failure_code=self.failure_code,
             processor_code=self.processor_code,
             returned_after_success=self.returned,
+            succeeded_at=self.succeeded_at,
             fee_cents=self.fee,
             fee_billed_separately=self.fee_separately,
             card_brand=self.script.card_brand if card else None,
@@ -250,6 +286,12 @@ class _Checkout:
         complete = self.status is CheckoutStatus.COMPLETE
         method = self.method if complete else None
         payment_mode = self.request.mode is CheckoutMode.PAYMENT
+        ready = method is not None and method.verified
+        if payment_mode:
+            ready = ready and (
+                self.payment is not None
+                and self.payment.status in {PaymentStatus.SUCCEEDED, PaymentStatus.PROCESSING}
+            )
         return CheckoutResult(
             checkout_ref=self.ref,
             reference=self.request.reference,
@@ -261,6 +303,7 @@ class _Checkout:
             customer_ref=self.customer_ref,
             method_kind=None if method is None else method.kind,
             mandate_ref=None if method is None else method.mandate_ref,
+            method_ready=ready,
         )
 
 
@@ -297,32 +340,49 @@ class _Payout:
     lines: list[_Line]
 
 
-@dataclass(slots=True)
-class _Kept[R, A]:
-    """What an idempotency key remembers: the request, its answer (``None`` while the
-    first request is still running), and when it was first used."""
+class _ServerError:
+    """The answer a key keeps after a 5xx: Stripe replays it (``Scenario.SERVER_ERROR``)."""
 
-    request: R
-    answer: A | None
+
+SERVER_ERROR_KEPT: Final = _ServerError()
+
+type _Answer = ChargeResult | CheckoutRedirect | _ServerError
+
+
+@dataclass(slots=True)
+class _Kept:
+    """What an idempotency key remembers: the request, its answer (``None`` while the first
+    request is still running), and when it was first used."""
+
+    request: SavedChargeRequest | CheckoutRequest
+    answer: _Answer | None
     at: datetime
 
 
-class _Keys[R, A]:
-    """Idempotency keys as Stripe keeps them: for ``IDEMPOTENCY_KEPT`` after first use."""
+class _KeyMisused(Exception):  # noqa: N818 - internal, never leaves the fake
+    """The key was first used with another request: other parameters, or another endpoint
+    (a charge request never equals a checkout request, so one comparison covers both)."""
+
+
+class _Keys:
+    """Idempotency keys as Stripe keeps them: one store per account, across every endpoint,
+    for ``IDEMPOTENCY_KEPT`` after first use."""
 
     def __init__(self, clock: Clock) -> None:
         self._clock = clock
-        self._kept: dict[str, _Kept[R, A]] = {}
+        self._kept: dict[str, _Kept] = {}
 
-    def find(self, key: str, request: R) -> _Kept[R, A] | None:
+    def find(self, key: str, request: SavedChargeRequest | CheckoutRequest) -> _Kept | None:
         cutoff = self._clock.now() - IDEMPOTENCY_KEPT
         self._kept = {k: kept for k, kept in self._kept.items() if kept.at > cutoff}
         kept = self._kept.get(key)
         if kept is not None and kept.request != request:
-            raise ProviderError("the idempotency key was used with different parameters")
+            raise _KeyMisused
         return kept
 
-    def keep(self, key: str, request: R, answer: A | None) -> _Kept[R, A]:
+    def keep(
+        self, key: str, request: SavedChargeRequest | CheckoutRequest, answer: _Answer | None
+    ) -> _Kept:
         kept = _Kept(request, answer, self._clock.now())
         self._kept[key] = kept
         return kept
@@ -366,8 +426,8 @@ class FakeProvider:
         self._rates = {MethodKind.CARD: card_rate, MethodKind.BANK: bank_rate}
         self._calls: list[str] = []
         self._scripts: list[ChargeScript] = []
-        self._charge_keys: _Keys[SavedChargeRequest, ChargeResult] = _Keys(clock)
-        self._checkout_keys: _Keys[CheckoutRequest, CheckoutRedirect] = _Keys(clock)
+        self._keys = _Keys(clock)
+        self._faults: dict[Fault, int] = {}
         self._steps: list[_Step] = []
         self._step_numbers = itertools.count()
         self._methods: dict[str, _Method] = {}
@@ -395,20 +455,63 @@ class FakeProvider:
     def set_capabilities(self, capabilities: Capabilities) -> None:
         self._capabilities = capabilities
 
-    # FIX-PHASE(providers): the controls added to FakeProviderControl after the reviews
-    # (contract-gaps 71; decision 8, 31). Each must make the Fake produce the shape Stripe
-    # does, with a test in tests/unit/providers. Until then they say so plainly.
     def inject(self, fault: Fault, *, times: int = 1) -> None:
-        raise NotImplementedError(f"FakeProvider.inject({fault.value}) is not built yet")
+        """The next ``times`` calls of the kind ``fault`` names fail that way:
+        ``checkout_create_*`` the next ``create_checkout``; ``lookup_cannot_tell`` the next
+        ``find_payment_for_attempt``; ``fetch_*`` the next ``fetch_checkout``,
+        ``fetch_payment``, ``fetch_payment_method`` or ``fetch_event_object``;
+        ``key_revoked`` the next call of any kind that uses the key (Stripe's 401; checking
+        a webhook signature does not); ``list_events_cursor_expired`` the next
+        ``list_events_since`` given a cursor; ``bank_unverified`` the next bank account a
+        checkout page saves."""
+        if isinstance(times, bool) or not isinstance(times, int) or times < 1:
+            raise InvalidInput("a fault applies to at least one call")
+        self._faults[fault] = self._faults.get(fault, 0) + times
 
     def emit_objectless_event(self, event_type: str = "balance.available") -> str:
-        raise NotImplementedError("FakeProvider.emit_objectless_event is not built yet")
+        """A signed event about an object with no id (Stripe's Balance), decision 31."""
+        if not event_type or event_type != event_type.strip():
+            raise InvalidInput("an event type is a non-empty word")
+        return self._emit_body(event_type, {"object": "balance", "livemode": self.livemode})
 
     def fail_payout(self, payout_ref: str) -> None:
-        raise NotImplementedError("FakeProvider.fail_payout is not built yet")
+        """The bank refuses a payout (decision 8): it becomes ``failed`` (``payout.failed``)
+        and its money comes back to the balance as a ``payout_reversal`` line naming it,
+        paid out again in the next ``add_payout``."""
+        payout = self._payouts.get(payout_ref)
+        if payout is None:
+            raise InvalidInput("no such payout")
+        if payout.summary.status in {PayoutStatus.FAILED, PayoutStatus.CANCELED}:
+            raise Conflict("the payout has already failed or been cancelled")
+        payout.summary = replace(payout.summary, status=PayoutStatus.FAILED)
+        self._balance.append(
+            _Line(
+                _new_ref("txn"),
+                PayoutLineCategory.PAYOUT_REVERSAL,
+                payout.summary.amount_cents,
+                0,
+                None,
+                payout_ref,
+                self._clock.now(),
+            )
+        )
+        self._emit("payout.failed", "payout", payout_ref)
 
     def add_reserve(self, amount_cents: int) -> None:
-        raise NotImplementedError("FakeProvider.add_reserve is not built yet")
+        """Money held back (negative) or released (positive): a ``reserve`` line."""
+        if isinstance(amount_cents, bool) or not isinstance(amount_cents, int) or not amount_cents:
+            raise InvalidInput("a reserve is a whole number of cents, not zero")
+        self._balance.append(
+            _Line(
+                _new_ref("txn"),
+                PayoutLineCategory.RESERVE,
+                amount_cents,
+                0,
+                None,
+                None,
+                self._clock.now(),
+            )
+        )
 
     def complete_checkout(
         self,
@@ -438,7 +541,10 @@ class FakeProvider:
             amount, session.request, method, chosen, checkout=session, existing=session.payment
         )
         session.payment = payment
-        if payment.status in {PaymentStatus.FAILED, PaymentStatus.REQUIRES_ACTION}:
+        if method.verified and payment.status in {
+            PaymentStatus.FAILED,
+            PaymentStatus.REQUIRES_ACTION,
+        }:
             return session.result()  # the giver is still on the page
         self._complete(session, method)
         if pay_twice:
@@ -515,13 +621,21 @@ class FakeProvider:
     # --- PaymentProvider ----------------------------------------------------------------------
 
     def probe_capabilities(self) -> Capabilities:
-        self._calls.append("probe_capabilities")
+        self._enter("probe_capabilities")
         return self._capabilities
 
     def create_checkout(self, req: CheckoutRequest, *, idempotency_key: str) -> CheckoutRedirect:
-        self._calls.append("create_checkout")
-        kept = self._checkout_keys.find(idempotency_key, req)
-        if kept is not None and kept.answer is not None:
+        self._enter("create_checkout")
+        if self._take(Fault.CHECKOUT_CREATE_UNAVAILABLE):
+            raise ProviderUnavailable("the fake processor is unavailable")
+        if self._take(Fault.CHECKOUT_CREATE_FAILS):
+            raise ProviderError("the fake processor refused the checkout page")
+        try:
+            kept = self._keys.find(idempotency_key, req)
+        except _KeyMisused:
+            # Stripe's 400 idempotency_error, which StripeProvider reads as ProviderError.
+            raise ProviderError("the idempotency key was used for another request") from None
+        if kept is not None and isinstance(kept.answer, CheckoutRedirect):
             return kept.answer
         now = self._clock.now()
         expires_at = req.expires_at or now + CHECKOUT_LIFETIME
@@ -537,19 +651,26 @@ class FakeProvider:
             url=f"https://checkout.fake.test/pay/{session.ref}",
             expires_at=expires_at,
         )
-        self._checkout_keys.keep(idempotency_key, req, redirect)
+        self._keys.keep(idempotency_key, req, redirect)
         return redirect
 
     def fetch_checkout(self, ref: str) -> CheckoutResult:
-        self._calls.append("fetch_checkout")
+        self._enter_fetch("fetch_checkout")
         return self._session(ref).result()
 
     def charge_saved(self, req: SavedChargeRequest, *, idempotency_key: str) -> ChargeResult:
-        self._calls.append("charge_saved")
-        kept = self._charge_keys.find(idempotency_key, req)
+        self._enter("charge_saved")
+        try:
+            kept = self._keys.find(idempotency_key, req)
+        except _KeyMisused:
+            # The first request under this key did run: Stripe refuses this one with
+            # idempotency_error, which StripeProvider reads as OutcomeUnknown (review P04-7).
+            raise OutcomeUnknown(idempotency_key, "the key was used for another request") from None
         if kept is not None:
             if kept.answer is None:
                 raise OutcomeUnknown(idempotency_key, "the first request is still running")
+            if not isinstance(kept.answer, ChargeResult):
+                raise OutcomeUnknown(idempotency_key, "the stored answer is a server error")
             return kept.answer
         script = self._next_script()
         if script.scenario is Scenario.UNAVAILABLE:
@@ -557,9 +678,12 @@ class FakeProvider:
         if script.scenario is Scenario.TIMEOUT_NO_CHARGE:
             raise OutcomeUnknown(idempotency_key, "timed out before the request arrived")
         self._check_script(script, req.method_kind, on_page=False)
+        if script.scenario is Scenario.SERVER_ERROR:
+            self._keys.keep(idempotency_key, req, SERVER_ERROR_KEPT)
+            raise OutcomeUnknown(idempotency_key, "the processor answered with a server error")
         method = self._method_for(req, script)
         if script.scenario is Scenario.SLOW_ANSWER:
-            slow = self._charge_keys.keep(idempotency_key, req, None)
+            slow = self._keys.keep(idempotency_key, req, None)
             landing = replace(script, scenario=Scenario.SUCCEED)
 
             def land() -> None:
@@ -568,19 +692,23 @@ class FakeProvider:
             self._later(script.delay, land)
             raise OutcomeUnknown(idempotency_key, "no answer yet")
         payment = self._start_payment(req.amount_cents, req, method, script)
-        self._charge_keys.keep(idempotency_key, req, payment.result())
+        self._keys.keep(idempotency_key, req, payment.result())
         if script.scenario is Scenario.TIMEOUT_AFTER_CHARGE:
             raise OutcomeUnknown(idempotency_key, "timed out after the charge was made")
         return payment.result()
 
     def fetch_payment(self, ref: str) -> PaymentState:
-        self._calls.append("fetch_payment")
+        self._enter_fetch("fetch_payment")
         return self._payment(ref).state()
 
     def find_payment_for_attempt(
         self, attempt_reference: str, *, customer_ref: str | None, created_after: datetime
     ) -> PaymentLookup:
-        self._calls.append("find_payment_for_attempt")
+        """Only payments created at or after ``created_after`` are found, as Stripe's
+        ``created[gte]`` filter does."""
+        self._enter("find_payment_for_attempt")
+        if self._take(Fault.LOOKUP_CANNOT_TELL):
+            return PaymentLookup(LookupResult.CANNOT_TELL)
         found = [
             p
             for p in self._payments.values()
@@ -595,18 +723,17 @@ class FakeProvider:
         return PaymentLookup(LookupResult.FOUND, found[0].state())
 
     def verify_webhook(self, raw_body: bytes, headers: Mapping[str, str]) -> ProviderEvent:
-        self._calls.append("verify_webhook")
+        self._calls.append("verify_webhook")  # a signature check does not use the key
         signature.verify(raw_body, headers, self._webhook_secret, now=self._clock.now())
         return parse_event_body(raw_body, livemode=self.livemode)
 
     def fetch_payment_method(self, ref: str) -> PaymentMethodState:
-        """``PaymentProvider.fetch_payment_method``. FIX-PHASE(providers): raise ``ObjectGone``
-        for an unknown method and report ``mandate_ref=None`` like Stripe (contract-gaps 10)."""
-        self._calls.append("fetch_payment_method")
+        """``ObjectGone`` for a method it does not have; no mandate (module docstring)."""
+        self._enter_fetch("fetch_payment_method")
         return self._lookup(self._methods, ref).state()
 
     def fetch_event_object(self, event: ProviderEvent) -> ProviderObject:
-        self._calls.append("fetch_event_object")
+        self._enter_fetch("fetch_event_object")
         kind, ref = event.object_kind, event.object_ref
         if kind is ProviderObjectKind.CHECKOUT:
             return ProviderObject(kind, ref, checkout=self._session(ref).result())
@@ -625,35 +752,55 @@ class FakeProvider:
         return ProviderObject(kind, ref)
 
     def list_events_since(self, cursor: str | None) -> Iterable[ProviderEvent]:
-        self._calls.append("list_events_since")
+        self._enter("list_events_since")
         events = [e.event for e in self._log]
         if cursor is None:
             return events
         ids = [e.event_id for e in events]
-        if cursor not in ids:
-            raise ProviderError("no such event")
+        if self._take(Fault.LIST_EVENTS_CURSOR_EXPIRED) or cursor not in ids:
+            raise CursorExpired("the processor no longer keeps the catch-up cursor")
         return events[ids.index(cursor) + 1 :]
 
     def list_payouts(self, since: date) -> Iterable[PayoutSummary]:
-        self._calls.append("list_payouts")
+        self._enter("list_payouts")
         return [p.summary for p in self._payouts.values() if p.summary.arrival_date >= since]
 
     def list_payout_lines(self, payout_ref: str) -> Iterable[PayoutLine]:
-        self._calls.append("list_payout_lines")
+        self._enter("list_payout_lines")
         return [line.line(payout_ref) for line in self._lookup(self._payouts, payout_ref).lines]
 
     def detach_payment_method(self, ref: str) -> None:
-        self._calls.append("detach_payment_method")
+        """Repeating it is not an error; a method it never had is (Stripe's 404)."""
+        self._enter("detach_payment_method")
         method = self._methods.get(ref)
         if method is None:
-            self._methods[ref] = _Method(
-                ref, None, MethodKind.CARD, None, Funding.UNKNOWN, None, False
-            )
-            return
+            raise ProviderError("the processor has no such payment method")
         if method.attached:
             method.attached = False
             method.customer_ref = None
             self._emit("payment_method.detached", "payment_method", ref)
+
+    # --- internals: calls and faults ----------------------------------------------------------
+
+    def _take(self, fault: Fault) -> bool:
+        """Use up one of the calls ``fault`` was injected for, if any are left."""
+        left = self._faults.get(fault, 0)
+        if left:
+            self._faults[fault] = left - 1
+        return bool(left)
+
+    def _enter(self, name: str) -> None:
+        """Record a call that uses the key; a revoked key refuses it (Stripe's 401)."""
+        self._calls.append(name)
+        if self._take(Fault.KEY_REVOKED):
+            raise ProviderError("the processor refused the key (revoked)")
+
+    def _enter_fetch(self, name: str) -> None:
+        self._enter(name)
+        if self._take(Fault.FETCH_FAILS):
+            raise ProviderError("the processor could not answer the read")
+        if self._take(Fault.FETCH_GONE):
+            raise ObjectGone("the processor has no such object")
 
     # --- internals: scripts, keys, records ------------------------------------------------
 
@@ -679,7 +826,7 @@ class FakeProvider:
     def _lookup[T](table: Mapping[str, T], ref: str) -> T:
         found = table.get(ref)
         if found is None:
-            raise ProviderError("no such object at the processor")
+            raise ObjectGone("no such object at the processor")
         return found
 
     def _session(self, ref: str) -> _Checkout:
@@ -699,6 +846,8 @@ class FakeProvider:
         return session
 
     def _new_method(self, customer_ref: str, kind: MethodKind, script: ChargeScript) -> _Method:
+        """A method saved on a checkout page; a bank account awaits micro-deposits when
+        ``Fault.BANK_UNVERIFIED`` was injected."""
         bank = kind is MethodKind.BANK
         method = _Method(
             ref=_new_ref("pm"),
@@ -708,6 +857,7 @@ class FakeProvider:
             funding=Funding.UNKNOWN if bank else script.funding,
             mandate_ref=_new_ref("mandate") if bank else None,
             attached=True,
+            verified=not (bank and self._take(Fault.BANK_UNVERIFIED)),
         )
         self._methods[method.ref] = method
         return method
@@ -751,6 +901,7 @@ class FakeProvider:
             payment = existing
             payment.method, payment.script = method, script
             payment.failure_code = payment.processor_code = None
+            payment.succeeded_at = None
         else:
             payment = _Payment(
                 ref=_new_ref("pi"),
@@ -766,7 +917,10 @@ class FakeProvider:
             self._payments[payment.ref] = payment
         payment.charge_ref = _new_ref("ch")
         scenario = script.scenario
-        if scenario is Scenario.DECLINE:
+        if not method.verified:  # micro-deposits first: no money moves until then
+            payment.status = PaymentStatus.REQUIRES_ACTION
+            self._emit("payment_intent.requires_action", "payment_intent", payment.ref)
+        elif scenario is Scenario.DECLINE:
             code = script.failure_code or FailureCode.OTHER
             self._fail(payment, code, f"card_declined/{code.value}")
         elif scenario is Scenario.REQUIRES_ACTION:
@@ -783,9 +937,11 @@ class FakeProvider:
         return payment
 
     def _settle(self, payment: _Payment) -> None:
-        if payment.script.scenario is Scenario.BANK_FAILS:
+        if payment.script.scenario in _BANK_FAILURES:
             code = payment.script.failure_code or FailureCode.OTHER
             self._fail(payment, code, _NACHA.get(code, code.value))
+            if payment.script.scenario is Scenario.BANK_FAILS_BEFORE_SUCCESS:
+                self._failed_before_success(payment)
             self._checkout_event(payment, "checkout.session.async_payment_failed")
         else:
             self._succeed(payment)
@@ -795,6 +951,16 @@ class FakeProvider:
         if payment.checkout_ref is not None:
             self._emit(event_type, "checkout.session", payment.checkout_ref)
 
+    def _failed_before_success(self, payment: _Payment) -> None:
+        """Stripe's shape for a debit credited to the pending balance and then failed
+        (review P04-1): a credit and its reversal (``failure_balance_transaction``) in the
+        balance, netting to nothing, and ``charge.failed``. The payment stays ``failed``."""
+        # VERIFY-WITH-STRIPE: 1 - a debit failing before success books a credit and its
+        # reversal, and sends charge.failed.
+        self._line(PayoutLineCategory.CHARGE, payment.amount, 0, payment, payment.charge_ref)
+        self._line(PayoutLineCategory.RETURN, -payment.amount, 0, payment, payment.charge_ref)
+        self._charge_event("charge.failed", payment)
+
     def _fail(self, payment: _Payment, code: FailureCode, raw: str) -> None:
         payment.status = PaymentStatus.FAILED
         payment.failure_code, payment.processor_code = code, raw
@@ -803,6 +969,7 @@ class FakeProvider:
     def _succeed(self, payment: _Payment) -> None:
         script = payment.script
         payment.status = PaymentStatus.SUCCEEDED
+        payment.succeeded_at = self._clock.now()
         pct, fixed, cap = self._rates[payment.method.kind]
         fee = fee_for(payment.amount, pct, fixed, cap)
         self._emit("payment_intent.succeeded", "payment_intent", payment.ref)
@@ -816,6 +983,7 @@ class FakeProvider:
             Scenario.SUCCEEDS_THEN_DISPUTE_LOST: self._dispute,
             Scenario.SUCCEEDS_THEN_REFUNDED: self._refund,
             Scenario.SUCCEEDS_THEN_REFUND_FAILS: self._refund,
+            Scenario.SUCCEEDS_THEN_INQUIRY: self._inquiry,
         }.get(script.scenario)
         if follow_up is not None:
             self._later(script.delay, lambda: follow_up(payment))
@@ -850,12 +1018,15 @@ class FakeProvider:
         self._charge_event("charge.failed", payment)
 
     def _refund(self, payment: _Payment) -> None:
+        """A card refund succeeds at once; a bank refund is ``pending`` and succeeds (or, for
+        ``succeeds_then_refund_fails``, fails) ``delay`` later, as Stripe's do."""
         amount = payment.script.refund_cents or payment.amount
+        bank = payment.method.kind is MethodKind.BANK
         refund = RefundState(
             refund_ref=_new_ref("re"),
             payment_ref=payment.ref,
             amount_cents=amount,
-            status=RefundStatus.SUCCEEDED,
+            status=RefundStatus.PENDING if bank else RefundStatus.SUCCEEDED,
             created_at=self._clock.now(),
         )
         self._refunds[refund.refund_ref] = refund
@@ -864,10 +1035,18 @@ class FakeProvider:
         self._emit("refund.created", "refund", refund.refund_ref, payment_intent=payment.ref)
         if payment.script.scenario is Scenario.SUCCEEDS_THEN_REFUND_FAILS:
             self._later(payment.script.delay, lambda: self._refund_fails(payment, refund))
+        elif bank:
+            self._later(payment.script.delay, lambda: self._refund_settles(payment, refund))
+
+    def _refund_settles(self, payment: _Payment, refund: RefundState) -> None:
+        self._refunds[refund.refund_ref] = replace(refund, status=RefundStatus.SUCCEEDED)
+        self._emit("refund.updated", "refund", refund.refund_ref, payment_intent=payment.ref)
 
     def _refund_fails(self, payment: _Payment, refund: RefundState) -> None:
         self._refunds[refund.refund_ref] = replace(refund, status=RefundStatus.FAILED)
-        self._line(PayoutLineCategory.REFUND, refund.amount_cents, 0, payment, refund.refund_ref)
+        self._line(
+            PayoutLineCategory.REFUND_FAILURE, refund.amount_cents, 0, payment, refund.refund_ref
+        )
         self._emit("refund.failed", "refund", refund.refund_ref, payment_intent=payment.ref)
 
     def _dispute(self, payment: _Payment) -> None:
@@ -896,6 +1075,27 @@ class FakeProvider:
             )
             self._dispute_event("charge.dispute.funds_reinstated", closed)
         self._dispute_event("charge.dispute.closed", closed)
+
+    def _inquiry(self, payment: _Payment) -> None:
+        """An inquiry (Stripe ``warning_needs_response``): no money is taken, then it closes
+        without a chargeback (``warning_closed``, read as won with no funds moved)."""
+        dispute = DisputeState(
+            dispute_ref=_new_ref("du"),
+            payment_ref=payment.ref,
+            amount_cents=payment.amount,
+            status=DisputeStatus.INQUIRY,
+            created_at=self._clock.now(),
+            funds_withdrawn=False,
+        )
+        self._disputes[dispute.dispute_ref] = dispute
+        self._dispute_event("charge.dispute.created", dispute)
+
+        def close() -> None:
+            closed = replace(dispute, status=DisputeStatus.WON)
+            self._disputes[dispute.dispute_ref] = closed
+            self._dispute_event("charge.dispute.closed", closed)
+
+        self._later(payment.script.delay, close)
 
     def _dispute_event(self, event_type: str, dispute: DisputeState) -> None:
         self._emit(event_type, "dispute", dispute.dispute_ref, payment_intent=dispute.payment_ref)
@@ -948,6 +1148,9 @@ class FakeProvider:
     # --- internals: events --------------------------------------------------------------------
 
     def _emit(self, event_type: str, object_name: str, object_ref: str, **links: str) -> None:
+        self._emit_body(event_type, {"id": object_ref, "object": object_name, **links})
+
+    def _emit_body(self, event_type: str, data_object: dict[str, object]) -> str:
         now = self._clock.now()
         body = json.dumps(
             {
@@ -957,7 +1160,7 @@ class FakeProvider:
                 "created": int(now.timestamp()),
                 "livemode": self.livemode,
                 "account": self.account_ref,
-                "data": {"object": {"id": object_ref, "object": object_name, **links}},
+                "data": {"object": data_object},
             },
             sort_keys=True,
             separators=(",", ":"),
@@ -966,3 +1169,4 @@ class FakeProvider:
         record = _Event(event, body)
         self._log.append(record)
         self._undelivered.append(record)
+        return event.event_id

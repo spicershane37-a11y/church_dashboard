@@ -10,7 +10,8 @@ from typing import Any
 import pytest
 
 from giving.contracts.provider import ProviderObjectKind, WebhookRejected
-from giving.providers.events import parse_event_body
+from giving.providers import _json as j
+from giving.providers.events import event_from_listed_json, parse_event_body
 from tests.unit.providers import stripe_fixtures as fx
 
 K = ProviderObjectKind
@@ -34,7 +35,8 @@ def body(event: dict[str, Any]) -> bytes:
             K.PAYMENT,
             "pi_FAKE1",
         ),
-        ("charge.succeeded", {"id": "ch_FAKE1", "payment_intent": None}, K.OTHER, "ch_FAKE1"),
+        # Nothing we follow: "other", about the event itself (decision 31).
+        ("charge.succeeded", {"id": "ch_FAKE1", "payment_intent": None}, K.OTHER, "evt_FAKE001"),
         (
             "charge.dispute.created",
             {"id": "du_FAKE1", "payment_intent": "pi_FAKE1"},
@@ -50,9 +52,13 @@ def body(event: dict[str, Any]) -> bytes:
             K.PAYMENT_METHOD,
             "pm_FAKE1",
         ),
-        ("mandate.updated", {"id": "mandate_FAKE1"}, K.OTHER, "mandate_FAKE1"),
+        ("mandate.updated", {"id": "mandate_FAKE1"}, K.OTHER, "evt_FAKE001"),
         ("payout.paid", {"id": "po_FAKE1"}, K.PAYOUT, "po_FAKE1"),
-        ("customer.updated", {"id": "cus_FAKE1", "email": fx.EMAIL}, K.OTHER, "cus_FAKE1"),
+        ("customer.updated", {"id": "cus_FAKE1", "email": fx.EMAIL}, K.OTHER, "evt_FAKE001"),
+        # An object with no id (Stripe's Balance) never makes the event unreadable (P04-2).
+        ("balance.available", {"object": "balance", "available": []}, K.OTHER, "evt_FAKE001"),
+        ("payout.paid", {"object": "payout"}, K.OTHER, "evt_FAKE001"),
+        ("payout.paid", {"id": ""}, K.OTHER, "evt_FAKE001"),
     ],
 )
 def test_each_event_names_the_object_to_fetch(
@@ -95,8 +101,7 @@ def test_an_event_from_the_other_mode_is_refused() -> None:
         body({**fx.event("payout.paid", {"id": "po_FAKE1"}), "id": " evt_FAKE1"}),
         body({**fx.event("payout.paid", {"id": "po_FAKE1"}), "account": 5}),
         body({**fx.event("payout.paid", {"id": "po_FAKE1"}), "data": []}),
-        body(fx.event("payout.paid", {"object": "payout"})),
-        body(fx.event("payout.paid", {"id": ""})),
+        body(fx.event("payout.paid", {"id": 5})),
         body(fx.event("charge.updated", {"id": "ch_FAKE1", "payment_intent": 5})),
         body({"id": "evt_FAKE1", "object": "event", "type": "x", "data": {"object": {1: 2}}}),
     ],
@@ -107,3 +112,41 @@ def test_a_malformed_body_is_refused_and_not_quoted(raw: bytes) -> None:
     # Nothing of the body travels on in a traceback.
     assert raised.value.__cause__ is None
     assert raised.value.__context__ is None or raised.value.__suppress_context__
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        {**fx.event("payout.paid", {"id": "po_FAKE1"}), "data": []},
+        {**fx.event("payout.paid", {"id": "po_FAKE1"}), "object": "payout"},
+        {**fx.event("payout.paid", {"id": "po_FAKE1"}), "account": 5},
+        fx.event("charge.updated", {"id": "ch_FAKE1", "payment_intent": 5}),
+    ],
+)
+def test_a_listed_event_we_cannot_read_is_other_and_never_fails_its_page(
+    item: dict[str, Any],
+) -> None:
+    event = event_from_listed_json(item)
+    assert (event.object_kind, event.object_ref) == (K.OTHER, "evt_FAKE001")
+    assert (event.type, event.livemode) == (item["type"], False)
+    assert event.account_ref is None
+
+
+def test_a_listed_event_is_read_normally_when_it_can_be() -> None:
+    event = event_from_listed_json(fx.event("payout.paid", {"id": "po_FAKE1"}))
+    assert (event.object_kind, event.object_ref) == (K.PAYOUT, "po_FAKE1")
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        "evt_FAKE001",
+        {**fx.event("payout.paid", {"id": "po_FAKE1"}), "id": None},
+        {**fx.event("payout.paid", {"id": "po_FAKE1"}), "type": None, "data": []},
+        {**fx.event("payout.paid", {"id": "po_FAKE1"}), "created": "x", "data": []},
+        {**fx.event("payout.paid", {"id": "po_FAKE1"}), "livemode": None, "data": []},
+    ],
+)
+def test_a_listed_event_without_even_an_id_type_or_time_is_unusable(item: Any) -> None:
+    with pytest.raises(j.BadShape):
+        event_from_listed_json(item)

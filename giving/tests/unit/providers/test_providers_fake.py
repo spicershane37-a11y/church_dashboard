@@ -24,6 +24,7 @@ from giving.contracts.provider import (
     KeyKind,
     LookupResult,
     MethodKind,
+    ObjectGone,
     OutcomeUnknown,
     PaymentStatus,
     PayoutLineCategory,
@@ -334,8 +335,15 @@ def test_a_refund_that_fails_later(fake: FakeProvider, clock: FakeClock) -> None
     assert refund is not None
     assert refund.status is RefundStatus.FAILED
     lines = list(fake.list_payout_lines(fake.add_payout()))
-    refunds = [ln.gross_cents for ln in lines if ln.category is PayoutLineCategory.REFUND]
-    assert refunds == [-5000, 5000]
+    refunds = [
+        (ln.category, ln.gross_cents, ln.source_ref)
+        for ln in lines
+        if ln.category in {PayoutLineCategory.REFUND, PayoutLineCategory.REFUND_FAILURE}
+    ]
+    assert refunds == [
+        (PayoutLineCategory.REFUND, -5000, refund.refund_ref),
+        (PayoutLineCategory.REFUND_FAILURE, 5000, refund.refund_ref),  # contract-gaps 33
+    ]
 
 
 def test_a_refund_larger_than_the_payment_cannot_be_scripted(fake: FakeProvider) -> None:
@@ -412,10 +420,14 @@ def test_a_slow_answer_lands_later_and_a_replay_meanwhile_is_still_unknown(
     assert found.payment.payment_ref == replay.payment_ref
 
 
-def test_a_replay_with_other_parameters_is_refused(fake: FakeProvider) -> None:
-    fake.charge_saved(charge(), idempotency_key="k1")
-    with pytest.raises(ProviderError, match="different parameters"):
+def test_a_replay_with_other_parameters_is_unknown_because_the_first_did_run(
+    fake: FakeProvider,
+) -> None:
+    """Review P04-7: as StripeProvider reads Stripe's 400 idempotency_error."""
+    first = fake.charge_saved(charge(), idempotency_key="k1")
+    with pytest.raises(OutcomeUnknown, match="another request"):
         fake.charge_saved(charge(amount=5001), idempotency_key="k1")
+    assert fake.charge_saved(charge(), idempotency_key="k1") == first  # the key still holds it
 
 
 def test_a_key_is_forgotten_after_a_day_and_a_late_replay_charges_twice(
@@ -532,12 +544,11 @@ def test_a_detached_method_cannot_be_charged(fake: FakeProvider) -> None:
     assert state.customer_ref is None
 
 
-def test_detaching_a_method_never_seen_is_not_an_error_and_it_stays_unusable(
+def test_detaching_a_method_it_never_had_is_an_error_like_stripes_404(
     fake: FakeProvider,
 ) -> None:
-    fake.detach_payment_method("pm_FAKEGONE")
-    with pytest.raises(ProviderError):
-        fake.charge_saved(charge(method="pm_FAKEGONE"), idempotency_key="k1")
+    with pytest.raises(ProviderError, match="no such payment method"):
+        fake.detach_payment_method("pm_FAKEGONE")
     assert fake.take_events() == []
 
 
@@ -907,7 +918,7 @@ def test_an_account_without_a_secret_signs_nothing_verifiable(clock: FakeClock) 
 
 def test_unknown_objects_are_refused_and_other_events_fetch_nothing(fake: FakeProvider) -> None:
     for kind in [k for k in ProviderObjectKind if k is not ProviderObjectKind.OTHER]:
-        with pytest.raises(ProviderError):
+        with pytest.raises(ObjectGone):
             fake.fetch_event_object(ProviderEvent("evt_FAKE1", "x", kind, "x_FAKEGONE", False, NOW))
     other = fake.fetch_event_object(
         ProviderEvent("evt_FAKE1", "x", ProviderObjectKind.OTHER, "cus_FAKE1", False, NOW)
