@@ -2,39 +2,48 @@
 """``decide()``: the one place that says who may see and do what (decision D17, S4).
 
 Pure: no database, no clock, no input or output. It applies the rules of
-``contracts.authz.DecideFunction`` in the order that docstring gives:
+``contracts.authz.DecideFunction`` in the order that docstring gives, with two checks of its
+own (review authz F9, F10):
 
 1. a resource of another church is denied (``wrong_church``); a principal with no church
    is in no church, so it is denied too;
-2. a ``SYSTEM`` principal is allowed exactly ``SYSTEM_ACTIONS``, with no redaction and no
+2. the resource must be of a kind the action is about (``KINDS_BY_ACTION``): ``view_totals``
+   on a fund, or ``view_deposits`` on a gift, is ``not_permitted`` (F9);
+3. a ``SYSTEM`` principal is allowed exactly ``SYSTEM_ACTIONS``, with no redaction and no
    audit, and nothing else; no other principal is ever allowed those actions, whatever the
    church's policy says;
-3. the reviewer role holds nothing while ``reviewer_enabled`` is false;
-4. the action must be in the effective permissions of one of the principal's roles;
-5. own-record actions need ``resource.owner_giver_id == principal.giver_id`` (and a giver);
-6. ``REASON_REQUIRED`` actions need a reason code, and for a code in
+4. the reviewer role holds nothing while ``reviewer_enabled`` is false;
+5. the action must be in the effective permissions of one of the principal's roles;
+6. own-record actions need ``resource.owner_giver_id == principal.giver_id`` (and a giver);
+7. ``REASON_REQUIRED`` actions need a reason code, and for a code in
    ``REASON_NOTE_REQUIRED`` a note of at least ``MIN_REASON_LENGTH`` characters, not
    counting surrounding spaces;
-7. ``STEP_UP_REQUIRED`` actions need a fresh authenticator code.
+8. ``STEP_UP_REQUIRED`` actions need a fresh authenticator code;
+
+and, with 7 and 8: whenever the decision would show anything that names or singles out a
+giver (a name, an email, a giver id, a payment method or one person's amount) for an action
+that is not about the principal's own records, the principal must have given a reason and a
+fresh code, whatever the action (F10).
 
 An allowed decision says what must be withheld (``redact``) and whether the caller must
 write an audit entry (``must_audit``, for every action in ``AUDITED``).
 
 **Redaction (blind by default, PLAN 5.1 and 5.3).** Only two people ever see who a giver
 is or what one person gave: the giver, about their own records, and the steward, for the
-actions the church's policy gives the steward role. Everyone else gets ``REDACTED_FOR_OTHERS``
-withheld: name, email, the giver's id, the payment method and individual amounts. Two
-actions show one of those fields because the thing itself is that field, never a name:
+actions that open one giver's record (``IDENTITY_ACTIONS``) when the church's policy gives
+them to the steward role. Everyone else, and the steward doing anything else, gets
+``REDACTED_FOR_OTHERS`` withheld: name, email, the giver's id, the payment method and
+individual amounts. One action shows one of those fields because the thing itself is that
+field, never a name: ``export_audit_log`` shows giver ids (decision 19), because the export
+is the verifiable copy of the chain and the chain hashes the ids.
 
-* ``view_deposits`` shows individual amounts: the bookkeeper's deposit lines are amounts
-  with no names (``DEFAULT_PERMISSIONS`` notes); the giver's id stays withheld so a line
-  cannot be tied to a person.
-* ``export_audit_log`` shows giver ids: the export is the verifiable copy of the chain, and
-  the chain hashes the ids. They are random ids that name nobody outside the database.
+**Deposits (decision 13, review F2).** ``view_deposits`` withholds individual amounts from
+everyone: a deposit is shown as totals by fund (``authz.deposits``). Gift-by-gift lines are
+``view_deposit_lines``, the steward's alone.
 
-A ``totals`` resource is also withheld (``total_figure``) when its group of givers is below
-the church's ``small_group_threshold``, or when the caller did not say how big the group is
-(fail closed). Totals that could be worked out by subtraction are ``authz.totals``'s job.
+**Totals (decision 12, review F9).** Every ``view_totals`` decision withholds
+``total_figure``: no figure from a small group is ever shown, and the only way any total is
+shown is a published snapshot (``authz.totals``), whose cells are already protected.
 """
 
 from __future__ import annotations
@@ -76,10 +85,49 @@ REDACTED_FOR_OTHERS: Final[frozenset[Field]] = frozenset(
 """What everyone but the record's own giver and the steward has withheld."""
 
 SHOWN_BY_ACTION: Final[Mapping[Action, frozenset[Field]]] = {
-    Action.VIEW_DEPOSITS: frozenset({Field.INDIVIDUAL_AMOUNT}),
     Action.EXPORT_AUDIT_LOG: frozenset({Field.GIVER_ID}),
 }
-"""The few fields an action shows even to someone who is not the steward (module notes)."""
+"""The one field an action shows even to someone who is not the steward (module notes)."""
+
+IDENTITY_ACTIONS: Final[frozenset[Action]] = frozenset(
+    {
+        Action.LOOK_UP_GIVER,
+        Action.RESEND_STATEMENT,
+        Action.VIEW_DEPOSIT_LINES,
+        Action.EXPORT_CHURCH_DATA,
+    }
+)
+"""The actions that open one giver's record, or names: the steward sees identity only on
+these (decision 19: names in the church export only to the steward)."""
+
+_K = ResourceKind
+KINDS_BY_ACTION: Final[Mapping[Action, frozenset[ResourceKind]]] = {
+    Action.VIEW_OWN_GIVING: frozenset(
+        {_K.GIFT, _K.SCHEDULE, _K.PAYMENT_METHOD, _K.GIVER_RECORD, _K.STATEMENT}
+    ),
+    Action.MANAGE_OWN_GIVING: frozenset({_K.SCHEDULE, _K.PAYMENT_METHOD, _K.GIVER_RECORD}),
+    Action.VIEW_OWN_STATEMENTS: frozenset({_K.STATEMENT}),
+    Action.VIEW_TOTALS: frozenset({_K.TOTALS}),
+    Action.VIEW_DEPOSITS: frozenset({_K.DEPOSIT}),
+    Action.SIGN_OFF_MONTH: frozenset({_K.MONTH_SIGNOFF}),
+    Action.VIEW_RATE_STATE: frozenset({_K.RATE_STATE}),
+    Action.RECORD_RATE_DECISION: frozenset({_K.RATE_STATE}),
+    Action.LOOK_UP_GIVER: frozenset({_K.GIVER_RECORD}),
+    Action.RESEND_STATEMENT: frozenset({_K.STATEMENT}),
+    Action.VIEW_AUDIT_LOG: frozenset({_K.AUDIT_LOG}),
+    Action.EXPORT_AUDIT_LOG: frozenset({_K.AUDIT_LOG}),
+    Action.MANAGE_SETTINGS: frozenset({_K.SETTINGS}),
+    Action.MANAGE_FUNDS: frozenset({_K.FUND}),
+    Action.MANAGE_USERS: frozenset({_K.USER}),
+    Action.MANAGE_PROCESSOR: frozenset({_K.PROCESSOR_ACCOUNT}),
+    Action.OPERATE_SWITCHES: frozenset({_K.SWITCH}),
+    Action.EXPORT_CHURCH_DATA: frozenset({_K.CHURCH_EXPORT}),
+    Action.VIEW_DEPOSIT_LINES: frozenset({_K.DEPOSIT}),
+    Action.SETTLE_UNKNOWN: frozenset({_K.GIFT}),
+    Action.ACKNOWLEDGE_DEPOSIT_LINE: frozenset({_K.DEPOSIT}),
+    Action.SEND_MESSAGE: frozenset({_K.GIVER_RECORD, _K.USER}),
+}
+"""Which kinds of resource each action can be about (review F9). Anything else is denied."""
 
 
 def effective_roles(principal: Principal, policy: ChurchPolicy) -> frozenset[Role]:
@@ -104,7 +152,8 @@ def _deny(reason: DenyReason) -> Decision:
     return Decision(effect=Effect.DENY, deny_reason=reason)
 
 
-def _has_reason(principal: Principal) -> bool:
+def has_reason(principal: Principal) -> bool:
+    """The principal gave a reason ``decide`` accepts (rule 7)."""
     if principal.reason_code is None:
         return False
     if principal.reason_code not in REASON_NOTE_REQUIRED:
@@ -113,21 +162,15 @@ def _has_reason(principal: Principal) -> bool:
     return len(note) >= MIN_REASON_LENGTH
 
 
-def _redactions(
-    principal: Principal,
-    action: Action,
-    resource: Resource,
-    policy: ChurchPolicy,
-    holders: frozenset[Role],
-) -> frozenset[Field]:
-    own_record = action in OWN_RECORD_ACTIONS  # rule 5 has already checked the owner
-    sees_identity = own_record or Role.STEWARD in holders
+def _redactions(action: Action, holders: frozenset[Role]) -> frozenset[Field]:
+    own_record = action in OWN_RECORD_ACTIONS  # rule 6 has already checked the owner
+    steward = Role.STEWARD in holders and action in IDENTITY_ACTIONS
     redact: frozenset[Field] = frozenset()
-    if not sees_identity:
+    if not (own_record or steward):
         redact = REDACTED_FOR_OTHERS - SHOWN_BY_ACTION.get(action, frozenset())
-    if resource.kind is ResourceKind.TOTALS and (
-        resource.group_size is None or resource.group_size < policy.small_group_threshold
-    ):
+    if action is Action.VIEW_TOTALS:
+        # Only view_totals is about a totals resource (KINDS_BY_ACTION), so this covers every
+        # total whatever its group_size: no figure is shown but from a published snapshot.
         redact |= {Field.TOTAL_FIGURE}
     return redact
 
@@ -139,6 +182,9 @@ def decide(
     docstring). Implements ``contracts.authz.DecideFunction``."""
     if principal.tenant_id is None or principal.tenant_id != resource.tenant_id:
         return _deny(DenyReason.WRONG_CHURCH)
+
+    if resource.kind not in KINDS_BY_ACTION[action]:
+        return _deny(DenyReason.NOT_PERMITTED)
 
     if principal.kind is PrincipalKind.SYSTEM:
         if action in SYSTEM_ACTIONS:
@@ -155,23 +201,16 @@ def decide(
         )
         return _deny(DenyReason.REVIEWER_DISABLED if reviewer_would else DenyReason.NOT_PERMITTED)
 
-    if action in OWN_RECORD_ACTIONS and (
-        principal.giver_id is None or principal.giver_id != resource.owner_giver_id
-    ):
+    own = action in OWN_RECORD_ACTIONS
+    if own and (principal.giver_id is None or principal.giver_id != resource.owner_giver_id):
         return _deny(DenyReason.NOT_OWNER)
 
-    if action in REASON_REQUIRED and not _has_reason(principal):
+    redact = _redactions(action, holders)
+    shows_someone = not own and bool(REDACTED_FOR_OTHERS - redact)
+    if (action in REASON_REQUIRED or shows_someone) and not has_reason(principal):
         return _deny(DenyReason.REASON_REQUIRED)
 
-    if action in STEP_UP_REQUIRED and not principal.stepped_up:
+    if (action in STEP_UP_REQUIRED or shows_someone) and not principal.stepped_up:
         return _deny(DenyReason.STEP_UP_REQUIRED)
 
-    # FIX-PHASE(authz-audit): VIEW_DEPOSITS must stop showing individual amounts
-    # (decision 13, review F2); check the resource kind fits the action (review F9).
-    return mint_decision(
-        principal,
-        action,
-        resource,
-        redact=_redactions(principal, action, resource, policy, holders),
-        must_audit=action in AUDITED,
-    )
+    return mint_decision(principal, action, resource, redact=redact, must_audit=action in AUDITED)
