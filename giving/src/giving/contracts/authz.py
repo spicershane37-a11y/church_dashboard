@@ -92,6 +92,9 @@ STEP_UP_REQUIRED: Final[frozenset[Action]] = frozenset(
 
 MIN_REASON_LENGTH: Final = 10
 
+MIN_SMALL_GROUP_THRESHOLD: Final = 3
+"""A total from fewer givers than this is always hidden; no church policy can lower it."""
+
 AUDITED: Final[frozenset[Action]] = frozenset(Action) - OWN_RECORD_ACTIONS
 """Every allowed action by a church user is written to the church's audit log."""
 
@@ -273,8 +276,9 @@ class ChurchPolicy:
     ``widen`` and ``narrow`` change the default table role by role: effective permissions
     are ``(DEFAULT_PERMISSIONS[role] | widen[role]) - narrow[role]``. The ``giver`` role can
     never be widened beyond ``OWN_RECORD_ACTIONS``. ``small_group_threshold``: a total from
-    fewer givers than this is hidden (default 3; 1 turns hiding off and must be the church's
-    written choice). ``signoffs_required``: how many different people sign each month.
+    fewer givers than this is hidden (default 3, the floor: a church may raise it but never
+    lower it below ``MIN_SMALL_GROUP_THRESHOLD``; decision D26, the database checks it too).
+    ``signoffs_required``: how many different people sign each month.
     """
 
     widen: Mapping[Role, frozenset[Action]] = field(default_factory=dict)
@@ -286,8 +290,8 @@ class ChurchPolicy:
     def __post_init__(self) -> None:
         if not self.widen.get(Role.GIVER, frozenset()) <= OWN_RECORD_ACTIONS:
             raise InvalidInput("the giver role can only ever act on the giver's own records")
-        if not 1 <= self.small_group_threshold <= 100:
-            raise InvalidInput("small_group_threshold must be from 1 to 100")
+        if not MIN_SMALL_GROUP_THRESHOLD <= self.small_group_threshold <= 100:
+            raise InvalidInput("small_group_threshold must be from 3 to 100")
         if not 1 <= self.signoffs_required <= 5:
             raise InvalidInput("signoffs_required must be from 1 to 5")
 

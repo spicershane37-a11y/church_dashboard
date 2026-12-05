@@ -213,6 +213,8 @@ def test_a_policy_widens_and_narrows_role_by_role() -> None:
     [
         {"widen": {Role.GIVER: frozenset({Action.VIEW_TOTALS})}},
         {"small_group_threshold": 0},
+        {"small_group_threshold": 2},
+        {"small_group_threshold": 101},
         {"signoffs_required": 0},
         {"signoffs_required": 6},
     ],
