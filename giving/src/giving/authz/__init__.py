@@ -2,6 +2,7 @@
 """The single decision point for who may see what (P10; decision D17, S4, PLAN part 5).
 
 ``decide``          the decision itself (``contracts.authz.DecideFunction``), pure
+``protect_totals``  small-group hiding that subtraction cannot undo
 """
 
 from giving.authz.decide import (
@@ -11,5 +12,16 @@ from giving.authz.decide import (
     effective_roles,
     roles_holding,
 )
+from giving.authz.totals import Hidden, ProtectedTotals, TotalsNode, protect_totals
 
-__all__ = ["REDACTED_FOR_OTHERS", "SHOWN_BY_ACTION", "decide", "effective_roles", "roles_holding"]
+__all__ = [
+    "REDACTED_FOR_OTHERS",
+    "SHOWN_BY_ACTION",
+    "Hidden",
+    "ProtectedTotals",
+    "TotalsNode",
+    "decide",
+    "effective_roles",
+    "protect_totals",
+    "roles_holding",
+]
