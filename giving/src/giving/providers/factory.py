@@ -2,9 +2,13 @@
 """``ProviderFactory``: a church's processor account turned into a ``PaymentProvider``.
 
 This is the only code that opens a church's sealed key and webhook secret
-(ENGINEERING-STANDARDS S7). Each time it does, it writes ``provider.key_opened`` to that
-church's audit log in the caller's transaction, so the opening and the work it was for
-commit or roll back together.
+(ENGINEERING-STANDARDS S7). Each time it binds an account to act (``provider_for``,
+``provider_for_account``), it writes ``provider.key_opened`` to that church's audit log in
+the caller's transaction, so the opening and the work it was for commit or roll back
+together; the data names the account, the processor, the mode, the sealed key's version
+and the purpose it was sealed for (``contracts.audit.AUDIT_ACTIONS``, review P04-3).
+``verifier_for_account`` opens only the webhook secret, to check a signature, and writes
+nothing (decision 32): an unsigned post can neither open the key nor grow the audit log.
 
 Every key is checked again as it is opened (``keys.check_api_key``): a full-power ``sk_``
 key, or a key of the wrong mode, that reached the database by any road is refused here too.
@@ -17,21 +21,30 @@ factory built without a registry refuses fake accounts.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
 from typing import Any, Final
 
 from giving.contracts.audit import AuditFunction, SubjectRef
 from giving.contracts.authz import Principal, PrincipalKind
-from giving.contracts.provider import BoundProvider, PaymentProvider
+from giving.contracts.provider import (
+    BoundProvider,
+    PaymentProvider,
+    ProviderEvent,
+    WebhookVerifier,
+)
 from giving.contracts.states import ProcessorName, ProviderAccountStatus, ProviderMode
 from giving.contracts.vault import KeyVault, OpenFunction, Sealed, SealPurpose
 from giving.core.clock import Clock
 from giving.core.errors import ConfigError, InvalidInput, NotFound, SwitchedOff
 from giving.core.ids import ProviderAccountId, TenantId
 from giving.db.pool import Conn
+from giving.providers import signature
+from giving.providers.accounts import church_of
+from giving.providers.events import parse_event_body
 from giving.providers.fake import FakeProvider
 from giving.providers.keys import check_api_key
-from giving.providers.stripe_api import LibraryStripeApi, StripeApi
+from giving.providers.stripe_api import LibraryStripeApi, StripeApi, quiet_stripe_logs
 from giving.providers.stripe_provider import StripeProvider
 
 KEY_OPENED: Final = "provider.key_opened"
@@ -43,6 +56,21 @@ _SELECT = (
 )
 
 type StripeApiFor = Callable[[str], StripeApi]
+
+
+@dataclass(frozen=True, slots=True)
+class SignatureVerifier:
+    """``contracts.provider.WebhookVerifier`` for one account: Stripe's signature scheme
+    (both processors use it) with the account's webhook secret, and the event read from the
+    verified body. It holds no API key and writes nothing."""
+
+    secret: str | None = field(repr=False)
+    livemode: bool
+    clock: Clock
+
+    def verify_webhook(self, raw_body: bytes, headers: Mapping[str, str]) -> ProviderEvent:
+        signature.verify(raw_body, headers, self.secret, now=self.clock.now())
+        return parse_event_body(raw_body, livemode=self.livemode)
 
 
 class FakeProviderRegistry:
@@ -62,12 +90,16 @@ class FakeProviderRegistry:
         account_ref: str | None,
     ) -> FakeProvider:
         key = (tenant_id, account_id)
-        if key not in self._providers:
+        existing = self._providers.get(key)
+        if existing is None:
             self._providers[key] = FakeProvider(
                 self._clock,
                 account_ref=account_ref or f"acct_FAKE{account_id.hex[:12]}",
                 webhook_secret=webhook_secret,
             )
+        elif existing._webhook_secret is None:
+            # The secret was stored after the account was first opened (contract-gaps 14).
+            existing._webhook_secret = webhook_secret
         return self._providers[key]
 
     def get(self, tenant_id: TenantId, account_id: ProviderAccountId) -> FakeProvider:
@@ -75,10 +107,9 @@ class FakeProviderRegistry:
         return self._providers[(tenant_id, account_id)]
 
 
-# FIX-PHASE(providers): implement ProviderFactory.verifier_for_account (no key opened, nothing
-#   audited; decision 32) and accounts_to_visit; set the stripe logger to WARNING (decision 30).
 class DefaultProviderFactory:
-    """``contracts.provider.ProviderFactory``. Built once at start-up."""
+    """``contracts.provider.ProviderFactory``. Built once at start-up; building it fixes the
+    ``stripe`` library's logger at WARNING (decision 30)."""
 
     def __init__(
         self,
@@ -96,6 +127,7 @@ class DefaultProviderFactory:
         self._clock = clock
         self._fakes = fakes
         self._stripe_api_for = stripe_api_for
+        quiet_stripe_logs()
 
     def provider_for(self, tenant_id: TenantId, conn: Conn) -> BoundProvider:
         row = conn.execute(
@@ -113,25 +145,55 @@ class DefaultProviderFactory:
             raise NotFound("no such processor account")
         return self._bind(tenant_id, conn, row)
 
+    def verifier_for_account(
+        self, tenant_id: TenantId, conn: Conn, account_id: ProviderAccountId
+    ) -> WebhookVerifier:
+        row = conn.execute(
+            "select mode, webhook_secret_sealed from provider_accounts"
+            " where tenant_id = %s and id = %s",
+            (tenant_id, account_id),
+        ).fetchone()
+        if row is None:
+            raise NotFound("no such processor account")
+        raw_mode, secret_sealed = row
+        secret = self._open_secret(tenant_id, conn, secret_sealed)
+        return SignatureVerifier(
+            secret=secret, livemode=ProviderMode(raw_mode) is ProviderMode.LIVE, clock=self._clock
+        )
+
+    def accounts_to_visit(self, conn: Conn) -> list[ProviderAccountId]:
+        rows = conn.execute(
+            "select id from provider_accounts where tenant_id = %s and status <> %s"
+            " order by created_at, id",
+            (church_of(conn), ProviderAccountStatus.PENDING.value),
+        ).fetchall()
+        return [ProviderAccountId(r[0]) for r in rows]
+
+    def _open_secret(self, tenant_id: TenantId, conn: Conn, sealed: object) -> str | None:
+        if sealed is None:
+            return None
+        return self._open_text(tenant_id, conn, sealed, SealPurpose.PROVIDER_WEBHOOK_SIGNING_KEY)
+
     def _bind(self, tenant_id: TenantId, conn: Conn, row: tuple[Any, ...]) -> BoundProvider:
         raw_id, raw_processor, raw_mode, _status, key_sealed, secret_sealed, account_ref = row
         account_id = ProviderAccountId(raw_id)
         processor = ProcessorName(raw_processor)
         mode = ProviderMode(raw_mode)
+        key_version = self._key_version(key_sealed)
         api_key = self._open_text(tenant_id, conn, key_sealed, SealPurpose.PROVIDER_API_KEY)
-        secret = (
-            None
-            if secret_sealed is None
-            else self._open_text(
-                tenant_id, conn, secret_sealed, SealPurpose.PROVIDER_WEBHOOK_SIGNING_KEY
-            )
-        )
+        secret = self._open_secret(tenant_id, conn, secret_sealed)
         self._audit(
             conn,
             actor=Principal(kind=PrincipalKind.SYSTEM, tenant_id=tenant_id, label=ACTOR_LABEL),
             action=KEY_OPENED,
             subject=SubjectRef(kind="provider_account", id=str(account_id)),
-            data={"processor": processor.value, "mode": mode.value},
+            data={
+                "provider_account_id": str(account_id),
+                "processor": processor.value,
+                "mode": mode.value,
+                "key_version": key_version,
+                "purpose": SealPurpose.PROVIDER_API_KEY.value,
+            },
             occurred_at=self._clock.now(),
             vault=self._vault,
         )
@@ -156,6 +218,13 @@ class DefaultProviderFactory:
         return BoundProvider(
             account_id=account_id, processor=processor, mode=mode, provider=provider
         )
+
+    @staticmethod
+    def _key_version(sealed: object) -> int:
+        """The church data-key version the API key is sealed under (for the audit entry)."""
+        if not isinstance(sealed, bytes | memoryview):
+            raise InvalidInput("a sealed value is missing")
+        return Sealed.decode(bytes(sealed)).key_version
 
     def _open_text(
         self, tenant_id: TenantId, conn: Conn, sealed: object, purpose: SealPurpose

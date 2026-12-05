@@ -1,26 +1,21 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Processor accounts and the factory, against the real schema as ``giving_app``.
-
-P02's vault and P10's audit writer are not merged yet, so this file uses small in-test
-stand-ins with the contracts' signatures: an AES-GCM ``seal``/``open_sealed`` bound to the
-church and purpose (as the contract demands), and an audit writer that records its calls.
-"""
+"""Processor accounts and the factory, against the real schema as ``giving_app`` and the real
+neighbours (DECISIONS-AFTER-REVIEW R6): P02's ``seal``/``open_sealed`` under a real
+``LocalKeyVault`` with the church's own data keys, P10's ``AuditWriter``, P01's ``Tenancy`` and
+P11's ``Outbox``, all from ``tests/fixtures/real_stack.py``. Phase 1 used stand-ins here and
+missed that the real audit writer refused the key-opened entry (review P04-3)."""
 
 from __future__ import annotations
 
-import hashlib
 import json
-from collections.abc import Mapping
-from dataclasses import dataclass, field, replace
-from datetime import datetime, timedelta
+from dataclasses import dataclass, replace
+from datetime import timedelta
 from typing import Any
 
 import psycopg
 import pytest
-from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from giving.contracts.audit import JsonValue, SubjectRef
-from giving.contracts.authz import Principal, PrincipalKind
+from giving.contracts.authz import PrincipalKind
 from giving.contracts.provider import (
     Capabilities,
     KeyKind,
@@ -28,25 +23,29 @@ from giving.contracts.provider import (
     SavedChargeRequest,
     WebhookRejected,
 )
-from giving.contracts.states import ProcessorName, ProviderMode
-from giving.contracts.vault import KeyVault, Sealed, SealPurpose, WrappedKey, aad_for
+from giving.contracts.states import ProcessorName, ProviderMode, TenantStatus
+from giving.contracts.vault import Sealed, SealPurpose
 from giving.core.clock import FakeClock
 from giving.core.errors import ConfigError, Conflict, InvalidInput, NotFound, SwitchedOff
-from giving.core.ids import ProviderAccountId, TenantId, new_uuid
+from giving.core.ids import ProviderAccountId, TenantId, UserId, new_uuid
 from giving.core.money import Cents
-from giving.db.pool import Conn, Pool
+from giving.db.pool import Pool
 from giving.db.tx import service_tx, tenant_tx
 from giving.providers.accounts import ProviderAccounts, church_of
-from giving.providers.factory import KEY_OPENED, DefaultProviderFactory, FakeProviderRegistry
+from giving.providers.factory import KEY_OPENED, DefaultProviderFactory, SignatureVerifier
 from giving.providers.fake import FakeProvider, safe_capabilities
+from giving.providers.probe import ROUTE_PROBES
+from giving.providers.stripe_api import LibraryStripeApi
 from giving.providers.stripe_provider import StripeProvider
+from giving.vault import ensure_church_keys, open_sealed, seal
 from tests.fixtures.factories import (
     make_church,
     prepare_for_activation,
     restricted_key,
     webhook_secret,
 )
-from tests.unit.providers.stub_http import StubHttp
+from tests.fixtures.real_stack import RealStack, ready_church
+from tests.unit.providers.stub_http import StubHttp, error
 
 pytestmark = pytest.mark.db
 
@@ -54,86 +53,19 @@ KEY = restricted_key(1)
 SECRET = webhook_secret(1)
 
 
-# --- Stand-ins for P02 and P10 -----------------------------------------------------------------
-
-
-class NoVault:
-    """The functions below never ask the vault for anything; it is only passed along."""
-
-    def wrap(self, data_key: bytes, tenant_id: TenantId) -> WrappedKey:  # pragma: no cover
-        raise AssertionError
-
-    def unwrap(self, wrapped: WrappedKey, tenant_id: TenantId) -> bytes:  # pragma: no cover
-        raise AssertionError
-
-    def service_mac(self, message: bytes) -> bytes:  # pragma: no cover
-        raise AssertionError
-
-
-def _key(tenant_id: TenantId) -> bytes:
-    return hashlib.sha256(b"FAKE-test-seal-key|" + tenant_id.bytes).digest()
-
-
-def seal(
-    plaintext: bytes, *, tenant_id: TenantId, purpose: SealPurpose, vault: KeyVault, conn: Conn
-) -> Sealed:
-    nonce = hashlib.sha256(plaintext + purpose.value.encode()).digest()[:12]
-    data = AESGCM(_key(tenant_id)).encrypt(nonce, plaintext, aad_for(tenant_id, purpose, 1))
-    return Sealed(key_version=1, nonce=nonce, ciphertext=data)
-
-
-def open_sealed(
-    sealed: Sealed, *, tenant_id: TenantId, purpose: SealPurpose, vault: KeyVault, conn: Conn
-) -> bytes:
-    return AESGCM(_key(tenant_id)).decrypt(
-        sealed.nonce, sealed.ciphertext, aad_for(tenant_id, purpose, sealed.key_version)
-    )
-
-
-@dataclass
-class AuditLog:
-    entries: list[dict[str, Any]] = field(default_factory=list)
-
-    def __call__(
-        self,
-        conn: Conn,
-        *,
-        actor: Principal,
-        action: str,
-        subject: SubjectRef,
-        data: Mapping[str, JsonValue],
-        occurred_at: datetime,
-        vault: KeyVault,
-    ) -> int:
-        self.entries.append(
-            {
-                "actor": actor,
-                "action": action,
-                "subject": subject,
-                "data": dict(data),
-                "at": occurred_at,
-            }
-        )
-        return len(self.entries)
-
-
 @dataclass
 class World:
+    stack: RealStack
     pool: Pool
     clock: FakeClock
-    audit: AuditLog
-    fakes: FakeProviderRegistry
     factory: DefaultProviderFactory
     accounts: ProviderAccounts
     stubs: dict[str, StubHttp]
 
 
 @pytest.fixture
-def world(app_pool: Pool, clock: FakeClock) -> World:
-    from giving.providers.stripe_api import LibraryStripeApi
-
-    audit = AuditLog()
-    fakes = FakeProviderRegistry(clock)
+def world(real_stack: RealStack) -> World:
+    stack = real_stack
     stubs: dict[str, StubHttp] = {}
 
     def stripe_api_for(api_key: str) -> LibraryStripeApi:
@@ -141,15 +73,29 @@ def world(app_pool: Pool, clock: FakeClock) -> World:
         return LibraryStripeApi.for_key(api_key, http_client=stubs[api_key])
 
     factory = DefaultProviderFactory(
-        vault=NoVault(),
+        vault=stack.vault,
         open_sealed=open_sealed,
-        audit=audit,
-        clock=clock,
-        fakes=fakes,
+        audit=stack.audit,
+        clock=stack.clock,
+        fakes=stack.fakes,
         stripe_api_for=stripe_api_for,
     )
-    accounts = ProviderAccounts(vault=NoVault(), seal=seal, factory=factory)
-    return World(app_pool, clock, audit, fakes, factory, accounts, stubs)
+    accounts = ProviderAccounts(
+        vault=stack.vault,
+        seal=seal,
+        factory=factory,
+        tenancy=stack.tenancy,
+        enqueue_email=stack.outbox,
+    )
+    return World(stack, stack.pool, stack.clock, factory, accounts, stubs)
+
+
+def new_church(world: World) -> TenantId:
+    """A pending church with its first data keys (decision 26), as the operator makes it."""
+    church = make_church(world.pool, world.clock)
+    with tenant_tx(world.pool, church.tenant_id) as conn:
+        ensure_church_keys(conn, church.tenant_id, vault=world.stack.vault, at=world.clock.now())
+    return church.tenant_id
 
 
 def a_charge() -> SavedChargeRequest:
@@ -171,6 +117,7 @@ def add(
     processor: ProcessorName = ProcessorName.FAKE,
     mode: ProviderMode = ProviderMode.TEST,
     key: str = KEY,
+    secret: str | None = SECRET,
 ) -> ProviderAccountId:
     with tenant_tx(world.pool, tenant_id) as conn:
         return world.accounts.add_account(
@@ -178,7 +125,7 @@ def add(
             processor=processor,
             mode=mode,
             api_key=key,
-            webhook_secret=SECRET,
+            webhook_secret=secret,
             at=world.clock.now(),
         )
 
@@ -197,28 +144,50 @@ def activate(world: World, tenant_id: TenantId, account_id: ProviderAccountId) -
         return world.accounts.probe_and_activate(conn, account_id, at=world.clock.now())
 
 
+def audit_rows(world: World, tenant_id: TenantId) -> list[dict[str, Any]]:
+    """The church's audit log as the real writer stored it."""
+    with tenant_tx(world.pool, tenant_id) as conn:
+        rows = conn.execute(
+            "select action, actor_kind, actor_id, subject_kind, subject_id, data"
+            " from audit_log order by seq"
+        ).fetchall()
+    keys = ("action", "actor_kind", "actor_id", "subject_kind", "subject_id", "data")
+    return [dict(zip(keys, (*r[:5], json.loads(r[5])), strict=True)) for r in rows]
+
+
+def key_openings(world: World, tenant_id: TenantId) -> list[dict[str, Any]]:
+    return [r for r in audit_rows(world, tenant_id) if r["action"] == KEY_OPENED]
+
+
+def fake_of(world: World, tenant_id: TenantId, account_id: ProviderAccountId) -> FakeProvider:
+    return world.stack.fakes.provider(
+        tenant_id, account_id, webhook_secret=SECRET, account_ref=None
+    )
+
+
 # --- Adding an account ---------------------------------------------------------------------------
 
 
 def test_an_added_account_is_pending_with_its_key_and_secret_sealed(world: World) -> None:
-    church = make_church(world.pool, world.clock)
-    account_id = add(world, church.tenant_id)
-    stored = row(world, church.tenant_id, account_id)
+    tenant_id = new_church(world)
+    account_id = add(world, tenant_id)
+    stored = row(world, tenant_id, account_id)
     assert (stored["status"], stored["processor"], stored["mode"]) == ("pending", "fake", "test")
     assert stored["capabilities"] == {}
     assert stored["capabilities_probed_at"] is None
     assert stored["credential_version"] == 1
     assert KEY.encode() not in bytes(stored["key_sealed"])
     assert SECRET.encode() not in bytes(stored["webhook_secret_sealed"])
-    opened = open_sealed(
-        Sealed.decode(bytes(stored["key_sealed"])),
-        tenant_id=church.tenant_id,
-        purpose=SealPurpose.PROVIDER_API_KEY,
-        vault=NoVault(),
-        conn=None,
-    )  # type: ignore[arg-type]
+    with tenant_tx(world.pool, tenant_id) as conn:
+        opened = open_sealed(
+            Sealed.decode(bytes(stored["key_sealed"])),
+            tenant_id=tenant_id,
+            purpose=SealPurpose.PROVIDER_API_KEY,
+            vault=world.stack.vault,
+            conn=conn,
+        )
     assert opened == KEY.encode()
-    assert world.audit.entries == []  # adding opens nothing
+    assert key_openings(world, tenant_id) == []  # adding opens nothing
 
 
 @pytest.mark.parametrize(
@@ -234,30 +203,23 @@ def test_an_added_account_is_pending_with_its_key_and_secret_sealed(world: World
 def test_an_unsafe_or_mismatched_key_is_never_stored(
     world: World, processor: ProcessorName, mode: ProviderMode, key: str
 ) -> None:
-    church = make_church(world.pool, world.clock)
+    tenant_id = new_church(world)
     with pytest.raises(InvalidInput) as raised:
-        add(world, church.tenant_id, processor=processor, mode=mode, key=key)
+        add(world, tenant_id, processor=processor, mode=mode, key=key)
     assert key not in str(raised.value)
-    with tenant_tx(world.pool, church.tenant_id) as conn:
+    with tenant_tx(world.pool, tenant_id) as conn:
         assert conn.execute("select count(*) from provider_accounts").fetchone() == (0,)
 
 
 def test_a_malformed_webhook_secret_is_refused(world: World) -> None:
-    church = make_church(world.pool, world.clock)
-    with tenant_tx(world.pool, church.tenant_id) as conn, pytest.raises(InvalidInput):
-        world.accounts.add_account(
-            conn,
-            processor=ProcessorName.FAKE,
-            mode=ProviderMode.TEST,
-            api_key=KEY,
-            webhook_secret="FAKE",
-            at=world.clock.now(),
-        )
+    tenant_id = new_church(world)
+    with pytest.raises(InvalidInput):
+        add(world, tenant_id, secret="FAKE")
 
 
 def test_accounts_are_managed_only_inside_one_churchs_transaction(world: World) -> None:
-    make_church(world.pool, world.clock)
-    make_church(world.pool, world.clock)
+    new_church(world)
+    new_church(world)
     with service_tx(world.pool) as conn:
         with pytest.raises(InvalidInput, match="one church"):
             church_of(conn)
@@ -272,39 +234,161 @@ def test_accounts_are_managed_only_inside_one_churchs_transaction(world: World) 
             )
 
 
+# --- The webhook secret comes later (contract-gaps 14) -------------------------------------------
+
+
+def test_an_account_can_be_added_before_its_webhook_secret_exists(world: World) -> None:
+    tenant_id = new_church(world)
+    account_id = add(world, tenant_id, secret=None)
+    assert row(world, tenant_id, account_id)["webhook_secret_sealed"] is None
+    with pytest.raises(Conflict, match="webhook signing secret"):
+        activate(world, tenant_id, account_id)
+    assert key_openings(world, tenant_id) == []  # nothing was opened or probed
+    with tenant_tx(world.pool, tenant_id) as conn:
+        world.accounts.set_webhook_secret(conn, account_id, SECRET, at=world.clock.now())
+    assert activate(world, tenant_id, account_id).is_usable()
+    assert row(world, tenant_id, account_id)["status"] == "active"
+
+
+def test_the_secret_is_sealed_and_then_checks_signatures(world: World) -> None:
+    tenant_id = new_church(world)
+    account_id = add(world, tenant_id, secret=None)
+    with tenant_tx(world.pool, tenant_id) as conn:  # opened once before the secret exists
+        world.factory.provider_for_account(tenant_id, conn, account_id)
+    with tenant_tx(world.pool, tenant_id) as conn:
+        world.accounts.set_webhook_secret(conn, account_id, SECRET, at=world.clock.now())
+    stored = row(world, tenant_id, account_id)
+    assert SECRET.encode() not in bytes(stored["webhook_secret_sealed"])
+    with tenant_tx(world.pool, tenant_id) as conn:
+        provider = world.factory.provider_for_account(tenant_id, conn, account_id).provider
+    assert isinstance(provider, FakeProvider)
+    provider.charge_saved(a_charge(), idempotency_key="k1")
+    [delivery] = provider.take_events()
+    assert provider.verify_webhook(delivery.body, delivery.headers).type
+    with tenant_tx(world.pool, tenant_id) as conn:
+        verifier = world.factory.verifier_for_account(tenant_id, conn, account_id)
+    assert verifier.verify_webhook(delivery.body, delivery.headers).type
+
+
+def test_the_secret_is_set_once_and_only_while_pending(world: World) -> None:
+    tenant_id = new_church(world)
+    account_id = add(world, tenant_id, secret=None)
+    with tenant_tx(world.pool, tenant_id) as conn:
+        world.accounts.set_webhook_secret(conn, account_id, SECRET, at=world.clock.now())
+    with tenant_tx(world.pool, tenant_id) as conn, pytest.raises(Conflict):
+        world.accounts.set_webhook_secret(conn, account_id, webhook_secret(2), at=world.clock.now())
+    activated = add(world, tenant_id, secret=None)
+    with tenant_tx(world.pool, tenant_id) as conn:
+        world.accounts.set_webhook_secret(conn, activated, SECRET, at=world.clock.now())
+    activate(world, tenant_id, activated)
+    with tenant_tx(world.pool, tenant_id) as conn, pytest.raises(Conflict):
+        world.accounts.set_webhook_secret(conn, activated, SECRET, at=world.clock.now())
+
+
+def test_a_bad_secret_or_another_churchs_account_is_refused(world: World) -> None:
+    mine, theirs = new_church(world), new_church(world)
+    their_account = add(world, theirs, secret=None)
+    with tenant_tx(world.pool, mine) as conn, pytest.raises(NotFound):
+        world.accounts.set_webhook_secret(conn, their_account, SECRET, at=world.clock.now())
+    with tenant_tx(world.pool, theirs) as conn, pytest.raises(InvalidInput):
+        world.accounts.set_webhook_secret(conn, their_account, "FAKE", at=world.clock.now())
+    assert row(world, theirs, their_account)["webhook_secret_sealed"] is None
+
+
+def test_the_database_refuses_an_active_account_without_a_secret(world: World) -> None:
+    """The protection behind the Conflict above (migration 0002)."""
+    tenant_id = new_church(world)
+    account_id = add(world, tenant_id, secret=None)
+    with (
+        pytest.raises(psycopg.errors.CheckViolation),
+        tenant_tx(world.pool, tenant_id) as conn,
+    ):
+        conn.execute(
+            "update provider_accounts set status = 'active', capabilities = %s,"
+            " capabilities_probed_at = now() where id = %s",
+            (json.dumps(safe_capabilities().to_json()), account_id),
+        )
+
+
 # --- Probing and activating ----------------------------------------------------------------------
 
 
-def test_a_safe_account_is_probed_activated_and_the_opening_logged(world: World) -> None:
-    church = make_church(world.pool, world.clock)
-    account_id = add(world, church.tenant_id)
+def test_a_safe_account_is_probed_activated_and_the_opening_logged_by_the_real_writer(
+    world: World,
+) -> None:
+    """Review P04-3: the entry names the account, key version and purpose, and P10's real
+    ``AuditWriter`` accepts it."""
+    tenant_id = new_church(world)
+    account_id = add(world, tenant_id)
     world.clock.advance(timedelta(minutes=1))
-    caps = activate(world, church.tenant_id, account_id)
+    caps = activate(world, tenant_id, account_id)
     assert caps == safe_capabilities()
-    stored = row(world, church.tenant_id, account_id)
+    stored = row(world, tenant_id, account_id)
     assert stored["status"] == "active"
     assert Capabilities.from_json(stored["capabilities"]) == caps
     assert stored["capabilities_probed_at"] == world.clock.now()
     assert stored["updated_at"] == world.clock.now()
-    [entry] = world.audit.entries
-    assert entry["action"] == KEY_OPENED == "provider.key_opened"
-    assert entry["subject"] == SubjectRef("provider_account", str(account_id))
-    assert entry["actor"].kind is PrincipalKind.SYSTEM
-    assert entry["actor"].tenant_id == church.tenant_id
-    assert entry["data"] == {"processor": "fake", "mode": "test"}
-    assert world.fakes.get(church.tenant_id, account_id).calls == ["probe_capabilities"]
+    [entry] = key_openings(world, tenant_id)
+    assert (entry["subject_kind"], entry["subject_id"]) == ("provider_account", str(account_id))
+    assert (entry["actor_kind"], entry["actor_id"]) == (PrincipalKind.SYSTEM.value, "providers")
+    assert entry["data"] == {
+        "provider_account_id": str(account_id),
+        "processor": "fake",
+        "mode": "test",
+        "key_version": Sealed.decode(bytes(stored["key_sealed"])).key_version,
+        "purpose": "provider.api_key",
+    }
+    assert world.stack.fakes.get(tenant_id, account_id).calls == ["probe_capabilities"]
+
+
+def test_the_probed_account_id_is_stored(world: World) -> None:
+    """Contract-gaps 72."""
+    tenant_id = new_church(world)
+    account_id = add(world, tenant_id)
+    activate(world, tenant_id, account_id)
+    expected = world.stack.fakes.get(tenant_id, account_id).account_ref
+    assert row(world, tenant_id, account_id)["account_ref"] == expected
+
+
+def test_the_probe_runs_with_the_account_row_unlocked(world: World) -> None:
+    """Review P04-16: the probe's network calls happen before the row is locked (the lock is
+    taken afterwards, and the status checked again under it)."""
+    tenant_id = new_church(world)
+    account_id = add(world, tenant_id)
+    fake = fake_of(world, tenant_id, account_id)
+    probe = fake.probe_capabilities
+    seen: list[bool] = []
+
+    def probe_while_trying_the_lock() -> Capabilities:
+        with world.pool.connection() as other, other.transaction():
+            other.execute(
+                "select set_config('app.tenant_id', %s, true),"
+                " set_config('app.scope', 'tenant', true)",
+                (str(tenant_id),),
+            )
+            try:
+                other.execute(
+                    "select 1 from provider_accounts where id = %s for update nowait",
+                    (account_id,),
+                )
+                seen.append(True)
+            except psycopg.errors.LockNotAvailable:
+                seen.append(False)
+        return probe()
+
+    fake.probe_capabilities = probe_while_trying_the_lock  # type: ignore[method-assign]
+    activate(world, tenant_id, account_id)
+    assert seen == [True]
 
 
 @pytest.mark.parametrize("power", ["can_refund", "can_payout", "can_transfer", "can_edit_bank"])
 def test_an_account_whose_key_can_move_money_stays_pending(world: World, power: str) -> None:
-    church = make_church(world.pool, world.clock)
-    account_id = add(world, church.tenant_id)
+    tenant_id = new_church(world)
+    account_id = add(world, tenant_id)
     unsafe = replace(safe_capabilities(), **{power: True})
-    world.fakes.provider(
-        church.tenant_id, account_id, webhook_secret=SECRET, account_ref=None
-    ).set_capabilities(unsafe)
-    assert activate(world, church.tenant_id, account_id) == unsafe
-    stored = row(world, church.tenant_id, account_id)
+    fake_of(world, tenant_id, account_id).set_capabilities(unsafe)
+    assert activate(world, tenant_id, account_id) == unsafe
+    stored = row(world, tenant_id, account_id)
     assert stored["status"] == "pending"
     assert stored["capabilities"][power] is True  # what was found is kept for the officer
 
@@ -312,163 +396,365 @@ def test_an_account_whose_key_can_move_money_stays_pending(world: World, power: 
 @pytest.mark.parametrize(
     "caps",
     [
-        Capabilities(
-            False, False, False, False, False, KeyKind.RESTRICTED, False
-        ),  # cannot take gifts
-        Capabilities(False, False, False, False, True, KeyKind.RESTRICTED, True),  # probed as live
-        Capabilities(False, False, False, False, True, KeyKind.UNRESTRICTED, False),
+        replace(safe_capabilities(), can_create_payments=False),  # cannot take gifts
+        replace(safe_capabilities(), livemode=True),  # probed as live
+        replace(safe_capabilities(), key_kind=KeyKind.UNRESTRICTED),
+        replace(safe_capabilities(), refused_routes=frozenset()),  # decision 29
     ],
 )
 def test_an_account_that_cannot_take_gifts_or_is_of_the_wrong_mode_stays_pending(
     world: World, caps: Capabilities
 ) -> None:
-    church = make_church(world.pool, world.clock)
-    account_id = add(world, church.tenant_id)
-    world.fakes.provider(
-        church.tenant_id, account_id, webhook_secret=SECRET, account_ref=None
-    ).set_capabilities(caps)
-    activate(world, church.tenant_id, account_id)
-    assert row(world, church.tenant_id, account_id)["status"] == "pending"
+    tenant_id = new_church(world)
+    account_id = add(world, tenant_id)
+    fake_of(world, tenant_id, account_id).set_capabilities(caps)
+    activate(world, tenant_id, account_id)
+    assert row(world, tenant_id, account_id)["status"] == "pending"
 
 
 def test_activating_a_new_account_disables_the_old_one(world: World) -> None:
-    church = make_church(world.pool, world.clock)
-    first = add(world, church.tenant_id)
-    activate(world, church.tenant_id, first)
-    second = add(world, church.tenant_id)
-    activate(world, church.tenant_id, second)
-    assert row(world, church.tenant_id, first)["status"] == "disabled"
-    assert row(world, church.tenant_id, second)["status"] == "active"
+    tenant_id = new_church(world)
+    first = add(world, tenant_id)
+    activate(world, tenant_id, first)
+    second = add(world, tenant_id)
+    activate(world, tenant_id, second)
+    assert row(world, tenant_id, first)["status"] == "disabled"
+    assert row(world, tenant_id, second)["status"] == "active"
+
+
+def test_activating_leaves_another_churchs_active_account_alone(world: World) -> None:
+    mine, theirs = new_church(world), new_church(world)
+    their_account = add(world, theirs)
+    activate(world, theirs, their_account)
+    activate(world, mine, add(world, mine))
+    assert row(world, theirs, their_account)["status"] == "active"
 
 
 def test_only_a_pending_account_is_probed(world: World) -> None:
-    church = make_church(world.pool, world.clock)
-    account_id = add(world, church.tenant_id)
-    activate(world, church.tenant_id, account_id)
+    tenant_id = new_church(world)
+    account_id = add(world, tenant_id)
+    activate(world, tenant_id, account_id)
     with pytest.raises(Conflict):
-        activate(world, church.tenant_id, account_id)
-    with tenant_tx(world.pool, church.tenant_id) as conn:
+        activate(world, tenant_id, account_id)
+    with tenant_tx(world.pool, tenant_id) as conn:
         world.accounts.disable_account(conn, account_id, at=world.clock.now())
     with pytest.raises(Conflict):
-        activate(world, church.tenant_id, account_id)
+        activate(world, tenant_id, account_id)
 
 
 def test_another_churchs_account_cannot_be_probed_or_disabled(world: World) -> None:
-    mine, theirs = make_church(world.pool, world.clock), make_church(world.pool, world.clock)
-    their_account = add(world, theirs.tenant_id)
+    mine, theirs = new_church(world), new_church(world)
+    their_account = add(world, theirs)
     with pytest.raises(NotFound):
-        activate(world, mine.tenant_id, their_account)
-    with tenant_tx(world.pool, mine.tenant_id) as conn, pytest.raises(NotFound):
+        activate(world, mine, their_account)
+    with tenant_tx(world.pool, mine) as conn, pytest.raises(NotFound):
         world.accounts.disable_account(conn, their_account, at=world.clock.now())
-    assert row(world, theirs.tenant_id, their_account)["status"] == "pending"
+    assert row(world, theirs, their_account)["status"] == "pending"
+
+
+def stripe_safe_answers(account: str) -> list[tuple[str, Any, int]]:
+    """What a correctly made restricted key gets from Stripe (``probe.ROUTE_PROBES``)."""
+    message = f"The provided key does not have the required permissions on account '{account}'."
+    denied = error(403, "invalid_request_error", message=message)
+    answers: list[tuple[str, Any, int]] = [
+        (f"post {path.replace('{own}', account)}", denied, 403)
+        for requests in ROUTE_PROBES.values()
+        for path, _params in requests
+    ]
+    incomplete = error(400, "invalid_request_error", "parameter_missing")
+    return [
+        *answers,
+        ("get /v1/account", {"id": account, "object": "account"}, 200),
+        ("post /v1/payment_intents", incomplete, 400),
+        ("post /v1/checkout/sessions", incomplete, 400),
+    ]
+
+
+def officer_with_an_address(world: World, tenant_id: TenantId, officer: UserId) -> None:
+    """``ready_church`` makes its officer with placeholder sealed bytes (a fixture insert,
+    FIX-PHASE(tenancy) in ``real_stack``), which P11's real outbox cannot open to send an
+    alert. Seal a real (fake) identity for that officer, as P09 would."""
+    identity = json.dumps({"name": "Test Officer", "email": "officer001@example.test"})
+    with tenant_tx(world.pool, tenant_id) as conn:
+        sealed = seal(
+            identity.encode(),
+            tenant_id=tenant_id,
+            purpose=SealPurpose.USER_IDENTITY,
+            vault=world.stack.vault,
+            conn=conn,
+        )
+        conn.execute(
+            "update users set identity_sealed = %s where id = %s", (sealed.encode(), officer)
+        )
+
+
+def church_status(world: World, tenant_id: TenantId) -> TenantStatus:
+    with service_tx(world.pool) as conn:
+        found = conn.execute("select status from tenants where id = %s", (tenant_id,)).fetchone()
+    assert found is not None
+    return TenantStatus(found[0])
+
+
+def test_a_safe_stripe_key_is_activated_and_its_account_id_kept(world: World) -> None:
+    """The whole Stripe path against the real schema: every money route refused (decision
+    29, which migration 0002 also demands), the account id from the probe stored."""
+    tenant_id = new_church(world)
+    account_id = add(world, tenant_id, processor=ProcessorName.STRIPE)
+
+    def scripted(api_key: str) -> LibraryStripeApi:
+        stub = StubHttp()
+        for route, body, status in stripe_safe_answers("acct_FAKE009"):
+            stub.on(route, body, status)
+        world.stubs[api_key] = stub
+        return LibraryStripeApi.for_key(api_key, http_client=stub)
+
+    world.factory._stripe_api_for = scripted
+    caps = activate(world, tenant_id, account_id)
+    assert caps.is_usable()
+    stored = row(world, tenant_id, account_id)
+    assert (stored["status"], stored["account_ref"]) == ("active", "acct_FAKE009")
+
+
+# --- Probing again (review P04-6) -------------------------------------------------------------
+
+
+def test_a_reprobe_of_a_still_safe_key_changes_nothing_but_the_record(world: World) -> None:
+    church = ready_church(world.stack)
+    world.clock.advance(timedelta(days=1))
+    with tenant_tx(world.pool, church.tenant_id) as conn:
+        caps = world.accounts.reprobe(conn, church.account_id, at=world.clock.now())
+    assert caps.is_usable()
+    stored = row(world, church.tenant_id, church.account_id)
+    assert (stored["status"], stored["capabilities_probed_at"]) == ("active", world.clock.now())
+    assert church_status(world, church.tenant_id) is TenantStatus.ACTIVE
+    with tenant_tx(world.pool, church.tenant_id) as conn:
+        assert conn.execute("select count(*) from outbox_emails").fetchone() == (0,)
+
+
+def test_a_reprobe_that_finds_a_key_grown_unsafe_stops_the_church_and_alerts(
+    world: World,
+) -> None:
+    church = ready_church(world.stack)
+    officer_with_an_address(world, church.tenant_id, church.officer)
+    fake = world.stack.fakes.get(church.tenant_id, church.account_id)
+    fake.set_capabilities(replace(safe_capabilities(), can_refund=True))
+    with tenant_tx(world.pool, church.tenant_id) as conn:
+        caps = world.accounts.reprobe(conn, church.account_id, at=world.clock.now())
+    assert caps.can_refund
+    stored = row(world, church.tenant_id, church.account_id)
+    assert stored["status"] == "pending"
+    assert stored["capabilities"]["can_refund"] is True
+    assert church_status(world, church.tenant_id) is TenantStatus.PENDING
+    with tenant_tx(world.pool, church.tenant_id) as conn:
+        alerts = conn.execute(
+            "select dedupe_key from outbox_emails where kind = 'officer_alert'"
+        ).fetchall()
+    assert alerts
+    assert all(f"provider_key_unsafe:{church.account_id}" in a[0] for a in alerts)
+    with tenant_tx(world.pool, church.tenant_id) as conn, pytest.raises(SwitchedOff):
+        world.factory.provider_for(church.tenant_id, conn)  # nothing new is started
+
+
+def test_a_reprobe_of_a_pending_church_leaves_its_status(world: World) -> None:
+    tenant_id = new_church(world)
+    account_id = add(world, tenant_id)
+    activate(world, tenant_id, account_id)  # the account is active; the church still pending
+    fake_of(world, tenant_id, account_id).set_capabilities(
+        replace(safe_capabilities(), refused_routes=frozenset())
+    )
+    with tenant_tx(world.pool, tenant_id) as conn:
+        world.accounts.reprobe(conn, account_id, at=world.clock.now())
+    assert row(world, tenant_id, account_id)["status"] == "pending"
+
+
+def test_only_an_active_account_is_reprobed(world: World) -> None:
+    tenant_id = new_church(world)
+    account_id = add(world, tenant_id)
+    with tenant_tx(world.pool, tenant_id) as conn, pytest.raises(Conflict):
+        world.accounts.reprobe(conn, account_id, at=world.clock.now())
+
+
+def test_a_reprobe_needs_the_tenancy_and_email_packages(world: World) -> None:
+    church = ready_church(world.stack)
+    bare = ProviderAccounts(vault=world.stack.vault, seal=seal, factory=world.factory)
+    with tenant_tx(world.pool, church.tenant_id) as conn, pytest.raises(ConfigError):
+        bare.reprobe(conn, church.account_id, at=world.clock.now())
 
 
 # --- Disabling -----------------------------------------------------------------------------------
 
 
 def test_disabling_twice_is_not_an_error(world: World) -> None:
-    church = make_church(world.pool, world.clock)
-    account_id = add(world, church.tenant_id)
+    tenant_id = new_church(world)
+    account_id = add(world, tenant_id)
     for _ in range(2):
-        with tenant_tx(world.pool, church.tenant_id) as conn:
+        with tenant_tx(world.pool, tenant_id) as conn:
             world.accounts.disable_account(conn, account_id, at=world.clock.now())
-    assert row(world, church.tenant_id, account_id)["status"] == "disabled"
+    assert row(world, tenant_id, account_id)["status"] == "disabled"
 
 
 def test_an_active_church_cannot_lose_its_only_active_account(world: World) -> None:
-    church = make_church(world.pool, world.clock)
-    account_id = add(world, church.tenant_id)
-    activate(world, church.tenant_id, account_id)
-    with tenant_tx(world.pool, church.tenant_id) as conn:
-        prepare_for_activation(conn, church.tenant_id, world.clock)
+    tenant_id = new_church(world)
+    account_id = add(world, tenant_id)
+    activate(world, tenant_id, account_id)
+    with tenant_tx(world.pool, tenant_id) as conn:
+        prepare_for_activation(conn, tenant_id, world.clock)
     with service_tx(world.pool) as conn:
-        conn.execute(
-            "select set_tenant_status(%s, 'active', %s)", (church.tenant_id, world.clock.now())
-        )
+        conn.execute("select set_tenant_status(%s, 'active', %s)", (tenant_id, world.clock.now()))
     with (
         pytest.raises(psycopg.errors.RaiseException),
-        tenant_tx(world.pool, church.tenant_id) as conn,
+        tenant_tx(world.pool, tenant_id) as conn,
     ):
         world.accounts.disable_account(conn, account_id, at=world.clock.now())
-    assert row(world, church.tenant_id, account_id)["status"] == "active"
+    assert row(world, tenant_id, account_id)["status"] == "active"
     # Replacing it in one transaction is fine.
-    replacement = add(world, church.tenant_id)
-    activate(world, church.tenant_id, replacement)
-    assert row(world, church.tenant_id, account_id)["status"] == "disabled"
+    replacement = add(world, tenant_id)
+    activate(world, tenant_id, replacement)
+    assert row(world, tenant_id, account_id)["status"] == "disabled"
 
 
 # --- The factory ---------------------------------------------------------------------------------
 
 
 def test_the_active_account_is_served_and_the_same_fake_each_time(world: World) -> None:
-    church = make_church(world.pool, world.clock)
-    with tenant_tx(world.pool, church.tenant_id) as conn, pytest.raises(SwitchedOff):
-        world.factory.provider_for(church.tenant_id, conn)
-    account_id = add(world, church.tenant_id)
-    activate(world, church.tenant_id, account_id)
-    with tenant_tx(world.pool, church.tenant_id) as conn:
-        bound = world.factory.provider_for(church.tenant_id, conn)
-        again = world.factory.provider_for_account(church.tenant_id, conn, account_id)
+    tenant_id = new_church(world)
+    with tenant_tx(world.pool, tenant_id) as conn, pytest.raises(SwitchedOff):
+        world.factory.provider_for(tenant_id, conn)
+    account_id = add(world, tenant_id)
+    activate(world, tenant_id, account_id)
+    with tenant_tx(world.pool, tenant_id) as conn:
+        bound = world.factory.provider_for(tenant_id, conn)
+        again = world.factory.provider_for_account(tenant_id, conn, account_id)
     assert (bound.account_id, bound.processor, bound.mode) == (
         account_id,
         ProcessorName.FAKE,
         ProviderMode.TEST,
     )
-    assert bound.provider is again.provider is world.fakes.get(church.tenant_id, account_id)
-    assert len(world.audit.entries) == 3  # probe, provider_for, provider_for_account
+    assert bound.provider is again.provider is world.stack.fakes.get(tenant_id, account_id)
+    assert len(key_openings(world, tenant_id)) == 3  # probe, provider_for, provider_for_account
 
 
 def test_events_signed_by_the_fake_verify_with_the_stored_secret(world: World) -> None:
-    church = make_church(world.pool, world.clock)
-    account_id = add(world, church.tenant_id)
-    activate(world, church.tenant_id, account_id)
-    fake = world.fakes.get(church.tenant_id, account_id)  # the instance the program uses
+    tenant_id = new_church(world)
+    account_id = add(world, tenant_id)
+    activate(world, tenant_id, account_id)
+    fake = world.stack.fakes.get(tenant_id, account_id)  # the instance the program uses
     fake.charge_saved(a_charge(), idempotency_key="k1")
     [delivery] = fake.take_events()
-    with tenant_tx(world.pool, church.tenant_id) as conn:
-        provider = world.factory.provider_for_account(church.tenant_id, conn, account_id).provider
+    with tenant_tx(world.pool, tenant_id) as conn:
+        provider = world.factory.provider_for_account(tenant_id, conn, account_id).provider
     assert (
         provider.verify_webhook(delivery.body, delivery.headers).type == "payment_intent.succeeded"
     )
 
 
 def test_another_churchs_account_is_not_found(world: World) -> None:
-    mine, theirs = make_church(world.pool, world.clock), make_church(world.pool, world.clock)
-    their_account = add(world, theirs.tenant_id)
-    with tenant_tx(world.pool, mine.tenant_id) as conn:
+    mine, theirs = new_church(world), new_church(world)
+    their_account = add(world, theirs)
+    with tenant_tx(world.pool, mine) as conn:
         with pytest.raises(NotFound):
-            world.factory.provider_for_account(mine.tenant_id, conn, their_account)
+            world.factory.provider_for_account(mine, conn, their_account)
         with pytest.raises(NotFound):  # even naming their church inside mine
-            world.factory.provider_for_account(theirs.tenant_id, conn, their_account)
+            world.factory.provider_for_account(theirs, conn, their_account)
         with pytest.raises(NotFound):
-            world.factory.provider_for_account(mine.tenant_id, conn, ProviderAccountId(new_uuid()))
-    assert world.audit.entries == []
+            world.factory.provider_for_account(mine, conn, ProviderAccountId(new_uuid()))
+        with pytest.raises(NotFound):
+            world.factory.verifier_for_account(mine, conn, their_account)
+    assert key_openings(world, mine) == []
+    assert key_openings(world, theirs) == []
 
 
 def test_a_church_id_that_is_not_the_transactions_finds_nothing(world: World) -> None:
     """Row security alone would serve my row; the factory's own church filter refuses to
     open my key under another church's name (and audit it there)."""
-    mine, theirs = make_church(world.pool, world.clock), make_church(world.pool, world.clock)
-    my_account = add(world, mine.tenant_id)
-    activate(world, mine.tenant_id, my_account)
-    world.audit.entries.clear()
-    with tenant_tx(world.pool, mine.tenant_id) as conn:
+    mine, theirs = new_church(world), new_church(world)
+    my_account = add(world, mine)
+    activate(world, mine, my_account)
+    before = len(audit_rows(world, mine))
+    with tenant_tx(world.pool, mine) as conn:
         with pytest.raises(NotFound):
-            world.factory.provider_for_account(theirs.tenant_id, conn, my_account)
+            world.factory.provider_for_account(theirs, conn, my_account)
         with pytest.raises(SwitchedOff):
-            world.factory.provider_for(theirs.tenant_id, conn)
-    assert world.audit.entries == []
+            world.factory.provider_for(theirs, conn)
+        with pytest.raises(NotFound):
+            world.factory.verifier_for_account(theirs, conn, my_account)
+    assert len(audit_rows(world, mine)) == before
 
 
 def test_a_stripe_account_becomes_a_stripe_provider_with_its_own_key(world: World) -> None:
-    church = make_church(world.pool, world.clock)
-    account_id = add(world, church.tenant_id, processor=ProcessorName.STRIPE)
-    with tenant_tx(world.pool, church.tenant_id) as conn:
-        bound = world.factory.provider_for_account(church.tenant_id, conn, account_id)
+    tenant_id = new_church(world)
+    account_id = add(world, tenant_id, processor=ProcessorName.STRIPE)
+    with tenant_tx(world.pool, tenant_id) as conn:
+        bound = world.factory.provider_for_account(tenant_id, conn, account_id)
     assert isinstance(bound.provider, StripeProvider)
     assert list(world.stubs) == [KEY]
     assert KEY not in repr(bound)
     assert SECRET not in repr(bound)
+
+
+# --- Checking a signature opens no key and logs nothing (decision 32) ---------------------------
+
+
+def test_the_verifier_checks_signatures_without_opening_the_key_or_logging(world: World) -> None:
+    tenant_id = new_church(world)
+    account_id = add(world, tenant_id, processor=ProcessorName.STRIPE)
+    sender = FakeProvider(world.clock, account_ref="acct_FAKE1", webhook_secret=SECRET)
+    sender.charge_saved(a_charge(), idempotency_key="k")
+    [delivery] = sender.take_events()
+    before = audit_rows(world, tenant_id)
+    with tenant_tx(world.pool, tenant_id) as conn:
+        verifier = world.factory.verifier_for_account(tenant_id, conn, account_id)
+    assert isinstance(verifier, SignatureVerifier)
+    assert verifier.verify_webhook(delivery.body, delivery.headers).type == (
+        "payment_intent.succeeded"
+    )
+    assert audit_rows(world, tenant_id) == before  # nothing audited
+    assert world.stubs == {}  # no API client, so no key opened
+    assert SECRET not in repr(verifier)
+    forged = FakeProvider(world.clock, account_ref="acct_FAKE1", webhook_secret=webhook_secret(9))
+    forged.charge_saved(a_charge(), idempotency_key="k")
+    [bad] = forged.take_events()
+    with pytest.raises(WebhookRejected):
+        verifier.verify_webhook(bad.body, bad.headers)
+
+
+def test_the_verifier_follows_the_accounts_mode_and_secret(world: World) -> None:
+    tenant_id = new_church(world)
+    live = add(world, tenant_id, processor=ProcessorName.STRIPE, mode=ProviderMode.LIVE,
+               key=restricted_key(1, live=True))  # fmt: skip
+    unsigned = add(world, tenant_id, secret=None)
+    sender = FakeProvider(world.clock, account_ref="a", webhook_secret=SECRET, livemode=True)
+    sender.charge_saved(a_charge(), idempotency_key="k")
+    [delivery] = sender.take_events()
+    with tenant_tx(world.pool, tenant_id) as conn:
+        assert (
+            world.factory.verifier_for_account(tenant_id, conn, live)
+            .verify_webhook(delivery.body, delivery.headers)
+            .livemode
+        )
+        no_secret = world.factory.verifier_for_account(tenant_id, conn, unsigned)
+    with pytest.raises(WebhookRejected):
+        no_secret.verify_webhook(delivery.body, delivery.headers)
+
+
+# --- Which accounts the jobs visit (contract-gaps 37) -------------------------------------------
+
+
+def test_every_account_but_a_pending_one_is_visited(world: World) -> None:
+    tenant_id, other = new_church(world), new_church(world)
+    first = add(world, tenant_id)
+    activate(world, tenant_id, first)
+    world.clock.advance(timedelta(seconds=1))
+    second = add(world, tenant_id)
+    activate(world, tenant_id, second)  # first is now disabled
+    world.clock.advance(timedelta(seconds=1))
+    add(world, tenant_id)  # pending
+    activate(world, other, add(world, other))
+    with tenant_tx(world.pool, tenant_id) as conn:
+        assert world.factory.accounts_to_visit(conn) == [first, second]
+
+
+# --- Keys that reached the database by another road ---------------------------------------------
 
 
 def insert_raw(
@@ -477,14 +763,12 @@ def insert_raw(
     """A row written round ``add_account``, as a bug or an intruder might."""
     account_id = ProviderAccountId(new_uuid())
     now = world.clock.now()
+    vault = world.stack.vault
     with tenant_tx(world.pool, tenant_id) as conn:
         sealed_key = seal(
-            key.encode(),
-            tenant_id=tenant_id,
-            purpose=SealPurpose.PROVIDER_API_KEY,
-            vault=NoVault(),
+            key.encode(), tenant_id=tenant_id, purpose=SealPurpose.PROVIDER_API_KEY, vault=vault,
             conn=conn,
-        )
+        )  # fmt: skip
         sealed_secret = (
             None
             if secret is None
@@ -492,7 +776,7 @@ def insert_raw(
                 secret.encode(),
                 tenant_id=tenant_id,
                 purpose=SealPurpose.PROVIDER_WEBHOOK_SIGNING_KEY,
-                vault=NoVault(),
+                vault=vault,
                 conn=conn,
             ).encode()
         )
@@ -511,18 +795,18 @@ def insert_raw(
 def test_a_key_that_slipped_into_the_database_is_refused_when_opened(
     world: World, key: str
 ) -> None:
-    church = make_church(world.pool, world.clock)
-    account_id = insert_raw(world, church.tenant_id, key, SECRET)
-    with tenant_tx(world.pool, church.tenant_id) as conn, pytest.raises(InvalidInput):
-        world.factory.provider_for_account(church.tenant_id, conn, account_id)
+    tenant_id = new_church(world)
+    account_id = insert_raw(world, tenant_id, key, SECRET)
+    with tenant_tx(world.pool, tenant_id) as conn, pytest.raises(InvalidInput):
+        world.factory.provider_for_account(tenant_id, conn, account_id)
     assert world.stubs == {}  # no client was ever built with it
 
 
 def test_an_account_without_a_webhook_secret_refuses_every_event(world: World) -> None:
-    church = make_church(world.pool, world.clock)
-    account_id = insert_raw(world, church.tenant_id, KEY, None, processor="fake")
-    with tenant_tx(world.pool, church.tenant_id) as conn:
-        bound = world.factory.provider_for_account(church.tenant_id, conn, account_id)
+    tenant_id = new_church(world)
+    account_id = insert_raw(world, tenant_id, KEY, None, processor="fake")
+    with tenant_tx(world.pool, tenant_id) as conn:
+        bound = world.factory.provider_for_account(tenant_id, conn, account_id)
     other = FakeProvider(world.clock, account_ref="a", webhook_secret=SECRET)
     other.charge_saved(a_charge(), idempotency_key="k")
     [delivery] = other.take_events()
@@ -531,30 +815,32 @@ def test_an_account_without_a_webhook_secret_refuses_every_event(world: World) -
 
 
 def test_a_credential_that_is_not_text_is_refused(world: World) -> None:
-    church = make_church(world.pool, world.clock)
-    account_id = insert_raw(world, church.tenant_id, "é", SECRET)
+    tenant_id = new_church(world)
+    account_id = insert_raw(world, tenant_id, "é", SECRET)
     with (
-        tenant_tx(world.pool, church.tenant_id) as conn,
+        tenant_tx(world.pool, tenant_id) as conn,
         pytest.raises(InvalidInput, match="not text"),
     ):
-        world.factory.provider_for_account(church.tenant_id, conn, account_id)
+        world.factory.provider_for_account(tenant_id, conn, account_id)
 
 
 def test_without_a_registry_fake_accounts_are_refused(world: World) -> None:
-    church = make_church(world.pool, world.clock)
-    account_id = add(world, church.tenant_id)
+    tenant_id = new_church(world)
+    account_id = add(world, tenant_id)
     production = DefaultProviderFactory(
-        vault=NoVault(), open_sealed=open_sealed, audit=world.audit, clock=world.clock
+        vault=world.stack.vault,
+        open_sealed=open_sealed,
+        audit=world.stack.audit,
+        clock=world.clock,
     )
-    with tenant_tx(world.pool, church.tenant_id) as conn, pytest.raises(ConfigError):
-        production.provider_for_account(church.tenant_id, conn, account_id)
+    with tenant_tx(world.pool, tenant_id) as conn, pytest.raises(ConfigError):
+        production.provider_for_account(tenant_id, conn, account_id)
 
 
-def test_a_missing_sealed_key_is_refused(world: World) -> None:
-    church = make_church(world.pool, world.clock)
-    account_id = add(world, church.tenant_id)
-    with tenant_tx(world.pool, church.tenant_id) as conn:
+def test_a_missing_sealed_value_is_refused(world: World) -> None:
+    tenant_id = new_church(world)
+    with tenant_tx(world.pool, tenant_id) as conn:
         with pytest.raises(InvalidInput, match="missing"):
-            world.factory._open_text(church.tenant_id, conn, None, SealPurpose.PROVIDER_API_KEY)
-        assert world.factory.provider_for_account(church.tenant_id, conn, account_id)
-    assert json.dumps(world.audit.entries[0]["data"]) == '{"processor": "fake", "mode": "test"}'
+            world.factory._open_text(tenant_id, conn, None, SealPurpose.PROVIDER_API_KEY)
+        with pytest.raises(InvalidInput, match="missing"):
+            world.factory._key_version(None)
