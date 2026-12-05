@@ -16,12 +16,27 @@
 Notify is the only writer of ``outbox_emails`` and ``statements``.
 """
 
+from typing import TYPE_CHECKING
+
 from giving.notify.delivery import ConsoleSender, Delivery, DeliveryReport
 from giving.notify.deps import BaseUrlLinks, LinkBuilder, NotifyDeps
 from giving.notify.outbox import Outbox
 from giving.notify.rotation import OutboxParamsResealer
 from giving.notify.statements import PreparedStatement, Statements, YearReport
 from giving.notify.summary import iso_week, queue_monthly_summary, queue_weekly_digest
+
+if TYPE_CHECKING:  # mypy --strict proves each class meets its frozen contract
+    from giving.contracts.email import EmailSender, EnqueueEmail, StatementsApi
+    from giving.contracts.vault import Resealer
+
+    def _meets_the_contracts(
+        outbox: Outbox,
+        statements: Statements,
+        sender: ConsoleSender,
+        resealer: OutboxParamsResealer,
+    ) -> tuple[EnqueueEmail, StatementsApi, EmailSender, Resealer]:
+        return outbox, statements, sender, resealer
+
 
 __all__ = [
     "BaseUrlLinks",
