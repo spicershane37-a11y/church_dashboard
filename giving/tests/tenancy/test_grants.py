@@ -49,8 +49,12 @@ EXPECTED: dict[str, tuple[set[str], str | set[str]]] = {
     "login_tokens": ({S, INS, D}, {"used_at"}),
     "sessions": ({S, INS, D}, {"last_seen_at", "stepped_up_at", "revoked_at", "expires_at"}),
     "audit_log": ({S, INS}, set()),
-    "outbox_emails": ({S, INS}, {"status", "tries", "last_error_code", "send_after", "sent_at"}),
-    "statements": ({S, INS}, {"sent_at"}),
+    "outbox_emails": (
+        {S, INS},
+        {"status", "tries", "last_error_code", "send_after", "sent_at", "params_sealed"},
+    ),
+    "statements": ({S, INS}, {"sent_at", "delivery", "outbox_email_id"}),
+    "rate_buckets_global": ({S, INS, U, D}, ALL_COLUMNS),
     "rate_check": (
         {S},
         {

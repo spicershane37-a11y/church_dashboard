@@ -18,7 +18,7 @@ from giving.db.pool import Pool
 from tests.conftest import TestDatabase, admin_connect
 from tests.fixtures.factories import insert_fund, make_church, populate_church
 
-GLOBAL_TABLES = {"tenants", "service_switches", "schema_migrations"}
+GLOBAL_TABLES = {"tenants", "service_switches", "schema_migrations", "rate_buckets_global"}
 
 CHURCH_TABLES = {
     "tenant_settings", "tenant_keys", "provider_accounts", "funds", "givers",

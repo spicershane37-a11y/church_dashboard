@@ -195,6 +195,10 @@ create table provider_accounts (
   capabilities jsonb not null default '{}' check (jsonb_typeof(capabilities) = 'object'),
   capabilities_probed_at timestamptz,
   status text not null default 'pending' check (status in ('pending', 'active', 'disabled')),
+  -- The catch-up job's place in the processor's event list (review M5): the id of the last
+  -- event it has seen, and when it last reached the end.
+  events_cursor text check (length(events_cursor) between 1 and 200),
+  events_caught_up_at timestamptz,
   created_at timestamptz not null,
   updated_at timestamptz not null,
   unique (tenant_id, id),
@@ -1037,6 +1041,8 @@ create table provider_events (
                            'payout', 'other')),
   object_ref text not null check (length(object_ref) between 1 and 200),
   livemode boolean not null,
+  -- When the processor says the event happened (ProviderEvent.created_at).
+  created_at timestamptz not null,
   received_at timestamptz not null,
   processed_at timestamptz,
   outcome text not null default 'received'
@@ -1052,6 +1058,7 @@ comment on table provider_events is
 create table payouts (
   id uuid primary key default gen_random_uuid(),
   tenant_id uuid not null references tenants (id),
+  provider_account_id uuid not null,
   processor_payout_ref text not null check (length(processor_payout_ref) between 1 and 200),
   amount_cents bigint not null,
   arrival_date date not null,
@@ -1065,9 +1072,66 @@ create table payouts (
   updated_at timestamptz not null,
   unique (tenant_id, id),
   unique (tenant_id, processor_payout_ref),
+  foreign key (tenant_id, provider_account_id) references provider_accounts (tenant_id, id),
   check (reconcile_status <> 'matched' or mismatch_cents = 0),
   check ((reconcile_status = 'pending') = (reconciled_at is null))
 );
+comment on table payouts is
+  'Payouts to the church''s bank. A payout''s reference, amount, date and account never '
+  'change; nothing about a payout, or its lines, changes once its month is signed off (H4).';
+
+-- One lock per church shared by payouts, payout lines and month sign-off, so a payout
+-- written in another open transaction cannot slip past a sign-off (review H4).
+create function lock_church_payouts(church uuid) returns void
+  language sql
+  as $$ select pg_advisory_xact_lock(hashtextextended('giving.payouts:' || church::text, 0)) $$;
+
+-- Volatile on purpose: called after taking the lock, it must see sign-offs committed while
+-- it waited.
+create function month_is_signed(church uuid, day date) returns boolean
+  language plpgsql
+  set search_path = pg_catalog, public, pg_temp
+  as $$
+  begin
+    return exists (select 1 from public.month_signoffs m
+                   where m.tenant_id = church and m.month = date_trunc('month', day)::date);
+  end
+  $$;
+
+create function payouts_guard() returns trigger
+  language plpgsql
+  set search_path = pg_catalog, public, pg_temp
+  as $$
+  begin
+    if tg_op = 'DELETE' then
+      raise exception 'payouts are never deleted' using errcode = 'P0001';
+    end if;
+    perform public.lock_church_payouts(new.tenant_id);
+    if tg_op = 'UPDATE' then
+      if new.tenant_id is distinct from old.tenant_id
+         or new.provider_account_id is distinct from old.provider_account_id
+         or new.processor_payout_ref is distinct from old.processor_payout_ref
+         or new.amount_cents is distinct from old.amount_cents
+         or new.arrival_date is distinct from old.arrival_date
+         or new.created_at is distinct from old.created_at then
+        raise exception 'a payout''s reference, account, amount and date never change'
+          using errcode = 'P0001';
+      end if;
+      if public.month_is_signed(old.tenant_id, old.arrival_date) then
+        raise exception 'the month of this payout is signed off; it cannot change'
+          using errcode = 'P0001';
+      end if;
+    elsif public.month_is_signed(new.tenant_id, new.arrival_date) then
+      raise exception 'month % is signed off; a payout cannot be added to it',
+        to_char(new.arrival_date, 'YYYY-MM')
+        using errcode = 'P0001';
+    end if;
+    return new;
+  end
+  $$;
+create trigger payouts_guard
+  before insert or update or delete on payouts
+  for each row execute function payouts_guard();
 
 create table payout_lines (
   id uuid primary key default gen_random_uuid(),
@@ -1095,6 +1159,27 @@ create table payout_lines (
   check (gift_id is null or adjustment_id is null)
 );
 
+create function payout_lines_guard() returns trigger
+  language plpgsql
+  set search_path = pg_catalog, public, pg_temp
+  as $$
+  declare
+    arrival date;
+  begin
+    perform public.lock_church_payouts(new.tenant_id);
+    select p.arrival_date into arrival from public.payouts p
+      where p.tenant_id = new.tenant_id and p.id = new.payout_id;
+    if arrival is not null and public.month_is_signed(new.tenant_id, arrival) then
+      raise exception 'the month of this payout is signed off; its lines cannot change'
+        using errcode = 'P0001';
+    end if;
+    return new;
+  end
+  $$;
+create trigger payout_lines_guard
+  before insert or update on payout_lines
+  for each row execute function payout_lines_guard();
+
 create table month_signoffs (
   id uuid primary key default gen_random_uuid(),
   tenant_id uuid not null references tenants (id),
@@ -1114,6 +1199,7 @@ create function month_signoffs_guard() returns trigger
   set search_path = pg_catalog, public, pg_temp
   as $$
   begin
+    perform public.lock_church_payouts(new.tenant_id);
     if exists (
       select 1 from public.payouts p
       where p.tenant_id = new.tenant_id
@@ -1149,6 +1235,9 @@ create table users (
   email_bidx_key_version integer not null check (email_bidx_key_version > 0),
   identity_sealed bytea not null,
   totp_secret_sealed bytea,
+  -- The last accepted TOTP time step (RFC 6238 section 5.2): a code is accepted only for a
+  -- later step, so the same code cannot be used twice (review H1). Only ever goes up.
+  totp_last_step bigint check (totp_last_step > 0),
   status text not null default 'invited' check (status in ('invited', 'active', 'disabled')),
   created_at timestamptz not null,
   updated_at timestamptz not null,
@@ -1158,6 +1247,24 @@ create table users (
 );
 comment on table users is
   'Church people who are not acting as givers. Sealed identity and TOTP secret (D16).';
+
+create function users_guard() returns trigger
+  language plpgsql
+  as $$
+  begin
+    if old.totp_last_step is not null
+       and (new.totp_last_step is null or new.totp_last_step < old.totp_last_step) then
+      raise exception 'the last accepted authenticator step only goes up' using errcode = 'P0001';
+    end if;
+    if new.tenant_id is distinct from old.tenant_id then
+      raise exception 'a user''s church never changes' using errcode = 'P0001';
+    end if;
+    return new;
+  end
+  $$;
+create trigger users_guard
+  before update on users
+  for each row execute function users_guard();
 
 alter table month_signoffs
   add foreign key (tenant_id, signed_by) references users (tenant_id, id);
@@ -1171,7 +1278,10 @@ create table user_roles (
   granted_by uuid,
   primary key (tenant_id, user_id, role),
   foreign key (tenant_id, user_id) references users (tenant_id, id),
-  foreign key (tenant_id, granted_by) references users (tenant_id, id)
+  foreign key (tenant_id, granted_by) references users (tenant_id, id),
+  -- Decision D34: nobody makes themselves a steward; another officer must grant it.
+  constraint user_roles_no_self_granted_steward
+    check (role <> 'steward' or (granted_by is not null and granted_by <> user_id))
 );
 
 -- A payment the processor reports that cannot be any gift's (review H8): for example the
@@ -1397,15 +1507,22 @@ create table statements (
   content_sha256 bytea not null check (length(content_sha256) = 32),
   content_sealed bytea not null,
   created_at timestamptz not null,
+  -- How and when it went out (PLAN 4.5 "when and to which address"; review H2): by email,
+  -- with the outbox row that carried it (whose sealed recipient is the address), or printed.
   sent_at timestamptz,
+  delivery text check (delivery in ('email', 'print')),
+  outbox_email_id uuid,
   unique (tenant_id, id),
   unique (tenant_id, giver_id, year, version),
   foreign key (tenant_id, giver_id) references givers (tenant_id, id),
-  check (sent_at is null or sent_at >= created_at)
+  foreign key (tenant_id, outbox_email_id) references outbox_emails (tenant_id, id),
+  check (sent_at is null or sent_at >= created_at),
+  check ((sent_at is null) = (delivery is null)),
+  check ((delivery = 'email') = (outbox_email_id is not null))
 );
 comment on table statements is
   'Year-end statements: a sealed copy of exactly what was sent. A correction is a new '
-  'version. Rows never change except sent_at, set once.';
+  'version. Rows never change except sent_at, delivery and outbox_email_id, set once.';
 
 create function statements_guard() returns trigger
   language plpgsql
@@ -1414,10 +1531,11 @@ create function statements_guard() returns trigger
     if tg_op = 'UPDATE'
        and old.sent_at is null
        and new.sent_at is not null
-       and (to_jsonb(new) - 'sent_at') = (to_jsonb(old) - 'sent_at') then
+       and (to_jsonb(new) - 'sent_at' - 'delivery' - 'outbox_email_id')
+           = (to_jsonb(old) - 'sent_at' - 'delivery' - 'outbox_email_id') then
       return new;
     end if;
-    raise exception 'statements are kept as sent; only setting sent_at once is allowed'
+    raise exception 'statements are kept as sent; only recording the sending once is allowed'
       using errcode = 'P0001';
   end
   $$;
@@ -1462,6 +1580,16 @@ create table rate_buckets (
 comment on column rate_buckets.bucket_key is
   'A keyed hash of what is limited (an address, an email index), never the raw value.';
 
+-- Rate limits that span churches (review M7): for example one network address trying cards
+-- at many churches. The key is HMAC-SHA256 under a service-wide key from the KeyVault
+-- (contracts.ratelimit), never the raw address. Service scope only; rows are short-lived.
+create table rate_buckets_global (
+  bucket_key bytea not null check (length(bucket_key) = 32),
+  window_start timestamptz not null,
+  hits integer not null default 0 check (hits >= 0),
+  primary key (bucket_key, window_start)
+);
+
 create table scheduler_runs (
   id uuid primary key default gen_random_uuid(),
   tenant_id uuid not null references tenants (id),
@@ -1479,6 +1607,9 @@ create table scheduler_runs (
   check (finished_at is null or finished_at >= started_at),
   check ((outcome = 'running') = (finished_at is null))
 );
+-- Review M6: one running scheduler per church, whatever the advisory lock says.
+create unique index scheduler_runs_one_running on scheduler_runs (tenant_id)
+  where outcome = 'running';
 
 -- ---------------------------------------------------------------------------------------
 -- Indexes: every tenant_id and every foreign key (BUILD.md section 5).
@@ -1529,6 +1660,8 @@ create index unmatched_payments_resolved_by on unmatched_payments (tenant_id, re
 create index unmatched_payments_open on unmatched_payments (tenant_id, status);
 create index outbox_emails_due on outbox_emails (tenant_id, status, send_after);
 create index statements_giver on statements (tenant_id, giver_id, year);
+create index statements_outbox_email on statements (tenant_id, outbox_email_id);
+create index payouts_provider_account on payouts (tenant_id, provider_account_id);
 create index scheduler_runs_date on scheduler_runs (tenant_id, run_date);
 
 -- ---------------------------------------------------------------------------------------
@@ -1679,6 +1812,11 @@ create policy service_changes on service_switches for update
 
 -- schema_migrations is created by the runner before this file runs. Enabled, not forced:
 -- the owner (the runner) reads and writes it; giving_app sees it only in service_tx.
+alter table rate_buckets_global enable row level security;
+alter table rate_buckets_global force row level security;
+create policy service_only on rate_buckets_global
+  using (app_is_service()) with check (app_is_service());
+
 alter table schema_migrations enable row level security;
 create policy service_only on schema_migrations
   using (app_is_service()) with check (app_is_service());
@@ -1746,13 +1884,16 @@ grant select, insert, update (used_at), delete on login_tokens to giving_app;
 grant select, insert, update (last_seen_at, stepped_up_at, revoked_at, expires_at), delete
   on sessions to giving_app;
 grant select, insert on audit_log to giving_app;
-grant select, insert, update (status, tries, last_error_code, send_after, sent_at)
+-- params_sealed may be overwritten (with a sealed empty object) once a message is sent or
+-- given up, so a sign-in link's token does not outlive its use (contracts.email).
+grant select, insert, update (status, tries, last_error_code, send_after, sent_at, params_sealed)
   on outbox_emails to giving_app;
-grant select, insert, update (sent_at) on statements to giving_app;
+grant select, insert, update (sent_at, delivery, outbox_email_id) on statements to giving_app;
 grant select, update (state, applied_on, approved_on, verified_on, expected_card_pct_bp,
   expected_card_fixed_cents, clean_match_count, last_mismatch_at, last_mismatch_payment_ref,
   updated_at) on rate_check to giving_app;
 grant select, insert, update, delete on rate_buckets to giving_app;
+grant select, insert, update, delete on rate_buckets_global to giving_app;
 grant select, insert, update (status, resolution_code, resolved_at, resolved_by)
   on unmatched_payments to giving_app;
 grant select, insert, update on scheduler_runs to giving_app;

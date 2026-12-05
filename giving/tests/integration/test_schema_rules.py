@@ -80,6 +80,14 @@ def test_an_authorization_can_be_revoked_once_and_otherwise_never_changes(
     app_pool: Pool, owner_conn: Conn, church: PopulatedChurch, clock: FakeClock
 ) -> None:
     tid = church.church.tenant_id
+    with owner_conn.transaction(force_rollback=True):
+        owner_conn.execute("select set_config('app.tenant_id', %s, true)", (str(tid),))
+        # Review H9 (M4): revoking cannot carry any other change with it.
+        with pytest.raises(P0001, match="append-only"), owner_conn.transaction():
+            owner_conn.execute(
+                "update authorizations set revoked_at = accepted_at,"
+                " revoked_reason_code = 'giver_stopped', wording_version = 'draft-2'"
+            )
     with tenant_tx(app_pool, tid) as conn:
         later = clock.now() + timedelta(days=3)
         changed = conn.execute(
@@ -396,8 +404,22 @@ def test_a_statement_is_kept_as_sent(
     app_pool: Pool, owner_conn: Conn, church: PopulatedChurch, clock: FakeClock
 ) -> None:
     tid = church.church.tenant_id
+    with owner_conn.transaction(force_rollback=True):
+        owner_conn.execute("select set_config('app.tenant_id', %s, true)", (str(tid),))
+        # Review H9 (M12): recording the sending cannot carry any other change with it.
+        with pytest.raises(P0001, match="kept as sent"), owner_conn.transaction():
+            owner_conn.execute(
+                "update statements set sent_at = created_at, delivery = 'print', total_cents = 1"
+            )
+    with pytest.raises(errors.CheckViolation), tenant_tx(app_pool, tid) as conn:
+        conn.execute("update statements set sent_at = %s, delivery = 'email'", (clock.now(),))
     with tenant_tx(app_pool, tid) as conn:
-        conn.execute("update statements set sent_at = %s", (clock.now(),))
+        outbox = conn.execute("select id from outbox_emails limit 1").fetchone()
+        assert outbox is not None
+        conn.execute(
+            "update statements set sent_at = %s, delivery = 'email', outbox_email_id = %s",
+            (clock.now(), outbox[0]),
+        )
     with pytest.raises(P0001, match="kept as sent"), tenant_tx(app_pool, tid) as conn:
         conn.execute("update statements set sent_at = %s", (clock.now() + timedelta(days=1),))
     with owner_conn.transaction(force_rollback=True):

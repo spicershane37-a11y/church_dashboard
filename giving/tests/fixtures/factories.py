@@ -502,11 +502,13 @@ def insert_payout(
 ) -> object:
     now = clock.now()
     row = conn.execute(
-        "insert into payouts (tenant_id, processor_payout_ref, amount_cents, arrival_date,"
-        " processor_status, reconcile_status, mismatch_cents, reconciled_at, created_at,"
-        " updated_at) values (%s, %s, %s, %s, 'paid', %s, %s, %s, %s, %s) returning id",
+        "insert into payouts (tenant_id, provider_account_id, processor_payout_ref,"
+        " amount_cents, arrival_date, processor_status, reconcile_status, mismatch_cents,"
+        " reconciled_at, created_at, updated_at)"
+        " values (%s, %s, %s, %s, %s, 'paid', %s, %s, %s, %s, %s) returning id",
         (
             tenant_id,
+            account_for(conn, tenant_id, clock),
             fake_ref("po"),
             amount_cents,
             arrival,
@@ -566,9 +568,9 @@ def populate_church(pool: Pool, clock: FakeClock) -> PopulatedChurch:
         assert adjustment is not None
         conn.execute(
             "insert into provider_events (tenant_id, provider_account_id, event_id, type,"
-            " object_kind, object_ref, livemode, received_at)"
-            " values (%s, %s, %s, 'payment_intent.succeeded', 'payment', %s, false, %s)",
-            (tid, account, fake_ref("evt"), fake_ref("pi"), now),
+            " object_kind, object_ref, livemode, created_at, received_at)"
+            " values (%s, %s, %s, 'payment_intent.succeeded', 'payment', %s, false, %s, %s)",
+            (tid, account, fake_ref("evt"), fake_ref("pi"), now, now),
         )
         payout_id = insert_payout(conn, tid, clock, arrival=date(2026, 11, 3))
         conn.execute(
