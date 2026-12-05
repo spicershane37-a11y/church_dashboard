@@ -36,3 +36,6 @@ Thumbs.db
 
 # --- Logs ---
 *.log
+
+# Agent worktrees used during the giving build
+.claude/worktrees/
