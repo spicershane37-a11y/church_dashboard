@@ -3,10 +3,15 @@
 
 Each function takes the caller's ``tenant_tx`` connection: row-level security limits every
 statement to that church, so no query here names a church except to fill ``tenant_id`` on
-insert. P08 writes only ``payouts``, ``payout_lines``, ``month_signoffs`` and ``rate_check``;
-it reads ``tenant_settings``, ``users``, ``gifts``, ``adjustments`` and
-``unmatched_payments``, whose writers are P01, P09 and P03 (package-contracts rule 2).
-No statement reads the database clock: every time comes from the caller.
+insert. P08 writes only ``payouts``, ``payout_lines``, ``month_signoffs``, ``rate_check``,
+``rate_check_payments`` and ``payout_status_changes``; it reads ``users``, ``gifts``,
+``adjustments``, ``unmatched_payments``, ``provider_events``, whose writers are P09, P03 and
+P07 (package-contracts rule 2). No statement reads the database clock: every time comes from
+the caller.
+
+``payouts.updated_at`` is the last time a payout pull saw the payout (the pull stamps every
+payout it lists in a month nobody has signed); an officer's acknowledgement does not move
+it. Month sign-off reads it as the proof that a pull ran after the month ended (review F5).
 """
 
 from __future__ import annotations
@@ -19,34 +24,42 @@ from typing import Final
 from psycopg.rows import TupleRow
 from psycopg.types.json import Jsonb
 
-from giving.contracts.authz import ChurchPolicy
 from giving.contracts.ledger import AdjustmentKind, GiftStatus
-from giving.contracts.provider import PayoutLine, PayoutLineCategory, PayoutStatus, PayoutSummary
+from giving.contracts.provider import (
+    CardBrand,
+    MethodKind,
+    PayoutLine,
+    PayoutLineCategory,
+    PayoutStatus,
+    PayoutSummary,
+)
+from giving.contracts.reasons import LineAcknowledgement
+from giving.contracts.reconcile import DepositLine
 from giving.contracts.settings import FeeRate
 from giving.contracts.states import RateState, ReconcileStatus, UnmatchedStatus
 from giving.core.errors import NotFound
-from giving.core.ids import AdjustmentId, GiftId, PayoutId, ProviderAccountId, TenantId, UserId
+from giving.core.ids import (
+    AdjustmentId,
+    FundId,
+    GiftId,
+    GiverId,
+    PayoutId,
+    PayoutLineId,
+    ProviderAccountId,
+    TenantId,
+    UserId,
+)
 from giving.core.money import BasisPoints, Cents, SignedCents
 from giving.db.pool import Conn
-from giving.reconcile.matching import AdjustmentFacts, GiftFacts, PayoutVerdict
+from giving.reconcile.matching import (
+    NEVER_ARRIVED,
+    AdjustmentFacts,
+    FailedPayoutFacts,
+    GiftFacts,
+    PayoutVerdict,
+    UnmatchedFacts,
+)
 from giving.reconcile.rate import RateRow
-
-# --- The church ---------------------------------------------------------------------------
-
-
-@dataclass(frozen=True, slots=True)
-class Church:
-    tenant_id: TenantId
-    time_zone: str
-    policy: ChurchPolicy
-
-
-def church(conn: Conn) -> Church:
-    """This transaction's church: its id, time zone and policy (``tenant_settings``)."""
-    row = conn.execute("select tenant_id, time_zone, policy from tenant_settings").fetchone()
-    if row is None:
-        raise NotFound("no church is set for this transaction")
-    return Church(TenantId(row[0]), str(row[1]), ChurchPolicy.from_json(row[2]))
 
 
 def user_is_active(conn: Conn, user_id: UserId) -> bool:
@@ -66,11 +79,13 @@ class StoredPayout:
     arrival_date: date
     processor_status: PayoutStatus
     reconcile_status: ReconcileStatus
+    mismatch_cents: SignedCents
+    seen_at: datetime  # payouts.updated_at: the last pull that saw it
 
 
 _SELECT_PAYOUTS: Final = (
     "select id, provider_account_id, processor_payout_ref, amount_cents, arrival_date,"
-    " processor_status, reconcile_status from payouts"
+    " processor_status, reconcile_status, mismatch_cents, updated_at from payouts"
 )
 
 
@@ -83,22 +98,18 @@ def _payout(row: TupleRow) -> StoredPayout:
         arrival_date=row[4],
         processor_status=PayoutStatus(row[5]),
         reconcile_status=ReconcileStatus(row[6]),
+        mismatch_cents=SignedCents(int(row[7])),
+        seen_at=row[8],
     )
 
 
 def payout_by_ref(conn: Conn, ref: str) -> StoredPayout | None:
-    row = conn.execute(
-        _SELECT_PAYOUTS + " where processor_payout_ref = %s",
-        (ref,),
-    ).fetchone()
+    row = conn.execute(_SELECT_PAYOUTS + " where processor_payout_ref = %s", (ref,)).fetchone()
     return None if row is None else _payout(row)
 
 
 def payout_by_id(conn: Conn, payout_id: PayoutId) -> StoredPayout:
-    row = conn.execute(
-        _SELECT_PAYOUTS + " where id = %s",
-        (payout_id,),
-    ).fetchone()
+    row = conn.execute(_SELECT_PAYOUTS + " where id = %s", (payout_id,)).fetchone()
     if row is None:
         raise NotFound("no such payout")
     return _payout(row)
@@ -138,32 +149,104 @@ def set_payout_verdict(
     processor_status: PayoutStatus,
     verdict: PayoutVerdict,
     at: datetime,
+    seen: bool = True,
 ) -> None:
+    """Store a verdict. ``seen``: written by a pull, which moves ``updated_at``; an
+    officer's acknowledgement passes ``False`` and leaves it."""
     pending = verdict.status is ReconcileStatus.PENDING
     conn.execute(
         "update payouts set processor_status = %s, reconcile_status = %s, mismatch_cents = %s,"
-        " reconciled_at = %s, updated_at = %s where id = %s",
+        " reconciled_at = %s, updated_at = case when %s then %s else updated_at end"
+        " where id = %s",
         (
             processor_status.value,
             verdict.status.value,
             verdict.mismatch_cents,
             None if pending else at,
+            seen,
             at,
             payout_id,
         ),
     )
 
 
-def oldest_open_arrival(conn: Conn) -> date | None:
-    """The earliest arrival date of a payout still ``pending`` or ``mismatch`` in a month
-    nobody has signed: a pull must look back at least this far to re-check it."""
+def mark_seen(conn: Conn, payout_id: PayoutId, *, at: datetime) -> None:
+    """A pull saw this payout again, unchanged (module docstring)."""
+    conn.execute(
+        "update payouts set updated_at = %s where id = %s and updated_at < %s",
+        (at, payout_id, at),
+    )
+
+
+def oldest_open_arrival(conn: Conn, *, not_before: date) -> date | None:
+    """The earliest arrival date, on or after ``not_before``, of a payout still ``pending``
+    or ``mismatch`` in a month nobody has signed: a pull looks back at least this far to
+    re-check it (review F7: never further than ``not_before``)."""
     row = conn.execute(
         "select min(p.arrival_date) from payouts p"
-        " where p.reconcile_status in ('pending', 'mismatch')"
+        " where p.reconcile_status in ('pending', 'mismatch') and p.arrival_date >= %s"
         " and not exists (select 1 from month_signoffs m"
-        "   where m.month = date_trunc('month', p.arrival_date)::date)"
+        "   where m.month = date_trunc('month', p.arrival_date)::date)",
+        (not_before,),
     ).fetchone()
     return None if row is None else row[0]
+
+
+def signed_months(conn: Conn) -> frozenset[date]:
+    rows = conn.execute("select distinct month from month_signoffs").fetchall()
+    return frozenset(row[0] for row in rows)
+
+
+# --- A signed month's payout whose status changes (decision 8) ------------------------------
+
+
+def latest_known_status(conn: Conn, payout: StoredPayout) -> PayoutStatus:
+    """The status the processor last reported: the payout's own, or the latest change
+    recorded since its month was signed."""
+    row = conn.execute(
+        "select to_status from payout_status_changes where payout_id = %s"
+        " order by seen_at desc, xmin::text::bigint desc limit 1",  # same time: the later write
+        (payout.id,),
+    ).fetchone()
+    return payout.processor_status if row is None else PayoutStatus(row[0])
+
+
+def record_status_change(
+    conn: Conn,
+    tenant_id: TenantId,
+    payout_id: PayoutId,
+    *,
+    from_status: PayoutStatus,
+    to_status: PayoutStatus,
+    at: datetime,
+) -> bool:
+    """Record the change once; ``False`` if this payout already went to ``to_status``."""
+    row = conn.execute(
+        "insert into payout_status_changes (tenant_id, payout_id, from_status, to_status,"
+        " seen_at) values (%s, %s, %s, %s, %s)"
+        " on conflict (tenant_id, payout_id, to_status) do nothing returning id",
+        (tenant_id, payout_id, from_status.value, to_status.value, at),
+    ).fetchone()
+    return row is not None
+
+
+def acknowledge_status_change(
+    conn: Conn,
+    change_id: object,
+    *,
+    code: LineAcknowledgement,
+    note_sealed: bytes,
+    by: UserId,
+    at: datetime,
+) -> PayoutId | None:
+    """Acknowledge one change, once; returns its payout, ``None`` if there is no such change
+    still unacknowledged."""
+    row = conn.execute(
+        "update payout_status_changes set ack_code = %s, ack_note_sealed = %s, ack_by = %s,"
+        " ack_at = %s where id = %s and ack_code is null returning payout_id",
+        (code.value, note_sealed, by, at, change_id),
+    ).fetchone()
+    return None if row is None else PayoutId(row[0])
 
 
 # --- Payout lines -------------------------------------------------------------------------
@@ -171,22 +254,25 @@ def oldest_open_arrival(conn: Conn) -> date | None:
 
 @dataclass(frozen=True, slots=True)
 class StoredLine:
+    id: PayoutLineId
     payout_id: PayoutId
     line: PayoutLine
     gift_id: GiftId | None
     adjustment_id: AdjustmentId | None
+    acknowledged: bool
 
 
 _SELECT_LINES: Final = (
     "select l.payout_id, p.processor_payout_ref, l.processor_ref, l.category, l.gross_cents,"
     " l.fee_cents, l.net_cents, l.payment_ref, l.source_ref, l.fee_billed_separately,"
-    " l.created_at, l.gift_id, l.adjustment_id"
+    " l.created_at, l.gift_id, l.adjustment_id, l.id, l.ack_code is not null"
     " from payout_lines l join payouts p on p.id = l.payout_id"
 )
 
 
 def _line(row: TupleRow) -> StoredLine:
     return StoredLine(
+        id=PayoutLineId(row[13]),
         payout_id=PayoutId(row[0]),
         line=PayoutLine(
             line_ref=str(row[2]),
@@ -202,23 +288,28 @@ def _line(row: TupleRow) -> StoredLine:
         ),
         gift_id=None if row[11] is None else GiftId(row[11]),
         adjustment_id=None if row[12] is None else AdjustmentId(row[12]),
+        acknowledged=bool(row[14]),
     )
 
 
 def lines_of(conn: Conn, payout_id: PayoutId) -> dict[str, StoredLine]:
     rows = conn.execute(
-        _SELECT_LINES + " where l.payout_id = %s order by l.created_at, l.id",
+        _SELECT_LINES + " where l.payout_id = %s order by l.created_at, l.processor_ref",
         (payout_id,),
     ).fetchall()
     return {stored.line.line_ref: stored for stored in map(_line, rows)}
 
 
 def line_by_ref(conn: Conn, line_ref: str) -> StoredLine | None:
-    row = conn.execute(
-        _SELECT_LINES + " where l.processor_ref = %s",
-        (line_ref,),
-    ).fetchone()
+    row = conn.execute(_SELECT_LINES + " where l.processor_ref = %s", (line_ref,)).fetchone()
     return None if row is None else _line(row)
+
+
+def line_by_id(conn: Conn, line_id: PayoutLineId) -> StoredLine:
+    row = conn.execute(_SELECT_LINES + " where l.id = %s", (line_id,)).fetchone()
+    if row is None:
+        raise NotFound("no such deposit line")
+    return _line(row)
 
 
 def insert_line(
@@ -247,12 +338,53 @@ def insert_line(
 def link_line(
     conn: Conn, line_ref: str, *, gift_id: GiftId | None, adjustment_id: AdjustmentId | None
 ) -> None:
-    """Set (or clear) the gift or adjustment a line explains. The only columns of a line
-    that ever change (the grant allows no others)."""
+    """Set (or clear) the gift or adjustment a line explains."""
     conn.execute(
         "update payout_lines set gift_id = %s, adjustment_id = %s where processor_ref = %s",
         (gift_id, adjustment_id, line_ref),
     )
+
+
+def acknowledge_line(
+    conn: Conn,
+    line_id: PayoutLineId,
+    *,
+    code: LineAcknowledgement,
+    note_sealed: bytes,
+    by: UserId,
+    at: datetime,
+) -> None:
+    conn.execute(
+        "update payout_lines set ack_code = %s, ack_note_sealed = %s, ack_by = %s, ack_at = %s"
+        " where id = %s",
+        (code.value, note_sealed, by, at, line_id),
+    )
+
+
+def deposit_lines(conn: Conn, payout_id: PayoutId) -> list[DepositLine]:
+    """One payout's lines with the fund and giver of the gift each explains (directly, or
+    through the adjustment it explains)."""
+    rows = conn.execute(
+        "select l.id, l.category, l.gross_cents, l.fee_cents, l.net_cents, g.fund_id,"
+        " g.giver_id, l.ack_code is not null"
+        " from payout_lines l left join adjustments a on a.id = l.adjustment_id"
+        " left join gifts g on g.id = coalesce(l.gift_id, a.gift_id)"
+        " where l.payout_id = %s order by l.created_at, l.processor_ref",
+        (payout_id,),
+    ).fetchall()
+    return [
+        DepositLine(
+            line_id=PayoutLineId(row[0]),
+            category=PayoutLineCategory(row[1]),
+            gross_cents=SignedCents(int(row[2])),
+            fee_cents=SignedCents(int(row[3])),
+            net_cents=SignedCents(int(row[4])),
+            fund_id=None if row[5] is None else FundId(row[5]),
+            giver_id=None if row[6] is None else GiverId(row[6]),
+            acknowledged=bool(row[7]),
+        )
+        for row in rows
+    ]
 
 
 # --- The ledger, read for matching ----------------------------------------------------------
@@ -266,11 +398,19 @@ class SqlLedgerView:
 
     def gift_for_payment(self, payment_ref: str) -> GiftFacts | None:
         row = self._conn.execute(
-            "select id, status, total_cents from gifts where payment_ref = %s", (payment_ref,)
+            "select id, status, total_cents, method_kind, card_brand from gifts"
+            " where payment_ref = %s",
+            (payment_ref,),
         ).fetchone()
         if row is None:
             return None
-        return GiftFacts(GiftId(row[0]), GiftStatus(row[1]), Cents(int(row[2])))
+        return GiftFacts(
+            GiftId(row[0]),
+            GiftStatus(row[1]),
+            Cents(int(row[2])),
+            None if row[3] is None else MethodKind(row[3]),
+            None if row[4] is None else CardBrand(row[4]),
+        )
 
     def adjustment(self, kind: AdjustmentKind, processor_ref: str) -> AdjustmentFacts | None:
         row = self._conn.execute(
@@ -287,11 +427,12 @@ class SqlLedgerView:
             None if row[2] is None else str(row[2]),
         )
 
-    def unmatched_payment(self, payment_ref: str) -> UnmatchedStatus | None:
+    def unmatched_payment(self, payment_ref: str) -> UnmatchedFacts | None:
         row = self._conn.execute(
-            "select status from unmatched_payments where payment_ref = %s", (payment_ref,)
+            "select status, amount_cents from unmatched_payments where payment_ref = %s",
+            (payment_ref,),
         ).fetchone()
-        return None if row is None else UnmatchedStatus(row[0])
+        return None if row is None else UnmatchedFacts(UnmatchedStatus(row[0]), Cents(int(row[1])))
 
     def gift_explains_other_line(self, gift_id: GiftId, line_ref: str) -> bool:
         row = self._conn.execute(
@@ -306,6 +447,38 @@ class SqlLedgerView:
             (adjustment_id, line_ref),
         ).fetchone()
         return row is not None
+
+    def _earlier(self, sql: str, value: str, line_ref: str) -> bool:
+        return self._conn.execute(sql, (line_ref, value, line_ref)).fetchone() is not None
+
+    def unmatched_charge_before(self, payment_ref: str, line_ref: str) -> bool:
+        return self._earlier(_CHARGE_BEFORE, payment_ref, line_ref)
+
+    def payout(self, payout_ref: str) -> FailedPayoutFacts | None:
+        found = payout_by_ref(self._conn, payout_ref)
+        if found is None:
+            return None
+        status = latest_known_status(self._conn, found)
+        return FailedPayoutFacts(found.amount_cents, status in NEVER_ARRIVED)
+
+    def reversal_before(self, payout_ref: str, line_ref: str) -> bool:
+        return self._earlier(_REVERSAL_BEFORE, payout_ref, line_ref)
+
+
+# The order lines were recorded in: by time, then by reference. A line not recorded yet comes
+# after every recorded one.
+_CHARGE_BEFORE: Final = (
+    "select 1 from payout_lines o left join payout_lines me on me.processor_ref = %s"
+    " where o.category = 'charge' and o.payment_ref = %s and o.processor_ref <> %s"
+    " and (me.id is null"
+    "   or (o.created_at, o.processor_ref) < (me.created_at, me.processor_ref)) limit 1"
+)
+_REVERSAL_BEFORE: Final = (
+    "select 1 from payout_lines o left join payout_lines me on me.processor_ref = %s"
+    " where o.category = 'payout_reversal' and o.source_ref = %s and o.processor_ref <> %s"
+    " and (me.id is null"
+    "   or (o.created_at, o.processor_ref) < (me.created_at, me.processor_ref)) limit 1"
+)
 
 
 # --- Month sign-off -------------------------------------------------------------------------
@@ -328,9 +501,31 @@ def has_signed(conn: Conn, month: date, user_id: UserId) -> bool:
     return row is not None
 
 
-def month_totals(conn: Conn, start: date, end: date) -> dict[str, object]:
-    """What a sign-off records: the month's payouts and their lines, in whole cents, and the
-    gifts and corrections behind them by fund (PLAN 6.5 "by fund"). Ids and numbers only."""
+def lock_payouts(conn: Conn, tenant_id: TenantId) -> None:
+    """The per-church payouts lock the database's own triggers take (review F6)."""
+    conn.execute("select lock_church_payouts(%s)", (tenant_id,))
+
+
+def pulled_since(conn: Conn, start: date, end: date, *, since: datetime) -> bool:
+    """A payout pull ran at or after ``since`` and saw every payout of the month: each payout
+    arriving in ``[start, end)`` was seen at or after ``since``, and (for a month with no
+    payout) some payout of the church was (review F5; module docstring)."""
+    row = conn.execute(
+        "select coalesce(bool_and(updated_at >= %s) filter"
+        "   (where arrival_date >= %s and arrival_date < %s), true),"
+        " coalesce(bool_or(updated_at >= %s), false) from payouts",
+        (since, start, end, since),
+    ).fetchone()
+    return row is not None and bool(row[0]) and bool(row[1])
+
+
+def month_totals(conn: Conn, start: date, end: date) -> tuple[dict[str, object], bool]:
+    """What a sign-off records: the month's payouts and their lines, in whole cents, the
+    gifts and corrections behind them by fund (PLAN 6.5 "by fund"), and the lines that are
+    no gift's (fees, acknowledged processor lines, payout reversals, unmatched payments).
+    Ids and numbers only. Also says whether PLAN 6.5's identity holds: ``sum(gross_by_fund)
+    - linked_fee + unlinked_net == payout_cents``, true for every month whose payouts add up
+    and whose lines are linked to gifts of this church (review F15)."""
     (payouts,) = conn.execute(
         "select count(*), coalesce(sum(amount_cents), 0) from payouts"
         " where arrival_date >= %s and arrival_date < %s",
@@ -342,8 +537,8 @@ def month_totals(conn: Conn, start: date, end: date) -> dict[str, object]:
         "select l.category, coalesce(sum(l.net_cents), 0),"
         " coalesce(sum(case when l.category = 'fee' then -l.net_cents else l.fee_cents end), 0)"
         " from payout_lines l join payouts p on p.id = l.payout_id"
-        " where p.arrival_date >= %s and p.arrival_date < %s group by l.category"
-        " order by l.category",
+        " where p.arrival_date >= %s and p.arrival_date < %s and l.category <> 'payout'"
+        " group by l.category order by l.category",
         (start, end),
     ).fetchall()
     by_fund = conn.execute(
@@ -355,14 +550,27 @@ def month_totals(conn: Conn, start: date, end: date) -> dict[str, object]:
         " order by g.fund_id",
         (start, end),
     ).fetchall()
-    return {
-        "version": 1,
+    ((linked_fee, unlinked_net),) = conn.execute(
+        "select coalesce(sum(l.fee_cents) filter"
+        "   (where l.gift_id is not null or l.adjustment_id is not null), 0),"
+        " coalesce(sum(l.net_cents) filter (where l.gift_id is null and l.adjustment_id is null"
+        "   and l.category <> 'payout'), 0)"
+        " from payout_lines l join payouts p on p.id = l.payout_id"
+        " where p.arrival_date >= %s and p.arrival_date < %s",
+        (start, end),
+    ).fetchall()
+    funds = sum(int(r[1]) for r in by_fund)
+    totals: dict[str, object] = {
+        "version": 2,
         "payout_count": int(payouts[0]),
         "payout_cents": int(payouts[1]),
         "net_by_category_cents": {str(r[0]): int(r[1]) for r in by_category},
         "fees_taken_cents": sum(int(r[2]) for r in by_category),
         "gross_by_fund_cents": {str(r[0]): int(r[1]) for r in by_fund},
+        "linked_fee_cents": int(linked_fee),
+        "unlinked_net_cents": int(unlinked_net),
     }
+    return totals, funds - int(linked_fee) + int(unlinked_net) == int(payouts[1])
 
 
 def insert_signoff(
@@ -384,12 +592,22 @@ def insert_signoff(
 # --- The rate check -----------------------------------------------------------------------
 
 
-def read_rate(conn: Conn) -> RateRow:
-    row = conn.execute(
-        "select state, expected_card_pct_bp, expected_card_fixed_cents, approved_on,"
-        " verified_on, clean_match_count, last_mismatch_at, last_mismatch_payment_ref,"
-        " updated_at from rate_check"
-    ).fetchone()
+_READ_RATE: Final = (
+    "select state, expected_card_pct_bp, expected_card_fixed_cents, approved_on,"
+    " verified_on, clean_match_count, last_mismatch_at, last_mismatch_payment_ref,"
+    " updated_at, applied_on, last_counted_payment_ref from rate_check"
+)
+_READ_RATE_FOR_UPDATE: Final = (
+    "select state, expected_card_pct_bp, expected_card_fixed_cents, approved_on,"
+    " verified_on, clean_match_count, last_mismatch_at, last_mismatch_payment_ref,"
+    " updated_at, applied_on, last_counted_payment_ref from rate_check for update"
+)
+
+
+def read_rate(conn: Conn, *, lock: bool = False) -> RateRow:
+    """The ``rate_check`` row; ``lock``: ``select ... for update`` for a caller that will
+    write it (decision 9, review F3)."""
+    row = conn.execute(_READ_RATE_FOR_UPDATE if lock else _READ_RATE).fetchone()
     if row is None:
         raise NotFound("this church has no rate check")
     entered = None
@@ -404,6 +622,8 @@ def read_rate(conn: Conn) -> RateRow:
         last_mismatch_at=row[6],
         last_mismatch_payment_ref=row[7],
         changed_at=row[8],
+        applied_on=row[9],
+        last_counted_payment_ref=row[10],
     )
 
 
@@ -412,7 +632,7 @@ def write_rate(conn: Conn, row: RateRow) -> None:
         "update rate_check set state = %s, expected_card_pct_bp = %s,"
         " expected_card_fixed_cents = %s, approved_on = %s, verified_on = %s,"
         " clean_match_count = %s, last_mismatch_at = %s, last_mismatch_payment_ref = %s,"
-        " updated_at = %s",
+        " updated_at = %s, applied_on = %s, last_counted_payment_ref = %s",
         (
             row.state.value,
             None if row.entered is None else row.entered.pct,
@@ -423,5 +643,18 @@ def write_rate(conn: Conn, row: RateRow) -> None:
             row.last_mismatch_at,
             row.last_mismatch_payment_ref,
             row.changed_at,
+            row.applied_on,
+            row.last_counted_payment_ref,
         ),
     )
+
+
+def count_rate_payment(conn: Conn, tenant_id: TenantId, payment_ref: str, *, at: datetime) -> bool:
+    """Count a payment for the rate check once (contract-gaps 32): ``True`` if it is new."""
+    row = conn.execute(
+        "insert into rate_check_payments (tenant_id, payment_ref, counted_at)"
+        " values (%s, %s, %s) on conflict (tenant_id, payment_ref) do nothing"
+        " returning payment_ref",
+        (tenant_id, payment_ref, at),
+    ).fetchone()
+    return row is not None

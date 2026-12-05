@@ -272,3 +272,12 @@ reconciler = Reconciler(
   the same transaction; `signoff_status` and `payout_verdict` for display (codes and ids only).
 - The pool must allow at least two connections per running pull (one holds the lock).
 - Nothing at start-up beyond the migrations: `rate_check` rows come from `create_tenant`.
+
+## 8. After the review (fix phase)
+
+The fix phase changed several rules above: see `fix-reconcile.md` (2026-12-06). In short:
+`Reconciler` also takes `audit=` and `tenancy=` (defaults: `giving.audit.audit`, `Tenancy()`);
+`pull_payouts` no longer raises `SwitchedOff` (it visits every non-pending account); fee lines
+not billed separately, reserves and processor adjustments need an officer's acknowledgement;
+sign-off needs a pull after the month settled; the self-check also counts what waits for a
+person. Where this note and `fix-reconcile.md` differ, `fix-reconcile.md` is current.
