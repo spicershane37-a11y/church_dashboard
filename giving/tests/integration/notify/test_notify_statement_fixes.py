@@ -191,6 +191,38 @@ def test_a_re_make_and_a_delivery_of_the_same_year_never_send_two_statements(env
     assert (v1.sent_at, v2.sent_at is not None) == (None, True)
 
 
+def test_a_re_make_waits_while_a_sender_holds_the_year(env: Env) -> None:
+    """Review N3, the other way round: while a worker is sending version 1 (it holds the
+    (giver, year) lock), a re-make waits, and then sees version 1 as sent, so the new
+    version is marked a correction."""
+    giver, first = two_gifts(env)
+    env.clock.set(JAN_2027)
+    with env.tx() as conn:
+        run_year(env, conn)
+        env.adjust(conn, first, "refund", -500, env.clock.now())
+    made: list[list[int]] = []
+
+    def re_make() -> None:
+        with env.tx() as conn:
+            made.append(
+                env.statements.reissue_for_giver(conn, giver, vault=VAULT, at=env.clock.now())
+            )
+
+    with env.tx() as sender:
+        repo.lock_statement(sender, env.tid, giver, 2026)
+        worker = threading.Thread(target=re_make)
+        worker.start()
+        _wait_for_lock_waiter(env)
+        assert made == []  # still waiting for the sender
+        (v1,) = repo.statement_versions(sender, giver, 2026)
+        repo.mark_statement_sent(sender, v1.id, at=env.clock.now(), delivery="print",
+                                 outbox_id=None)  # fmt: skip
+    worker.join(10)
+    assert made == [[2026]]
+    _, v2 = versions(env, giver)
+    assert "Corrected giving statement for 2026" in text_of(env, v2)
+
+
 def _wait_for_lock_waiter(env: Env) -> None:
     deadline = time.monotonic() + 10
     while time.monotonic() < deadline:
