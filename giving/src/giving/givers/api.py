@@ -16,8 +16,10 @@ Rules kept here beyond the contract's docstrings (each has a test):
 * A payment method whose processor customer differs from the giver's is refused
   (``Conflict``): one giver's card can never be saved against another.
 * ``removed`` is final; ``blocked`` can only become ``removed``.
-* Computing an index or seal and storing or looking it up happen under the church's key
-  lock in shared mode, so a key rotation never commits in between.
+* Creating, finding and erasing a giver hold the church's key lock in shared mode, so a
+  key rotation (which holds it exclusively) never commits between computing an index or
+  seal and storing or looking it up. A bank name sealed while a re-seal runs may stay
+  under the old key; it still opens, ``rotation_status`` shows it and a re-run fixes it.
 """
 
 from __future__ import annotations
@@ -48,7 +50,7 @@ from giving.givers.identity import (
     parse_identity,
 )
 from giving.vault.keys import current_version, ensure_church_keys, share_church_keys
-from giving.vault.sealing import blind_index_versioned, open_sealed, seal
+from giving.vault.sealing import blind_index, blind_index_versioned, open_sealed, seal
 
 log = logging.getLogger(__name__)
 
@@ -172,13 +174,13 @@ class Givers:
         share_church_keys(conn, tenant_id)
         if current_version(conn, tenant_id, DataKeyKind.INDEX) is None:
             return None  # a church with no index key has no givers
-        version, bidx = blind_index_versioned(
+        bidx = blind_index(
             email, tenant_id=tenant_id, purpose=IndexPurpose.GIVER_EMAIL, vault=vault, conn=conn
         )
         row = conn.execute(
             "select id, status, processor_customer_ref, created_at from givers where tenant_id = %s"
-            " and email_bidx = %s and email_bidx_key_version = %s",
-            (tenant_id, bidx, version),
+            " and email_bidx = %s",
+            (tenant_id, bidx),
         ).fetchone()
         return None if row is None else _giver(row)
 
@@ -305,7 +307,6 @@ class Givers:
         bank_name = None
         if state.bank_name is not None:
             ensure_church_keys(conn, tenant_id, vault=vault, at=at)
-            share_church_keys(conn, tenant_id)
             bank_name = seal(
                 state.bank_name.encode(),
                 tenant_id=tenant_id,
