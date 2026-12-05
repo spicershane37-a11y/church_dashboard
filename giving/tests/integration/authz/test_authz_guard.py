@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import uuid
 from collections.abc import Callable
+from datetime import UTC, datetime
 
 import pytest
 
@@ -26,9 +27,9 @@ from giving.contracts.authz import (
 from giving.contracts.reasons import AccessReason
 from giving.contracts.vault import Sealed, SealPurpose
 from giving.core.clock import FakeClock
-from giving.core.errors import Conflict, NotFound, PermissionDenied
+from giving.core.errors import Conflict, InvalidInput, NotFound, PermissionDenied
 from giving.core.ids import GiverId, TenantId
-from giving.db import tenant_tx
+from giving.db import service_tx, tenant_tx
 from giving.db.pool import Pool
 from giving.vault import open_sealed
 from tests.fixtures.factories import giver_email, giver_name, make_church
@@ -383,3 +384,11 @@ def test_the_church_can_download_its_log_with_a_reason_and_check_it(
         ("export_audit_log", "denied"),
         ("export_audit_log", "denied"),
     ]
+
+
+def test_a_guarded_call_runs_only_inside_one_churchs_transaction(app_pool: Pool) -> None:
+    with pytest.raises(InvalidInput), service_tx(app_pool) as conn:
+        guard(app_pool).view_audit_log(
+            conn, church_user(TenantId(uuid.uuid4()), Role.OFFICER), POLICY,
+            at=datetime.now(UTC),
+        )  # fmt: skip

@@ -304,9 +304,9 @@ class Totals:
         previous: dict[CellKey, bool] | None = None
         since: datetime | None = None
         if latest is not None:
+            # A watermark at or before the last is no new snapshot: its window is empty, so
+            # the publication rule below refuses it (removal proof T8 in the hand-back).
             since = latest[2]
-            if at <= since:
-                return None
             previous = {
                 (None if fund is None else FundId(fund), quarter, month): bool(hidden)
                 for fund, quarter, month, hidden, _ in conn.execute(_CELLS, (latest[0],))

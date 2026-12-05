@@ -161,13 +161,15 @@ def test_a_pending_steward_grant_is_listed_and_any_officer_can_cancel_it(
 def test_nobody_makes_themselves_a_steward(app_pool: Pool, clock: FakeClock) -> None:
     """Decision D34: another officer must. Refused here before the database refuses it."""
     tid, (alice,) = people(app_pool, clock, 1)
+    with tenant_tx(app_pool, tid) as conn:
+        ROLES.grant_role(conn, alice, Role.OFFICER, by=operator(tid), at=clock.now())
     with pytest.raises(PermissionDenied), tenant_tx(app_pool, tid) as conn:
         ROLES.grant_role(conn, alice, Role.STEWARD, by=officer(tid, alice), at=clock.now())
     with pytest.raises(PermissionDenied), tenant_tx(app_pool, tid) as conn:
         ROLES.grant_role(conn, alice, Role.STEWARD, by=operator(tid), at=clock.now())
     with tenant_tx(app_pool, tid) as conn:
-        assert ROLES.roles_of(conn, alice, at=clock.now()) == frozenset()
-        assert read_rows(conn) == []
+        assert ROLES.roles_of(conn, alice, at=clock.now()) == {Role.OFFICER}
+        assert [r.action for r in read_rows(conn)] == ["role.granted"]
 
 
 def test_only_an_active_officer_makes_a_steward(app_pool: Pool, clock: FakeClock) -> None:
