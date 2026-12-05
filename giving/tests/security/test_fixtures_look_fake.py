@@ -118,3 +118,23 @@ def test_the_factories_only_make_obviously_fake_values() -> None:
         )
         assert problems(value) == []
     assert "FAKE" in factories.fake_ref("cus")
+
+
+def test_church_slugs_come_from_the_one_shared_counter() -> None:
+    """Every numbered ``test-church-NNN`` slug is drawn from ``factories.next_church_number``.
+
+    A second counter in the same namespace collided once the merged suite had made about 500
+    churches (the ten Phase 1 tenancy failures). Only ``factories.py`` may format the slug.
+    """
+    pattern = re.compile(r"test-church-\{")
+    offenders = [
+        relative(path)
+        for path in sorted((GIVING_ROOT / "tests").rglob("*.py"))
+        if path.name != "factories.py"
+        and pattern.search(path.read_text(encoding="utf-8"))
+        and "next_church_number" not in path.read_text(encoding="utf-8")
+    ]
+    assert offenders == []
+    numbers = [factories.next_church_number() for _ in range(3)]
+    assert numbers == sorted(numbers)
+    assert len(set(numbers)) == 3

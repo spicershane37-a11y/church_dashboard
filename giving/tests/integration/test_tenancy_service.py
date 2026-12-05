@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import itertools
 import json
 import threading
 import time
@@ -37,14 +36,14 @@ from tests.fixtures.factories import (
     church_profile,
     fake_sealed,
     make_church,
+    next_church_number,
 )
 
 T = Tenancy()
-_numbers = itertools.count(500)
 
 
 def new_church(pool: Pool, clock: FakeClock, **settings: object) -> TenantId:
-    n = next(_numbers)
+    n = next_church_number()
     with service_tx(pool) as conn:
         return T.create_church(
             conn,

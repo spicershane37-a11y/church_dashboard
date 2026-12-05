@@ -150,9 +150,19 @@ def create_tenant_args(
     )
 
 
+def next_church_number() -> int:
+    """The next church number for the whole test session.
+
+    Every test that makes a church slug ``test-church-NNN`` must draw from this one counter
+    (directly or through ``make_church``); a second counter in the same namespace collides
+    once the suite has made enough churches (the Phase 1 "ten tenancy failures").
+    """
+    return next(_church_numbers)
+
+
 def make_church(pool: Pool, clock: FakeClock, *, time_zone: str = "America/New_York") -> Church:
     """A pending church with its settings and rate-check rows, made as the operator does."""
-    n = next(_church_numbers)
+    n = next_church_number()
     slug = f"test-church-{n:03d}"
     with service_tx(pool) as conn:
         row = conn.execute(CREATE_TENANT, create_tenant_args(n, slug, time_zone, clock.now()))
