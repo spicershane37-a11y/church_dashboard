@@ -206,4 +206,12 @@ marks give. With the four missing members stood in by their contracts, the recur
 late-failure test passed end to end on the real ledger, givers, scheduler, notify and
 FakeProvider (a scratch run, not committed).
 
-`bash scripts/check.sh`: see the last section (filled in at the end).
+`bash scripts/check.sh` at the end, on a fresh throwaway PostgreSQL 16 cluster (port 55507):
+ruff and ruff format were clean, and mypy --strict reported no issues in 116 files. bandit
+was clean, and pip-audit found no known vulnerabilities. pytest: **3424 passed, 5 xfailed**
+(all five are P07's real-stack tests, waiting for the neighbours named above). Coverage was
+**100% line and branch** (9535 statements, 2266 branches), and core/ and db/ alone were 100%.
+"All checks passed."
+
+An earlier run on a reused cluster showed `db/bootstrap.py:38` (`create role`) uncovered,
+only because the roles were left over from a previous run. On a fresh cluster it is covered.
