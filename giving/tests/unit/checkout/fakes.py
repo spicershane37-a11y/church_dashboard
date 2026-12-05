@@ -498,9 +498,21 @@ class FakeLedger:
         return record
 
     def finish_attempt(
-        self, conn: object, attempt_id: AttemptId, outcome: AttemptOutcome, *, at: datetime
+        self,
+        conn: object,
+        attempt_id: AttemptId,
+        outcome: AttemptOutcome,
+        *,
+        at: datetime,
+        expect: AttemptStatus | None = None,
     ) -> AttemptRecord:
         attempt = self.attempts[attempt_id]
+        if expect is not None and attempt.status is not expect:
+            raise Conflict("the attempt is no longer in the expected status")
+        if (attempt.status, outcome.status) == (AttemptStatus.UNKNOWN, AttemptStatus.NOT_SENT) and (
+            expect is not AttemptStatus.UNKNOWN
+        ):
+            raise Conflict("an unknown attempt is never confirmed only by whoever resolved it")
         if (attempt.status, outcome.status) not in ATTEMPT_TRANSITIONS:
             raise Conflict(f"attempt cannot move from {attempt.status} to {outcome.status}")
         if attempt.payment_ref not in {None, outcome.payment_ref}:

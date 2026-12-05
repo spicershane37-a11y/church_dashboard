@@ -605,13 +605,23 @@ class LedgerApi(Protocol):
         ...
 
     def finish_attempt(
-        self, conn: Conn, attempt_id: AttemptId, outcome: AttemptOutcome, *, at: datetime
+        self,
+        conn: Conn,
+        attempt_id: AttemptId,
+        outcome: AttemptOutcome,
+        *,
+        at: datetime,
+        expect: AttemptStatus | None = None,
     ) -> AttemptRecord:
         """Record what became of an attempt. ``started -> unknown`` is allowed; the caller
         then calls ``record_unknown_check(next_check_at=at + 10 minutes)``, which counts as
         the first check (contract-gaps 24). Writes only if the attempt is still in a state the
-        outcome may follow; ``Conflict`` otherwise (review scheduler M2: a run whose attempt
-        the resolver already marked ``unknown`` must not overwrite it)."""
+        outcome may follow; ``Conflict`` otherwise. ``expect``: the status the caller read
+        under the attempt's row lock; if the attempt is in another one now, ``Conflict`` and
+        nothing is written. An ``unknown`` attempt is set ``not_sent`` (decision 2: never
+        confirmed) **only** with ``expect=unknown``: a run that still thinks its attempt
+        ``started`` can never overwrite what the resolver marked ``unknown`` (review
+        scheduler M2, fix-scheduler shared problem 4)."""
         ...
 
     def record_unknown_check(

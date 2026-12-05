@@ -181,6 +181,38 @@ def test_an_unknown_attempt_stays_open_and_leaves_unknown_cleanly(world: World) 
         assert done.finished_at == world.clock.now()
 
 
+def test_an_unknown_attempt_is_never_confirmed_only_by_whoever_resolved_it(world: World) -> None:
+    """Fix-scheduler shared problem 4 (review scheduler M2): a late run that still thinks its
+    attempt ``started`` cannot overwrite the resolver's ``unknown`` with ``not_sent``; the
+    resolver, which read ``unknown`` under the row lock, says so with ``expect``."""
+    with world.tx() as conn:
+        attempt = world.start(conn, world.new_gift(conn).id)
+        world.finish(conn, attempt, A.UNKNOWN)
+        for expect in (None, A.STARTED):
+            with pytest.raises(Conflict):
+                world.ledger.finish_attempt(
+                    conn, attempt.id, AttemptOutcome(A.NOT_SENT), at=world.clock.now(),
+                    expect=expect,
+                )  # fmt: skip
+            assert world.ledger.get_attempt(conn, attempt.id).status is A.UNKNOWN
+        done = world.ledger.finish_attempt(
+            conn, attempt.id, AttemptOutcome(A.NOT_SENT), at=world.clock.now(), expect=A.UNKNOWN
+        )
+        assert done.status is A.NOT_SENT
+
+
+def test_an_attempt_no_longer_in_the_expected_status_is_not_finished(world: World) -> None:
+    with world.tx() as conn:
+        attempt = world.start(conn, world.new_gift(conn).id)
+        world.finish(conn, attempt, A.UNKNOWN)
+        with pytest.raises(Conflict, match="not started"):
+            world.ledger.finish_attempt(
+                conn, attempt.id, AttemptOutcome(A.PROCESSING, payment_ref="pi_FAKE_x"),
+                at=world.clock.now(), expect=A.STARTED,
+            )  # fmt: skip
+        assert world.ledger.get_attempt(conn, attempt.id).status is A.UNKNOWN
+
+
 def test_only_a_checkout_attempt_expires(world: World) -> None:
     with world.tx() as conn:
         saved = world.start(conn, world.new_gift(conn).id)

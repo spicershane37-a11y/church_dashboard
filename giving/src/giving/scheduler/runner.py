@@ -594,7 +594,11 @@ class _Run:
                 return
             place = self._place()
             deps.ledger.finish_attempt(
-                conn, charge.attempt.id, AttemptOutcome(AttemptStatus.NOT_SENT), at=place.at
+                conn,
+                charge.attempt.id,
+                AttemptOutcome(AttemptStatus.NOT_SENT),
+                at=place.at,
+                expect=AttemptStatus.STARTED,
             )
             if charge.retry:
                 on = retry_on(gift, place.today + timedelta(days=1), self.zone)

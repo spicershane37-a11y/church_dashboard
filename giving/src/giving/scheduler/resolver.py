@@ -357,7 +357,11 @@ class _Resolver:
                 return
             place = self._place()
             deps.ledger.finish_attempt(
-                conn, attempt.id, AttemptOutcome(AttemptStatus.NOT_SENT), at=place.at
+                conn,
+                attempt.id,
+                AttemptOutcome(AttemptStatus.NOT_SENT),
+                at=place.at,
+                expect=AttemptStatus.UNKNOWN,
             )
             deps.ledger.move_gift(
                 conn,
