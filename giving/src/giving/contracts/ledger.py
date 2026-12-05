@@ -756,12 +756,17 @@ class LedgerApi(Protocol):
         to ``succeeded`` in the window, by the local date (``zone``) of that move's event, and
         each correction recorded in the window, by the local date it was recorded. Each cell
         carries the exact set of givers behind it. ``recorded_after=None`` means from the
-        beginning. Only cells with money."""
+        beginning. A cell for **every** fund-month with anything recorded in the window, even
+        when it nets to zero (a gift and its full refund in one month), with its givers: P10's
+        small-group rule must count that group too (fix-authz-audit section 4)."""
         ...
 
     def unsettled_gifts_in_year(self, conn: Conn, *, year: int, zone: str) -> int:
-        """How many gifts that would be dated in ``year`` are still ``pending``,
-        ``processing`` or ``unknown`` (decision 11: no statement for a year while any is)."""
+        """How many gifts that could be dated in ``year`` are not settled (decision 11: no
+        statement for a year while any is): ``pending``, ``processing`` or ``unknown``, and any
+        gift with an attempt still open, counted for every year within ``ledger.UNSETTLED_SLACK`` (3 days) of
+        when its latest attempt (or the gift) started; more gifts hold a statement back, never
+        fewer."""
         ...
 
     def statement_lines(self, conn: Conn, giver_id: GiverId, year: int) -> list[StatementLine]:

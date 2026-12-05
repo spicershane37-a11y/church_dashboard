@@ -33,14 +33,16 @@ from giving.core.errors import InvalidInput
 from giving.core.money import Cents
 
 WORDING_VERSIONS: Final[dict[AuthorizationKind, str]] = {
-    AuthorizationKind.RECURRING_BANK: "draft-2026-12-05.recurring-bank",
+    AuthorizationKind.RECURRING_BANK: "draft-2026-12-06.recurring-bank-retries",
     AuthorizationKind.RECURRING_CARD: "draft-2026-12-06.recurring-card",
 }
 """The wording version stored with each authorization (``authorizations.wording_version``).
-The card wording changed on 2026-12-06 to say what the retry rules do (decision 38)."""
+The card wording changed on 2026-12-06 to say what the retry rules do (decision 38); the
+bank wording at the integration says the same of a bank debit, so both say "within 10 days
+of the date it was due" (lead decision: the scheduler's ``RETRY_EXPIRES_AFTER``)."""
 
 CHANGE_WORDING_VERSIONS: Final[dict[AuthorizationKind, str]] = {
-    AuthorizationKind.RECURRING_BANK: "draft-2026-12-06.recurring-bank-change",
+    AuthorizationKind.RECURRING_BANK: "draft-2026-12-06.recurring-bank-retries-change",
     AuthorizationKind.RECURRING_CARD: "draft-2026-12-06.recurring-card-change",
 }
 """The wording version of a giver's change to a schedule (contract-gaps 23): the same text
@@ -184,6 +186,9 @@ def render_authorization(terms: AuthorizationTerms) -> str:
             " stop it.",
             _what_is_given(terms),
             "If a date falls on a weekend or holiday, the gift may be taken the next business day.",
+            "If a gift does not go through because there is not enough money in the account,"
+            " the church will email me. It may try it up to two more times, within 10 days of"
+            " the date it was due. Then it will stop trying.",
             "If the church ever needs to change the amount or the date, it will tell me in"
             " writing first: 10 days ahead for the amount, 7 days ahead for the date.",
             "To stop or change this gift: use the Manage My Giving link in any email from the"

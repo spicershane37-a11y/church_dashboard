@@ -693,7 +693,9 @@ class TotalsApi(Protocol):
     ``authz``; the only way any screen, export or report shows a total.
 
     **One standard breakdown per church**: fund by calendar month in the church's zone,
-    rolled up to quarter and year, and all funds together. Figures are net cents
+    rolled up to quarter and year, and all funds together **for the year only** (all funds by
+    month or quarter would be a second hierarchy over the same gifts, outside the proof's one
+    tree; fix-authz-audit section 5). Figures are net cents
     (``LedgerApi.breakdown``: gifts by the date their success was **recorded**, corrections by
     the date they were recorded), so a month's figures stop changing when it ends.
 
@@ -706,8 +708,8 @@ class TotalsApi(Protocol):
 
     1. the snapshot's own tree passes the small-group rule with exact giver sets (no cell
        from fewer than k givers is shown or can be worked out from shown cells by
-       subtraction: complementary hiding, as ``authz.totals.protect_totals`` with exact
-       counts at **every** node, never lower bounds: review authz F3);
+       subtraction: complementary hiding, done by the private ``authz.totals._protect`` with
+       exact giver sets at **every** node, never lower bounds: review authz F3);
     2. the **change tree** (snapshot n minus snapshot n-1, cell by cell, with each cell's
        exact set of givers who changed it in the window) passes the same rule, a cell that did
        not change counting as safe;

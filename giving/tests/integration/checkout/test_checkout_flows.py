@@ -8,6 +8,7 @@ transaction (review removal R1)."""
 
 from __future__ import annotations
 
+import hashlib
 import threading
 from dataclasses import replace
 from datetime import date, timedelta
@@ -19,10 +20,13 @@ from giving.contracts.checkout import Completed, ReturnOutcome
 from giving.contracts.fake_provider import ChargeScript, Scenario
 from giving.contracts.ledger import AttemptKind, AttemptStatus, GiftStatus, ScheduleStatus
 from giving.contracts.provider import CheckoutStatus, MethodKind, PaymentMethodState
+from giving.contracts.scheduler import ScheduleChange
 from giving.core.errors import Conflict
-from giving.core.ids import GiftId
+from giving.core.ids import AuthorizationId, GiftId, new_uuid
+from giving.core.money import Cents
 from giving.ledger import Ledger
 from giving.providers.fake import FakeProvider
+from tests.fixtures.factories import giver_name
 from tests.integration.checkout.support import Giving
 
 pytestmark = pytest.mark.db
@@ -431,3 +435,43 @@ def test_the_text_shown_before_midnight_is_not_stored_after_it(giving: Giving) -
         giving.checkout.start(giving.church.tenant_id, request, at=giving.now())
     assert giving.rows("select count(*) from schedules") == [(0,)]
     assert giving.rows("select count(*) from authorizations") == [(0,)]
+
+
+def test_the_email_confirming_a_change_does_not_carry_the_givers_name(giving: Giving) -> None:
+    """Lead decision at the integration: the "your repeating gift has changed" email carries
+    the change's wording, which names no giver (P05 cannot open identity), and nothing else
+    adds the name. The first confirmation, made from the giver's own form, does name them."""
+    tid = giving.church.tenant_id
+    redirect = giving.checkout.start(tid, giving.recurring(TODAY, n=7), at=giving.now())
+    giving.fake.complete_checkout(redirect.checkout_ref, method_kind=MethodKind.CARD)
+    done = complete(giving, redirect.checkout_ref)
+    assert done.schedule_id is not None
+    giving.stack.delivery.deliver_due(giving.stack.pool, tid)  # the first confirmation goes
+    ((method_id,),) = giving.rows(
+        "select payment_method_id from schedules where id = %s", done.schedule_id
+    )
+    change = ScheduleChange(
+        payment_method_id=method_id,
+        authorization_id=AuthorizationId(new_uuid()),  # filled in once recorded (P05 note)
+        amount_cents=Cents(7000),
+        method_kind=MethodKind.CARD,
+    )
+    with giving.tx() as conn:
+        text = giving.checkout.authorization_text_for_change(
+            conn, done.schedule_id, change, at=giving.now()
+        )
+        made = giving.checkout.record_change_authorization(
+            conn, done.schedule_id, change,
+            shown_text_sha256=hashlib.sha256(text.encode()).digest(), at=giving.now(),
+        )  # fmt: skip
+        giving.stack.scheduler.change_schedule(
+            conn, done.schedule_id, replace(change, authorization_id=made), at=giving.now()
+        )
+    giving.stack.delivery.deliver_due(giving.stack.pool, tid)
+    emails = {
+        part.split("(", 1)[1].split(",", 1)[0]: part
+        for part in giving.stack.sent.getvalue().split("----- outbox email ")[1:]
+    }
+    assert giver_name(7) in emails["schedule_confirmation"]  # the giver's own permission
+    assert giver_name(7) not in emails["schedule_changed"]
+    assert "$70.00" in emails["schedule_changed"]

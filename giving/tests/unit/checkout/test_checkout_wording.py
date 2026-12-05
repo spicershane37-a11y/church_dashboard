@@ -23,6 +23,7 @@ from giving.checkout.wording import (
 )
 from giving.contracts.ledger import AuthorizationKind, Cadence
 from giving.contracts.provider import MethodKind
+from giving.contracts.scheduler import RETRY_EXPIRES_AFTER, RETRY_RULES
 from giving.contracts.states import TenantStatus
 from giving.contracts.tenancy import TenantRecord
 from giving.core.errors import InvalidInput
@@ -60,6 +61,9 @@ def test_the_bank_wording_says_exactly_what_was_agreed() -> None:
         " to add to help with processing costs. All of it goes to the church.\n"
         "If a date falls on a weekend or holiday, the gift may be taken the next business"
         " day.\n"
+        "If a gift does not go through because there is not enough money in the account, the"
+        " church will email me. It may try it up to two more times, within 10 days of the date"
+        " it was due. Then it will stop trying.\n"
         "If the church ever needs to change the amount or the date, it will tell me in writing"
         " first: 10 days ahead for the amount, 7 days ahead for the date.\n"
         "To stop or change this gift: use the Manage My Giving link in any email from the"
@@ -69,6 +73,22 @@ def test_the_bank_wording_says_exactly_what_was_agreed() -> None:
         "Today is December 1, 2026. By ticking the box and pressing Start My Gift, I am signing"
         " this. A copy will be emailed to me. I can ask for a paper copy.\n"
     )
+
+
+def test_the_retry_wording_matches_the_schedulers_rules() -> None:
+    """Lead decision at the integration: every permission that mentions retries says 10 days,
+    which is the scheduler's own cap, and the number of tries is the rule's."""
+    assert timedelta(days=10) == RETRY_EXPIRES_AFTER
+    words = {1: "one more time", 2: "two more times", 3: "three more times"}
+    for kind, method in (
+        (AuthorizationKind.RECURRING_BANK, MethodKind.BANK),
+        (AuthorizationKind.RECURRING_CARD, MethodKind.CARD),
+    ):
+        text = render_authorization(replace(TERMS, kind=kind, fee_cover_cents=Cents(0)))
+        assert "within 10 days of the date it was due" in text
+        assert f"up to {words[RETRY_RULES[method].max_retries]}" in text
+        assert "\u2014" not in text  # plain words, no em dash
+        assert "DRAFT" in text
 
 
 def test_the_card_wording_says_exactly_what_was_agreed() -> None:
