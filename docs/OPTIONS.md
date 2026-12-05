@@ -3,6 +3,9 @@
 Written 2026-12-05 for Shane's first meeting with church leadership. Nothing here is decided. Prices are public
 list prices checked on 2026-12-05, not what the church actually pays. Confirm every number before quoting it.
 
+**Update, later on 2026-12-05 (Shane):** keep Breeze for now (Option A). Plan the move to the church's own
+Stripe giving tools and present it to the church: `docs/GIVING-PLAN.md`.
+
 ## Where things stand
 
 - The church has no one to run its website or its tools. It let its web manager go. The pastor makes some
