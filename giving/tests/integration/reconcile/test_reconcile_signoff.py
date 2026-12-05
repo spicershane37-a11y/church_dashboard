@@ -77,9 +77,10 @@ def test_a_month_with_an_unchecked_or_mismatched_payout_cannot_be_signed(world: 
                 world.clock,
                 arrival=date(2026, 11, 9),
                 reconcile_status=status,
+                amount_cents=0,  # adds up: only the database refuses it
             )
         with tenant_tx(world.pool, church.tenant_id) as conn:
-            with pytest.raises(Conflict):
+            with pytest.raises(Conflict, match="unchecked"):
                 world.reconciler.sign_off_month(conn, NOV, by=officer, at=world.clock.now())
             # The caller's transaction is still usable after the refusal.
             assert world.reconciler.signoff_status(conn, NOV).signed == 0

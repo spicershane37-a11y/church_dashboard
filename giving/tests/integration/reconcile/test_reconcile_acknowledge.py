@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from datetime import date
+from datetime import UTC, date, datetime
 from typing import cast
 
 import psycopg
@@ -115,7 +115,7 @@ def test_an_acknowledgement_is_refused_when_it_should_be(world: World) -> None:
         acknowledge(world, church, reserve, officer)
     other = world.officer(church)
     acknowledge(world, church, reserve, other)
-    with pytest.raises(Conflict):  # once
+    with pytest.raises(Conflict, match="already acknowledged"):  # once, said plainly
         acknowledge(world, church, reserve, other, code=LineAcknowledgement.OTHER)
     assert status_of(world, church, payout_ref) == "matched"
 
@@ -324,3 +324,44 @@ def test_the_resealer_covers_both_note_columns_and_the_database_keeps_them_write
             "update payout_lines set ack_note_sealed = %s where processor_ref = %s",
             (b"resealed", reserve_ref),
         )
+
+
+def test_an_acknowledgement_after_the_month_settled_is_not_taken_for_a_pull(
+    world: World,
+) -> None:
+    # Review F5: only a pull proves the processor's list was read after the month ended.
+    church = world.church()
+    officer = world.officer(church)
+    _, _, reserve_ref = reserve_payout(world, church)  # pulled on 1 December
+    world.clock.set(datetime(2026, 12, 3, 12, tzinfo=UTC))
+    acknowledge(world, church, line_id(world, church, reserve_ref), officer)
+    with tenant_tx(world.pool, church.tenant_id) as conn, pytest.raises(Conflict, match="pulled"):
+        world.reconciler.sign_off_month(conn, NOV, by=officer, at=world.clock.now())
+
+
+def test_a_signed_months_payout_that_failed_explains_its_money_sent_again(world: World) -> None:
+    # Review F4 with decision 8: the failed payout is known by its latest status (recorded
+    # beside the frozen month), and the next payout's reversal line is explained by it.
+    church = world.church()
+    officer = world.officer(church)
+    failed = church.processor.add_payout([pl(C.RESERVE, 0)], arrival=date(2026, 11, 10))
+    church.processor.lines[failed.payout_ref][0] = replace(
+        pl(C.FEE, -5, billed_separately=True), payout_ref=failed.payout_ref
+    )
+    church.processor.add_payout(
+        church.processor.lines[failed.payout_ref], arrival=date(2026, 11, 10), ref=failed.payout_ref
+    )
+    world.settle(church)
+    with tenant_tx(world.pool, church.tenant_id) as conn:
+        world.reconciler.sign_off_month(conn, NOV, by=officer, at=world.clock.now())
+    church.processor.add_payout(
+        church.processor.lines[failed.payout_ref],
+        arrival=date(2026, 11, 10),
+        ref=failed.payout_ref,
+        status=PayoutStatus.FAILED,
+    )
+    resent = church.processor.add_payout(
+        [pl(C.PAYOUT_REVERSAL, -5, source=failed.payout_ref)], arrival=date(2026, 12, 4)
+    )
+    world.reconciler.pull_payouts(church.tenant_id, since=SINCE)
+    assert status_of(world, church, resent.payout_ref) == "matched"

@@ -720,3 +720,28 @@ def test_a_failed_payout_resent_in_a_later_one_matches_both_once_acknowledged(
     )
     world.reconciler.pull_payouts(church.tenant_id, since=SINCE)
     assert stored(world, church, third.payout_ref).reconcile_status.value == "mismatch"
+
+
+def test_a_reversal_naming_no_payout_of_ours_is_a_mismatch(world: World) -> None:
+    church = world.church()
+    summary = church.processor.add_payout(
+        [pl(C.PAYOUT_REVERSAL, 941, source="po_FAKE_never_ours")], arrival=date(2026, 11, 6)
+    )
+    world.reconciler.pull_payouts(church.tenant_id, since=SINCE)
+    payout = stored(world, church, summary.payout_ref)
+    assert payout.reconcile_status.value == "mismatch"
+    with tenant_tx(world.pool, church.tenant_id) as conn:
+        verdict = world.reconciler.payout_verdict(conn, payout.id)
+    assert [m.problem for m in verdict.lines] == [LineProblem.NO_FAILED_PAYOUT]
+
+
+def test_a_payout_the_processor_moves_into_a_signed_month_is_a_mismatch(world: World) -> None:
+    # Recorded in December; the processor now dates it in November, already signed. The
+    # record never changes; it is judged with its recorded lines and the facts changed.
+    church = world.church()
+    summary = church.processor.add_payout([], arrival=date(2026, 12, 2))
+    signed_november(world, church)
+    church.processor.add_payout([], arrival=date(2026, 11, 30), ref=summary.payout_ref)
+    assert world.reconciler.pull_payouts(church.tenant_id, since=SINCE) == 1
+    payout = stored(world, church, summary.payout_ref)
+    assert (payout.arrival_date, payout.reconcile_status.value) == (date(2026, 12, 2), "mismatch")

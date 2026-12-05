@@ -445,3 +445,11 @@ def test_a_row_changed_behind_the_programs_back_is_found(
     report = world.reconciler.run_self_check(church.tenant_id)
     assert Finding(code, subject) in report.findings
     assert ("self_check_failed", str(church.tenant_id)) in world.outbox.alerts()
+
+
+def test_a_processor_that_cannot_list_payouts_fails_the_check_quietly(world: World) -> None:
+    church = world.church()  # no gifts: the payout list is the first call
+    church.processor.unreachable = True
+    report = world.reconciler.run_self_check(church.tenant_id)
+    assert report.findings == (Finding(FindingCode.PROCESSOR_UNREACHABLE, str(church.account_id)),)
+    assert not report.alarming
