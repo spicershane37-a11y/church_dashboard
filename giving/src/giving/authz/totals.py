@@ -1,185 +1,338 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Small-group hiding that subtraction cannot undo (PLAN 5.3 and 6.7, BUILD.md P10).
+"""Totals by fund and period, small groups hidden: ``contracts.authz.TotalsApi``
+(decision 12, ADR 0035; review authz F1, F3, F13, F15).
 
-A total from fewer than ``small_group_threshold`` givers (at least 3, decision D26) is
-hidden. Hiding it is not enough on its own: if a fund's total for the year is shown and
-eleven of its twelve months are shown, the twelfth month is the year minus the eleven.
-This module decides, for a whole set of totals at once, which can be shown so that **no
-sum, difference or other combination of the shown figures** gives the money of a group
-smaller than the threshold.
+**What is shown.** One standard breakdown per church and year, read from the ledger
+(``LedgerApi.breakdown``): net cents by fund and calendar month in the church's zone, counted
+by the date each gift or correction was **recorded**. Screens never see live figures: they
+see the latest **published snapshot** (``totals_snapshots``, ``totals_snapshot_cells``). There
+is no parameter for a date range, a tree, a root or a figure series: ``view_totals`` takes a
+year.
 
-**The shape it works on: one tree.** The figures form a tree (``TotalsNode``): each node's
-money is exactly the sum of its children's (its children split it with no overlap), and
-``giver_count`` is how many distinct givers are behind the node, exact or a lower bound
-(never more than the truth), and 0 only when nobody is behind it at all. For example, the
-church's year, split by fund, each fund split by month. A family of figures shaped like a
-tree is called laminar; for such a family the combinations of shown figures are exactly the
-combinations of their **regions**: a shown node minus its nearest shown descendants. The
-regions do not overlap, so a combination gives away a small group only if some single region
-does. The rule is therefore:
+**The shape is one tree**, the same in every snapshot::
 
-    every shown node's region has no givers, or at least ``threshold`` of them.
+    all funds, year
+      fund, year                     (one per fund)
+        fund, quarter                (four)
+          fund, month                (three each)
 
-Counts give a safe lower bound on a region's givers: the node's count minus its nearest
-shown descendants' counts, and the same for each hidden node inside the region, whichever
-is largest (``region_lower_bound``). A node whose region is too small has its smallest
-nearest shown descendant hidden as well (complementary hiding), and again until the region
-is big enough. Hiding a node only ever makes one region larger and removes another, so
-every other region stays as safe as it was, and the process ends: at worst a shown node has
-no shown parts left, and then its region is the node itself, whose own group is big enough.
+Each node's money is the sum of its children's, so the figures form a laminar family. All
+funds together is shown for the year only: all funds by month as well would add a second
+hierarchy over the same gifts, and figures from two hierarchies together are no longer a
+tree (the region argument below would not hold).
 
-**Rules for callers (the integrator, I1):**
+**When a snapshot is published** (``publish_snapshot``, a daily job): only when at least
+``k`` (``policy.small_group_threshold``) distinct givers have something recorded since the
+previous snapshot's watermark (exact count), so the all-funds year figure moves only by the
+giving of at least ``k`` people.
 
-* Show a church's totals only from **one** protected tree per period family (this build:
-  ``year -> fund -> month`` in the church's time zone; see ``docs/build-notes/authz-audit.md``).
-  Any subset of one protected tree is safe; figures from two differently shaped trees over
-  the same gifts are not, because together they are no longer a tree.
-* A period whose figures can still change can be compared with itself later; that
-  difference is not covered here (hand-back note, "what was not built").
+**Which cells are shown.** A cell is shown in snapshot ``n`` only if
+
+1. the snapshot's own tree (cumulative to its watermark) passes the region rule below;
+2. the change tree (what was recorded in the window since snapshot ``n-1``, with the exact
+   set of givers who changed each cell) passes the same rule; an unchanged cell has no
+   givers in the window and counts as safe;
+3. it was shown in snapshot ``n-1`` of the same year (once hidden, hidden until the year
+   ends). A fund that had nothing recorded before had no cells then: its cells count as
+   shown (they were zero, from nobody).
+
+**The region rule, with exact giver sets (review F3).** In a laminar family every
+combination of shown figures is a combination of their *regions*: a shown node minus its
+nearest shown descendants. The regions do not overlap, so a combination tells something
+about a group of givers only if some single region does. The rule: **every shown node's
+region comes from no giver at all, or from at least ``k`` givers**, where a region's givers
+are the union of the exact giver sets (from the ledger) of the months in it. Never a count
+and never a lower bound. A node whose region is too small has its smallest nearest shown
+descendant that anyone gave to hidden too (complementary hiding), until every region is
+safe. Hiding only
+merges regions, and the union of two safe regions is safe, so this ends.
+
+**Why no difference between any shown figures, across snapshots, isolates fewer than k
+givers.** By (3), a cell shown in snapshot ``m`` was shown in every earlier snapshot of the
+year, so each figure a viewer can see is a sum of that cell's changes in windows in which the
+cell was shown. Different windows hold different recorded entries, so any combination of the
+figures of snapshots ``1..n`` splits into one combination of shown cells' changes per
+window, over that window's entries only. If the whole combination depended only on a group
+of fewer than ``k`` givers, so would each window's part, which (2) rules out. The property
+test ``tests/property/authz/test_authz_totals_properties.py`` checks this against an
+independent oracle over every combination and every group.
+
+What this does **not** cover: figures shown anywhere else (deposits by fund, statements,
+the processor's own dashboard), knowledge from outside the program (a giver telling others
+what they gave), and the timing of publication itself. See
+``docs/build-notes/fix-authz-audit.md``.
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping
-from dataclasses import dataclass, field
-from enum import StrEnum
-from typing import Final
+import itertools
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime
+from typing import TYPE_CHECKING, Final
 
-from giving.contracts.authz import MIN_SMALL_GROUP_THRESHOLD
-from giving.core.errors import InvalidInput
+from giving.authz.decide import decide
+from giving.authz.guard import raise_for
+from giving.authz.readlog import CommittedLog, church_of
+from giving.contracts.audit import AuditFunction, SubjectRef
+from giving.contracts.authz import (
+    Action,
+    BreakdownCell,
+    ChurchPolicy,
+    Effect,
+    Period,
+    Principal,
+    Resource,
+    ResourceKind,
+    TotalsCell,
+    TotalsView,
+)
+from giving.contracts.scheduler import ADVISORY_XACT_LOCK, LockName, lock_text
+from giving.core.ids import FundId, GiverId
 
-MAX_NODES: Final = 5000
-"""A larger table is refused: it is never needed and would only cost time."""
+if TYPE_CHECKING:
+    from giving.contracts.ledger import LedgerApi
+    from giving.contracts.vault import KeyVault
+    from giving.db.pool import Conn, Pool
+
+type CellKey = tuple[FundId | None, int | None, int | None]
+"""``(fund or None for all funds, quarter or None, month or None)``."""
+
+ROOT: Final[CellKey] = (None, None, None)
+_NOBODY: Final[frozenset[GiverId]] = frozenset()
 
 
-class Hidden(StrEnum):
-    """Why a figure is withheld."""
+def _quarter(month: int) -> int:
+    return (month - 1) // 3 + 1
 
-    SMALL_GROUP = "small_group"  # fewer givers than the threshold
-    COMPLEMENTARY = "complementary"  # hidden so that a small group cannot be subtracted out
+
+def _children(funds: Iterable[FundId]) -> dict[CellKey, list[CellKey]]:
+    tree: dict[CellKey, list[CellKey]] = {ROOT: []}
+    for fund in funds:
+        year: CellKey = (fund, None, None)
+        tree[ROOT].append(year)
+        tree[year] = []
+        for quarter in range(1, 5):
+            node: CellKey = (fund, quarter, None)
+            tree[year].append(node)
+            tree[node] = [(fund, quarter, m) for m in range(quarter * 3 - 2, quarter * 3 + 1)]
+    return tree
+
+
+def _order(key: CellKey) -> tuple[int, str, int, int]:
+    fund, quarter, month = key
+    return (fund is not None, str(fund), quarter or 0, month or 0)
 
 
 @dataclass(frozen=True, slots=True)
-class TotalsNode:
-    """One figure. ``key`` names it uniquely in the tree (for example ``fund:<id>:2026-03``);
-    ``amount_cents`` may be negative (refunds after the gifts' period); ``giver_count`` is
-    exact or a lower bound, and 0 only when no giver at all is behind the figure (then the
-    figure is 0). A node with children is exactly their sum."""
+class _Tree:
+    """One figure series over the standard tree: each month's exact giver set."""
 
-    key: str
-    amount_cents: int
-    giver_count: int
-    children: tuple[TotalsNode, ...] = ()
+    children: Mapping[CellKey, Sequence[CellKey]]
+    months: Mapping[CellKey, frozenset[GiverId]]
 
-    def __post_init__(self) -> None:
-        if not self.key:
-            raise InvalidInput("a total needs a key")
-        if isinstance(self.amount_cents, bool) or not isinstance(self.amount_cents, int):
-            raise InvalidInput("a total is a whole number of cents")
-        if isinstance(self.giver_count, bool) or not isinstance(self.giver_count, int):
-            raise InvalidInput("a giver count is a whole number")
-        if self.giver_count < 0:
-            raise InvalidInput("a giver count cannot be negative")
-        if self.giver_count == 0 and self.amount_cents != 0:
-            raise InvalidInput("money with no giver behind it cannot be right")
-        if self.children:
-            if sum(c.amount_cents for c in self.children) != self.amount_cents:
-                raise InvalidInput("a total must equal the sum of its parts")
-            if max(c.giver_count for c in self.children) > self.giver_count:
-                raise InvalidInput("a total cannot have fewer givers than one of its parts")
+    def givers(self, node: CellKey) -> frozenset[GiverId]:
+        kids = self.children.get(node)
+        if not kids:
+            return self.months.get(node, _NOBODY)
+        return frozenset().union(*(self.givers(kid) for kid in kids))
 
-    def walk(self) -> Iterator[TotalsNode]:
-        """This node and every node under it, parents first."""
-        yield self
-        for child in self.children:
-            yield from child.walk()
+    def region(self, node: CellKey, hidden: set[CellKey]) -> frozenset[GiverId]:
+        """The givers of ``node``'s region: its months not under a shown descendant."""
+        kids = self.children.get(node)
+        if not kids:
+            return self.months.get(node, _NOBODY)
+        found: set[GiverId] = set()
+        stack = [kid for kid in kids if kid in hidden]
+        while stack:
+            part = stack.pop()
+            below = self.children.get(part)
+            if below:
+                stack.extend(kid for kid in below if kid in hidden)
+            else:
+                found |= self.months.get(part, _NOBODY)
+        return frozenset(found)
 
-
-@dataclass(frozen=True, slots=True)
-class ProtectedTotals:
-    """The answer: each key's amount if it may be shown, and why each hidden one is hidden."""
-
-    shown: Mapping[str, int]
-    hidden: Mapping[str, Hidden] = field(default_factory=dict)
-
-    def amount(self, key: str) -> int | None:
-        """The amount to show for ``key``, or ``None`` when it is withheld."""
-        if key not in self.shown and key not in self.hidden:
-            raise InvalidInput("no such total")
-        return self.shown.get(key)
+    def nearest_shown(self, node: CellKey, hidden: set[CellKey]) -> list[CellKey]:
+        out: list[CellKey] = []
+        for kid in self.children.get(node, ()):
+            out.extend(self.nearest_shown(kid, hidden) if kid in hidden else [kid])
+        return out
 
 
-def _check_tree(root: TotalsNode) -> list[TotalsNode]:
-    nodes = list(root.walk())
-    if len(nodes) > MAX_NODES:
-        raise InvalidInput("too many totals in one table")
-    if len({n.key for n in nodes}) != len(nodes):
-        raise InvalidInput("every total in a table needs its own key")
-    return nodes
+def _months(cells: Iterable[BreakdownCell]) -> dict[CellKey, frozenset[GiverId]]:
+    found: dict[CellKey, frozenset[GiverId]] = {}
+    for cell in cells:
+        key: CellKey = (cell.fund_id, _quarter(cell.month), cell.month)
+        found[key] = found.get(key, _NOBODY) | cell.giver_ids
+    return found
 
 
-def _nearest_shown(node: TotalsNode, hidden: Mapping[str, Hidden]) -> Iterator[TotalsNode]:
-    """The shown nodes under ``node`` with no shown node between them and ``node``."""
-    for child in node.children:
-        if child.key in hidden:
-            yield from _nearest_shown(child, hidden)
-        else:
-            yield child
-
-
-def _hidden_inside(node: TotalsNode, hidden: Mapping[str, Hidden]) -> Iterator[TotalsNode]:
-    """The hidden nodes in ``node``'s region (under it, above its nearest shown nodes)."""
-    for child in node.children:
-        if child.key in hidden:
-            yield child
-            yield from _hidden_inside(child, hidden)
-
-
-def region_lower_bound(node: TotalsNode, hidden: Mapping[str, Hidden]) -> int:
-    """At least how many distinct givers are in ``node``'s region (module notes).
-
-    A giver behind ``node`` who is behind none of its nearest shown parts gave to something
-    in the region, so ``count(node) - sum(count(shown parts))`` is a lower bound. The same
-    holds for each hidden part inside the region, measured against the shown parts under
-    it. (The hidden part's own count alone is not a bound: its givers may all sit in shown
-    parts below it.)"""
-
-    def own_share(part: TotalsNode) -> int:
-        return part.giver_count - sum(c.giver_count for c in _nearest_shown(part, hidden))
-
-    bound = own_share(node)
-    for part in _hidden_inside(node, hidden):
-        bound = max(bound, own_share(part))
-    return bound
-
-
-def _region_is_safe(node: TotalsNode, hidden: Mapping[str, Hidden], threshold: int) -> bool:
-    inside = list(_hidden_inside(node, hidden))
-    if not inside:
-        # Nothing hidden under a shown node: its region is empty (its shown parts cover it),
-        # or it is a leaf, which is shown only with a big enough group of its own.
-        return True
-    if all(part.giver_count == 0 for part in inside):
-        return True  # only parts nobody gave to: the region gives nothing away
-    return region_lower_bound(node, hidden) >= threshold
-
-
-def protect_totals(root: TotalsNode, *, threshold: int) -> ProtectedTotals:
-    """Decide which figures of the tree under ``root`` may be shown (module docstring)."""
-    if isinstance(threshold, bool) or threshold < MIN_SMALL_GROUP_THRESHOLD:
-        raise InvalidInput("the small-group threshold is never below 3")
-    nodes = _check_tree(root)
-    hidden: dict[str, Hidden] = {
-        n.key: Hidden.SMALL_GROUP for n in nodes if n.giver_count < threshold
-    }
+def _protect(
+    trees: Sequence[_Tree], nodes: Sequence[CellKey], hidden: set[CellKey], k: int
+) -> None:
+    """Hide, in place, every node a small group is behind in any of ``trees``, and then
+    complementary nodes until every shown node's region is safe in every tree."""
+    for tree in trees:
+        hidden.update(node for node in nodes if 0 < len(tree.givers(node)) < k)
     changed = True
     while changed:
         changed = False
-        for node in nodes:
-            if node.key in hidden or _region_is_safe(node, hidden, threshold):
-                continue
-            parts = sorted(_nearest_shown(node, hidden), key=lambda n: (n.giver_count, n.key))
-            hidden[parts[0].key] = Hidden.COMPLEMENTARY
-            changed = True
-    shown = {n.key: n.amount_cents for n in nodes if n.key not in hidden}
-    return ProtectedTotals(shown=shown, hidden=hidden)
+        for tree in trees:
+            for node in nodes:
+                if node in hidden or not 0 < len(tree.region(node, hidden)) < k:
+                    continue
+                # The node's givers are its region's and its nearest shown parts'; the region
+                # is too small and the node is not, so some part has givers. Hiding a part
+                # nobody gave to would change nothing.
+                parts = sorted(
+                    (p for p in tree.nearest_shown(node, hidden) if tree.givers(p)),
+                    key=lambda part: (len(tree.givers(part)), _order(part)),
+                )
+                hidden.add(parts[0])
+                changed = True
+
+
+def plan_snapshot(
+    *,
+    previous: Mapping[CellKey, bool] | None,
+    cumulative: Sequence[BreakdownCell],
+    window: Sequence[BreakdownCell],
+    k: int,
+) -> dict[CellKey, int | None] | None:
+    """The cells of the next snapshot (``None`` for a hidden one), or ``None`` when the
+    window does not hold ``k`` distinct givers. ``previous`` maps the last snapshot's cells to
+    whether each was hidden (``None``: this is the year's first). Pure; the module docstring
+    gives the rules. Used by ``Totals.publish_snapshot`` and by the property tests."""
+    if len(frozenset().union(*(cell.giver_ids for cell in window))) < k:
+        return None
+    funds = {cell.fund_id for cell in cumulative} | {
+        key[0] for key in (previous or {}) if key[0] is not None
+    }
+    children = _children(sorted(funds, key=str))
+    nodes = sorted({*children, *itertools.chain.from_iterable(children.values())}, key=_order)
+    trees = [_Tree(children, _months(cumulative)), _Tree(children, _months(window))]
+    hidden = {key for key, was_hidden in (previous or {}).items() if was_hidden}
+    _protect(trees, nodes, hidden, k)
+    money: dict[CellKey, int] = {}
+    for cell in cumulative:
+        for key in (
+            (cell.fund_id, _quarter(cell.month), cell.month),
+            (cell.fund_id, _quarter(cell.month), None),
+            (cell.fund_id, None, None),
+            ROOT,
+        ):
+            money[key] = money.get(key, 0) + cell.net_cents
+    return {node: None if node in hidden else money.get(node, 0) for node in nodes}
+
+
+_LATEST = (
+    "select id, seq, watermark_at, published_at from totals_snapshots"
+    " where year = %s order by seq desc limit 1"
+)
+_CELLS = (
+    "select fund_id, quarter, month, hidden, net_cents from totals_snapshot_cells"
+    " where snapshot_id = %s"
+)
+_NEW_SNAPSHOT = (
+    "insert into totals_snapshots (tenant_id, year, seq, watermark_at, published_at)"
+    " values (%s, %s, %s, %s, %s) returning id"
+)
+_NEW_CELL = (
+    "insert into totals_snapshot_cells"
+    " (tenant_id, snapshot_id, fund_id, quarter, month, hidden, net_cents)"
+    " values (%s, %s, %s, %s, %s, %s, %s)"
+)
+
+
+class Totals:
+    """``contracts.authz.TotalsApi`` (module docstring). ``ledger`` supplies
+    ``LedgerApi.breakdown``; ``audit`` and ``vault`` write the viewing entries, committed
+    before the figures are read (decision 15)."""
+
+    def __init__(
+        self, *, pool: Pool, ledger: LedgerApi, audit: AuditFunction, vault: KeyVault
+    ) -> None:
+        self._ledger = ledger
+        self._log = CommittedLog(pool=pool, audit=audit, vault=vault)
+
+    def view_totals(
+        self, conn: Conn, principal: Principal, *, year: int, policy: ChurchPolicy, at: datetime
+    ) -> TotalsView:
+        Period(year)
+        tenant_id = church_of(conn)
+        resource = Resource(kind=ResourceKind.TOTALS, tenant_id=tenant_id, ref=str(year))
+        decision = decide(principal, Action.VIEW_TOTALS, resource, policy)
+        if decision.effect is Effect.DENY:
+            self._log.refused(tenant_id, principal, Action.VIEW_TOTALS, resource, decision, at=at)
+            raise_for(decision)
+        latest = conn.execute(_LATEST, (year,)).fetchone()
+        self._log.write(
+            tenant_id,
+            actor=principal,
+            action=Action.VIEW_TOTALS,
+            subject=SubjectRef(kind="totals", id=str(year)),
+            data={"year": year, "snapshot_id": None if latest is None else str(latest[0])},
+            at=at,
+        )
+        if latest is None:
+            return TotalsView(year=year, snapshot_seq=None, published_at=None, cells=())
+        rows = conn.execute(_CELLS, (latest[0],)).fetchall()
+        cells = sorted(
+            (
+                TotalsCell(
+                    fund_id=None if fund is None else FundId(fund),
+                    period=Period(year, quarter, month),
+                    net_cents=net,
+                    hidden=hidden,
+                )
+                for fund, quarter, month, hidden, net in rows
+            ),
+            key=lambda c: _order((c.fund_id, c.period.quarter, c.period.month)),
+        )
+        return TotalsView(
+            year=year, snapshot_seq=int(latest[1]), published_at=latest[3], cells=tuple(cells)
+        )
+
+    def publish_snapshot(
+        self, conn: Conn, *, year: int, policy: ChurchPolicy, zone: str, at: datetime
+    ) -> int | None:
+        Period(year)
+        tenant_id = church_of(conn)
+        conn.execute(ADVISORY_XACT_LOCK, (lock_text(LockName.TOTALS_SNAPSHOT, tenant_id),))
+        latest = conn.execute(_LATEST, (year,)).fetchone()
+        previous: dict[CellKey, bool] | None = None
+        since: datetime | None = None
+        if latest is not None:
+            # A watermark at or before the last is no new snapshot: its window is empty, so
+            # the publication rule below refuses it (removal proof T8 in the hand-back).
+            since = latest[2]
+            previous = {
+                (None if fund is None else FundId(fund), quarter, month): bool(hidden)
+                for fund, quarter, month, hidden, _ in conn.execute(_CELLS, (latest[0],))
+            }
+        window = self._ledger.breakdown(
+            conn, year=year, zone=zone, recorded_after=since, recorded_until=at
+        )
+        cumulative = self._ledger.breakdown(
+            conn, year=year, zone=zone, recorded_after=None, recorded_until=at
+        )
+        planned = plan_snapshot(
+            previous=previous,
+            cumulative=cumulative,
+            window=window,
+            k=policy.small_group_threshold,
+        )
+        if planned is None:
+            return None
+        seq = 1 if latest is None else int(latest[1]) + 1
+        [(snapshot_id,)] = conn.execute(_NEW_SNAPSHOT, (tenant_id, year, seq, at, at)).fetchall()
+        with conn.cursor() as cursor:
+            cursor.executemany(
+                _NEW_CELL,
+                [
+                    (tenant_id, snapshot_id, fund, quarter, month, net is None, net)
+                    for (fund, quarter, month), net in planned.items()
+                ],
+            )
+        return seq

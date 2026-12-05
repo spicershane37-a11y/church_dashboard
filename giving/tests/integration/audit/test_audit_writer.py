@@ -6,17 +6,25 @@ from __future__ import annotations
 
 import types
 import uuid
-from datetime import datetime, timedelta
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import psycopg
 import pytest
 from psycopg import errors
 
-import giving.vault
-from giving.audit import ACTION_DATA_KEYS, AuditChainError, AuditWriter, audit, verify_chain
+import giving.audit.writer
+from giving.audit import (
+    ACTION_DATA_KEYS,
+    DENIED_SUBJECT,
+    AuditChainError,
+    AuditWriter,
+    audit,
+    read_rows,
+    verify_chain,
+)
 from giving.audit.actions import DECIDED_ACTION_KEYS
-from giving.audit.writer import vault_seal
 from giving.contracts.audit import JsonValue, SubjectRef
 from giving.contracts.authz import AUDITED, Principal, Role
 from giving.contracts.reasons import AccessReason
@@ -26,8 +34,10 @@ from giving.core.errors import InvalidInput
 from giving.core.ids import TenantId
 from giving.db import tenant_tx
 from giving.db.pool import Conn, Pool
+from giving.vault import open_sealed
 from tests.conftest import TestDatabase
 from tests.fixtures.factories import make_church
+from tests.fixtures.real_stack import RealStack, ready_church
 from tests.integration.audit.fakes import NOTE, FakeSeal, FakeVault, church_user, system
 
 VAULT = FakeVault()
@@ -102,34 +112,101 @@ def test_the_persons_own_words_are_sealed_and_never_stored_plain(
         assert word.encode() not in bytes(sealed)
 
 
-def test_the_default_writer_uses_the_vault_packages_seal(
-    app_pool: Pool, clock: FakeClock, monkeypatch: pytest.MonkeyPatch
+def test_the_default_writer_seals_with_the_vault_package_on_the_real_stack(
+    real_stack: RealStack,
 ) -> None:
-    """``audit.audit`` looks P02's ``seal`` up only when there are words to seal."""
+    """Contract-gaps 8: ``giving.audit.audit`` is built with ``giving.vault.seal``; no lookup
+    by name. The note opens again with the real vault and nothing else."""
+    church = ready_church(real_stack)
+    tid = church.tenant_id
+    with_words = church_user(tid, Role.STEWARD, code=AccessReason.OTHER, note=NOTE)
+    with tenant_tx(real_stack.pool, tid) as conn:
+        seq = audit(
+            conn,
+            actor=with_words,
+            action="look_up_giver",
+            subject=SubjectRef(kind="giver", id="g-1"),
+            data={},
+            occurred_at=real_stack.clock.now(),
+            vault=real_stack.vault,
+        )
+        [(sealed,)] = conn.execute(
+            "select reason_sealed from audit_log where seq = %s", (seq,)
+        ).fetchall()
+        opened = open_sealed(
+            Sealed.decode(bytes(sealed)),
+            tenant_id=tid,
+            purpose=SealPurpose.AUDIT_REASON_NOTE,
+            vault=real_stack.vault,
+            conn=conn,
+        )
+    assert opened.decode() == NOTE
+    assert not hasattr(giving.audit.writer, "vault_seal_by_name")
+
+
+def test_the_database_refuses_a_backdated_entry_and_stamps_its_own_time(
+    app_pool: Pool, clock: FakeClock
+) -> None:
+    """Decision 17, review F7: ``append_audit`` refuses an entry dated more than five minutes
+    before the church's latest, and records its own clock in ``recorded_at``, which the
+    verifier compares (``time_skewed``)."""
     church = make_church(app_pool, clock)
-    entry: dict[str, Any] = {
-        "action": "look_up_giver",
-        "subject": SubjectRef(kind="giver", id="g-1"),
-        "data": {},
-        "occurred_at": clock.now(),
-        "vault": VAULT,
-    }
-    with_code = church_user(church.tenant_id, Role.STEWARD, code=AccessReason.GIVER_ASKED)
+    officer = church_user(church.tenant_id, Role.OFFICER)
+    writer = AuditWriter(seal=FakeSeal())
+
+    def write(at: datetime) -> int:
+        with tenant_tx(app_pool, church.tenant_id) as conn:
+            return writer(
+                conn, actor=officer, action="manage_settings", subject=SUBJECT, data={},
+                occurred_at=at, vault=VAULT,
+            )  # fmt: skip
+
+    now = datetime.now(UTC)
+    assert write(now) == 1
+    assert write(now - timedelta(minutes=4)) == 2  # within the allowance
+    with pytest.raises(errors.RaiseException, match="cannot be dated before"):
+        write(now - timedelta(minutes=6))
+    assert write(now - timedelta(days=365) + timedelta(days=365, minutes=1)) == 3
     with tenant_tx(app_pool, church.tenant_id) as conn:
-        assert audit(conn, actor=with_code, **entry) == 1  # no words: no seal needed
-    with_words = church_user(church.tenant_id, Role.STEWARD, code=AccessReason.OTHER, note=NOTE)
-    monkeypatch.delattr(giving.vault, "seal", raising=False)
-    with (
-        pytest.raises(InvalidInput, match="seal"),
-        tenant_tx(app_pool, church.tenant_id) as conn,
-    ):
-        audit(conn, actor=with_words, **entry)
-    seal = FakeSeal()
-    monkeypatch.setattr(giving.vault, "seal", seal, raising=False)
-    assert vault_seal() is seal
+        result = verify_chain(conn, tenant_id=church.tenant_id)
+        stamped = [r.recorded_at for r in read_rows(conn)]
+    assert result.ok
+    assert all(at is not None and abs(at - now) < timedelta(minutes=10) for at in stamped)
+    assert result.time_skewed == ()
+    # An entry dated in the future (by the program's own clock) is listed for a person.
+    assert write(now + timedelta(hours=1)) == 4
     with tenant_tx(app_pool, church.tenant_id) as conn:
-        assert audit(conn, actor=with_words, **entry) == 2
-    assert len(seal.calls) == 1
+        assert verify_chain(conn, tenant_id=church.tenant_id).time_skewed == (4,)
+
+
+def test_only_a_refusal_is_logged_without_the_reason_its_action_needs(
+    app_pool: Pool, clock: FakeClock
+) -> None:
+    """Review F14: a refusal (subject ``denied``) records an attempt, often one made without a
+    reason; any other entry of a reason-only action still needs one, and ``other`` always
+    needs its words."""
+    church = make_church(app_pool, clock)
+    no_reason = church_user(church.tenant_id, Role.STEWARD)
+    other_no_words = replace(no_reason, reason_code=AccessReason.OTHER)
+    writer = AuditWriter(seal=FakeSeal())
+    denied = SubjectRef(kind=DENIED_SUBJECT, id="reason_required:giver_record:g-1")
+    plain = SubjectRef(kind="giver", id="g-1")
+    with tenant_tx(app_pool, church.tenant_id) as conn:
+        writer(
+            conn, actor=no_reason, action="look_up_giver", subject=denied, data={},
+            occurred_at=clock.now(), vault=VAULT,
+        )  # fmt: skip
+        for actor, subject in (
+            (no_reason, plain),
+            (other_no_words, plain),
+            (other_no_words, denied),
+        ):
+            with pytest.raises(InvalidInput):
+                writer(
+                    conn, actor=actor, action="look_up_giver", subject=subject, data={},
+                    occurred_at=clock.now(), vault=VAULT,
+                )  # fmt: skip
+        assert count(conn) == 1
 
 
 def _refused(

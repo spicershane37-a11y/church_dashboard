@@ -1,5 +1,12 @@
 # P10 hand-back: who may see what, and the record of it (`authz/`, `audit/`)
 
+> **Replaced in part by the fix phase** (`fix-authz-audit.md`): totals are now published
+> snapshots (`authz.Totals`; `protect_totals`, `TotalsNode` and the caller-built tree are
+> gone), deposits are by fund (`authz.Deposits`), the flows are methods of `authz.Guard` whose
+> showing reads and refusals are logged in their own committed transaction, `decide` checks
+> resource kinds, and `Roles` follows decision 16. The Phase 1 notes below describe the
+> earlier design and are kept as history.
+
 Builder: one Claude Opus 5.5 session, 2026-12-05, branch `worktree-agent-afb2d199c4f983f0f`
 (not pushed, no pull request). The worktree started at `c629936`, a commit with no `giving/`
 folder; it was fast-forwarded to `77ed73f` (the Phase 1 brief) before any work. No other

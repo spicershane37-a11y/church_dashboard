@@ -40,6 +40,7 @@ EVERYTHING: Final = frozenset(
     {F.GIVER_NAME, F.GIVER_EMAIL, F.GIVER_ID, F.PAYMENT_METHOD, F.INDIVIDUAL_AMOUNT}
 )
 NOTHING: Final[frozenset[Field]] = frozenset()
+TOTALS: Final = EVERYTHING | {F.TOTAL_FIGURE}  # decision 12: only protected snapshots
 
 # What each action is about, so the table asks about a realistic resource.
 RESOURCE_OF: Final = {
@@ -92,11 +93,9 @@ _row(
     Role.GIVER,
     {A.VIEW_OWN_GIVING: NOTHING, A.MANAGE_OWN_GIVING: NOTHING, A.VIEW_OWN_STATEMENTS: NOTHING},
 )
-_row(Role.LEADER, {A.VIEW_TOTALS: EVERYTHING})
-_row(
-    Role.BOOKKEEPER,
-    {A.VIEW_TOTALS: EVERYTHING, A.VIEW_DEPOSITS: EVERYTHING - {F.INDIVIDUAL_AMOUNT}},
-)
+_row(Role.LEADER, {A.VIEW_TOTALS: TOTALS})
+# Decision 13 (review F2): deposits by fund, never one person's amount.
+_row(Role.BOOKKEEPER, {A.VIEW_TOTALS: TOTALS, A.VIEW_DEPOSITS: EVERYTHING})
 _row(
     Role.STEWARD,
     {A.LOOK_UP_GIVER: NOTHING, A.RESEND_STATEMENT: NOTHING, A.VIEW_DEPOSIT_LINES: NOTHING},
@@ -104,8 +103,8 @@ _row(
 _row(
     Role.OFFICER,
     {
-        A.VIEW_TOTALS: EVERYTHING,
-        A.VIEW_DEPOSITS: EVERYTHING - {F.INDIVIDUAL_AMOUNT},
+        A.VIEW_TOTALS: TOTALS,
+        A.VIEW_DEPOSITS: EVERYTHING,
         A.SIGN_OFF_MONTH: EVERYTHING,
         A.VIEW_RATE_STATE: EVERYTHING,
         A.RECORD_RATE_DECISION: EVERYTHING,
@@ -120,7 +119,7 @@ _row(
     },
 )
 REVIEWER_CAN: Final = {
-    A.VIEW_TOTALS: EVERYTHING,
+    A.VIEW_TOTALS: TOTALS,
     A.VIEW_AUDIT_LOG: EVERYTHING,
     A.EXPORT_AUDIT_LOG: EVERYTHING - {F.GIVER_ID},
 }

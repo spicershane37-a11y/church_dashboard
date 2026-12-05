@@ -1,161 +1,118 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Small-group hiding on worked examples (PLAN 5.3: "A total is hidden when fewer than three
-people gave to it in that period"; PLAN 6.7: "and cannot be worked out by subtracting one
-total from another"). The property test over all trees is in
+"""The snapshot plan on worked examples (decision 12, ADR 0035; PLAN 5.3: "A total is hidden
+when fewer than three people gave to it in that period", PLAN 6.7: "and cannot be worked out
+by subtracting one total from another"). The property test over generated worlds is in
 ``tests/property/authz/test_authz_totals_properties.py``."""
 
 from __future__ import annotations
 
-import pytest
+import uuid
 
-from giving.authz import Hidden, TotalsNode, protect_totals
-from giving.authz.totals import MAX_NODES, region_lower_bound
-from giving.core.errors import InvalidInput
+from giving.authz.totals import ROOT, plan_snapshot
+from giving.contracts.authz import BreakdownCell
+from giving.core.ids import FundId, GiverId
+from giving.core.money import SignedCents
+
+G = [GiverId(uuid.UUID(int=n + 1)) for n in range(8)]
+BUILDING = FundId(uuid.UUID(int=0x100))
+MISSIONS = FundId(uuid.UUID(int=0x200))
 
 
-def leaf(key: str, cents: int, givers: int) -> TotalsNode:
-    return TotalsNode(key=key, amount_cents=cents, giver_count=givers)
-
-
-def node(key: str, givers: int, *children: TotalsNode) -> TotalsNode:
-    return TotalsNode(
-        key=key,
-        amount_cents=sum(c.amount_cents for c in children),
-        giver_count=givers,
-        children=children,
+def cell(fund: FundId, month: int, *givers: int, cents: int = 1_000) -> BreakdownCell:
+    return BreakdownCell(
+        fund_id=fund,
+        month=month,
+        net_cents=SignedCents(cents * len(givers)),
+        giver_ids=frozenset(G[g] for g in givers),
     )
+
+
+def month(fund: FundId, m: int) -> tuple[FundId, int, int]:
+    return (fund, (m - 1) // 3 + 1, m)
+
+
+def test_nothing_is_published_until_enough_people_have_given() -> None:
+    few = [cell(BUILDING, 1, 0, 1)]
+    assert plan_snapshot(previous=None, cumulative=few, window=few, k=3) is None
+    enough = [cell(BUILDING, 1, 0, 1, 2)]
+    plan = plan_snapshot(previous=None, cumulative=enough, window=enough, k=3)
+    assert plan is not None
+    assert plan[ROOT] == 3_000
+    assert plan[month(BUILDING, 1)] == 3_000
+    assert plan[month(BUILDING, 2)] == 0  # nobody: shown as nothing
+
+
+def test_the_churchs_raised_threshold_is_the_one_used() -> None:
+    """Review F15 (removal M12): a group of four is hidden when the church asks for five."""
+    four = [cell(BUILDING, 1, 0, 1, 2, 3), cell(BUILDING, 2, 4, 5, 6, 7)]
+    assert plan_snapshot(previous=None, cumulative=four, window=four, k=3) is not None
+    plan = plan_snapshot(previous=None, cumulative=four, window=four, k=5)
+    assert plan is not None
+    assert plan[month(BUILDING, 1)] is None
+    assert plan[month(BUILDING, 2)] is None
+    assert plan[ROOT] == 8_000
+    four_only = [cell(BUILDING, 1, 0, 1, 2, 3)]
+    assert plan_snapshot(previous=None, cumulative=four_only, window=four_only, k=5) is None
 
 
 def test_a_small_month_is_hidden_and_so_is_one_more_so_it_cannot_be_subtracted() -> None:
-    year = node(
-        "general",
-        12,
-        leaf("jan", 50_000, 9),
-        leaf("feb", 40_000, 8),
-        leaf("mar", 900_000, 1),  # one giver: hidden
-        leaf("apr", 45_000, 5),
-    )
-    result = protect_totals(year, threshold=3)
-    assert result.hidden["mar"] is Hidden.SMALL_GROUP
-    # The year minus the three other months would be March, so the smallest of them goes too.
-    assert result.hidden["apr"] is Hidden.COMPLEMENTARY
-    assert result.amount("general") == 1_035_000
-    assert result.amount("mar") is None
-    assert result.amount("apr") is None
-    assert result.amount("jan") == 50_000
+    cells = [cell(BUILDING, 1, 0, 1, 2), cell(BUILDING, 2, 3, 4, 5), cell(BUILDING, 3, 6)]
+    plan = plan_snapshot(previous=None, cumulative=cells, window=cells, k=3)
+    assert plan is not None
+    assert plan[month(BUILDING, 3)] is None  # one giver
+    # the quarter minus the two shown months would be March: one more month goes too
+    assert [plan[month(BUILDING, m)] for m in (1, 2)].count(None) == 1
+    assert plan[(BUILDING, 1, None)] == 7_000
 
 
-def test_two_small_months_together_are_still_a_small_group() -> None:
-    """Hiding two months of one giver each is not enough: the year minus the rest gives
-    their sum, which is still two people's money."""
-    year = node(
-        "fund",
-        12,
-        leaf("jan", 100, 1),
-        leaf("feb", 200, 1),
-        leaf("mar", 300, 10),
-    )
-    result = protect_totals(year, threshold=3)
-    assert set(result.hidden) == {"jan", "feb", "mar"}
-    assert result.hidden["mar"] is Hidden.COMPLEMENTARY
-    assert result.amount("fund") == 600
+def test_a_fund_from_one_giver_takes_another_fund_with_it() -> None:
+    """Review F3's case: the year minus the shown fund would be the one giver's fund."""
+    cells = [
+        cell(BUILDING, 1, 0, 1, 2),
+        cell(BUILDING, 2, 3, 4, 5),
+        cell(MISSIONS, 1, 0),
+    ]
+    plan = plan_snapshot(previous=None, cumulative=cells, window=cells, k=3)
+    assert plan is not None
+    assert plan[(MISSIONS, None, None)] is None
+    assert plan[(BUILDING, None, None)] is None
+    assert plan[ROOT] == 7_000
 
 
-def test_parts_nobody_gave_to_do_not_force_anything_else_hidden() -> None:
-    year = node("fund", 7, leaf("jan", 0, 0), leaf("feb", 500, 4), leaf("mar", 700, 3))
-    result = protect_totals(year, threshold=3)
-    assert result.hidden == {"jan": Hidden.SMALL_GROUP}
-    assert result.shown == {"fund": 1200, "feb": 500, "mar": 700}
+def test_a_cell_changed_by_too_few_since_the_last_snapshot_is_hidden_for_good() -> None:
+    first = [cell(BUILDING, 1, 0, 1, 2), cell(MISSIONS, 1, 3, 4, 5)]
+    one = plan_snapshot(previous=None, cumulative=first, window=first, k=3)
+    assert one is not None
+    assert one[month(BUILDING, 1)] == 3_000
+    previous = {key: value is None for key, value in one.items()}
+    # Three new givers, but only one of them in the building fund's January.
+    window = [cell(BUILDING, 1, 6), cell(MISSIONS, 2, 5, 7), cell(MISSIONS, 1, 7)]
+    cumulative = [
+        cell(BUILDING, 1, 0, 1, 2, 6),
+        cell(MISSIONS, 1, 3, 4, 5, 7),
+        cell(MISSIONS, 2, 5, 7),
+    ]
+    two = plan_snapshot(previous=previous, cumulative=cumulative, window=window, k=3)
+    assert two is not None
+    assert two[month(BUILDING, 1)] is None  # changed by one giver
+    assert two[(BUILDING, None, None)] is None
+    assert two[ROOT] is not None
+    # Next time, even with many givers, it stays hidden for the rest of the year (rule 3).
+    previous = {key: value is None for key, value in two.items()}
+    busy = [cell(BUILDING, 1, 0, 1, 2), cell(MISSIONS, 1, 0, 1, 2)]
+    three = plan_snapshot(previous=previous, cumulative=cumulative + busy, window=busy, k=3)
+    assert three is not None
+    assert three[month(BUILDING, 1)] is None
 
 
-def test_a_whole_table_of_small_groups_shows_only_what_is_big_enough() -> None:
-    church = node(
-        "church",
-        6,
-        node("missions", 2, leaf("m-jan", 10, 1), leaf("m-feb", 20, 2)),
-        node("general", 5, leaf("g-jan", 30, 3), leaf("g-feb", 40, 4)),
-    )
-    result = protect_totals(church, threshold=3)
-    assert result.hidden["missions"] is Hidden.SMALL_GROUP
-    # church minus general would be missions, so general goes; then church minus both of
-    # general's months would be missions again, so one month goes too. What is left shown
-    # cannot be combined into anything smaller than three givers.
-    assert result.hidden["general"] is Hidden.COMPLEMENTARY
-    assert result.hidden["g-jan"] is Hidden.COMPLEMENTARY
-    assert result.shown == {"church": 100, "g-feb": 40}
-
-
-def test_hiding_a_part_that_has_shown_parts_below_it_is_not_enough_on_its_own() -> None:
-    """The steward-of-the-algorithm case: hiding ``b`` alone would leave ``root - a - b1 -
-    b2`` equal to ``a``'s small group, because ``b``'s givers all sit in its shown parts."""
-    root = node(
-        "root",
-        10,
-        leaf("a", 5, 1),
-        node("b", 9, leaf("b1", 10, 5), leaf("b2", 20, 4)),
-    )
-    result = protect_totals(root, threshold=3)
-    assert result.hidden["a"] is Hidden.SMALL_GROUP
-    assert result.hidden["b"] is Hidden.COMPLEMENTARY
-    assert result.hidden["b2"] is Hidden.COMPLEMENTARY  # the smaller of b's parts
-    assert result.shown == {"root": 35, "b1": 10}
-
-
-def test_the_region_bound_never_counts_givers_who_sit_in_shown_parts() -> None:
-    b = node("b", 9, leaf("b1", 10, 5), leaf("b2", 20, 4))
-    root = node("root", 10, leaf("a", 5, 1), b)
-    hidden = {"a": Hidden.SMALL_GROUP, "b": Hidden.COMPLEMENTARY}
-    assert region_lower_bound(root, hidden) == 1  # 10 - 5 - 4, and b's own share is 0
-
-
-def test_the_threshold_is_never_below_three() -> None:
-    with pytest.raises(InvalidInput):
-        protect_totals(leaf("x", 1, 1), threshold=2)
-    with pytest.raises(InvalidInput):
-        protect_totals(leaf("x", 1, 1), threshold=True)
-    result = protect_totals(leaf("x", 1, 4), threshold=5)
-    assert result.hidden == {"x": Hidden.SMALL_GROUP}
-
-
-@pytest.mark.parametrize(
-    "build",
-    [
-        lambda: TotalsNode(key="", amount_cents=0, giver_count=0),
-        lambda: TotalsNode(key="x", amount_cents=1.5, giver_count=3),  # type: ignore[arg-type]
-        lambda: TotalsNode(key="x", amount_cents=True, giver_count=3),
-        lambda: TotalsNode(key="x", amount_cents=1, giver_count=2.0),  # type: ignore[arg-type]
-        lambda: TotalsNode(key="x", amount_cents=1, giver_count=False),
-        lambda: TotalsNode(key="x", amount_cents=0, giver_count=-1),
-        lambda: TotalsNode(key="x", amount_cents=5, giver_count=0),
-        lambda: TotalsNode(key="x", amount_cents=3, giver_count=3, children=(leaf("a", 1, 3),)),
-        lambda: TotalsNode(key="x", amount_cents=1, giver_count=2, children=(leaf("a", 1, 3),)),
-    ],
-    ids=[
-        "no-key",
-        "float-cents",
-        "bool-cents",
-        "float-count",
-        "bool-count",
-        "negative-count",
-        "money-without-givers",
-        "parts-do-not-add-up",
-        "fewer-givers-than-a-part",
-    ],
-)
-def test_a_table_that_cannot_be_right_is_refused(build: object) -> None:
-    with pytest.raises(InvalidInput):
-        build()  # type: ignore[operator]
-
-
-def test_keys_are_unique_and_tables_are_bounded() -> None:
-    with pytest.raises(InvalidInput, match="own key"):
-        protect_totals(node("x", 6, leaf("a", 1, 3), leaf("a", 1, 3)), threshold=3)
-    wide = node("root", 3, *(leaf(f"l{i}", 0, 0) for i in range(MAX_NODES)), leaf("z", 1, 3))
-    with pytest.raises(InvalidInput, match="too many"):
-        protect_totals(wide, threshold=3)
-
-
-def test_asking_for_a_key_that_is_not_in_the_table_is_an_error() -> None:
-    result = protect_totals(leaf("x", 1, 4), threshold=3)
-    with pytest.raises(InvalidInput):
-        result.amount("y")
+def test_a_new_fund_starts_shown_when_its_first_window_is_big_enough() -> None:
+    first = [cell(BUILDING, 1, 0, 1, 2)]
+    one = plan_snapshot(previous=None, cumulative=first, window=first, k=3)
+    assert one is not None
+    previous = {key: value is None for key, value in one.items()}
+    window = [cell(MISSIONS, 2, 3, 4, 5)]
+    two = plan_snapshot(previous=previous, cumulative=first + window, window=window, k=3)
+    assert two is not None
+    assert two[month(MISSIONS, 2)] == 3_000
+    assert two[month(BUILDING, 1)] == 3_000  # unchanged: safe
+    assert two[ROOT] == 6_000

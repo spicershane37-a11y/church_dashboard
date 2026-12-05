@@ -3,8 +3,11 @@
 (``contracts.audit.AuditFunction``, ENGINEERING-STANDARDS S14, decision D27).
 
 It appends one entry to the actor's church's chain inside the caller's transaction, so the
-entry and the change it records commit or roll back together. The database computes
-``seq``, ``prev_hash`` and ``hash`` under a per-church lock; the writer then recomputes the
+entry and the change it records commit or roll back together. The entry goes in only through
+the database function ``append_audit`` (migration 0002, decision 17), which takes the church
+from the transaction, refuses an entry dated more than ``audit_backdate_allowance()`` before
+the church's latest, stamps ``recorded_at`` from the database's own clock, and computes
+``seq``, ``prev_hash`` and ``hash`` under a per-church lock. The writer then recomputes the
 hash from what it wrote and refuses (rolling the caller back) if the two disagree, so a
 changed trigger cannot quietly write a chain the verifier would later reject.
 
@@ -14,21 +17,27 @@ What it refuses, before anything reaches the database:
 * an action not in ``audit.actions.ACTION_DATA_KEYS``, or a ``data`` key the action does
   not list; ``data`` that ``canonical_json`` refuses (free text, names, emails, floats);
 * an action ``decide`` only allows with a reason (``REASON_REQUIRED``) logged without one;
-  the reason ``other`` without the person's own words.
+  the reason ``other`` without the person's own words (the database refuses that too). A
+  **refusal** (subject kind ``denied``, written by ``authz`` when ``decide`` said no,
+  review F14) is the one entry that may lack a reason: it records that someone tried, often
+  precisely without one.
 
 The person's own words (``actor.reason_note``) are sealed under the church's key with
 ``SealPurpose.AUDIT_REASON_NOTE`` and stored as ``reason_sealed``; they never appear in
 plain text, in the database, in an error or in a log line.
+
+``AuditWriter`` takes P02's ``seal`` explicitly (contract-gaps 8); ``giving.audit.audit`` is
+the one built with ``giving.vault.seal``. There is no lookup by name.
 """
 
 from __future__ import annotations
 
-import importlib
 from collections.abc import Mapping
 from datetime import datetime
-from typing import TYPE_CHECKING, Final, cast
+from typing import TYPE_CHECKING, Final
 
 from giving.audit.actions import ACTION_DATA_KEYS
+from giving.audit.log import DENIED_SUBJECT
 from giving.contracts.audit import (
     JsonValue,
     SubjectRef,
@@ -42,6 +51,7 @@ from giving.contracts.reasons import REASON_NOTE_REQUIRED
 from giving.contracts.vault import SealFunction, SealPurpose
 from giving.core.errors import DatabaseError, InvalidInput
 from giving.core.ids import TenantId
+from giving.vault import seal as vault_seal
 
 if TYPE_CHECKING:
     from giving.contracts.vault import KeyVault
@@ -61,23 +71,12 @@ class AuditChainError(DatabaseError):
     """The database wrote an entry whose hash is not the one the contract defines."""
 
 
-def vault_seal() -> SealFunction:
-    """P02's ``giving.vault.seal``, looked up when a note must be sealed.
-
-    CONTRACT GAP: ``AuditFunction`` receives the ``KeyVault`` but sealing needs P02's
-    ``seal`` (which finds the church's current data key); the contract names no way to pass
-    it. P10 may call it (``package-contracts.md``), so it is looked up by name here, only
-    when there is a note to seal. ``AuditWriter(seal=...)`` takes it directly instead.
-    """
-    module = importlib.import_module("giving.vault")
-    found = getattr(module, "seal", None)
-    if found is None:
-        raise InvalidInput("the key vault package does not provide seal() yet")
-    return cast("SealFunction", found)
-
-
 def _check(
-    actor: Principal, action: str, data: Mapping[str, JsonValue], occurred_at: datetime
+    actor: Principal,
+    action: str,
+    subject: SubjectRef,
+    data: Mapping[str, JsonValue],
+    occurred_at: datetime,
 ) -> tuple[TenantId, str]:
     if actor.tenant_id is None:
         raise InvalidInput("an audit entry needs the church it belongs to")
@@ -88,7 +87,11 @@ def _check(
     extra = set(data) - allowed
     if extra:
         raise InvalidInput(f"audit data keys not allowed for this action: {sorted(extra)}")
-    if action in _REASON_REQUIRED_NAMES and actor.reason_code is None:
+    if (
+        action in _REASON_REQUIRED_NAMES
+        and actor.reason_code is None
+        and subject.kind != DENIED_SUBJECT
+    ):
         raise InvalidInput("this action is logged only with the reason for it")
     if actor.reason_code in REASON_NOTE_REQUIRED and not (actor.reason_note or "").strip():
         raise InvalidInput("this reason needs the person's own words")
@@ -96,10 +99,9 @@ def _check(
 
 
 class AuditWriter:
-    """``audit.audit``, with the sealing function given (``seal=None``: P02's, looked up
-    when needed)."""
+    """``contracts.audit.AuditFunction``, sealing reason notes with ``seal`` (P02's)."""
 
-    def __init__(self, seal: SealFunction | None = None) -> None:
+    def __init__(self, *, seal: SealFunction) -> None:
         self._seal = seal
 
     def __call__(
@@ -113,11 +115,10 @@ class AuditWriter:
         occurred_at: datetime,
         vault: KeyVault,
     ) -> int:
-        tenant_id, data_json = _check(actor, action, data, occurred_at)
+        tenant_id, data_json = _check(actor, action, subject, data, occurred_at)
         sealed: bytes | None = None
         if actor.reason_note is not None:
-            seal = self._seal or vault_seal()
-            sealed = seal(
+            sealed = self._seal(
                 actor.reason_note.encode("utf-8"),
                 tenant_id=tenant_id,
                 purpose=SealPurpose.AUDIT_REASON_NOTE,
@@ -159,5 +160,6 @@ class AuditWriter:
         return int(seq)
 
 
-audit = AuditWriter()
-"""``giving.audit.audit``: the writer every package calls (``contracts.audit.AuditFunction``)."""
+audit = AuditWriter(seal=vault_seal)
+"""``giving.audit.audit``: the writer every package calls (``contracts.audit.AuditFunction``),
+sealing with ``giving.vault.seal``."""

@@ -70,6 +70,12 @@ def as_admin(test_db: TestDatabase, sql: str, params: tuple[Any, ...]) -> None:
         admin.execute(sql, params)  # type: ignore[arg-type]
 
 
+def test_officer_emails_print_the_first_sixteen_hex_characters_of_the_head() -> None:
+    """Decision 17, review F8: the head every officer email and the weekly digest carry."""
+    head = ChainHead(seq=7, hash=bytes(range(32)))
+    assert head.short_hash == "0001020304050607"
+
+
 def verify(app_pool: Pool, church: Church, anchor: ChainHead | None = None) -> Any:
     with tenant_tx(app_pool, church.tenant_id) as conn:
         return verify_chain(conn, tenant_id=church.tenant_id, anchor=anchor)

@@ -74,7 +74,7 @@ def changed(row: AuditRow, field: str) -> AuditRow:
     return dataclasses.replace(row, **{field: new})
 
 
-FIELDS = [f.name for f in dataclasses.fields(AuditRow)]
+FIELDS = [f.name for f in dataclasses.fields(AuditRow) if f.name != "recorded_at"]
 EXPECTED = {"tenant_id": Problem.WRONG_CHURCH, "seq": Problem.GAP, "prev_hash": Problem.LINK}
 
 
@@ -99,3 +99,23 @@ def test_removing_or_reordering_entries_is_found(raw: list, data: st.DataObject)
     assert verify_rows(removed, tenant_id=CHURCH).problem is Problem.GAP
     swapped = [*rows[:at], rows[at + 1], rows[at], *rows[at + 2 :]]
     assert verify_rows(swapped, tenant_id=CHURCH).problem is Problem.GAP
+
+
+@given(st.lists(entries, min_size=1, max_size=8), st.data())
+def test_an_entry_dated_away_from_when_it_was_recorded_is_listed(
+    raw: list, data: st.DataObject
+) -> None:  # type: ignore[type-arg]
+    """Review F7: ``recorded_at`` (the database's clock) is not hashed, so the chain stays
+    good, but every entry more than the allowance from it, either way, is listed."""
+    rows = make_chain(raw)
+    drift = data.draw(st.lists(st.integers(-20, 20), min_size=len(rows), max_size=len(rows)))
+    stamped = [
+        dataclasses.replace(row, recorded_at=row.occurred_at + timedelta(minutes=minutes))
+        for row, minutes in zip(rows, drift, strict=True)
+    ]
+    result = verify_rows(stamped, tenant_id=CHURCH)
+    assert result.ok
+    assert result.time_skewed == tuple(
+        row.seq for row, minutes in zip(rows, drift, strict=True) if abs(minutes) > 5
+    )
+    assert verify_rows(rows, tenant_id=CHURCH).time_skewed == ()

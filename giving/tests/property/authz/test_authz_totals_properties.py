@@ -1,147 +1,317 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""No combination of shown totals reveals a group smaller than the threshold (BUILD.md P10:
-"a property test that no combination of totals queries reveals a group smaller than the
-threshold").
+"""No sum or difference of shown totals, across snapshots, isolates a small group
+(decision 12, ADR 0035; review authz F1, F3; BUILD.md P10: "a property test that no
+combination of totals queries reveals a group smaller than the threshold").
 
-The oracle is independent of ``authz.totals``: it knows the real givers behind every
-smallest cell (a leaf of the tree) and treats each giver's money in each cell as its own
-unknown. An attacker holding every shown figure can compute exactly the linear combinations
-of them, the vector space V spanned by the shown figures over the cells. A combination
-gives away a small group G (1 to threshold-1 givers) when some vector of V is not zero on a
-cell with givers, and is zero outside the cells whose givers all belong to G: then it is a
-sum of G's money only. The oracle checks every such G with exact rational arithmetic.
+**The world.** A few givers give to a few funds in a few months; each gift or correction is
+recorded at one of several times, between which the publisher runs
+(``authz.totals.plan_snapshot``, exactly what ``Totals.publish_snapshot`` stores). Every
+cell of every published snapshot that is not hidden is a figure a non-steward can see.
 
-The trees are random: depth up to 3, up to 4 parts per figure, givers drawn from a small
-pool so that groups overlap, counts exact or lowered (a lower bound is allowed), threshold
-3 to 4. Several queries over one tree are covered at once: everything shown, whichever
-screen shows it, is in V.
+**The oracle, written independently of ``authz.totals``.** Each giver's money in one
+fund-month recorded in one publishing window is its own unknown (an *atom*). A shown figure
+is the sum of the atoms it covers: the atoms of its fund (or every fund), of the months its
+period covers, recorded up to its snapshot. The viewer can form any combination of the shown
+figures (every sum and difference, and any multiple). A combination *isolates a group G* when
+it involves at least one atom and only atoms of givers in G. The oracle looks for that, for
+every group of fewer than ``k`` givers at once, exactly: the shown figures' span contains a
+non-zero vector carried only by G's atoms precisely when removing G's atom columns lowers
+the rank of the figure matrix (exact rational arithmetic). A group of ``k-1`` givers stands
+for all its subsets. ``test_the_oracle_agrees_with_enumerating_every_sum_and_difference``
+checks this rank test against brute-force enumeration of every sum and difference of the
+figures, and ``test_the_oracle_catches_*`` show it finds the leaks the review demonstrated.
+
+The property runs derandomized with a fixed, large number of examples (review: the old test
+passed only by luck of the seed), and the review's falsifying case is an explicit example.
 """
 
 from __future__ import annotations
 
 import itertools
+import uuid
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
 from fractions import Fraction
 
-from hypothesis import HealthCheck, given, settings
+from hypothesis import HealthCheck, example, given, settings
 from hypothesis import strategies as st
 
-from giving.authz import TotalsNode, protect_totals
+from giving.authz.totals import plan_snapshot
+from giving.contracts.authz import BreakdownCell
+from giving.core.ids import FundId, GiverId
+from giving.core.money import SignedCents
 
-POOL = 6  # givers 0..5
-
-
-@st.composite
-def shapes(draw: st.DrawFn, depth: int = 0) -> object:
-    """A tree shape: a leaf is a frozenset of givers; an inner node a tuple of shapes."""
-    if depth >= 3 or (draw(st.booleans()) and depth > 0):
-        return draw(st.frozensets(st.integers(0, POOL - 1), max_size=4))
-    return tuple(draw(st.lists(shapes(depth + 1), min_size=1, max_size=4)))
+EXAMPLES = 2500
+GIVERS = [GiverId(uuid.UUID(int=n + 1)) for n in range(6)]
+FUNDS = [FundId(uuid.UUID(int=0x100 + n)) for n in range(3)]
 
 
-def givers_of(shape: object) -> frozenset[int]:
-    if isinstance(shape, frozenset):
-        return shape
-    assert isinstance(shape, tuple)
-    return frozenset().union(*(givers_of(s) for s in shape))
+@dataclass(frozen=True)
+class Entry:
+    """One gift or correction: who, which fund, which month, recorded before which run of the
+    publisher (0-based), and its net cents (never 0: a recorded entry moves money)."""
+
+    giver: int
+    fund: int
+    month: int
+    run: int
+    cents: int
 
 
-def build(
-    shape: object, key: str, lower: st.DrawFn, leaves: dict[str, frozenset[int]]
-) -> TotalsNode:
-    """The tree for ``shape``; leaf amounts are 100 cents per giver plus the giver number
-    (any amounts would do: the oracle ignores them)."""
-    if isinstance(shape, frozenset):
-        leaves[key] = shape
-        cents = sum(100 + g for g in shape)
-        return TotalsNode(key=key, amount_cents=cents, giver_count=len(shape))
-    assert isinstance(shape, tuple)
-    children = tuple(build(s, f"{key}.{i}", lower, leaves) for i, s in enumerate(shape))
-    exact = len(givers_of(shape))
-    floor = max(c.giver_count for c in children)
-    count = exact if exact == 0 else lower(st.integers(max(1, floor), exact))
-    return TotalsNode(
-        key=key,
-        amount_cents=sum(c.amount_cents for c in children),
-        giver_count=count,
-        children=children,
-    )
+@dataclass(frozen=True)
+class Shown:
+    """One figure a viewer sees: its snapshot (by run), fund (``None``: all) and months."""
+
+    run: int
+    fund: int | None
+    months: frozenset[int]
+    cents: int
 
 
-def cells_under(node: TotalsNode) -> list[str]:
-    if not node.children:
-        return [node.key]
-    return [k for c in node.children for k in cells_under(c)]
+def breakdown(entries: Iterable[Entry]) -> list[BreakdownCell]:
+    """``LedgerApi.breakdown`` over ``entries``: net and exact giver set per fund-month."""
+    cells: dict[tuple[int, int], tuple[int, set[GiverId]]] = {}
+    for e in entries:
+        net, who = cells.get((e.fund, e.month), (0, set()))
+        cells[(e.fund, e.month)] = (net + e.cents, who | {GIVERS[e.giver]})
+    return [
+        BreakdownCell(
+            fund_id=FUNDS[f], month=m, net_cents=SignedCents(net), giver_ids=frozenset(who)
+        )
+        for (f, m), (net, who) in sorted(cells.items())
+    ]
 
 
-def null_space(rows: list[list[Fraction]], width: int) -> list[list[Fraction]]:
-    """A basis of {y : y . row_j = 0 for each column j of ``rows``}: the y with y M = 0,
-    where M has ``len(rows)`` rows; ``rows`` here are the columns we need zero."""
-    # Solve A y = 0 with A = rows (each a constraint over the ``width`` unknowns).
-    a = [r[:] for r in rows]
-    pivots: list[int] = []
-    r = 0
-    for col in range(width):
-        pivot = next((i for i in range(r, len(a)) if a[i][col] != 0), None)
-        if pivot is None:
+def months_of(quarter: int | None, month: int | None) -> frozenset[int]:
+    if month is not None:
+        return frozenset({month})
+    if quarter is not None:
+        return frozenset(range(quarter * 3 - 2, quarter * 3 + 1))
+    return frozenset(range(1, 13))
+
+
+def publish_all(entries: Sequence[Entry], runs: int, k: int) -> list[Shown]:
+    """Run the publisher ``runs`` times as the daily job would; every shown figure."""
+    shown: list[Shown] = []
+    previous: dict[tuple[FundId | None, int | None, int | None], bool] | None = None
+    since = -1  # the run of the last published snapshot
+    for run in range(runs):
+        window = [e for e in entries if since < e.run <= run]
+        cumulative = [e for e in entries if e.run <= run]
+        planned = plan_snapshot(
+            previous=previous, cumulative=breakdown(cumulative), window=breakdown(window), k=k
+        )
+        if planned is None:
             continue
-        a[r], a[pivot] = a[pivot], a[r]
-        lead = a[r][col]
-        a[r] = [x / lead for x in a[r]]
-        for i in range(len(a)):
-            if i != r and a[i][col] != 0:
-                factor = a[i][col]
-                a[i] = [x - factor * y for x, y in zip(a[i], a[r], strict=True)]
-        pivots.append(col)
-        r += 1
-    free = [c for c in range(width) if c not in pivots]
-    basis = []
-    for f in free:
-        y = [Fraction(0)] * width
-        y[f] = Fraction(1)
-        for i, p in enumerate(pivots):
-            y[p] = -a[i][f]
-        basis.append(y)
-    return basis
+        for (fund, quarter, month), cents in planned.items():
+            if cents is not None:
+                index = None if fund is None else FUNDS.index(fund)
+                shown.append(Shown(run, index, months_of(quarter, month), cents))
+        previous = {key: cents is None for key, cents in planned.items()}
+        since = run
+    return shown
 
 
-def leaks(
-    shown: list[TotalsNode], leaves: dict[str, frozenset[int]], threshold: int
+# --- The oracle ---------------------------------------------------------------------------
+
+
+def atoms_of(entries: Sequence[Entry]) -> list[tuple[int, int, int, int]]:
+    """(giver, fund, month, run) for every entry: each its own unknown."""
+    return sorted({(e.giver, e.fund, e.month, e.run) for e in entries})
+
+
+def vector(fig: Shown, atoms: Sequence[tuple[int, int, int, int]]) -> list[int]:
+    return [
+        1 if (fig.fund is None or fig.fund == f) and m in fig.months and run <= fig.run else 0
+        for (_, f, m, run) in atoms
+    ]
+
+
+def rank(rows: Iterable[Sequence[int]]) -> int:
+    """Exact rank over the rationals (incremental Gaussian elimination)."""
+    basis: list[tuple[int, list[Fraction]]] = []  # (pivot column, row with 1 at the pivot)
+    for raw in rows:
+        row = [Fraction(x) for x in raw]
+        for pivot, b in basis:
+            if row[pivot]:
+                factor = row[pivot]
+                row = [x - factor * y for x, y in zip(row, b, strict=True)]
+        lead = next((i for i, x in enumerate(row) if x), None)
+        if lead is not None:
+            basis.append((lead, [x / row[lead] for x in row]))
+    return len(basis)
+
+
+def isolated_group(
+    entries: Sequence[Entry], shown: Sequence[Shown], k: int
 ) -> frozenset[int] | None:
-    """A small group of givers whose money some combination of ``shown`` reveals, or None."""
-    cells = sorted(leaves)
-    m = [[Fraction(int(c in set(cells_under(n)))) for c in cells] for n in shown]
-    for size in range(1, threshold):
-        for group in itertools.combinations(range(POOL), size):
-            inside = [j for j, c in enumerate(cells) if leaves[c] <= set(group)]
-            outside = [j for j in range(len(cells)) if j not in inside]
-            # y over the shown figures with (y M)_j = 0 for every cell outside the group.
-            constraints = [[m[i][j] for i in range(len(shown))] for j in outside]
-            for y in null_space(constraints, len(shown)):
-                v = [sum(y[i] * m[i][j] for i in range(len(shown))) for j in range(len(cells))]
-                if any(v[j] != 0 and leaves[cells[j]] for j in inside):
-                    return frozenset(group)
+    """A group of fewer than ``k`` givers some combination of ``shown`` isolates, or None."""
+    atoms = atoms_of(entries)
+    matrix = [vector(fig, atoms) for fig in shown]
+    full = rank(matrix)
+    givers = sorted({a[0] for a in atoms})
+    size = min(k - 1, len(givers))
+    for group in itertools.combinations(givers, size):
+        keep = [i for i, a in enumerate(atoms) if a[0] not in group]
+        if rank([[row[i] for i in keep] for row in matrix]) < full:
+            return frozenset(group)
     return None
 
 
-@settings(max_examples=500, deadline=None, suppress_health_check=[HealthCheck.too_slow])
-@given(shape=shapes(), threshold=st.integers(3, 4), data=st.data())
-def test_no_combination_of_shown_totals_reveals_a_small_group(
-    shape: object, threshold: int, data: st.DataObject
+def enumerate_isolated(
+    entries: Sequence[Entry], shown: Sequence[Shown], k: int
+) -> frozenset[int] | None:
+    """Brute force: every sum and difference (coefficients -1, 0, 1) of the distinct shown
+    figure vectors; the first that involves some atom and only atoms of fewer than ``k``
+    givers."""
+    atoms = atoms_of(entries)
+    distinct = sorted({tuple(vector(fig, atoms)) for fig in shown})
+    for coefficients in itertools.product((-1, 0, 1), repeat=len(distinct)):
+        total = [
+            sum(c * v[i] for c, v in zip(coefficients, distinct, strict=True))
+            for i in range(len(atoms))
+        ]
+        who = frozenset(atoms[i][0] for i, x in enumerate(total) if x)
+        if who and len(who) < k:
+            return who
+    return None
+
+
+# --- Worlds -------------------------------------------------------------------------------
+
+
+@st.composite
+def worlds(draw: st.DrawFn, max_per_run: int = 8) -> tuple[list[Entry], int, int]:
+    """Up to 6 givers, 3 funds, 4 publisher runs; few months, so that cells often hold
+    enough givers to be shown and windows often hold enough to be published."""
+    givers = draw(st.sampled_from([1, 2, 3, 4, 5, 6, 6, 5, 4]))
+    funds = draw(st.integers(1, len(FUNDS)))
+    runs = draw(st.sampled_from([1, 2, 3, 4, 4, 3]))
+    months = draw(st.sampled_from([(1,), (1,), (1, 2), (1, 2, 3), (1, 4), (2, 3, 12)]))
+    entries: list[Entry] = []
+    for run in range(runs):
+        entries += draw(
+            st.lists(
+                st.builds(
+                    Entry,
+                    giver=st.integers(0, givers - 1),
+                    fund=st.integers(0, funds - 1),
+                    month=st.sampled_from(months),
+                    run=st.just(run),
+                    cents=st.sampled_from([500, 1_000, 2_500, -300]),
+                ),
+                min_size=min(2, max_per_run),
+                max_size=max_per_run,
+            )
+        )
+    k = draw(st.sampled_from([3, 3, 3, 4]))
+    return entries, runs, k
+
+
+def E(giver: int, fund: int, month: int, run: int = 0, cents: int = 1_000) -> Entry:  # noqa: N802
+    return Entry(giver, fund, month, run, cents)
+
+
+# The review's falsifying case (F3): one fund with two months of three givers each, a second
+# fund given to by one of them only. With lower-bound counts the year and the first fund were
+# shown and the second fund came out by subtraction.
+REVIEW_F3 = (
+    [E(0, 0, 1), E(1, 0, 1), E(2, 0, 1), E(3, 0, 2), E(4, 0, 2), E(5, 0, 2), E(0, 1, 1)],
+    1,
+    3,
+)
+# Review F1, E2/E3: the same period read twice (month to date), one giver apart.
+REVIEW_F1_TWICE = ([E(0, 0, 1), E(1, 0, 1), E(2, 0, 1), E(3, 0, 1, run=1)], 2, 3)
+# Review F1, E4: the fund's figure and one month of it, from two different reads.
+REVIEW_F1_SHAPES = (
+    [E(0, 0, 1), E(1, 0, 1), E(2, 0, 1), E(3, 0, 2), E(0, 1, 2), E(1, 1, 2), E(2, 1, 2)],
+    2,
+    3,
+)
+
+
+@settings(
+    max_examples=EXAMPLES,
+    derandomize=True,
+    deadline=None,
+    suppress_health_check=[HealthCheck.too_slow, HealthCheck.data_too_large],
+)
+@given(worlds())
+@example(REVIEW_F3)
+@example(REVIEW_F1_TWICE)
+@example(REVIEW_F1_SHAPES)
+def test_no_combination_of_published_totals_isolates_a_small_group(
+    world: tuple[list[Entry], int, int],
 ) -> None:
-    leaves: dict[str, frozenset[int]] = {}
-    root = build(shape, "r", data.draw, leaves)
-    result = protect_totals(root, threshold=threshold)
-    shown = [n for n in root.walk() if n.key in result.shown]
-    assert leaks(shown, leaves, threshold) is None
-    # Everything shown has a big enough group of its own (the primary rule).
-    assert all(n.giver_count >= threshold for n in shown)
+    entries, runs, k = world
+    shown = publish_all(entries, runs, k)
+    assert isolated_group(entries, shown, k) is None
 
 
-def test_the_oracle_catches_subtraction() -> None:
-    """The oracle itself is checked: showing a year and all but one of its months reveals
-    the remaining month's single giver."""
-    leaves: dict[str, frozenset[int]] = {}
-    root = build((frozenset({0, 1, 2}), frozenset({3})), "r", lambda s: 4, leaves)
-    shown = [root, root.children[0]]
-    assert leaks(shown, leaves, 3) == frozenset({3})
-    assert leaks([root], leaves, 3) is None
+@settings(max_examples=EXAMPLES // 5, derandomize=True, deadline=None)
+@given(worlds(max_per_run=3))
+def test_every_shown_figure_is_the_true_sum_of_what_it_covers(
+    world: tuple[list[Entry], int, int],
+) -> None:
+    """Hiding never falsifies a figure: each shown cell is exactly its gifts' net."""
+    entries, runs, k = world
+    for fig in publish_all(entries, runs, k):
+        expected = sum(
+            e.cents
+            for e in entries
+            if e.run <= fig.run
+            and (fig.fund is None or e.fund == fig.fund)
+            and e.month in fig.months
+        )
+        assert fig.cents == expected
+
+
+# --- The oracle is right ------------------------------------------------------------------
+
+
+def naive_publish(entries: Sequence[Entry], runs: int, k: int) -> list[Shown]:
+    """Phase 1's design: every read shows the live figures with only cells from fewer than
+    ``k`` givers hidden (no complementary hiding, no snapshots)."""
+    shown: list[Shown] = []
+    for run in range(runs):
+        live = [e for e in entries if e.run <= run]
+        for fund in [None, *range(len(FUNDS))]:
+            for quarter, month in (
+                [(None, None)]
+                + [(q, None) for q in range(1, 5)]
+                + [((m - 1) // 3 + 1, m) for m in range(1, 13)]
+            ):
+                months = months_of(quarter, month)
+                inside = [e for e in live if (fund is None or e.fund == fund) and e.month in months]
+                if len({e.giver for e in inside}) >= k:
+                    shown.append(Shown(run, fund, months, sum(e.cents for e in inside)))
+    return shown
+
+
+def test_the_oracle_catches_the_review_examples_under_the_old_design() -> None:
+    for entries, runs, k in (REVIEW_F3, REVIEW_F1_TWICE, REVIEW_F1_SHAPES):
+        assert isolated_group(entries, naive_publish(entries, runs, k), k) is not None
+
+
+def test_the_oracle_catches_a_single_small_figure() -> None:
+    entries = [E(0, 0, 1), E(1, 0, 1)]
+    assert isolated_group(entries, [Shown(0, 0, frozenset({1}), 2_000)], 3) == {0, 1}
+    assert isolated_group(entries, [], 3) is None
+
+
+@settings(max_examples=300, derandomize=True, deadline=None)
+@given(worlds(max_per_run=2))
+def test_the_oracle_agrees_with_enumerating_every_sum_and_difference(
+    world: tuple[list[Entry], int, int],
+) -> None:
+    """On worlds small enough to enumerate, against the leaky Phase 1 design (so that both
+    leaks and safe cases occur): whenever brute force finds a sum or difference that isolates
+    a small group, the rank oracle finds one too (it also sees combinations with larger
+    coefficients, so it may find more, never fewer)."""
+    entries, runs, k = world
+    shown = naive_publish(entries, runs, k)
+    atoms = atoms_of(entries)
+    if len({tuple(vector(f, atoms)) for f in shown}) > 9:
+        return  # 3**9 combinations is enough for one example
+    if enumerate_isolated(entries, shown, k) is not None:
+        assert isolated_group(entries, shown, k) is not None

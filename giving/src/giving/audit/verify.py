@@ -17,14 +17,31 @@ What it catches, and how:
   (``anchor_missing``, ``anchor_differs``).
 
 The first problem found is reported with its ``seq``; the walk stops there.
+
+**Entries dated away from when they were written (review F7).** Since migration 0002 the
+database stamps each entry's ``recorded_at`` from its own clock and refuses an entry dated
+more than ``audit_backdate_allowance()`` (5 minutes) before the church's latest. The program
+still chooses ``occurred_at`` (the hashed time, from its injected clock), so the verifier lists
+in ``Verification.time_skewed`` every checked entry whose ``occurred_at`` is more than
+``TIME_ALLOWANCE`` away from its ``recorded_at``, either way. That list is a report for a
+person, not a broken chain: ``ok`` stays about the chain alone (tests move a fake clock, so
+their entries are all "skewed"). An export carries no ``recorded_at``, so it reports none.
+
+**What the program's own login can still forge.** ``giving_app`` may call ``append_audit``:
+it can add an entry naming any actor of its church, with any action and data the registry
+allows, dated within the allowance of now. It cannot change, remove or reorder an entry, date
+one far into the past without showing up here, or write a role change without its entry.
+Only an anchor kept outside the database (the chain head in every officer email and the
+weekly digest, decision 17) shows a chain cut or rebuilt by the database owner.
 """
 
 from __future__ import annotations
 
 from collections.abc import Iterable
 from dataclasses import dataclass
+from datetime import timedelta
 from enum import StrEnum
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Final
 
 from giving.audit.log import AuditRow, iter_rows
 from giving.contracts.audit import ZERO_HASH, audit_hash
@@ -33,6 +50,11 @@ from giving.core.ids import TenantId
 
 if TYPE_CHECKING:
     from giving.db.pool import Conn
+
+
+TIME_ALLOWANCE: Final = timedelta(minutes=5)
+"""The database's ``audit_backdate_allowance()``: how far ``occurred_at`` may sit from
+``recorded_at`` before the verifier lists the entry."""
 
 
 class Problem(StrEnum):
@@ -46,7 +68,8 @@ class Problem(StrEnum):
 
 @dataclass(frozen=True, slots=True)
 class ChainHead:
-    """The latest entry's number and hash: what the monthly summary carries."""
+    """The latest entry's number and hash: what every officer email and the weekly
+    ``AUDIT_DIGEST`` carry (decision 17; P11 renders ``seq`` and ``short_hash``)."""
 
     seq: int
     hash: bytes
@@ -57,17 +80,24 @@ class ChainHead:
         if len(self.hash) != 32:
             raise InvalidInput("a chain head's hash is 32 bytes")
 
+    @property
+    def short_hash(self) -> str:
+        """The first 16 hex characters of the hash, as officer emails print it."""
+        return self.hash.hex()[:16]
+
 
 @dataclass(frozen=True, slots=True)
 class Verification:
     """The verifier's answer. ``checked``: entries whose hash was recomputed and found
     right. ``head``: the last good entry (``None`` for an empty chain). ``problem`` and
-    ``bad_seq``: the first fault, if any."""
+    ``bad_seq``: the first fault, if any. ``time_skewed``: the checked entries dated more
+    than ``TIME_ALLOWANCE`` away from when the database recorded them (module notes)."""
 
     checked: int
     head: ChainHead | None
     problem: Problem | None = None
     bad_seq: int | None = None
+    time_skewed: tuple[int, ...] = ()
 
     @property
     def ok(self) -> bool:
@@ -81,9 +111,16 @@ def verify_rows(
     expected_seq, prev = 1, ZERO_HASH
     head: ChainHead | None = None
     anchor_seen = False
+    skewed: list[int] = []
 
     def fail(problem: Problem, seq: int) -> Verification:
-        return Verification(checked=expected_seq - 1, head=head, problem=problem, bad_seq=seq)
+        return Verification(
+            checked=expected_seq - 1,
+            head=head,
+            problem=problem,
+            bad_seq=seq,
+            time_skewed=tuple(skewed),
+        )
 
     for row in rows:
         if row.tenant_id != tenant_id:
@@ -98,11 +135,15 @@ def verify_rows(
             if row.hash != anchor.hash:
                 return fail(Problem.ANCHOR_DIFFERS, row.seq)
             anchor_seen = True
+        if row.recorded_at is not None and abs(row.recorded_at - row.occurred_at) > (
+            TIME_ALLOWANCE
+        ):
+            skewed.append(row.seq)
         prev, head = row.hash, ChainHead(seq=row.seq, hash=row.hash)
         expected_seq += 1
     if anchor is not None and not anchor_seen:
         return fail(Problem.ANCHOR_MISSING, anchor.seq)
-    return Verification(checked=expected_seq - 1, head=head)
+    return Verification(checked=expected_seq - 1, head=head, time_skewed=tuple(skewed))
 
 
 def verify_chain(
@@ -113,7 +154,9 @@ def verify_chain(
 
 
 def chain_head(conn: Conn) -> ChainHead | None:
-    """The church's latest entry, for the monthly summary (``None``: no entries yet)."""
+    """The church's latest entry (``None``: no entries yet). P11 reads it when it renders
+    every officer email and the weekly ``AUDIT_DIGEST`` (decision 17, review F8), so a copy
+    of the head is kept outside the database at least weekly."""
     row = conn.execute("select seq, hash from audit_log order by seq desc limit 1").fetchone()
     if row is None:
         return None

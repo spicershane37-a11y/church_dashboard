@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterator
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Final
 
@@ -24,7 +24,9 @@ if TYPE_CHECKING:
     from giving.db.pool import Conn
 
 MAX_READ: Final = 200
-GIVER_SUBJECT_KINDS: Final = frozenset({"giver", "gift", "schedule", "statement", "payment_method"})
+GIVER_SUBJECT_KINDS: Final = frozenset(
+    {"giver", "giver_record", "gift", "schedule", "statement", "payment_method"}
+)
 """Subjects that belong to one giver: their id is withheld from anyone who may not see
 giver ids (a gift's id leads to its giver as surely as the giver's own)."""
 GIVER_DATA_KEYS: Final = frozenset(
@@ -33,10 +35,14 @@ GIVER_DATA_KEYS: Final = frozenset(
 """``data`` keys whose values lead to one giver; an entry carrying any of them has its data
 withheld from anyone who may not see giver ids."""
 HIDDEN: Final = "hidden"
+DENIED_SUBJECT: Final = "denied"
+"""The subject kind of a refusal (review F14): ``authz`` logs that someone asked ``decide``
+for an audited action and was refused, with subject id ``<deny reason>:<resource kind>:<our
+id>``. The id part is withheld like any other subject when it is a giver's."""
 
 _SELECT_AFTER = (
     "select tenant_id, seq, occurred_at, actor_kind, actor_id, action, subject_kind,"
-    " subject_id, reason_code, reason_sealed, data, prev_hash, hash"
+    " subject_id, reason_code, reason_sealed, data, prev_hash, hash, recorded_at"
     " from audit_log where seq > %s order by seq limit %s"
 )
 
@@ -45,7 +51,9 @@ _SELECT_AFTER = (
 class AuditRow:
     """One row of ``audit_log`` exactly as stored. ``reason_sealed`` is the sealed note's
     bytes (``Sealed.encode()``) and is never opened here; ``data`` is the canonical JSON
-    text the hash covers."""
+    text the hash covers. ``recorded_at`` is the database's own time of the insert
+    (migration 0002); it is not hashed (the 0001 chain stays valid) and not exported, so it
+    is ``None`` for a row read back from an export."""
 
     tenant_id: TenantId
     seq: int
@@ -60,6 +68,7 @@ class AuditRow:
     data: str
     prev_hash: bytes
     hash: bytes
+    recorded_at: datetime | None = field(default=None, compare=False)
 
     def payload(self) -> bytes:
         """The bytes this row's hash covers (``contracts.audit.audit_payload``)."""
@@ -82,7 +91,9 @@ class AuditRow:
 
 
 def _row(values: tuple[Any, ...]) -> AuditRow:
-    (tid, seq, at, a_kind, a_id, action, s_kind, s_id, code, sealed, data, prev, digest) = values
+    (tid, seq, at, a_kind, a_id, action, s_kind, s_id, code, sealed, data, prev, digest, rec) = (
+        values
+    )
     return AuditRow(
         tenant_id=TenantId(tid),
         seq=int(seq),
@@ -97,6 +108,7 @@ def _row(values: tuple[Any, ...]) -> AuditRow:
         data=str(data),
         prev_hash=bytes(prev),
         hash=bytes(digest),
+        recorded_at=rec,
     )
 
 
@@ -161,6 +173,11 @@ def entry_for(row: AuditRow, decision: Decision) -> AuditEntry:
         entry = replace(entry, actor_id=HIDDEN)
     if entry.subject_kind in GIVER_SUBJECT_KINDS:
         entry = replace(entry, subject_id=HIDDEN)
+    if entry.subject_kind == DENIED_SUBJECT:
+        reason, _, rest = entry.subject_id.partition(":")
+        kind, _, _ = rest.partition(":")
+        if kind in GIVER_SUBJECT_KINDS:
+            entry = replace(entry, subject_id=f"{reason}:{kind}:{HIDDEN}")
     if GIVER_DATA_KEYS & set(json.loads(entry.data)):
         entry = replace(entry, data="{}")
     return entry
