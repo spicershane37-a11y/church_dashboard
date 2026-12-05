@@ -1,0 +1,158 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""``DbRateLimiter``: fixed windows, every hit counted, keys never the raw value, each
+scope only in its own kind of transaction, old buckets cleared."""
+
+from __future__ import annotations
+
+from datetime import timedelta
+
+import pytest
+from hypothesis import HealthCheck, given, settings
+from hypothesis import strategies as st
+
+from giving.auth import DbRateLimiter
+from giving.auth.ratelimit import global_bucket_key
+from giving.contracts.ratelimit import RATE_LIMITS, LimitPurpose, LimitScope, window_start
+from giving.contracts.vault import IndexPurpose
+from giving.core.errors import InvalidInput
+from giving.db.tx import service_tx, tenant_tx
+from tests.auth.conftest import Kit, fake_blind_index
+
+CHURCH_PURPOSES = [p for p, lim in RATE_LIMITS.items() if lim.scope is LimitScope.CHURCH]
+GLOBAL_PURPOSES = [p for p, lim in RATE_LIMITS.items() if lim.scope is LimitScope.GLOBAL]
+
+
+def _limiter() -> DbRateLimiter:
+    return DbRateLimiter(blind_index=fake_blind_index)
+
+
+@pytest.mark.parametrize("purpose", CHURCH_PURPOSES)
+def test_a_church_limit_allows_exactly_its_hits_per_window(kit: Kit, purpose: LimitPurpose) -> None:
+    church = kit.church()
+    limit = RATE_LIMITS[purpose]
+    limiter = _limiter()
+    # Start at the beginning of a window so the whole run stays inside it.
+    kit.clock.set(window_start(kit.now(), limit.window) + limit.window)
+    with tenant_tx(kit.pool, church.tenant_id) as conn:
+        answers = [
+            limiter.hit(conn, purpose, "192.0.2.44", now=kit.now(), vault=kit.vault)
+            for _ in range(limit.max_hits + 3)
+        ]
+        other = limiter.hit(conn, purpose, "192.0.2.45", now=kit.now(), vault=kit.vault)
+        rows = conn.execute("select bucket_key, hits from rate_buckets").fetchall()
+    assert answers == [True] * limit.max_hits + [False] * 3
+    assert other
+    # Refused hits are counted too.
+    assert sorted(int(r[1]) for r in rows) == [1, limit.max_hits + 3]
+    # The key is the church's blind index of "<purpose>|<value>", never the value.
+    with tenant_tx(kit.pool, church.tenant_id) as conn:
+        expected = fake_blind_index(
+            f"{purpose.value}|192.0.2.44",
+            tenant_id=church.tenant_id,
+            purpose=IndexPurpose.RATE_LIMIT,
+            vault=kit.vault,
+            conn=conn,
+        )
+    keys = {bytes(r[0]) for r in rows}
+    assert expected in keys
+    assert not any(b"192.0.2" in k for k in keys)
+    # The next window starts fresh.
+    kit.clock.advance(limit.window)
+    with tenant_tx(kit.pool, church.tenant_id) as conn:
+        assert limiter.hit(conn, purpose, "192.0.2.44", now=kit.now(), vault=kit.vault)
+
+
+def test_churches_count_separately(kit: Kit) -> None:
+    a, b = kit.church(), kit.church()
+    purpose = LimitPurpose.TOTP_PER_USER
+    limiter = _limiter()
+    for _ in range(RATE_LIMITS[purpose].max_hits):
+        with tenant_tx(kit.pool, a.tenant_id) as conn:
+            limiter.hit(conn, purpose, "same-value", now=kit.now(), vault=kit.vault)
+    with tenant_tx(kit.pool, a.tenant_id) as conn:
+        assert not limiter.hit(conn, purpose, "same-value", now=kit.now(), vault=kit.vault)
+    with tenant_tx(kit.pool, b.tenant_id) as conn:
+        assert limiter.hit(conn, purpose, "same-value", now=kit.now(), vault=kit.vault)
+
+
+@pytest.mark.parametrize("purpose", GLOBAL_PURPOSES)
+def test_a_limit_across_churches_counts_in_the_service_scope(
+    kit: Kit, purpose: LimitPurpose
+) -> None:
+    limit = RATE_LIMITS[purpose]
+    limiter = _limiter()
+    value = f"198.51.100.{kit.now().microsecond % 200}-{id(kit)}"
+    kit.clock.set(window_start(kit.now(), limit.window) + limit.window)
+    with service_tx(kit.pool) as conn:
+        answers = [
+            limiter.hit(conn, purpose, value, now=kit.now(), vault=kit.vault)
+            for _ in range(limit.max_hits + 1)
+        ]
+        key = global_bucket_key(purpose, value, kit.vault)
+        row = conn.execute(
+            "select hits from rate_buckets_global where bucket_key = %s", (key,)
+        ).fetchone()
+    assert answers == [True] * limit.max_hits + [False]
+    assert row == (limit.max_hits + 1,)
+    assert key == kit.vault.service_mac(f"giving-ratelimit-v1|{purpose.value}|{value}".encode())
+
+
+def test_each_scope_is_refused_in_the_wrong_kind_of_transaction(kit: Kit) -> None:
+    church = kit.church()
+    limiter = _limiter()
+    with service_tx(kit.pool) as conn, pytest.raises(InvalidInput):
+        limiter.hit(conn, LimitPurpose.TOTP_PER_USER, "x", now=kit.now(), vault=kit.vault)
+    with tenant_tx(kit.pool, church.tenant_id) as conn, pytest.raises(InvalidInput):
+        limiter.hit(conn, GLOBAL_PURPOSES[0], "x", now=kit.now(), vault=kit.vault)
+
+
+def test_buckets_older_than_two_windows_are_cleared(kit: Kit) -> None:
+    church = kit.church()
+    purpose = LimitPurpose.TOTP_PER_USER
+    window = RATE_LIMITS[purpose].window
+    limiter = _limiter()
+    for _ in range(3):
+        with tenant_tx(kit.pool, church.tenant_id) as conn:
+            limiter.hit(conn, purpose, "u1", now=kit.now(), vault=kit.vault)
+            limiter.hit(conn, purpose, "u2", now=kit.now(), vault=kit.vault)
+        kit.clock.advance(window)
+    with tenant_tx(kit.pool, church.tenant_id) as conn:
+        limiter.hit(conn, purpose, "u1", now=kit.now(), vault=kit.vault)
+        starts = conn.execute(
+            "select window_start from rate_buckets order by window_start"
+        ).fetchall()
+    current = window_start(kit.now(), window)
+    u1 = [current - window, current]
+    # u2 was last hit one window ago, which cleared its bucket from three windows ago; its
+    # two later buckets stay until u2 is hit again (a limiter clears only its own key).
+    u2 = [current - 2 * window, current - window]
+    assert sorted(r[0] for r in starts) == sorted(u1 + u2)
+
+
+@settings(max_examples=20, suppress_health_check=[HealthCheck.function_scoped_fixture])
+@given(value=st.text(min_size=1, max_size=80), extra=st.integers(min_value=0, max_value=3))
+def test_any_value_is_counted_under_a_keyed_hash(kit: Kit, value: str, extra: int) -> None:
+    church = kit.church()
+    limiter = _limiter()
+    purpose = LimitPurpose.SIGN_IN_ATTEMPT_PER_ADDRESS
+    with tenant_tx(kit.pool, church.tenant_id) as conn:
+        for _ in range(extra + 1):
+            assert limiter.hit(conn, purpose, value, now=kit.now(), vault=kit.vault)
+        rows = conn.execute("select bucket_key, hits from rate_buckets").fetchall()
+    assert len(rows) == 1
+    assert len(bytes(rows[0][0])) == 32
+    assert rows[0][1] == extra + 1
+
+
+def test_the_window_turns_on_the_clock_not_on_the_first_hit(kit: Kit) -> None:
+    church = kit.church()
+    purpose = LimitPurpose.TOTP_PER_USER
+    limit = RATE_LIMITS[purpose]
+    limiter = _limiter()
+    kit.clock.set(window_start(kit.now(), limit.window) + 2 * limit.window - timedelta(seconds=1))
+    with tenant_tx(kit.pool, church.tenant_id) as conn:
+        for _ in range(limit.max_hits):
+            limiter.hit(conn, purpose, "u", now=kit.now(), vault=kit.vault)
+    kit.clock.advance(timedelta(seconds=1))
+    with tenant_tx(kit.pool, church.tenant_id) as conn:
+        assert limiter.hit(conn, purpose, "u", now=kit.now(), vault=kit.vault)
