@@ -1,0 +1,357 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Every SQL statement notify runs, in one place (decision D4).
+
+Notify is the only writer of ``outbox_emails`` and ``statements`` (package contracts). It
+**reads** a few other tables whose writers offer no reading function in a frozen contract:
+``tenants`` (its own row, decision D31), ``users`` and ``user_roles`` (an officer's or user's
+sealed address), ``schedules`` (what a confirmation describes), ``login_tokens`` (whose a
+sign-in link is), ``givers`` (who gets a statement) and ``audit_log`` (the chain head). It
+never writes them. Every function takes the caller's ``tenant_tx``; row-level security keeps
+each one inside that church.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import date, datetime
+from uuid import UUID
+
+from giving.contracts.email import OutboxStatus, TemplateKind
+from giving.contracts.ledger import Cadence, GiverStatus, ScheduleStatus
+from giving.core.errors import NotFound
+from giving.core.ids import (
+    AuthorizationId,
+    FundId,
+    GiverId,
+    OutboxEmailId,
+    ScheduleId,
+    StatementId,
+    TenantId,
+    UserId,
+)
+from giving.db.pool import Conn
+
+# --- The church of this transaction ---------------------------------------------------------
+
+
+def current_church(conn: Conn) -> TenantId:
+    """The church of this ``tenant_tx``: the only ``tenants`` row it can see (D31). Anything
+    else (no church set, or a ``service_tx``, which sees every church) is refused."""
+    rows = conn.execute("select id from tenants limit 2").fetchall()
+    if len(rows) != 1:
+        raise NotFound("this is not one church's transaction")
+    return TenantId(rows[0][0])
+
+
+# --- Outbox ---------------------------------------------------------------------------------
+
+
+def outbox_key_exists(conn: Conn, dedupe_key: str) -> bool:
+    row = conn.execute(
+        "select 1 from outbox_emails where dedupe_key = %s", (dedupe_key,)
+    ).fetchone()
+    return row is not None
+
+
+def insert_outbox(
+    conn: Conn,
+    *,
+    tenant_id: TenantId,
+    kind: TemplateKind,
+    template_version: str,
+    recipient_sealed: bytes,
+    params_sealed: bytes,
+    dedupe_key: str,
+    at: datetime,
+    send_after: datetime,
+) -> OutboxEmailId | None:
+    """Insert one queued email; ``None`` if the key is already there (a repeat)."""
+    row = conn.execute(
+        "insert into outbox_emails (tenant_id, kind, template_version, recipient_sealed,"
+        " params_sealed, dedupe_key, status, tries, created_at, send_after)"
+        " values (%s, %s, %s, %s, %s, %s, 'queued', 0, %s, %s)"
+        " on conflict (tenant_id, dedupe_key) do nothing returning id",
+        (
+            tenant_id,
+            kind.value,
+            template_version,
+            recipient_sealed,
+            params_sealed,
+            dedupe_key,
+            at,
+            send_after,
+        ),
+    ).fetchone()
+    return None if row is None else OutboxEmailId(row[0])
+
+
+@dataclass(frozen=True, slots=True)
+class OutboxRow:
+    id: OutboxEmailId
+    kind: TemplateKind
+    template_version: str
+    recipient_sealed: bytes
+    params_sealed: bytes
+    dedupe_key: str
+    tries: int
+    created_at: datetime
+
+
+def claim_next_due(conn: Conn, *, now: datetime) -> OutboxRow | None:
+    """The next queued email that is due, locked for this transaction. Rows another worker
+    holds are skipped, so two workers never send the same email at once."""
+    row = conn.execute(
+        "select id, kind, template_version, recipient_sealed, params_sealed, dedupe_key, tries,"
+        " created_at from outbox_emails where status = 'queued' and send_after <= %s"
+        " order by send_after, id limit 1 for update skip locked",
+        (now,),
+    ).fetchone()
+    if row is None:
+        return None
+    return OutboxRow(
+        id=OutboxEmailId(row[0]),
+        kind=TemplateKind(row[1]),
+        template_version=str(row[2]),
+        recipient_sealed=bytes(row[3]),
+        params_sealed=bytes(row[4]),
+        dedupe_key=str(row[5]),
+        tries=int(row[6]),
+        created_at=row[7],
+    )
+
+
+def finish_outbox(
+    conn: Conn,
+    outbox_id: OutboxEmailId,
+    *,
+    status: OutboxStatus,
+    tries: int,
+    error_code: str | None,
+    sent_at: datetime | None,
+    params_sealed: bytes | None,
+) -> None:
+    """Record the end of a sending (sent, failed or cancelled). ``params_sealed``, when
+    given, replaces the parameters (a sign-in link's token is wiped this way)."""
+    conn.execute(
+        "update outbox_emails set status = %s, tries = %s, last_error_code = %s, sent_at = %s,"
+        " params_sealed = coalesce(%s, params_sealed) where id = %s and status = 'queued'",
+        (status.value, tries, error_code, sent_at, params_sealed, outbox_id),
+    )
+
+
+def postpone_outbox(
+    conn: Conn, outbox_id: OutboxEmailId, *, tries: int, error_code: str, send_after: datetime
+) -> None:
+    conn.execute(
+        "update outbox_emails set tries = %s, last_error_code = %s, send_after = %s"
+        " where id = %s and status = 'queued'",
+        (tries, error_code, send_after, outbox_id),
+    )
+
+
+# --- Recipients -----------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class UserRow:
+    id: UserId
+    identity_sealed: bytes
+    status: str
+
+
+def get_user(conn: Conn, user_id: UserId) -> UserRow:
+    row = conn.execute(
+        "select id, identity_sealed, status from users where id = %s", (user_id,)
+    ).fetchone()
+    if row is None:
+        raise NotFound("no such user")
+    return UserRow(UserId(row[0]), bytes(row[1]), str(row[2]))
+
+
+def active_officers(conn: Conn) -> list[UserRow]:
+    """Every active user holding the officer role, in a fixed order."""
+    rows = conn.execute(
+        "select u.id, u.identity_sealed, u.status from users u"
+        " join user_roles r on r.tenant_id = u.tenant_id and r.user_id = u.id"
+        " where r.role = 'officer' and u.status = 'active' order by u.id"
+    ).fetchall()
+    return [UserRow(UserId(r[0]), bytes(r[1]), str(r[2])) for r in rows]
+
+
+def login_token_owner(conn: Conn, login_token_id: UUID) -> tuple[GiverId | None, UserId | None]:
+    row = conn.execute(
+        "select giver_id, user_id from login_tokens where id = %s", (login_token_id,)
+    ).fetchone()
+    if row is None:
+        raise NotFound("no such sign-in token")
+    return (
+        None if row[0] is None else GiverId(row[0]),
+        None if row[1] is None else UserId(row[1]),
+    )
+
+
+# --- Schedules (read only; P06 writes them) -------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class ScheduleRow:
+    id: ScheduleId
+    giver_id: GiverId
+    fund_id: FundId
+    amount_cents: int
+    fee_cover_cents: int
+    cadence: Cadence
+    anchor_weekday: int | None
+    anchor_day_1: int | None
+    anchor_day_2: int | None
+    start_date: date
+    next_due_date: date | None
+    status: ScheduleStatus
+    authorization_id: AuthorizationId | None
+
+
+def get_schedule(conn: Conn, schedule_id: UUID) -> ScheduleRow:
+    row = conn.execute(
+        "select id, giver_id, fund_id, amount_cents, fee_cover_cents, cadence, anchor_weekday,"
+        " anchor_day_1, anchor_day_2, start_date, next_due_date, status, authorization_id"
+        " from schedules where id = %s",
+        (schedule_id,),
+    ).fetchone()
+    if row is None:
+        raise NotFound("no such schedule")
+    return ScheduleRow(
+        id=ScheduleId(row[0]),
+        giver_id=GiverId(row[1]),
+        fund_id=FundId(row[2]),
+        amount_cents=int(row[3]),
+        fee_cover_cents=int(row[4]),
+        cadence=Cadence(row[5]),
+        anchor_weekday=row[6],
+        anchor_day_1=row[7],
+        anchor_day_2=row[8],
+        start_date=row[9],
+        next_due_date=row[10],
+        status=ScheduleStatus(row[11]),
+        authorization_id=None if row[12] is None else AuthorizationId(row[12]),
+    )
+
+
+# --- Givers (read only; P02 writes them) ----------------------------------------------------
+
+
+def givers_with_status(conn: Conn) -> list[tuple[GiverId, GiverStatus]]:
+    """Every giver of the church, in a fixed order (for the year-end run)."""
+    rows = conn.execute("select id, status from givers order by id").fetchall()
+    return [(GiverId(r[0]), GiverStatus(r[1])) for r in rows]
+
+
+# --- Statements -----------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class StatementRecord:
+    id: StatementId
+    giver_id: GiverId
+    year: int
+    version: int
+    total_cents: int
+    content_sha256: bytes
+    content_sealed: bytes
+    created_at: datetime
+    sent_at: datetime | None
+    delivery: str | None
+
+
+def _statement(row: tuple[object, ...]) -> StatementRecord:
+    return StatementRecord(
+        id=StatementId(row[0]),  # type: ignore[arg-type]
+        giver_id=GiverId(row[1]),  # type: ignore[arg-type]
+        year=int(row[2]),  # type: ignore[call-overload]
+        version=int(row[3]),  # type: ignore[call-overload]
+        total_cents=int(row[4]),  # type: ignore[call-overload]
+        content_sha256=bytes(row[5]),  # type: ignore[call-overload]
+        content_sealed=bytes(row[6]),  # type: ignore[call-overload]
+        created_at=row[7],  # type: ignore[arg-type]
+        sent_at=row[8],  # type: ignore[arg-type]
+        delivery=None if row[9] is None else str(row[9]),
+    )
+
+
+def statement_versions(conn: Conn, giver_id: GiverId, year: int) -> list[StatementRecord]:
+    """Every version of one giver's statement for one year, oldest first. Locks them, so two
+    runs for the same giver and year take turns."""
+    rows = conn.execute(
+        "select id, giver_id, year, version, total_cents, content_sha256, content_sealed,"
+        " created_at, sent_at, delivery from statements"
+        " where giver_id = %s and year = %s order by version for update",
+        (giver_id, year),
+    ).fetchall()
+    return [_statement(r) for r in rows]
+
+
+def get_statement(conn: Conn, statement_id: UUID) -> StatementRecord:
+    row = conn.execute(
+        "select id, giver_id, year, version, total_cents, content_sha256, content_sealed,"
+        " created_at, sent_at, delivery from statements"
+        " where id = %s",
+        (statement_id,),
+    ).fetchone()
+    if row is None:
+        raise NotFound("no such statement")
+    return _statement(row)
+
+
+def statements_for_giver(conn: Conn, giver_id: GiverId) -> list[StatementRecord]:
+    rows = conn.execute(
+        "select id, giver_id, year, version, total_cents, content_sha256, content_sealed,"
+        " created_at, sent_at, delivery from statements"
+        " where giver_id = %s order by year, version",
+        (giver_id,),
+    ).fetchall()
+    return [_statement(r) for r in rows]
+
+
+def insert_statement(
+    conn: Conn,
+    *,
+    tenant_id: TenantId,
+    giver_id: GiverId,
+    year: int,
+    version: int,
+    total_cents: int,
+    content_sha256: bytes,
+    content_sealed: bytes,
+    at: datetime,
+) -> StatementId:
+    (row,) = conn.execute(
+        "insert into statements (tenant_id, giver_id, year, version, total_cents,"
+        " content_sha256, content_sealed, created_at) values (%s, %s, %s, %s, %s, %s, %s, %s)"
+        " returning id",
+        (tenant_id, giver_id, year, version, total_cents, content_sha256, content_sealed, at),
+    ).fetchall()
+    return StatementId(row[0])
+
+
+def mark_statement_sent(
+    conn: Conn,
+    statement_id: StatementId,
+    *,
+    at: datetime,
+    delivery: str,
+    outbox_id: OutboxEmailId | None,
+) -> bool:
+    """Record once how and when a statement went out. False if it already had."""
+    row = conn.execute(
+        "update statements set sent_at = %s, delivery = %s, outbox_email_id = %s"
+        " where id = %s and sent_at is null returning id",
+        (at, delivery, outbox_id, statement_id),
+    ).fetchone()
+    return row is not None
+
+
+# --- The audit chain head (read only; P10 writes it) ---------------------------------------
+
+
+def audit_head(conn: Conn) -> tuple[int, bytes] | None:
+    row = conn.execute("select seq, hash from audit_log order by seq desc limit 1").fetchone()
+    return None if row is None else (int(row[0]), bytes(row[1]))
