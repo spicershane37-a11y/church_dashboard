@@ -93,8 +93,6 @@ class UserColumnResealer:
                 )
                 if repo.replace_sealed(conn, tenant_id, self._column, user_id, old, new.encode()):
                     done += 1
-                if done >= limit:
-                    break
         return done
 
 

@@ -5,6 +5,7 @@ signs in afterwards."""
 
 from __future__ import annotations
 
+import threading
 from datetime import timedelta
 
 import pytest
@@ -20,7 +21,9 @@ from giving.db.pool import Conn
 from giving.db.tx import tenant_tx
 from giving.givers.rotation import GIVER_REINDEXERS, GIVER_RESEALERS
 from giving.vault import reseal_all, rotate_index_key, rotate_seal_key, rotation_status
+from giving.vault.keys import lock_church_keys
 from tests.auth.conftest import Kit
+from tests.auth.test_auth_links import wait_until_blocked
 from tests.fixtures.factories import Church, fake_sealed
 
 
@@ -66,6 +69,37 @@ def test_a_church_with_users_rotates_its_index_key_and_everyone_still_signs_in(
     with tenant_tx(kit.pool, church.tenant_id) as conn:
         found = repo.user_by_id(conn, church.tenant_id, invited_id)
     assert found is not None
+    # What is stored from now on names the new key's version (review auth M5).
+    _, later = kit.invite(church)
+    kit.ask(church, later, SubjectKind.USER)
+    assert _versions(kit, church, "users", "email_bidx_key_version") == {2: 3}
+    assert _versions(kit, church, "sign_in_requests", "email_bidx_key_version") == {2: 4}
+    kit.process(church)
+    assert kit.sent[-1].address == later
+
+
+@pytest.mark.parametrize("call", ["invite", "request"])
+def test_storing_an_index_waits_for_a_key_rotation_in_progress(kit: Kit, call: str) -> None:
+    """Review auth M5: ``invite_user`` and ``request_link`` hold the church's key lock in
+    shared mode, so an index is never stored under a key a rotation is retiring."""
+    church = kit.church()
+    done: list[bool] = []
+
+    def other() -> None:
+        if call == "invite":
+            kit.invite(church)
+        else:
+            kit.ask(church, "giver9800@example.test", SubjectKind.GIVER)
+        done.append(True)
+
+    with tenant_tx(kit.pool, church.tenant_id) as conn:
+        lock_church_keys(conn, church.tenant_id)
+        thread = threading.Thread(target=other)
+        thread.start()
+        wait_until_blocked(kit)
+        assert done == []
+    thread.join(timeout=10)
+    assert done == [True]
 
 
 def test_without_p09s_reindexers_the_rotation_is_refused(kit: Kit) -> None:
@@ -107,6 +141,7 @@ def test_a_new_seal_key_reaches_every_users_sealed_column(kit: Kit) -> None:
 def test_a_value_that_does_not_open_is_skipped_and_the_rest_resealed(kit: Kit) -> None:
     church = kit.church()
     user_id, _ = kit.invite(church)
+    kit.invite(church)
     with tenant_tx(kit.pool, church.tenant_id) as conn:
         conn.execute(
             "insert into users (tenant_id, email_bidx, email_bidx_key_version, identity_sealed,"
@@ -116,11 +151,13 @@ def test_a_value_that_does_not_open_is_skipped_and_the_rest_resealed(kit: Kit) -
         rotate_seal_key(conn, church.tenant_id, vault=kit.vault, at=kit.now())
     resealer = kit.auth.resealers()[0]
     with tenant_tx(kit.pool, church.tenant_id) as conn:
-        assert resealer.reseal_batch(conn, church.tenant_id, vault=kit.vault, version=2, limit=5)
-        assert (
-            resealer.reseal_batch(conn, church.tenant_id, vault=kit.vault, version=2, limit=5) == 0
-        )
-    assert _versions(kit, church, "users", "identity_sealed") == {1: 1, 2: 1}
+        # One value per batch of one, whatever order the bad value comes in; then nothing.
+        for expected in (1, 1, 0):
+            done = resealer.reseal_batch(
+                conn, church.tenant_id, vault=kit.vault, version=2, limit=1
+            )
+            assert done == expected
+    assert _versions(kit, church, "users", "identity_sealed") == {1: 1, 2: 2}
     with tenant_tx(kit.pool, church.tenant_id) as conn:
         assert repo.user_by_id(conn, church.tenant_id, user_id) is not None
 

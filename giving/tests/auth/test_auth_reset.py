@@ -123,6 +123,16 @@ def test_only_another_officer_with_a_fresh_code_may_reset(kit: Kit, who: str) ->
     assert kit.principal(church, target.session.token) is not None
 
 
+def test_another_churchs_principal_never_resets_anyone_here(kit: Kit) -> None:
+    """Even the one case an operator may act in (a church's only officer) is refused to a
+    principal of another church."""
+    church = kit.church()
+    only = kit.signed_in_user(church)
+    with pytest.raises(PermissionDenied):
+        _reset(kit, church, only.user_id, _operator(kit.church()))
+    assert kit.principal(church, only.session.token) is not None
+
+
 def test_the_operator_resets_only_a_churchs_only_officer(kit: Kit) -> None:
     church = kit.church()
     only = kit.signed_in_user(church)
@@ -184,3 +194,18 @@ def test_a_reset_needs_the_key_vault_from_the_call_or_the_service(kit: Kit) -> N
             conn, user.user_id, by=_officer(church, officer), at=kit.now()
         )
     assert kit.principal(church, user.session.token) is None
+
+
+def test_an_officer_role_not_yet_in_effect_does_not_count(kit: Kit) -> None:
+    """Decision 16: a role counts from its ``effective_at``."""
+    church = kit.church()
+    kit.signed_in_user(church)
+    target = kit.signed_in_user(church, roles=("bookkeeper",))
+    later = kit.signed_in_user(church, roles=("bookkeeper",))
+    with tenant_tx(kit.pool, church.tenant_id) as conn:
+        conn.execute(
+            "select role_grant(%s, 'officer', null, 'system', 'tests', %s, %s)",
+            (later.user_id, kit.now() + timedelta(hours=1), kit.now()),
+        )
+    with pytest.raises(PermissionDenied):
+        _reset(kit, church, target.user_id, _officer(church, later))

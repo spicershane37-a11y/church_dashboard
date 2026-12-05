@@ -10,6 +10,21 @@ ENGINEERING-STANDARDS S11 to S13.
 foundations commit `77ed73f` before any work began. Nothing was rebased or merged, and
 nothing outside the worktree was touched.
 
+**Corrections (fix phase, review auth L9; details in `fix-auth.md`).** Three statements
+below were wrong when written and are superseded:
+
+- Section 4, "Timing": the outbox delays the *sending*, not the work done in the request,
+  so a known email was measurably slower (review H2). Since the fix, `request_link` writes a
+  queued request and nothing else, the same statements for any address, and
+  `process_sign_in_requests` does the rest (decision 22).
+- Section 3, item 2: P02 already offered `blind_index_versioned` and `share_church_keys`;
+  reading the version separately raced with rotation (review M5). The fix uses both.
+- Not mentioned at all: P09 supplied no re-indexer or re-sealer for `users`, so no church
+  with a user could rotate its index key (review H1). The fix supplies them
+  (`AuthService.reindexers()`, `resealers()`).
+- Section 3, item 3 and every "stepped up after the first code" statement: "code confirmed"
+  is now `sessions.code_confirmed_at`; the sign-in code is not a step-up (decision 20).
+
 ## 1. What was built
 
 | File | What it is |

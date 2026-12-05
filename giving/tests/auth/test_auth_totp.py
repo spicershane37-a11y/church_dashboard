@@ -192,6 +192,11 @@ def test_a_code_works_once(kit: Kit) -> None:
     user = kit.signed_in_user(church)
     code = kit.code(user.secret)  # the code that just signed them in
     assert kit.confirm(church, user.session.token, code, step_up=True) is None
+    with tenant_tx(kit.pool, church.tenant_id) as conn:  # a replay counts as a wrong code
+        failures = conn.execute(
+            "select totp_failures from users where id = %s", (user.user_id,)
+        ).fetchone()
+    assert failures == (1,)
     # The same code from another sign-in fails too: the step is the user's, not the session's.
     other = kit.user_link_session(church, user.email)
     assert kit.confirm(church, other.token, code) is None
@@ -235,6 +240,11 @@ def test_two_requests_with_the_same_code_at_once_succeed_only_once(kit: Kit) -> 
         wait_until_blocked(kit)
     thread.join(timeout=10)
     assert outcome == [None]
+    with tenant_tx(kit.pool, church.tenant_id) as conn:  # the loser counts as a wrong code
+        failures = conn.execute(
+            "select totp_failures from users where id = %s", (user.user_id,)
+        ).fetchone()
+    assert failures == (1,)
 
 
 def test_one_session_confirmed_twice_at_once_is_replaced_once(kit: Kit) -> None:

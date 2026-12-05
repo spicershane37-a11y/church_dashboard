@@ -253,7 +253,9 @@ class AuthService:
         at: datetime,
     ) -> None:
         tenant_id = _church(conn)
-        address = normalize_for_index(check_email(email))
+        # Not normalized here: the church-scope limit's key and the email index are both
+        # blind indexes, which normalize the value themselves (contracts.vault).
+        address = check_email(email)
         # Both limits are always counted (no short-circuit), so the counts never depend on
         # which one is full, and never on whether the email is known.
         per_email = self._limits.hit(

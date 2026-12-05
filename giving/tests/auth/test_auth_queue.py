@@ -45,6 +45,8 @@ def test_a_request_from_the_future_waits(kit: Kit) -> None:
     _, email = kit.add_giver(church)
     kit.ask(church, email, SubjectKind.GIVER)
     assert kit.process(church, at=kit.now() - timedelta(seconds=1)) == 0
+    with tenant_tx(kit.pool, church.tenant_id) as conn:
+        assert conn.execute("select count(*) from stuck_items").fetchone() == (0,)
     assert kit.process(church) == 1
 
 
