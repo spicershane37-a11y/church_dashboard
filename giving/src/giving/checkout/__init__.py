@@ -4,17 +4,21 @@
 ``CheckoutService`` implements ``contracts.checkout.CheckoutApi``; ``PgCheckoutReads`` holds
 its SQL reads; ``render_authorization`` is the one source of the wording a giver accepts;
 ``plan_gift`` is the server-side check of a gift request. Wiring: see
-``docs/build-notes/checkout.md`` section 7.
+``docs/build-notes/checkout.md`` section 7 (the fix phase adds ``pool=``).
 """
 
 from giving.checkout.repository import CheckoutReads, PgCheckoutReads
-from giving.checkout.rules import CHECKOUT_LIFETIME, SETUP_ABANDONED_AFTER, plan_gift
-from giving.checkout.service import CheckoutService, HttpsReturnUrls, ReturnUrls
+from giving.checkout.rules import CHECKOUT_LIFETIME, plan_gift
+from giving.checkout.service import (
+    CheckoutService,
+    HttpsReturnUrls,
+    ReturnUrls,
+    TenantTransactions,
+)
 from giving.checkout.wording import WORDING_VERSIONS, AuthorizationTerms, render_authorization
 
 __all__ = [
     "CHECKOUT_LIFETIME",
-    "SETUP_ABANDONED_AFTER",
     "WORDING_VERSIONS",
     "AuthorizationTerms",
     "CheckoutReads",
@@ -22,6 +26,7 @@ __all__ = [
     "HttpsReturnUrls",
     "PgCheckoutReads",
     "ReturnUrls",
+    "TenantTransactions",
     "plan_gift",
     "render_authorization",
 ]

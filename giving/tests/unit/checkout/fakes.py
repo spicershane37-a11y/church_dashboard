@@ -1,29 +1,40 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Small in-memory stand-ins for the packages checkout calls (P01, P02, P03, P04, P06, P08,
-P11), written from their contracts only. They keep the rules checkout relies on (status
-machines, one open attempt, set-once fields, de-duplicated email) so a checkout bug shows up
-as a refused call, as it would against the real packages and the database.
+P11, the shared stuck-items writer), written from their contracts. They keep the rules the
+real packages enforce and checkout's outcomes depend on (review checkout, "the fakes leave
+out"): P02 refuses a method of another processor customer and a giver who is not active; P03
+freezes the method kind and the payment, checks the amount, the reason of each move (with the
+real ``check_reason``) and the attempt a success names; P06 cancels idempotently and queues
+the schedule confirmation itself; the outbox de-duplicates by the real key; the processor
+replays a key only for the identical request. The behaviour that crosses packages is tested on
+the real packages too (``tests/integration/checkout``).
+
+**Transactions.** ``World.transactions`` and ``FakeConn.transaction`` keep a copy of every
+fake's rows and put it back when the block raises, as a rollback would: what a test sees after
+a refusal is what a database would hold. The processor is outside: it never rolls back.
 """
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import itertools
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 from typing import Any
 
-from giving.checkout.repository import (
-    AttemptRow,
-    AuthorizationRow,
-    OpenCheckout,
-    ReadySchedule,
-    ScheduleRow,
-)
+from giving.checkout.repository import AuthorizationRow, ReadySchedule, ScheduleRow
 from giving.checkout.service import CheckoutService, HttpsReturnUrls
 from giving.contracts.authz import ChurchPolicy
-from giving.contracts.email import TemplateKind, check_params, dedupe_key_for
+from giving.contracts.email import (
+    Recipient,
+    RecipientKind,
+    TemplateKind,
+    check_params,
+    dedupe_key_for,
+)
 from giving.contracts.givers import GiverRecord, PaymentMethodRecord
 from giving.contracts.ledger import (
     ATTEMPT_TRANSITIONS,
@@ -60,9 +71,6 @@ from giving.contracts.provider import (
     PaymentState,
     PaymentStatus,
     ProviderError,
-    ProviderEvent,
-    ProviderObject,
-    ProviderObjectKind,
 )
 from giving.contracts.reasons import (
     GiftEventReason,
@@ -79,8 +87,9 @@ from giving.contracts.settings import (
     RateCheck,
 )
 from giving.contracts.states import ProcessorName, ProviderMode, RateState, TenantStatus
+from giving.contracts.stuck import SET_ASIDE_AFTER_TRIES, StuckKind, StuckState
 from giving.contracts.tenancy import TenantRecord, TenantSettings
-from giving.core.errors import Conflict, InvalidInput, NotFound, SwitchedOff
+from giving.core.errors import Conflict, GivingError, InvalidInput, NotFound, SwitchedOff
 from giving.core.ids import (
     AttemptId,
     AuthorizationId,
@@ -91,9 +100,11 @@ from giving.core.ids import (
     ProviderAccountId,
     ScheduleId,
     TenantId,
+    UnmatchedPaymentId,
     new_uuid,
 )
 from giving.core.money import Cents
+from giving.ledger.machine import check_reason, check_reason_target
 from tests.fixtures.factories import church_profile, giver_email, giver_name
 
 _refs = itertools.count(1)
@@ -103,8 +114,25 @@ def ref(prefix: str) -> str:
     return f"{prefix}_FAKE{next(_refs):06d}"
 
 
-CONN: Any = object()
-"""Checkout passes the connection through; the fakes do not use it."""
+class FakeConn:
+    """The connection checkout passes through. ``transaction()`` is a savepoint: the world's
+    rows are put back if its block raises."""
+
+    def __init__(self, world: World) -> None:
+        self._world = world
+        self.savepoints = 0
+        self.rolled_back = 0
+
+    @contextmanager
+    def transaction(self) -> Iterator[None]:
+        self.savepoints += 1
+        saved = self._world.snapshot()
+        try:
+            yield
+        except BaseException:
+            self.rolled_back += 1
+            self._world.restore(saved)
+            raise
 
 
 # --- P01 tenancy ------------------------------------------------------------------------------
@@ -214,6 +242,13 @@ class FakeGivers:
         vault: object,
         at: datetime,
     ) -> PaymentMethodRecord:
+        # The real P02's two refusals (givers/api.py): not active; another customer's method,
+        # including when the giver has no customer yet but the method names one.
+        giver = self.givers[giver_id]
+        if giver.status is not GiverStatus.ACTIVE:
+            raise Conflict("payment methods are saved only for an active giver")
+        if state.customer_ref is not None and state.customer_ref != giver.processor_customer_ref:
+            raise Conflict("that payment method belongs to another processor customer")
         for method in self.methods.values():
             if method.processor_ref == state.payment_method_ref:
                 return method
@@ -239,6 +274,8 @@ class FakeGivers:
         return record
 
     def get_payment_method(self, conn: object, method_id: PaymentMethodId) -> PaymentMethodRecord:
+        if method_id not in self.methods:
+            raise NotFound("no such payment method")
         return self.methods[method_id]
 
     def set_payment_method_status(
@@ -276,6 +313,7 @@ class StoredEvent:
 
 @dataclass
 class Unmatched:
+    id: UnmatchedPaymentId
     payment_ref: str
     amount_cents: Cents
     claimed_gift_id: GiftId | None
@@ -288,6 +326,7 @@ class FakeLedger:
         self.funds: dict[FundId, FundRecord] = {}
         self.gifts: dict[GiftId, GiftRecord] = {}
         self.gift_facts: dict[GiftId, PaymentFacts] = {}
+        self.gift_rates: dict[GiftId, FeeRate | None] = {}
         self.attempts: dict[AttemptId, AttemptRecord] = {}
         self.events: list[StoredEvent] = []
         self.authorizations: dict[AuthorizationId, StoredAuthorization] = {}
@@ -337,7 +376,6 @@ class FakeLedger:
             created_at=at,
         )
         self.gifts[record.id] = record
-        self.gift_rates = getattr(self, "gift_rates", {})
         self.gift_rates[record.id] = gift.fee_rate
         self.events.append(
             StoredEvent(record.id, None, GiftStatus.CREATED, GiftEventReason.GIFT_CREATED, None)
@@ -349,13 +387,29 @@ class FakeLedger:
             raise NotFound("no such gift")
         return self.gifts[gift_id]
 
+    def get_attempt(
+        self, conn: object, attempt_id: AttemptId, *, for_update: bool = False
+    ) -> AttemptRecord:
+        if attempt_id not in self.attempts:
+            raise NotFound("no such attempt")
+        return self.attempts[attempt_id]
+
+    def latest_attempt(
+        self, conn: object, gift_id: GiftId, *, kind: AttemptKind | None = None
+    ) -> AttemptRecord | None:
+        mine = [a for a in self.attempts_of(gift_id) if kind is None or a.kind is kind]
+        return mine[-1] if mine else None
+
     def set_checkout_ref(
-        self, conn: object, gift_id: GiftId, checkout_ref: str, *, at: object = None
+        self, conn: object, gift_id: GiftId, checkout_ref: str, *, at: datetime
     ) -> None:
         gift = self.gifts[gift_id]
         if gift.checkout_ref not in {None, checkout_ref}:
             raise Conflict("checkout_ref is set once")
         self.gifts[gift_id] = replace(gift, checkout_ref=checkout_ref)
+        for attempt in self.attempts_of(gift_id):
+            if attempt.status in OPEN_ATTEMPT_STATUSES:
+                self.attempts[attempt.id] = replace(attempt, checkout_ref=checkout_ref)
 
     def move_gift(
         self,
@@ -370,19 +424,34 @@ class FakeLedger:
         provider_event_id: str | None = None,
         payment: PaymentFacts | None = None,
     ) -> GiftRecord:
+        check_reason_target(reason, to)
         gift = self.gifts[gift_id]
         if gift.status is to:
             return gift
+        check_reason(reason, gift.status, to)
         if not gift_transition_allowed(gift.status, to):
             raise Conflict(f"gift cannot move from {gift.status} to {to}")
         if to is GiftStatus.SUCCEEDED and payment is None:
             raise InvalidInput("succeeded needs the payment")
+        if payment is not None and to in {GiftStatus.UNKNOWN, GiftStatus.CANCELLED}:
+            raise InvalidInput(f"a move to {to.value} carries no payment")
         if attempt_id is not None and self.attempts[attempt_id].gift_id != gift_id:
             raise Conflict("an event names an attempt of its own gift")
+        if (
+            to is GiftStatus.SUCCEEDED
+            and attempt_id is not None
+            and self.attempts[attempt_id].status
+            not in {AttemptStatus.SUCCEEDED, AttemptStatus.PROCESSING}
+        ):
+            raise Conflict("a gift succeeds by an attempt that succeeded")
         changes: dict[str, Any] = {"status": to}
         if payment is not None:
             if gift.payment_ref not in {None, payment.payment_ref}:
                 raise Conflict("payment_ref is frozen")
+            if gift.method_kind is not None and gift.method_kind is not payment.method_kind:
+                raise Conflict("the gift was set up for another method")
+            if to is GiftStatus.SUCCEEDED and payment.amount_cents != gift.total_cents:
+                raise Conflict("the amount taken is not the gift's total")
             changes.update(
                 payment_ref=payment.payment_ref,
                 method_kind=payment.method_kind,
@@ -390,7 +459,8 @@ class FakeLedger:
             )
             self.gift_facts[gift_id] = payment
         if to is GiftStatus.SUCCEEDED:
-            changes["effective_date"] = at.date()
+            assert payment is not None
+            changes["effective_date"] = payment.succeeded_at.date()
         self.events.append(StoredEvent(gift_id, gift.status, to, reason, attempt_id))
         self.gifts[gift_id] = replace(gift, **changes)
         return self.gifts[gift_id]
@@ -456,11 +526,14 @@ class FakeLedger:
         claimed_gift_id: GiftId | None,
         reason: UnmatchedReason,
         at: datetime,
-    ) -> bool:
+    ) -> UnmatchedPaymentId | None:
         if payment_ref in self.unmatched:
-            return False
-        self.unmatched[payment_ref] = Unmatched(payment_ref, amount_cents, claimed_gift_id, reason)
-        return True
+            return None
+        made = Unmatched(
+            UnmatchedPaymentId(new_uuid()), payment_ref, amount_cents, claimed_gift_id, reason
+        )
+        self.unmatched[payment_ref] = made
+        return made.id
 
     # authorizations
     def record_authorization(
@@ -541,6 +614,9 @@ class StoredSchedule:
     payment_method_id: PaymentMethodId | None = None
     authorization_id: AuthorizationId | None = None
     first_gift_taken: bool | None = None
+    next_due_date: date | None = None
+    setup_checkout_ref: str | None = None
+    setup_account_id: ProviderAccountId | None = None
 
     @property
     def start(self) -> date:
@@ -548,9 +624,10 @@ class StoredSchedule:
 
 
 class FakeScheduler:
-    def __init__(self, ledger: FakeLedger, givers: FakeGivers) -> None:
+    def __init__(self, ledger: FakeLedger, givers: FakeGivers, outbox: FakeOutbox) -> None:
         self._ledger = ledger
         self._givers = givers
+        self._outbox = outbox
         self.rows: dict[ScheduleId, StoredSchedule] = {}
         ledger.schedules = self
 
@@ -562,6 +639,21 @@ class FakeScheduler:
             schedule_id, schedule, ScheduleStatus.PENDING_SETUP, at
         )
         return schedule_id
+
+    def set_setup_checkout(
+        self,
+        conn: object,
+        schedule_id: ScheduleId,
+        *,
+        checkout_ref: str,
+        account_id: ProviderAccountId,
+        at: datetime,
+    ) -> None:
+        row = self.rows[schedule_id]
+        if row.status is not ScheduleStatus.PENDING_SETUP or row.setup_checkout_ref is not None:
+            raise Conflict("only a schedule being set up, once, names its set-up page")
+        row.setup_checkout_ref = checkout_ref
+        row.setup_account_id = account_id
 
     def activate_schedule(
         self,
@@ -591,11 +683,20 @@ class FakeScheduler:
         row.payment_method_id = payment_method_id
         row.authorization_id = authorization_id
         row.first_gift_taken = first_gift_taken
+        # As the real P06 does: the confirmation is the scheduler's to queue.
+        self._outbox(
+            conn,
+            kind=TemplateKind.SCHEDULE_CONFIRMATION,
+            recipient=Recipient(kind=RecipientKind.GIVER, giver_id=row.new.giver_id),
+            params={"schedule_id": str(schedule_id), "authorization_id": str(authorization_id)},
+            vault=None,
+            at=at,
+        )
 
     def cancel_schedule(self, conn: object, schedule_id: ScheduleId, *, at: datetime) -> None:
         row = self.rows[schedule_id]
         if row.status is ScheduleStatus.CANCELLED:
-            raise Conflict("a cancelled schedule never changes")
+            return  # as the real P06: cancelling a cancelled schedule changes nothing
         row.status = ScheduleStatus.CANCELLED
         for auth in self._ledger.authorizations.values():
             if auth.schedule_id == schedule_id and auth.revoked is None:
@@ -638,6 +739,47 @@ class FakeOutbox:
     def of(self, kind: TemplateKind) -> list[QueuedEmail]:
         return [e for e in self.emails if e.kind is kind]
 
+    def alerts(self) -> list[Mapping[str, object]]:
+        return [e.params for e in self.of(TemplateKind.OFFICER_ALERT)]
+
+
+# --- The shared stuck-items writer ------------------------------------------------------------
+
+
+class FakeStuck:
+    """``StuckItemsApi`` with the real rules: counted, set aside at the limit, resolved."""
+
+    def __init__(self) -> None:
+        self.items: dict[tuple[StuckKind, str], dict[str, Any]] = {}
+
+    def record_failure(
+        self, conn: object, *, kind: StuckKind, subject_id: str, error_code: str, at: datetime
+    ) -> StuckState:
+        item = self.items.get((kind, subject_id))
+        if item is None or item["status"] == "resolved":
+            item = {"tries": 0, "status": "failing", "code": error_code}
+            self.items[(kind, subject_id)] = item
+        item["tries"] += 1
+        item["code"] = error_code
+        if item["status"] == "failing" and item["tries"] >= SET_ASIDE_AFTER_TRIES:
+            item["status"] = "set_aside"
+            return StuckState(tries=item["tries"], set_aside=True, newly_set_aside=True)
+        return StuckState(
+            tries=item["tries"], set_aside=item["status"] == "set_aside", newly_set_aside=False
+        )
+
+    def is_set_aside(self, conn: object, *, kind: StuckKind, subject_id: str) -> bool:
+        item = self.items.get((kind, subject_id))
+        return item is not None and item["status"] == "set_aside"
+
+    def resolve(self, conn: object, *, kind: StuckKind, subject_id: str, at: datetime) -> None:
+        item = self.items.get((kind, subject_id))
+        if item is not None:
+            item["status"] = "resolved"
+
+    def set_aside_items(self, conn: object) -> list[Any]:
+        return []
+
 
 # --- P04 provider -----------------------------------------------------------------------------
 
@@ -653,11 +795,13 @@ class Session:
     customer_ref: str | None = None
     method_kind: MethodKind | None = None
     mandate_ref: str | None = None
+    method_ready: bool = True
 
 
 @dataclass
 class FakeProvider:
-    """Enough of ``PaymentProvider`` for checkout, with a small script: ``pay``, ``expire``."""
+    """Enough of ``PaymentProvider`` for checkout, with a small script: ``pay``, ``expire``.
+    Like Stripe, a key is replayed only with the identical request."""
 
     clock_at: datetime
     url_scheme: str = "https://"
@@ -666,7 +810,10 @@ class FakeProvider:
     methods: dict[str, PaymentMethodState] = field(default_factory=dict)
     detached: list[str] = field(default_factory=list)
     calls: list[str] = field(default_factory=list)
+    fail_create: bool = False
     fail_fetch: bool = False
+    fail_payment_fetch: bool = False
+    fail_method_fetch: bool = False
     fail_detach: bool = False
     on_create: list[Any] = field(default_factory=list)
 
@@ -674,8 +821,12 @@ class FakeProvider:
         self.calls.append("create_checkout")
         for hook in self.on_create:
             hook(req, idempotency_key)
+        if self.fail_create:
+            raise ProviderError("down")
         for session in self.sessions.values():
             if session.idempotency_key == idempotency_key:
+                if session.request != req:
+                    raise ProviderError("the same key with another request")
                 return session.redirect
         checkout_ref = ref("cs")
         redirect = CheckoutRedirect(
@@ -703,20 +854,20 @@ class FakeProvider:
             customer_ref=s.customer_ref if complete else None,
             method_kind=s.method_kind,
             mandate_ref=s.mandate_ref,
+            method_ready=s.method_ready,
         )
 
     def fetch_payment(self, ref_: str) -> PaymentState:
         self.calls.append("fetch_payment")
+        if self.fail_payment_fetch:
+            raise ProviderError("down")
         return self.payments[ref_]
 
-    def fetch_event_object(self, event: ProviderEvent) -> ProviderObject:
-        self.calls.append("fetch_event_object")
-        assert event.object_kind is ProviderObjectKind.PAYMENT_METHOD
-        return ProviderObject(
-            kind=ProviderObjectKind.PAYMENT_METHOD,
-            ref=event.object_ref,
-            payment_method=self.methods[event.object_ref],
-        )
+    def fetch_payment_method(self, ref_: str) -> PaymentMethodState:
+        self.calls.append("fetch_payment_method")
+        if self.fail_method_fetch:
+            raise ProviderError("down")
+        return self.methods[ref_]
 
     def detach_payment_method(self, ref_: str) -> None:
         self.calls.append("detach_payment_method")
@@ -738,11 +889,14 @@ class FakeProvider:
         verified: bool = True,
         failure_code: FailureCode | None = None,
         customer_ref: str | None = "new",
+        method_ready: bool = True,
+        mandate_on_method: bool = True,
     ) -> Session:
         """The giver finishes the page: a payment (payment mode) and/or a saved method."""
         s = self.sessions[checkout_ref]
         s.status = CheckoutStatus.COMPLETE
         s.method_kind = kind
+        s.method_ready = method_ready
         s.customer_ref = s.request.customer_ref or (ref("cus") if customer_ref == "new" else None)
         if s.request.save_method:
             method_ref = ref("pm")
@@ -757,7 +911,7 @@ class FakeProvider:
                 bank_name="Test Bank" if kind is MethodKind.BANK else None,
                 last4="4242",
                 funding=Funding.DEBIT if kind is MethodKind.CARD else Funding.UNKNOWN,
-                mandate_ref=s.mandate_ref,
+                mandate_ref=s.mandate_ref if mandate_on_method else None,
                 usable=True,
                 verified=verified,
             )
@@ -809,8 +963,17 @@ class FakeProvider:
             method_kind=kind,
             created_at=self.clock_at,
             failure_code=failure_code,
+            succeeded_at=(
+                self.clock_at + timedelta(seconds=2) if status is PaymentStatus.SUCCEEDED else None
+            ),
             card_brand=CardBrand.VISA if card else None,
             funding=Funding.CREDIT if card else None,
+        )
+
+    def succeed(self, payment_ref: str, at: datetime) -> None:
+        """A bank debit that was processing has succeeded at ``at``."""
+        self.payments[payment_ref] = replace(
+            self.payments[payment_ref], status=PaymentStatus.SUCCEEDED, succeeded_at=at
         )
 
     def expire(self, checkout_ref: str) -> None:
@@ -857,34 +1020,53 @@ class FakeFactory:
 
 
 class FakeReads:
-    def __init__(self, ledger: FakeLedger, scheduler: FakeScheduler, givers: FakeGivers) -> None:
+    def __init__(
+        self, ledger: FakeLedger, scheduler: FakeScheduler, givers: FakeGivers, stuck: FakeStuck
+    ) -> None:
         self._ledger = ledger
         self._scheduler = scheduler
         self._givers = givers
+        self._stuck = stuck
         self.locks: list[str] = []
 
-    def lock_reference(self, conn: object, reference: str) -> None:
+    def _aside(self, subject: object) -> bool:
+        return self._stuck.is_set_aside(
+            None, kind=StuckKind.CHECKOUT_EXPIRY, subject_id=str(subject)
+        )
+
+    def lock_reference(self, conn: object, tenant_id: TenantId, reference: str) -> None:
         self.locks.append(reference)
 
-    def latest_checkout_attempt(self, conn: object, gift_id: GiftId) -> AttemptRow | None:
-        mine = [a for a in self._ledger.attempts_of(gift_id) if a.kind is AttemptKind.CHECKOUT]
-        if not mine:
-            return None
-        a = mine[-1]
-        return AttemptRow(a.id, a.status, a.payment_ref)
+    def lock_customer(self, conn: object, tenant_id: TenantId, giver_id: GiverId) -> None:
+        self.locks.append(f"customer:{giver_id}")
 
     def schedule(self, conn: object, schedule_id: ScheduleId) -> ScheduleRow | None:
         row = self._scheduler.rows.get(schedule_id)
         if row is None:
             return None
+        new = row.new
         return ScheduleRow(
-            row.id, row.new.giver_id, row.new.fund_id, row.status, row.new.method_kind
+            id=row.id,
+            giver_id=new.giver_id,
+            fund_id=new.fund_id,
+            status=row.status,
+            method_kind=new.method_kind,
+            amount_cents=new.amount_cents,
+            fee_cover_cents=new.fee_cover_cents,
+            cadence=new.cadence,
+            start_date=new.start_date,
+            next_due_date=row.next_due_date,
+            anchor_weekday=new.anchor_weekday,
+            anchor_day_1=new.anchor_day_1,
+            anchor_day_2=new.anchor_day_2,
+            setup_checkout_ref=row.setup_checkout_ref,
+            setup_provider_account_id=row.setup_account_id,
+            created_at=row.created_at,
         )
 
     def first_gift(self, conn: object, schedule_id: ScheduleId) -> GiftId | None:
-        row = self._scheduler.rows[schedule_id]
         for gift in self._ledger.gifts.values():
-            if gift.schedule_id == schedule_id and gift.due_date == row.start:
+            if gift.schedule_id == schedule_id:
                 return gift.id
         return None
 
@@ -898,10 +1080,12 @@ class FakeReads:
             return None
         return AuthorizationRow(live[-1].id, live[-1].payment_method_id)
 
-    def open_checkouts(self, conn: object, *, started_before: datetime) -> list[OpenCheckout]:
+    def open_checkouts(self, conn: object, *, started_before: datetime) -> list[GiftId]:
         found = []
         for gift in self._ledger.gifts.values():
-            if gift.status is not GiftStatus.PENDING or gift.checkout_ref is None:
+            if gift.status not in {GiftStatus.CREATED, GiftStatus.PENDING}:
+                continue
+            if self._aside(gift.id):
                 continue
             for a in self._ledger.attempts_of(gift.id):
                 if (
@@ -909,13 +1093,15 @@ class FakeReads:
                     and a.status is AttemptStatus.STARTED
                     and a.started_at <= started_before
                 ):
-                    found.append(OpenCheckout(gift.id, gift.checkout_ref, gift.provider_account_id))
+                    found.append(gift.id)
         return found
 
-    def abandoned_setups(self, conn: object, *, created_before: datetime) -> list[ScheduleId]:
+    def pending_setups(self, conn: object, *, created_before: datetime) -> list[ScheduleId]:
         found = []
         for row in self._scheduler.rows.values():
             if row.status is not ScheduleStatus.PENDING_SETUP or row.created_at > created_before:
+                continue
+            if self._aside(row.id):
                 continue
             if any(g.schedule_id == row.id for g in self._ledger.gifts.values()):
                 continue
@@ -930,12 +1116,16 @@ class FakeReads:
     def ready_schedules(self, conn: object) -> list[ReadySchedule]:
         found = []
         for row in self._scheduler.rows.values():
-            if row.status is not ScheduleStatus.PENDING_SETUP:
+            if row.status is not ScheduleStatus.PENDING_SETUP or self._aside(row.id):
                 continue
             for a in self._ledger.authorizations.values():
                 if a.schedule_id != row.id or a.revoked is not None or a.payment_method_id is None:
                     continue
-                if self._givers.methods[a.payment_method_id].status is PaymentMethodStatus.ACTIVE:
+                method = self._givers.methods[a.payment_method_id]
+                if (
+                    method.status is PaymentMethodStatus.ACTIVE
+                    and method.kind is row.new.method_kind
+                ):
                     found.append(ReadySchedule(row.id, a.id, a.payment_method_id))
         return found
 
@@ -953,12 +1143,16 @@ class World:
         self.reconcile = FakeReconcile()
         self.givers = FakeGivers()
         self.ledger = FakeLedger(self.givers)
-        self.scheduler = FakeScheduler(self.ledger, self.givers)
         self.outbox = FakeOutbox()
+        self.scheduler = FakeScheduler(self.ledger, self.givers, self.outbox)
+        self.stuck = FakeStuck()
         self.provider = FakeProvider(clock_at=at)
         self.factory = FakeFactory(self.provider, self.tenant_id)
-        self.reads = FakeReads(self.ledger, self.scheduler, self.givers)
+        self.reads = FakeReads(self.ledger, self.scheduler, self.givers, self.stuck)
         self.fund_id = self.ledger.add_fund("General Fund", at)
+        self.conn = FakeConn(self)
+        self.transactions_opened = 0
+        self.open_transactions = 0
         self.service = CheckoutService(
             tenancy=self.tenancy,
             givers=self.givers,
@@ -970,7 +1164,65 @@ class World:
             vault=object(),  # type: ignore[arg-type]
             return_urls=HttpsReturnUrls("https://giving.example.test"),
             reads=self.reads,
+            transactions=self.transactions,
+            stuck=self.stuck,
         )
+
+    @contextmanager
+    def transactions(self, tenant_id: TenantId) -> Iterator[Any]:
+        """One ``tenant_tx``: rolled back (the rows put back) if the block raises."""
+        assert tenant_id == self.tenant_id
+        self.transactions_opened += 1
+        self.open_transactions += 1
+        saved = self.snapshot()
+        try:
+            yield self.conn
+        except BaseException:
+            self.restore(saved)
+            raise
+        finally:
+            self.open_transactions -= 1
+
+    _ROWS = (
+        ("givers", ("by_email", "givers", "identities", "methods", "bank_names")),
+        (
+            "ledger",
+            (
+                "gifts",
+                "gift_facts",
+                "gift_rates",
+                "attempts",
+                "events",
+                "authorizations",
+                "unmatched",
+            ),
+        ),
+        ("scheduler", ("rows",)),
+        ("outbox", ("emails",)),
+        ("stuck", ("items",)),
+    )
+
+    def snapshot(self) -> dict[tuple[str, str], Any]:
+        return {
+            (owner, name): copy.deepcopy(getattr(getattr(self, owner), name))
+            for owner, names in self._ROWS
+            for name in names
+        }
+
+    def restore(self, saved: dict[tuple[str, str], Any]) -> None:
+        for (owner, name), value in saved.items():
+            setattr(getattr(self, owner), name, value)
+
+    def shown(self, request: Any) -> Any:
+        """``request`` as our page posts it: with the hash of the text it showed (unchanged
+        if our page could not show any: ``start`` then refuses it on its own)."""
+        try:
+            text = self.service.authorization_text(self.conn, request, at=self.at)
+        except GivingError:
+            return request
+        if text is None:
+            return request
+        return replace(request, shown_text_sha256=hashlib.sha256(text.encode()).digest())
 
     def nothing_written(self) -> bool:
         return not (
