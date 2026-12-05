@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""A church with a processor account, wired to a ``WebhookService`` built from the fakes."""
+"""A church with a processor account, wired to a ``WebhookService`` built from the real
+neighbours (ledger, givers, scheduler, tenancy) and the narrow stand-ins in ``fakes``."""
 
 from __future__ import annotations
 
@@ -16,6 +17,9 @@ from giving.core.clock import FakeClock
 from giving.core.ids import AttemptId, FundId, GiftId, GiverId, ProviderAccountId, TenantId
 from giving.db.pool import Conn, Pool
 from giving.db.tx import tenant_tx
+from giving.scheduler import Scheduler, SchedulerDeps
+from giving.tenancy import Tenancy
+from giving.vault import open_sealed, seal
 from giving.webhooks import WebhookService
 from tests.conftest import EPOCH
 from tests.fixtures.factories import (
@@ -36,19 +40,18 @@ from tests.fixtures.factories import (
     webhook_secret,
 )
 from tests.integration.webhooks.fakes import (
-    DbLedger,
+    ContractGivers,
+    ContractLedger,
     Delivery,
     FakeCheckout,
     FakeFactory,
     FakeProcessor,
-    SpyGivers,
     SpyOutbox,
     SpyReconcile,
-    SpyTenancy,
     ref,
 )
 
-VAULT: Any = object()  # P07 only passes the vault on to enqueue_email
+VAULT: Any = object()  # passed on to enqueue_email; the spy outbox seals nothing
 
 
 @dataclass
@@ -71,12 +74,13 @@ class World:
     giver_id: GiverId
     processor: FakeProcessor
     factory: FakeFactory
-    ledger: DbLedger
+    ledger: ContractLedger
     checkout: FakeCheckout
     outbox: SpyOutbox
-    givers: SpyGivers
+    givers: ContractGivers
     reconcile: SpyReconcile
-    tenancy: SpyTenancy
+    tenancy: Tenancy
+    scheduler: Scheduler
     service: WebhookService
     extra_processors: dict[ProviderAccountId, FakeProcessor] = field(default_factory=dict)
 
@@ -184,16 +188,19 @@ class World:
                      reason="gift_created")  # fmt: skip
         return made
 
-    def second_account(self, *, mode: str = "test", processor: str = "fake") -> ProviderAccountId:
-        """Another (pending) account of the same church, with its own secret."""
+    def second_account(
+        self, *, mode: str = "test", processor: str = "fake", status: str = "disabled"
+    ) -> ProviderAccountId:
+        """Another account of the same church (by default a replaced, ``disabled`` one),
+        with its own secret."""
         now = self.clock.now()
         with tenant_tx(self.pool, self.tenant_id) as conn:
             row = conn.execute(
                 "insert into provider_accounts (tenant_id, processor, mode, key_sealed,"
                 " webhook_secret_sealed, capabilities, status, created_at, updated_at)"
-                " values (%s, %s, %s, %s, %s, %s, 'pending', %s, %s) returning id",
+                " values (%s, %s, %s, %s, %s, %s, %s, %s, %s) returning id",
                 (self.tenant_id, processor, mode, fake_sealed(), fake_sealed(),
-                 json.dumps(SAFE_CAPABILITIES.to_json()), now, now),
+                 json.dumps(SAFE_CAPABILITIES.to_json()), status, now, now),
             ).fetchone()  # fmt: skip
         assert row is not None
         account_id = ProviderAccountId(row[0])
@@ -216,6 +223,11 @@ class World:
 
     def gift_status(self, gift_id: GiftId) -> str:
         return str(self.one("select status from gifts where id = %s", gift_id))
+
+    def method_status(self, gift: Gift) -> str:
+        return str(
+            self.one("select status from payment_methods where id = %s", gift.payment_method_id)
+        )
 
     def attempt_status(self, attempt_id: AttemptId) -> str:
         return str(self.one("select status from gift_attempts where id = %s", attempt_id))
@@ -245,12 +257,24 @@ def build_world(pool: Pool, clock: FakeClock) -> World:
     factory = FakeFactory()
     processor = FakeProcessor(clock, webhook_secret(church.number))
     factory.processors[account_id] = processor
-    ledger = DbLedger()
+    ledger = ContractLedger(seal=seal, open_sealed=open_sealed)
     checkout = FakeCheckout(ledger, factory)
-    outbox, givers, reconcile, tenancy = SpyOutbox(), SpyGivers(), SpyReconcile(), SpyTenancy()
+    outbox, givers, reconcile, tenancy = SpyOutbox(), ContractGivers(), SpyReconcile(), Tenancy()
+    scheduler = Scheduler(
+        SchedulerDeps(
+            pool=pool,
+            clock=clock,
+            vault=VAULT,
+            tenancy=tenancy,
+            ledger=ledger,
+            givers=givers,
+            providers=factory,  # type: ignore[arg-type]
+            enqueue_email=outbox,
+        )
+    )
     service = WebhookService(
         pool=pool,
-        providers=factory,
+        providers=factory,  # type: ignore[arg-type]
         clock=clock,
         vault=VAULT,
         ledger=ledger,
@@ -259,6 +283,7 @@ def build_world(pool: Pool, clock: FakeClock) -> World:
         reconcile=reconcile,
         tenancy=tenancy,
         enqueue_email=outbox,
+        scheduler=scheduler,
     )
     return World(
         pool=pool,
@@ -275,6 +300,7 @@ def build_world(pool: Pool, clock: FakeClock) -> World:
         givers=givers,
         reconcile=reconcile,
         tenancy=tenancy,
+        scheduler=scheduler,
         service=service,
     )
 

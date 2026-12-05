@@ -8,11 +8,29 @@ account of that church; row-level security means an account of another church is
 not there (404), and an event signed with another account's secret fails verification
 (400). Nothing in the body is used to choose the church.
 
-**Order of work in one transaction.** Verify on the exact raw bytes (there is no way to
-skip it) -> refuse a test event on a live account and the reverse -> insert the
-``provider_events`` row (a repeat stops here) -> fetch and apply inside a savepoint -> record
-the outcome. If applying fails, the savepoint is rolled back, so the event row records the
-outcome and nothing half-done is kept.
+**Order of work (decision 32, R5; review F5, F8).**
+
+1. In a first transaction: check the signature on the exact raw bytes with
+   ``ProviderFactory.verifier_for_account`` (no key opened, nothing audited). A refusal
+   raises out of the transaction, so nothing it might have written commits. A repeat of a
+   finished event is answered from our record. An event of a kind we do not act on, or
+   with no object id, is recorded ``skipped`` (decision 31). Otherwise bind the account to
+   act (``provider_for_account``: the key is opened and that is audited), refuse a test event
+   on a live account and the reverse, and record the event (``(tenant_id, event_id)`` is
+   unique: a repeat stops here). Commit.
+2. With **no transaction open**, fetch the object from the processor.
+3. In a new transaction, re-lock the event's row (a concurrent delivery may have finished
+   it), apply inside a savepoint, and record the outcome. If the applier needs one more
+   object (``NeedsFetch``), the savepoint is rolled back, the transaction ends, and step 2
+   runs again for it.
+
+**Nothing fails silently; one event never blocks the rest (R1, R2; review F2, F3).** An
+event finished ``failed`` (the owners refused it, the object is gone, or it was still not
+ready after ``EVENT_SET_ASIDE_AFTER_TRIES`` tries) queues an officer alert
+(``AlertCode.EVENT_FAILED``, subject the event id) in the same transaction. The catch-up job
+isolates each account (review F4): one that cannot be opened or listed is counted in
+``stuck_items`` (alerted once it is set aside) and the others go on; an expired cursor is
+reset and alerted.
 
 **The body is never stored or logged** (decision D15): it is handed to ``verify_webhook``
 and dropped. Log lines carry event ids, types and outcomes only.
@@ -21,18 +39,37 @@ and dropped. Log lines carry event ids, types and outcomes only.
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Mapping
 from datetime import timedelta
 from typing import TYPE_CHECKING, Final
 
-from giving.contracts.provider import ProviderError, ProviderEvent, WebhookRejected
+from giving.contracts.email import AlertCode
+from giving.contracts.provider import (
+    CursorExpired,
+    ObjectGone,
+    ProviderError,
+    ProviderEvent,
+    ProviderObjectKind,
+    WebhookRejected,
+)
 from giving.contracts.scheduler import ADVISORY_TRY_LOCK, LockName, lock_text
 from giving.contracts.states import ProviderEventOutcome, ProviderMode
-from giving.contracts.webhooks import WebhookReply
+from giving.contracts.stuck import StuckKind
+from giving.contracts.webhooks import EVENT_SET_ASIDE_AFTER_TRIES, WebhookReply
 from giving.core.errors import GivingError, NotFound
+from giving.db.stuck import StuckItems
 from giving.db.tx import tenant_tx
 from giving.webhooks import repository
-from giving.webhooks.apply import NOT_READY_GRACE, EventApplier, RetryLater
+from giving.webhooks.apply import (
+    CHECKOUT,
+    EVENT_OBJECT,
+    NOT_READY_GRACE,
+    EventApplier,
+    FetchKey,
+    NeedsFetch,
+    RetryLater,
+)
 
 if TYPE_CHECKING:
     from giving.contracts.checkout import CheckoutApi
@@ -41,11 +78,13 @@ if TYPE_CHECKING:
     from giving.contracts.ledger import LedgerApi
     from giving.contracts.provider import BoundProvider, ProviderFactory
     from giving.contracts.reconcile import ReconcileApi
+    from giving.contracts.scheduler import SchedulerApi
+    from giving.contracts.stuck import StuckItemsApi
     from giving.contracts.tenancy import TenancyApi
     from giving.contracts.vault import KeyVault
     from giving.contracts.webhooks import WebhookApi
     from giving.core.clock import Clock
-    from giving.core.ids import ProviderAccountId, TenantId
+    from giving.core.ids import ProviderAccountId, ProviderEventRowId, TenantId
     from giving.db.pool import Conn, Pool
 
 log = logging.getLogger(__name__)
@@ -55,24 +94,43 @@ _O = ProviderEventOutcome
 NOT_FOUND: Final = WebhookReply(status_code=404, outcome=None)
 REFUSED: Final = WebhookReply(status_code=400, outcome=None)
 
+SKIPPED_KINDS: Final = frozenset({ProviderObjectKind.OTHER, ProviderObjectKind.PAYOUT})
+"""Events recorded ``skipped`` without fetching anything (decision 31): no object id, a kind
+we do not act on, and payouts (P08 pulls payouts itself)."""
+
 _UNLOCK: Final = "select pg_advisory_unlock(hashtextextended(%s, 0))"
+
+_SUBJECT: Final = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+"""What ``contracts.email.dedupe_key_for`` accepts as one part of a key."""
 
 
 def reply_for(outcome: ProviderEventOutcome) -> WebhookReply:
-    """200 for an event we are finished with (applied, ignored, failed, or a repeat of
-    one); 503 when our own record was not ready, so the processor sends it again."""
+    """200 for an event we are finished with (applied, ignored, skipped, failed, or a
+    repeat of one); 503 when our own record was not ready, so the processor sends it
+    again."""
     if outcome in repository.FINAL_OUTCOMES:
         return WebhookReply(status_code=200, outcome=outcome)
     return WebhookReply(status_code=503, outcome=outcome)
 
 
-def mode_matches(bound: BoundProvider, event: ProviderEvent) -> bool:
-    """A live event only on a live account, a test event only on a test account."""
-    return event.livemode == (bound.mode is ProviderMode.LIVE)
+def mode_matches(mode: ProviderMode | None, event: ProviderEvent) -> bool:
+    """A live event only on a live account, a test event only on a test account (``None``:
+    no such account)."""
+    return mode is not None and event.livemode == (mode is ProviderMode.LIVE)
+
+
+class _Refused(Exception):  # noqa: N818 - raised to leave the transaction without a commit
+    def __init__(self, reply: WebhookReply) -> None:
+        super().__init__(reply.status_code)
+        self.reply = reply
 
 
 class WebhookService:
-    """Implements ``contracts.webhooks.WebhookApi``. Built once at start-up."""
+    """Implements ``contracts.webhooks.WebhookApi``. Built once at start-up.
+
+    ``scheduler`` is required in production (the wiring map): a failure learned late and a
+    payment method the processor can no longer use go to it. Built without it, such an
+    event is alerted, never handled by rules of our own."""
 
     def __init__(
         self,
@@ -87,11 +145,14 @@ class WebhookService:
         reconcile: ReconcileApi,
         tenancy: TenancyApi,
         enqueue_email: EnqueueEmail,
+        scheduler: SchedulerApi | None = None,
+        stuck: StuckItemsApi | None = None,
         not_ready_grace: timedelta = NOT_READY_GRACE,
     ) -> None:
         self._pool = pool
         self._providers = providers
         self._clock = clock
+        self._stuck: StuckItemsApi = stuck or StuckItems()
         self._applier = EventApplier(
             ledger=ledger,
             checkout=checkout,
@@ -100,6 +161,7 @@ class WebhookService:
             tenancy=tenancy,
             enqueue_email=enqueue_email,
             vault=vault,
+            scheduler=scheduler,
             not_ready_grace=not_ready_grace,
         )
 
@@ -113,60 +175,148 @@ class WebhookService:
         headers: Mapping[str, str],
     ) -> WebhookReply:
         """Verify on the exact raw body, record, fetch, apply (module docstring)."""
-        with tenant_tx(self._pool, tenant_id) as conn:
-            try:
+        try:
+            with tenant_tx(self._pool, tenant_id) as conn:
+                try:
+                    verifier = self._providers.verifier_for_account(tenant_id, conn, account_id)
+                except NotFound:
+                    raise _Refused(NOT_FOUND) from None
+                try:
+                    event = verifier.verify_webhook(raw_body, headers)
+                except WebhookRejected:
+                    log.info("webhook refused: verification failed")
+                    raise _Refused(REFUSED) from None
+                if not repository.storable(event):
+                    log.info("webhook refused: event %s cannot be recorded", event.event_id)
+                    raise _Refused(REFUSED)
+                if not mode_matches(repository.account_mode(conn, account_id), event):
+                    log.info("webhook refused: event %s is of the other mode", event.event_id)
+                    raise _Refused(REFUSED)
+                known = repository.event_outcome(conn, event.event_id)
+                if known in repository.FINAL_OUTCOMES:
+                    log.info("webhook event %s repeated (%s)", event.event_id, known)
+                    return reply_for(known)
+                claimed = self._claim(conn, tenant_id, account_id, event)
+                if isinstance(claimed, ProviderEventOutcome):
+                    return reply_for(claimed)
+                # Only now is the key opened, to act on a verified event (decision 32).
                 bound = self._providers.provider_for_account(tenant_id, conn, account_id)
-            except NotFound:
-                return NOT_FOUND
-            try:
-                event = bound.provider.verify_webhook(raw_body, headers)
-            except WebhookRejected:
-                log.info("webhook refused: verification failed")
-                return REFUSED
-            if not mode_matches(bound, event) or not repository.storable(event):
-                log.info("webhook refused: event %s does not fit this account", event.event_id)
-                return REFUSED
-            outcome, _ = self._process(conn, tenant_id, bound, event)
-        return reply_for(outcome)
+        except _Refused as refused:
+            return refused.reply
+        return reply_for(self._fetch_and_apply(tenant_id, bound, event, claimed))
 
-    def _process(
-        self, conn: Conn, tenant_id: TenantId, bound: BoundProvider, event: ProviderEvent
-    ) -> tuple[ProviderEventOutcome, bool]:
-        """Record then apply one verified, storable event. Returns its outcome and whether
-        this call applied it (``False`` for a repeat of a finished event)."""
+    def _claim(
+        self,
+        conn: Conn,
+        tenant_id: TenantId,
+        account_id: ProviderAccountId,
+        event: ProviderEvent,
+    ) -> ProviderEventOutcome | repository.RecordedEvent:
+        """Record the event (step 1). Its outcome if it is finished already (a repeat), or
+        an event we do not act on, finished ``skipped`` here; else its locked row."""
         now = self._clock.now()
         recorded = repository.claim_event(
-            conn, tenant_id=tenant_id, account_id=bound.account_id, event=event, received_at=now
+            conn, tenant_id=tenant_id, account_id=account_id, event=event, received_at=now
         )
         if recorded.outcome in repository.FINAL_OUTCOMES:
             log.info("webhook event %s repeated (%s)", event.event_id, recorded.outcome)
-            return recorded.outcome, False
+            return recorded.outcome
+        if event.object_kind in SKIPPED_KINDS:
+            repository.finish_event(conn, recorded.row_id, _O.SKIPPED, at=now)
+            log.info("webhook event %s (%s): skipped", event.event_id, event.type)
+            return _O.SKIPPED
+        return recorded
+
+    def _fetch_and_apply(
+        self,
+        tenant_id: TenantId,
+        bound: BoundProvider,
+        event: ProviderEvent,
+        claimed: repository.RecordedEvent,
+    ) -> ProviderEventOutcome:
+        """Steps 2 and 3 of the module docstring. Returns the event's outcome."""
+        subject = alert_subject(event.event_id, claimed.row_id)
+        fetched: dict[FetchKey, object] = {}
+        need: FetchKey = (EVENT_OBJECT, event.object_ref)
+        while True:
+            failure = self._fetch(bound, event, need, fetched)
+            with tenant_tx(self._pool, tenant_id) as conn:
+                row = repository.lock_event(conn, claimed.row_id)
+                if row.outcome in repository.FINAL_OUTCOMES:
+                    return row.outcome
+                outcome = failure
+                if outcome is None:
+                    try:
+                        with conn.transaction():
+                            outcome = self._applier.apply(
+                                conn,
+                                bound,
+                                event,
+                                fetched=fetched,
+                                subject=subject,
+                                now=self._clock.now(),
+                            )
+                    except NeedsFetch as more:
+                        need = more.key
+                        continue
+                    except RetryLater:
+                        outcome = _O.RETRY_LATER
+                    except GivingError as exc:
+                        outcome = _outcome_of(event, exc)
+                outcome = self._finish(conn, row, outcome, subject)
+            log.info("webhook event %s (%s): %s", event.event_id, event.type, outcome)
+            return outcome
+
+    @staticmethod
+    def _fetch(
+        bound: BoundProvider,
+        event: ProviderEvent,
+        key: FetchKey,
+        fetched: dict[FetchKey, object],
+    ) -> ProviderEventOutcome | None:
+        """Fetch one object with no transaction open; the outcome if that failed."""
+        kind, ref = key
+        provider = bound.provider
         try:
-            with conn.transaction():
-                outcome = self._applier.apply(conn, bound, event, now=now)
-        except RetryLater:
-            outcome = _O.RETRY_LATER
+            if kind == EVENT_OBJECT:
+                fetched[key] = provider.fetch_event_object(event)
+            elif kind == CHECKOUT:
+                fetched[key] = provider.fetch_checkout(ref)
+            else:
+                fetched[key] = provider.fetch_payment(ref)
         except ProviderError as exc:
-            log.info(
-                "webhook event %s: processor fetch failed (%s)", event.event_id, type(exc).__name__
-            )
-            outcome = _O.RETRY_LATER
-        except GivingError as exc:
-            log.warning("webhook event %s failed: %s", event.event_id, type(exc).__name__)
+            return _outcome_of(event, exc)
+        return None
+
+    def _finish(
+        self,
+        conn: Conn,
+        row: repository.RecordedEvent,
+        outcome: ProviderEventOutcome,
+        subject: str,
+    ) -> ProviderEventOutcome:
+        """Record one try's outcome. A try that would be the ``EVENT_SET_ASIDE_AFTER_TRIES``-th
+        to wait finishes ``failed`` instead; every ``failed`` is alerted (R1, R2)."""
+        at = self._clock.now()
+        if outcome is _O.RETRY_LATER and row.tries + 1 >= EVENT_SET_ASIDE_AFTER_TRIES:
+            log.warning("webhook event: still not applicable after its tries; set aside")
             outcome = _O.FAILED
-        repository.finish_event(conn, recorded.row_id, outcome, at=now)
-        log.info("webhook event %s (%s): %s", event.event_id, event.type, outcome)
-        return outcome, True
+        if outcome is _O.FAILED:
+            self._applier.alert(conn, AlertCode.EVENT_FAILED, subject, at=at)
+        repository.finish_event(conn, row.row_id, outcome, at=at)
+        return outcome
 
     # --- Catching up ------------------------------------------------------------------------
 
     def catch_up(self, tenant_id: TenantId) -> int:
-        """Under ``LockName.EVENTS_CATCH_UP`` for the church: for each of its accounts read
-        the processor's events after ``events_cursor``, oldest first, and process each as
-        if it had arrived (a recorded one is a repeat and changes nothing). The cursor moves
-        with each event, in that event's transaction. It stops at an event whose outcome is
-        ``retry_later``, so that event is read again next time. Returns how many events this
-        call applied. If another worker holds the lock it returns 0 at once."""
+        """Under ``LockName.EVENTS_CATCH_UP`` for the church: for each of its non-pending
+        accounts read the processor's events after ``events_cursor``, oldest first, and
+        process each as if it had arrived (a recorded one is a repeat and changes nothing).
+        The cursor moves past each finished event. It stops at an event whose outcome is
+        ``retry_later``, so that event is read again next time, until its tries run out and
+        it is finished ``failed`` (then the cursor moves on). Each account is isolated: one
+        that fails is counted in ``stuck_items`` and the rest go on. Returns how many events
+        this call applied. If another worker holds the lock it returns 0 at once."""
         name = lock_text(LockName.EVENTS_CATCH_UP, tenant_id)
         with self._pool.connection() as lock_conn:
             held = lock_conn.execute(ADVISORY_TRY_LOCK, (name,)).fetchone()
@@ -177,11 +327,35 @@ class WebhookService:
                 with tenant_tx(self._pool, tenant_id) as conn:
                     accounts = repository.accounts(conn)
                 return sum(
-                    self._catch_up_account(tenant_id, account_id, cursor)
+                    self._catch_up_isolated(tenant_id, account_id, cursor)
                     for account_id, cursor in accounts
                 )
             finally:
                 lock_conn.execute(_UNLOCK, (name,))
+
+    def _catch_up_isolated(
+        self, tenant_id: TenantId, account_id: ProviderAccountId, cursor: str | None
+    ) -> int:
+        """One account; its failure is counted and alerted, never raised (review F4)."""
+        subject = str(account_id)
+        try:
+            applied = self._catch_up_account(tenant_id, account_id, cursor)
+        except GivingError as exc:
+            code = type(exc).__name__.lower()
+            log.warning("events catch-up: an account failed (%s)", type(exc).__name__)
+            with tenant_tx(self._pool, tenant_id) as conn:
+                now = self._clock.now()
+                state = self._stuck.record_failure(
+                    conn, kind=StuckKind.PROVIDER_EVENT, subject_id=subject, error_code=code, at=now
+                )
+                if state.newly_set_aside:
+                    self._applier.alert(conn, AlertCode.ITEM_SET_ASIDE, subject, at=now)
+            return 0
+        with tenant_tx(self._pool, tenant_id) as conn:
+            self._stuck.resolve(
+                conn, kind=StuckKind.PROVIDER_EVENT, subject_id=subject, at=self._clock.now()
+            )
+        return applied
 
     def _catch_up_account(
         self, tenant_id: TenantId, account_id: ProviderAccountId, cursor: str | None
@@ -190,27 +364,69 @@ class WebhookService:
             bound = self._providers.provider_for_account(tenant_id, conn, account_id)
         try:
             events = list(bound.provider.list_events_since(cursor))
-        except ProviderError as exc:
-            log.warning("events catch-up: listing failed for an account (%s)", type(exc).__name__)
-            return 0
+        except CursorExpired:
+            log.warning("events catch-up: the processor no longer keeps our place; restarting")
+            cursor = None
+            with tenant_tx(self._pool, tenant_id) as conn:
+                repository.set_cursor(conn, account_id, None, caught_up_at=None)
+                self._applier.alert(
+                    conn, AlertCode.EVENT_FAILED, str(account_id), at=self._clock.now()
+                )
+            events = list(bound.provider.list_events_since(None))
         applied = 0
         for event in events:
-            if len(event.event_id) > repository.MAX_REF_LENGTH:
-                log.warning("events catch-up: an event id is too long to keep; stopping")
+            if not repository.storable(event):
+                log.warning("events catch-up: an event cannot be recorded; passed over")
+                with tenant_tx(self._pool, tenant_id) as conn:
+                    self._applier.alert(
+                        conn, AlertCode.EVENT_FAILED, str(account_id), at=self._clock.now()
+                    )
+                continue
+            outcome: ProviderEventOutcome | None = _O.IGNORED
+            if mode_matches(bound.mode, event):
+                outcome = self._catch_up_event(tenant_id, bound, event)
+            if outcome is _O.RETRY_LATER:
                 return applied
-            with tenant_tx(self._pool, tenant_id) as conn:
-                outcome, fresh = _O.IGNORED, False
-                if mode_matches(bound, event) and repository.storable(event):
-                    outcome, fresh = self._process(conn, tenant_id, bound, event)
-                if outcome is _O.RETRY_LATER:
-                    return applied
-                repository.set_cursor(conn, account_id, event.event_id, caught_up_at=None)
-            if fresh and outcome is _O.APPLIED:
-                applied += 1
             cursor = event.event_id
+            with tenant_tx(self._pool, tenant_id) as conn:
+                repository.set_cursor(conn, account_id, cursor, caught_up_at=None)
+            if outcome is _O.APPLIED:
+                applied += 1
         with tenant_tx(self._pool, tenant_id) as conn:
             repository.set_cursor(conn, account_id, cursor, caught_up_at=self._clock.now())
         return applied
+
+    def _catch_up_event(
+        self, tenant_id: TenantId, bound: BoundProvider, event: ProviderEvent
+    ) -> ProviderEventOutcome | None:
+        """Record and apply one listed event: its outcome, or ``None`` for an event already
+        finished (a repeat, or one we skip), so it is not counted as applied again."""
+        with tenant_tx(self._pool, tenant_id) as conn:
+            claimed = self._claim(conn, tenant_id, bound.account_id, event)
+        if isinstance(claimed, ProviderEventOutcome):
+            return None
+        return self._fetch_and_apply(tenant_id, bound, event, claimed)
+
+
+def alert_subject(event_id: str, row_id: ProviderEventRowId) -> str:
+    """The subject of an event's alerts: the event id (``contracts.webhooks``), or our row's
+    id when the processor's id would not fit an alert's de-duplication key (so the alert can
+    never be what fails)."""
+    return event_id if _SUBJECT.match(event_id) else str(row_id)
+
+
+def _outcome_of(event: ProviderEvent, exc: GivingError) -> ProviderEventOutcome:
+    """What a refusal or a failed fetch means for the event: an object the processor will
+    never give us is final at once (``ObjectGone``); any other processor error may pass, so
+    try later; the owners' refusal is final (review F2)."""
+    if isinstance(exc, ObjectGone):
+        log.warning("webhook event %s: the processor has no such object", event.event_id)
+        return _O.FAILED
+    if isinstance(exc, ProviderError):
+        log.info("webhook event %s: processor call failed (%s)", event.event_id, type(exc).__name__)
+        return _O.RETRY_LATER
+    log.warning("webhook event %s failed: %s", event.event_id, type(exc).__name__)
+    return _O.FAILED
 
 
 if TYPE_CHECKING:

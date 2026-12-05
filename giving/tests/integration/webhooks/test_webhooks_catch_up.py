@@ -5,6 +5,7 @@ per church, the cursor kept with each event (BUILD.md P07; review M5)."""
 from __future__ import annotations
 
 from datetime import timedelta
+from typing import Any
 
 import pytest
 
@@ -16,6 +17,8 @@ from giving.contracts.provider import (
     ProviderObjectKind,
 )
 from giving.contracts.scheduler import ADVISORY_TRY_LOCK, LockName, lock_text
+from giving.contracts.stuck import SET_ASIDE_AFTER_TRIES
+from giving.contracts.webhooks import EVENT_SET_ASIDE_AFTER_TRIES
 from tests.integration.webhooks.conftest import World, new_gift_id
 from tests.integration.webhooks.fakes import payment_obj, ref
 
@@ -111,6 +114,14 @@ def test_only_one_catch_up_runs_per_church(world: World, other_world: World) -> 
         probe.execute("select pg_advisory_unlock(hashtextextended(%s, 0))", (name,))
 
 
+def _stuck(world: World, subject: object) -> Any:
+    return world.one(
+        "select status, tries, last_error_code from stuck_items where kind = 'provider_event'"
+        " and subject_id = %s",
+        str(subject),
+    )
+
+
 def test_every_account_of_the_church_is_caught_up_and_a_failing_one_does_not_stop_the_rest(
     world: World,
 ) -> None:
@@ -121,9 +132,45 @@ def test_every_account_of_the_church_is_caught_up_and_a_failing_one_does_not_sto
     other.listing_fails = True
     assert world.service.catch_up(world.tenant_id) == 1
     assert _cursor(world, second) == (None, None)
+    assert _stuck(world, second) == ("failing", 1, "providerunavailable")  # counted (R2)
     other.listing_fails = False
-    assert world.service.catch_up(world.tenant_id) == 0  # ignored events are not "applied"
+    assert world.service.catch_up(world.tenant_id) == 0  # skipped events are not "applied"
     assert _cursor(world, second)[0] == other.events[-1].event_id
+    assert _stuck(world, second)[0] == "resolved"
+
+
+def test_an_account_that_cannot_be_opened_does_not_stop_the_others(world: World) -> None:
+    """Review F4: the bind is inside the account's own isolation."""
+    second = world.second_account()
+    other = world.factory.processors[second]
+    other.emit("customer.updated", ProviderObject(kind=ProviderObjectKind.OTHER, ref=ref("c")))
+    world.factory.broken.add(world.account_id)  # the first account visited
+    assert world.service.catch_up(world.tenant_id) == 0
+    assert _cursor(world, second)[0] == other.events[-1].event_id
+    assert _stuck(world, world.account_id) == ("failing", 1, "configerror")
+
+
+def test_an_account_that_keeps_failing_is_set_aside_and_alerted_once(world: World) -> None:
+    world.factory.broken.add(world.account_id)
+    for _ in range(SET_ASIDE_AFTER_TRIES - 1):
+        world.service.catch_up(world.tenant_id)
+        world.clock.advance(timedelta(days=1))
+    assert world.outbox.alerts() == []
+    world.service.catch_up(world.tenant_id)
+    assert world.outbox.alerts() == [("item_set_aside", str(world.account_id))]
+    assert _stuck(world, world.account_id)[0] == "set_aside"
+    world.clock.advance(timedelta(days=1))
+    world.service.catch_up(world.tenant_id)  # still failing: no second alert
+    assert world.outbox.alerts() == [("item_set_aside", str(world.account_id))]
+
+
+def test_a_pending_account_is_not_visited(world: World) -> None:
+    pending = world.second_account(status="pending")
+    other = world.factory.processors[pending]
+    other.emit("customer.updated", ProviderObject(kind=ProviderObjectKind.OTHER, ref=ref("c")))
+    assert world.service.catch_up(world.tenant_id) == 0
+    assert _cursor(world, pending) == (None, None)
+    assert pending not in world.factory.opened
 
 
 def test_events_of_the_wrong_mode_or_shape_are_passed_over(world: World) -> None:
@@ -137,14 +184,60 @@ def test_events_of_the_wrong_mode_or_shape_are_passed_over(world: World) -> None
     assert _cursor(world)[0] == p.events[-1].event_id
 
 
-def test_an_event_id_too_long_to_keep_stops_the_account_without_moving_its_cursor(
-    world: World,
-) -> None:
+def test_an_event_id_too_long_to_keep_is_passed_over_and_alerted(world: World) -> None:
+    """It cannot be recorded or be our cursor; it never stops the events after it (R2)."""
     _a_day_of_gifts(world, n=1)
     long = ProviderEvent(event_id="evt_" + "x" * 300, type="customer.updated",
                          object_kind=ProviderObjectKind.OTHER, object_ref="c",
                          livemode=False, created_at=world.clock.now())  # fmt: skip
     world.processor.events.append(long)
     _a_day_of_gifts(world, n=1)
+    assert world.service.catch_up(world.tenant_id) == 2
+    assert _cursor(world)[0] == world.processor.events[-1].event_id
+    assert world.outbox.alerts() == [("event_failed", str(world.account_id))]
+
+
+def test_an_expired_cursor_is_reset_read_again_and_alerted(world: World) -> None:
+    gifts = _a_day_of_gifts(world, n=1)
     assert world.service.catch_up(world.tenant_id) == 1
-    assert _cursor(world) == (world.processor.events[0].event_id, None)
+    world.processor.cursor_expired = True  # thirty days on, the processor forgot our place
+    world.processor.events.clear()
+    later = _a_day_of_gifts(world, n=1)
+    world.processor.cursor_expired = False
+    assert world.service.catch_up(world.tenant_id) == 1
+    assert [world.gift_status(g) for g in gifts + later] == ["succeeded"] * 2  # type: ignore[arg-type]
+    assert _cursor(world)[0] == world.processor.events[-1].event_id
+    assert ("event_failed", str(world.account_id)) in world.outbox.alerts()
+
+
+def test_an_object_the_processor_no_longer_has_fails_at_once_and_catch_up_moves_on(
+    world: World,
+) -> None:
+    """Review F2: a permanent "no such object" never pins the cursor."""
+    gone = world.processor.announce("payment_intent.succeeded", ProviderObjectKind.PAYMENT,
+                                    ref("pi"))  # fmt: skip
+    later = _a_day_of_gifts(world, n=1)
+    assert world.service.catch_up(world.tenant_id) == 1
+    assert world.event_row(gone.event_id) == ("failed", 1, True)
+    assert world.outbox.alerts() == [("event_failed", gone.event_id)]
+    assert world.gift_status(later[0]) == "succeeded"  # type: ignore[arg-type]
+    assert _cursor(world)[0] == world.processor.events[-1].event_id
+
+
+def test_an_event_that_keeps_waiting_is_set_aside_after_its_tries(world: World) -> None:
+    """Review F2: a transient failure holds the cursor only for a bounded number of tries,
+    then the event is finished ``failed``, alerted, and catch-up moves past it."""
+    stuck = world.processor.emit("payment_intent.succeeded", payment_obj(
+        ref("pi"), status=PaymentStatus.SUCCEEDED, amount=5000, gift_id=None, attempt_id=None,
+        created_at=world.clock.now()))  # fmt: skip
+    world.processor.unreachable.add(world.processor.events[-1].object_ref)
+    later = _a_day_of_gifts(world, n=1)
+    for tries in range(1, EVENT_SET_ASIDE_AFTER_TRIES):
+        assert world.service.catch_up(world.tenant_id) == 0
+        assert world.event_row(stuck.event_id) == ("retry_later", tries, False)
+        assert world.gift_status(later[0]) == "processing"  # type: ignore[arg-type]
+    assert world.outbox.alerts() == []
+    assert world.service.catch_up(world.tenant_id) == 1
+    assert world.event_row(stuck.event_id) == ("failed", EVENT_SET_ASIDE_AFTER_TRIES, True)
+    assert world.outbox.alerts() == [("event_failed", stuck.event_id)]
+    assert world.gift_status(later[0]) == "succeeded"  # type: ignore[arg-type]

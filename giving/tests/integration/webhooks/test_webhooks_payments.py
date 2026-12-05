@@ -218,19 +218,23 @@ def test_a_bank_debit_that_fails_later_is_scheduled_for_its_retry(world: World) 
     assert (email.kind, email.params) == ("gift_failed", {
         "gift_id": str(gift.id), "attempt_id": str(gift.attempt_id),
         "failure_code": "insufficient_funds"})  # fmt: skip
-    assert world.givers.blocked == []
+    assert world.method_status(gift) == "active"
 
 
-def test_a_failure_that_closes_the_account_blocks_the_method_and_ends_retries(
+def test_a_failure_that_closes_the_account_blocks_the_method_and_its_schedule(
     world: World,
 ) -> None:
+    """The scheduler's rules, not ours (decision 7): the method and every schedule using it
+    are blocked and the giver is told."""
     gift = world.charged_gift(method=MethodKind.BANK)
     pay = _pay(world, gift, PaymentStatus.FAILED, method=MethodKind.BANK,
                failure_code=FailureCode.ACCOUNT_CLOSED)  # fmt: skip
     world.receive(world.processor.emit("payment_intent.payment_failed", pay))
-    assert world.givers.blocked == [gift.payment_method_id]
+    assert world.method_status(gift) == "blocked"
+    assert world.one("select status from schedules where id = (select schedule_id from gifts"
+                     " where id = %s)", gift.id) == "blocked"  # fmt: skip
     assert world.one("select next_attempt_on from gifts where id = %s", gift.id) is None
-    assert "set_next_attempt" in world.ledger.calls
+    assert world.outbox.kinds() == ["gift_failed", "payment_method_blocked"]
 
 
 def test_a_one_time_bank_gift_that_fails_later_is_not_retried(world: World) -> None:
@@ -239,20 +243,19 @@ def test_a_one_time_bank_gift_that_fails_later_is_not_retried(world: World) -> N
                failure_code=FailureCode.ACCOUNT_CLOSED)  # fmt: skip
     world.receive(world.processor.emit("payment_intent.payment_failed", pay))
     assert world.gift_status(gift.id) == "failed"
-    assert world.outbox.kinds() == ["gift_failed"]
-    assert world.givers.blocked == []
+    assert world.outbox.kinds() == ["gift_failed"]  # the giver is told all the same
+    assert world.method_status(gift) == "active"
     assert "set_next_attempt" not in world.ledger.calls
 
 
-def test_a_failure_with_no_method_kind_known_gets_no_retry_date(world: World) -> None:
+def test_a_failure_with_no_method_known_is_left_to_the_scheduler(world: World) -> None:
     gift = world.charged_gift(method=MethodKind.CARD, with_method=False)
     pay = _pay(world, gift, PaymentStatus.FAILED, method=None,
                failure_code=FailureCode.INSUFFICIENT_FUNDS)  # fmt: skip
     world.receive(world.processor.emit("payment_intent.payment_failed", pay))
     assert world.gift_status(gift.id) == "failed"
-    assert "set_next_attempt" in world.ledger.calls
     assert world.one("select next_attempt_on from gifts where id = %s", gift.id) is None
-    assert world.givers.blocked == []
+    assert world.outbox.kinds() == ["gift_failed"]
 
 
 def test_a_card_failure_uses_the_gifts_own_method_kind_when_the_payment_does_not_say(
@@ -530,25 +533,101 @@ def test_an_object_other_than_the_one_named_is_refused(world: World) -> None:
     assert world.gift_status(gift.id) == "processing"
 
 
-@pytest.mark.parametrize("kind", ["payment_method", "payout", "other"])
-def test_objects_p07_does_not_act_on_are_recorded_and_ignored(world: World, kind: str) -> None:
-    from giving.contracts.provider import (
-        PaymentMethodState,
-        PayoutStatus,
-        PayoutSummary,
-    )
+@pytest.mark.parametrize("kind", ["payout", "other"])
+def test_payouts_and_objects_without_an_id_are_skipped_without_a_fetch(
+    world: World, kind: str
+) -> None:
+    """Decision 31: recorded ``skipped``, never fetched, never blocking (P08 pulls payouts
+    itself)."""
+    from giving.contracts.provider import PayoutStatus, PayoutSummary
 
     r = ref("obj")
     objects = {
-        "payment_method": ProviderObject(kind=ProviderObjectKind.PAYMENT_METHOD, ref=r,
-            payment_method=PaymentMethodState(payment_method_ref=r, customer_ref=None,
-                kind=MethodKind.CARD, card_brand=CardBrand.VISA, bank_name=None, last4="4242",
-                funding=Funding.DEBIT, mandate_ref=None, usable=False)),
         "payout": ProviderObject(kind=ProviderObjectKind.PAYOUT, ref=r,
             payout=PayoutSummary(payout_ref=r, amount_cents=10_000, arrival_date=date(2026, 12, 3),  # type: ignore[arg-type]
                 status=PayoutStatus.PAID, created_at=world.clock.now(), automatic=True)),
         "other": ProviderObject(kind=ProviderObjectKind.OTHER, ref=r),
     }  # fmt: skip
     delivery = world.processor.emit(f"{kind}.updated", objects[kind])
+    assert world.receive(delivery).outcome == "skipped"
+    assert world.event_row(delivery.event_id) == ("skipped", 1, True)
+    assert world.processor.fetches == []
+
+
+def test_an_event_with_no_object_id_is_skipped(world: World) -> None:
+    delivery = world.processor.announce("balance.available", ProviderObjectKind.OTHER, None)
+    assert world.receive(delivery).outcome == "skipped"
+
+
+# --- Payment methods (contract-gaps 13) ------------------------------------------------------
+
+
+def _method_state(world: World, processor_ref: str, **more: object) -> ProviderObject:
+    from giving.contracts.provider import PaymentMethodState
+
+    fields: dict[str, object] = {
+        "payment_method_ref": processor_ref, "customer_ref": "cus_FAKE000001",
+        "kind": MethodKind.BANK, "card_brand": None, "bank_name": None, "last4": "6789",
+        "funding": Funding.UNKNOWN, "mandate_ref": None, "usable": True, "verified": True,
+    }  # fmt: skip
+    fields.update(more)
+    return ProviderObject(
+        kind=ProviderObjectKind.PAYMENT_METHOD,
+        ref=processor_ref,
+        payment_method=PaymentMethodState(**fields),  # type: ignore[arg-type]
+    )
+
+
+def _method_ref(world: World, gift: Gift) -> str:
+    return str(world.one("select processor_ref from payment_methods where id = %s",
+                         gift.payment_method_id))  # fmt: skip
+
+
+def _set_method_status(world: World, gift: Gift, status: str) -> None:
+    from giving.db.tx import tenant_tx
+
+    with tenant_tx(world.pool, world.tenant_id) as conn:
+        conn.execute("update payment_methods set status = %s where id = %s",
+                     (status, gift.payment_method_id))  # fmt: skip
+
+
+def test_a_method_the_processor_can_no_longer_use_is_blocked_with_its_schedules(
+    world: World,
+) -> None:
+    gift = world.charged_gift(method=MethodKind.BANK)
+    state = _method_state(world, _method_ref(world, gift), usable=False)
+    assert world.receive(world.processor.emit("payment_method.detached", state)).outcome == (
+        "applied")  # fmt: skip
+    assert world.method_status(gift) == "blocked"
+    assert world.one("select status from schedules where id = (select schedule_id from gifts"
+                     " where id = %s)", gift.id) == "blocked"  # fmt: skip
+    again = world.processor.emit("payment_method.updated", state)
+    assert world.receive(again).outcome == "ignored"  # already blocked: nothing to do
+
+
+def test_a_removed_method_reported_detached_changes_nothing(world: World) -> None:
+    """``removed`` is final (P02): the event must not ask for ``blocked`` (review F1's trap)."""
+    gift = world.charged_gift(method=MethodKind.BANK)
+    _set_method_status(world, gift, "removed")
+    state = _method_state(world, _method_ref(world, gift), usable=False)
+    delivery = world.processor.emit("payment_method.detached", state)
     assert world.receive(delivery).outcome == "ignored"
-    assert world.event_row(delivery.event_id) == ("ignored", 1, True)
+    assert world.method_status(gift) == "removed"
+
+
+def test_a_bank_account_the_processor_has_verified_becomes_active(world: World) -> None:
+    gift = world.charged_gift(method=MethodKind.BANK)
+    _set_method_status(world, gift, "pending_verification")
+    waiting = _method_state(world, _method_ref(world, gift), verified=False)
+    assert world.receive(world.processor.emit("mandate.updated", waiting)).outcome == "ignored"
+    assert world.method_status(gift) == "pending_verification"
+    verified = _method_state(world, _method_ref(world, gift), verified=True)
+    assert world.receive(world.processor.emit("payment_method.updated", verified)).outcome == (
+        "applied")  # fmt: skip
+    assert world.method_status(gift) == "active"
+
+
+def test_a_method_we_do_not_hold_is_ignored(world: World) -> None:
+    state = _method_state(world, ref("pm"), usable=False)
+    assert world.receive(world.processor.emit("payment_method.detached", state)).outcome == (
+        "ignored")  # fmt: skip

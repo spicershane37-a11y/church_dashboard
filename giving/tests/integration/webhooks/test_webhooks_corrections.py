@@ -169,8 +169,9 @@ def test_a_second_payment_for_one_gift_is_unmatched_and_the_officers_are_told(
         "applied")  # fmt: skip
     assert world.receive(world.processor.emit("charge.succeeded", second)).outcome == "ignored"
     assert world.unmatched() == [(second.ref, "duplicate_payment", gift.id)]
-    assert _alerts(world) == [
-        {"alert": "unmatched_payment", "subject_id": second.ref, "day": "2026-12-01"}
+    row_id = world.one("select id from unmatched_payments where payment_ref = %s", second.ref)
+    assert _alerts(world) == [  # contract-gaps 17: the subject is the unmatched row's id
+        {"alert": "unmatched_payment", "subject_id": str(row_id), "day": "2026-12-01"}
     ]
     assert world.one("select payment_ref from gifts where id = %s", gift.id) == first_ref
     refund = _refund(world, second.ref, RefundStatus.SUCCEEDED, amount=5000)
@@ -267,7 +268,7 @@ def test_money_for_a_cancelled_gift_is_unmatched(world: World) -> None:
     pay = payment_obj(ref("pi"), status=PaymentStatus.SUCCEEDED, amount=5000, gift_id=gift.id,
                       attempt_id=gift.attempt_id, created_at=world.clock.now())  # fmt: skip
     world.receive(world.processor.emit("payment_intent.succeeded", pay))
-    assert world.unmatched() == [(pay.ref, "unknown_reference", gift.id)]
+    assert world.unmatched() == [(pay.ref, "gift_cancelled", gift.id)]  # contract-gaps 18
 
 
 def test_an_unmatched_payment_is_recorded_only_once_it_has_taken_money(world: World) -> None:
