@@ -72,13 +72,6 @@ on conflict (tenant_id, event_id) do nothing
 
 _LOCK = "select id, outcome, tries from provider_events where event_id = %s for update"
 _LOCK_ROW = "select id, outcome, tries from provider_events where id = %s for update"
-_OUTCOME = "select outcome from provider_events where event_id = %s"
-
-
-def event_outcome(conn: Conn, event_id: str) -> ProviderEventOutcome | None:
-    """The recorded outcome of an event, read without locking (``None``: not recorded)."""
-    row = conn.execute(_OUTCOME, (event_id,)).fetchone()
-    return None if row is None else ProviderEventOutcome(row[0])
 
 
 def claim_event(

@@ -192,10 +192,6 @@ class WebhookService:
                 if not mode_matches(repository.account_mode(conn, account_id), event):
                     log.info("webhook refused: event %s is of the other mode", event.event_id)
                     raise _Refused(REFUSED)
-                known = repository.event_outcome(conn, event.event_id)
-                if known in repository.FINAL_OUTCOMES:
-                    log.info("webhook event %s repeated (%s)", event.event_id, known)
-                    return reply_for(known)
                 claimed = self._claim(conn, tenant_id, account_id, event)
                 if isinstance(claimed, ProviderEventOutcome):
                     return reply_for(claimed)

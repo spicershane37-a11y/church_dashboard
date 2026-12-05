@@ -188,6 +188,28 @@ def test_nothing_is_locked_while_the_processor_is_asked(world: World) -> None:
     assert seen == [(("received",), ("processing",))]
 
 
+def test_an_event_finished_by_another_delivery_while_we_fetched_is_not_applied_again(
+    world: World,
+) -> None:
+    """Between our two transactions another delivery of the same event may finish it; the
+    second transaction re-locks the row and stops there (review F8)."""
+    gift = world.charged_gift(method=MethodKind.CARD)
+    delivery = world.processor.emit(
+        "payment_intent.succeeded", _pay(world, gift, PaymentStatus.SUCCEEDED)
+    )
+    inner: list[Any] = []
+
+    def the_other_delivery() -> None:
+        world.processor.on_fetch = None
+        inner.append(world.receive(delivery))
+
+    world.processor.on_fetch = the_other_delivery
+    outer = world.receive(delivery)
+    assert (inner[0].outcome, outer.outcome) == ("applied", "applied")
+    assert world.event_row(delivery.event_id) == ("applied", 1, True)
+    assert world.processor.fetches == [delivery.event_id] * 2
+
+
 # --- F9: a late success of a finished attempt while another is open ----------------------------
 
 

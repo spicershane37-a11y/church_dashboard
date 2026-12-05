@@ -343,14 +343,11 @@ class EventApplier:
         if gift.status is not target.gift_status:
             attempt = self._finish_attempt(ctx, gift, payment, target.outcome)
             if attempt is None and target.gift_status is _SUCCEEDED:
-                # Money taken on an attempt that had already finished. If another attempt
-                # of the gift is open, this payment cannot be the gift's (review F9).
+                # Money taken on an attempt that is no longer open (or that the ledger would
+                # not finish). If an attempt of the gift is open, this payment cannot be the
+                # gift's now (review F9).
                 latest = self._ledger.latest_attempt(ctx.conn, gift.id)
-                if (
-                    latest is not None
-                    and latest.id != _attempt_id(payment)
-                    and latest.status in OPEN_ATTEMPT_STATUSES
-                ):
+                if latest is not None and latest.status in OPEN_ATTEMPT_STATUSES:
                     reason = UnmatchedReason.DUPLICATE_PAYMENT
                     return self._unmatched(ctx, payment, gift.id, reason), None
             # A failure or a still-processing state is applied only through the attempt it
