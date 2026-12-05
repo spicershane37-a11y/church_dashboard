@@ -1,5 +1,11 @@
 # P06 Scheduler: hand-back note
 
+> **Superseded in part by the fix phase** (`fix-scheduler.md`, 2026-12-06): the run is for
+> the church's today only; "not found after the window" is never charged again (decision 2);
+> retries expire; `record_failure` is the single owner of late failures; the resolver sweeps
+> abandoned attempts for every church. Where this note and `fix-scheduler.md` differ, the
+> latter is right.
+
 Builder: one Claude Opus 5.5 session, 2026-12-05, branch `worktree-agent-af6331189f611cdd5`
 (not pushed; no pull request). Built against the frozen contracts at `77ed73f`.
 
