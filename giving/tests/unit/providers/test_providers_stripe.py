@@ -23,6 +23,7 @@ from giving.contracts.provider import (
     Funding,
     LookupResult,
     MethodKind,
+    ObjectGone,
     OutcomeUnknown,
     PaymentProvider,
     PaymentStatus,
@@ -141,7 +142,7 @@ def test_a_payment_checkout_sends_our_references_and_makes_the_customer(
         "metadata[giving_attempt]": "attempt-1",
         "success_url": "https://church.example.test/thanks",
         "cancel_url": "https://church.example.test/give",
-        "expires_at": str(int((NOW + timedelta(hours=24)).timestamp())),
+        "payment_method_options[us_bank_account][verification_method]": "instant",
         "line_items[0][price_data][currency]": "usd",
         "line_items[0][price_data][unit_amount]": "5000",
         "line_items[0][price_data][product_data][name]": "Gift to General Fund",
@@ -688,7 +689,7 @@ def test_a_payment_in_a_shape_we_do_not_know_is_refused(
 ) -> None:
     provider, http = stripe
     http.on("get /v1/payment_intents/pi_FAKE001", intent)
-    with pytest.raises(ProviderError, match="expected shape"):
+    with pytest.raises(ObjectGone, match="shape"):  # asking again gives the same
         provider.fetch_payment("pi_FAKE001")
 
 
@@ -697,7 +698,8 @@ def test_a_payment_in_a_shape_we_do_not_know_is_refused(
     [
         (Disconnect, 200, ProviderUnavailable),
         (error(429, "rate_limit_error"), 429, ProviderUnavailable),
-        (error(404, "invalid_request_error", "resource_missing"), 404, ProviderError),
+        (error(404, "invalid_request_error", "resource_missing"), 404, ObjectGone),
+        (error(400, "invalid_request_error", "parameter_invalid"), 400, ProviderError),
         (error(500, "api_error"), 500, ProviderError),
     ],
 )
@@ -760,7 +762,10 @@ def test_without_the_customer_stripe_search_is_used(
     attempt = "3f1c2b9e-0d4a-4c51-9a7e-2f3b4c5d6e7f"
     http.on(SEARCH, fx.search([], next_page="page_FAKE2"))
     http.on(SEARCH, fx.search([mine(metadata={"giving_attempt": attempt})]))
-    http.on("get /v1/payment_intents/pi_FAKE001", fx.payment_intent())
+    http.on(
+        "get /v1/payment_intents/pi_FAKE001",
+        fx.payment_intent(metadata={"giving_attempt": attempt}),
+    )
     lookup = provider.find_payment_for_attempt(attempt, customer_ref=None, created_after=NOW)
     assert lookup.result is LookupResult.FOUND
     first, second = [s.params for s in http.sent if s.path == "/v1/payment_intents/search"]
@@ -1101,7 +1106,8 @@ def test_an_endless_event_list_is_an_error(
 ) -> None:
     provider, http = stripe
     monkeypatch.setattr("giving.providers.stripe_provider.MAX_PAGES", 1)
-    http.on("get /v1/events", fx.listing([stripe_event(2)], has_more=True))
+    http.on("get /v1/events", fx.listing([stripe_event(2)], has_more=True))  # read at once
+    http.on("get /v1/events", fx.listing([stripe_event(3)], has_more=True))  # then one more
     with pytest.raises(ProviderError, match="did not end"):
         list(provider.list_events_since("evt_FAKE001"))
     http.on("get /v1/events", fx.listing([stripe_event(2)], has_more=True))
@@ -1175,7 +1181,7 @@ def test_payout_lines_name_their_payment(stripe: tuple[StripeProvider, StubHttp]
         (c.CHARGE, "pi_FAKE001"),
         (c.CHARGE, "pi_FAKE003"),
         (c.REFUND, "pi_FAKE001"),
-        (c.REFUND, "pi_FAKE001"),
+        (c.REFUND_FAILURE, "pi_FAKE001"),
         (c.DISPUTE, "pi_FAKE001"),
         (c.DISPUTE_REVERSAL, "pi_FAKE001"),
         (c.RETURN, "pi_FAKE002"),
