@@ -358,6 +358,10 @@ def test_the_jobs_visit_every_church_with_money_that_could_be_in_flight(
     assert not {suspended, closed, stepped_back, never} & set(charging)
     assert {active, suspended, closed, stepped_back} <= set(visiting)
     assert never not in visiting
+    # Mail is sent for every church: a new church's first officer needs a sign-in link.
+    with service_tx(app_pool) as conn:
+        mailing = T.churches_for_mail(conn)
+    assert {active, suspended, closed, stepped_back, never} <= set(mailing)
 
 
 def test_finding_a_church_by_its_id_whatever_its_status(app_pool: Pool, clock: FakeClock) -> None:
@@ -376,7 +380,14 @@ def test_finding_a_church_by_its_id_whatever_its_status(app_pool: Pool, clock: F
 
 @pytest.mark.parametrize(
     "call",
-    ["tenant_by_slug", "tenant_by_id", "active_tenants", "churches_for_jobs", "set_global_switch"],
+    [
+        "tenant_by_slug",
+        "tenant_by_id",
+        "active_tenants",
+        "churches_for_jobs",
+        "churches_for_mail",
+        "set_global_switch",
+    ],
 )
 def test_service_functions_refuse_a_churchs_transaction(
     app_pool: Pool, clock: FakeClock, call: str
@@ -391,6 +402,8 @@ def test_service_functions_refuse_a_churchs_transaction(
             T.active_tenants(conn)
         elif call == "churches_for_jobs":
             T.churches_for_jobs(conn, charging=False)
+        elif call == "churches_for_mail":
+            T.churches_for_mail(conn)
         else:
             T.set_global_switch(
                 conn,

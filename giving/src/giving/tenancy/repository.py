@@ -78,6 +78,12 @@ def church_ids_for_jobs(conn: Conn, *, charging: bool) -> list[Any]:
     return [row[0] for row in rows]
 
 
+def all_church_ids(conn: Conn) -> list[Any]:
+    """Every church, oldest first (``TenancyApi.churches_for_mail``)."""
+    rows = conn.execute("select id from tenants order by created_at, id").fetchall()
+    return [row[0] for row in rows]
+
+
 def settings(conn: Conn) -> Row | None:
     query = sql.SQL("select {} from tenant_settings").format(_SETTINGS_LIST)
     return conn.execute(query).fetchone()

@@ -285,6 +285,10 @@ class Tenancy:
     def active_tenants(self, conn: Conn) -> list[TenantId]:
         return self.churches_for_jobs(conn, charging=True)
 
+    def churches_for_mail(self, conn: Conn) -> list[TenantId]:
+        self._require_service(conn)
+        return [TenantId(tid) for tid in repo.all_church_ids(conn)]
+
     def set_global_switch(
         self,
         conn: Conn,

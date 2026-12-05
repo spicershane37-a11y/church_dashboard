@@ -764,9 +764,9 @@ class LedgerApi(Protocol):
     def unsettled_gifts_in_year(self, conn: Conn, *, year: int, zone: str) -> int:
         """How many gifts that could be dated in ``year`` are not settled (decision 11: no
         statement for a year while any is): ``pending``, ``processing`` or ``unknown``, and any
-        gift with an attempt still open, counted for every year within ``ledger.UNSETTLED_SLACK`` (3 days) of
-        when its latest attempt (or the gift) started; more gifts hold a statement back, never
-        fewer."""
+        gift with an attempt still open, counted for every year within 3 days
+        (``ledger.UNSETTLED_SLACK``) of when its latest attempt (or the gift) started; more
+        gifts hold a statement back, never fewer."""
         ...
 
     def statement_lines(self, conn: Conn, giver_id: GiverId, year: int) -> list[StatementLine]:

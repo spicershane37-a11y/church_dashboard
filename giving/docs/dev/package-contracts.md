@@ -204,26 +204,20 @@ this (with `FakeProviderRegistry` and a buffer for the console).
 
 ```python
 clock = SystemClock()  # core
-pool = make_pool(config.database_url)  # db
+pool = make_pool(config.database_url, max_size=pool_size_for(web_workers, job_workers))  # db
 vault = LocalKeyVault.from_spec(env["GIVING_MASTER_KEYS"])  # P02
-from giving.vault import seal, open_sealed, blind_index  # P02 functions
+from giving.vault import seal, open_sealed, blind_index, first_church_keys  # P02
 
 audit = AuditWriter(seal=seal)  # P10 (pass this one everywhere)
 from giving.authz import decide  # P10, pure
 
-roles = Roles(audit=audit, vault=vault)  # P10
-
-tenancy = Tenancy()  # P01 (fix phase: + first keys)
+tenancy = Tenancy(first_keys=first_church_keys(vault))  # P01 (decision 26: keys at creation)
 givers = Givers()  # P02
 ledger = Ledger(seal=seal, open_sealed=open_sealed)  # P03
 
 factory = DefaultProviderFactory(
     vault=vault, open_sealed=open_sealed, audit=audit, clock=clock, fakes=None
 )  # P04; tests: FakeProviderRegistry
-accounts = ProviderAccounts(vault=vault, seal=seal, factory=factory)  # P04
-church_admin = ChurchAdmin(
-    tenancy=tenancy, decide=decide, audit=audit, vault=vault, accounts=accounts
-)  # P01
 
 links = BaseUrlLinks(config.public_base_url, slugs=SlugLookupFromTenancy(pool, tenancy))  # I1
 notify_deps = NotifyDeps(
@@ -239,6 +233,19 @@ enqueue_email = Outbox(notify_deps)  # P11: one object, passed everywhere
 delivery = Delivery(notify_deps, ConsoleSender(dev_stream), clock=clock, vault=vault)
 statements = Statements(notify_deps, enqueue_email)
 
+roles = Roles(audit=audit, vault=vault, enqueue_email=enqueue_email)  # P10 (steward alert)
+accounts = ProviderAccounts(
+    vault=vault, seal=seal, factory=factory, tenancy=tenancy, enqueue_email=enqueue_email
+)  # P04 (reprobe needs tenancy and the outbox)
+church_admin = ChurchAdmin(
+    tenancy=tenancy,
+    decide=decide,
+    audit=audit,
+    vault=vault,
+    accounts=accounts,
+    enqueue_email=enqueue_email,  # policy changes alert the officers
+)  # P01
+
 limiter = DbRateLimiter(blind_index=blind_index)  # P09
 auth = AuthService(
     givers=givers,
@@ -247,10 +254,18 @@ auth = AuthService(
     open_sealed=open_sealed,
     blind_index=blind_index,
     rate_limiter=limiter,
+    audit=audit,
+    vault=vault,
 )
 
 reconciler = Reconciler(
-    pool=pool, clock=clock, providers=factory, enqueue_email=enqueue_email, vault=vault
+    pool=pool,
+    clock=clock,
+    providers=factory,
+    enqueue_email=enqueue_email,
+    vault=vault,
+    audit=audit,
+    tenancy=tenancy,
 )  # P08
 scheduler = Scheduler(
     SchedulerDeps(
@@ -275,6 +290,7 @@ checkout = CheckoutService(
     vault=vault,
     return_urls=HttpsReturnUrls(config.public_base_url),
     reads=PgCheckoutReads(),
+    pool=pool,  # start and expire_abandoned open their own transactions (R5)
 )  # P05
 webhooks = WebhookService(
     pool=pool,
@@ -287,9 +303,20 @@ webhooks = WebhookService(
     reconcile=reconciler,
     tenancy=tenancy,
     enqueue_email=enqueue_email,
-    scheduler=scheduler,
-)  # P07 (fix phase adds scheduler=)
-totals, deposits = ..., ...  # P10 (fix phase), with ledger and reconciler
+    scheduler=scheduler,  # late failures go through record_failure (decision 7)
+)  # P07
+guard = Guard(pool=pool, audit=audit, vault=vault, givers=givers)  # P10
+totals = Totals(pool=pool, ledger=ledger, audit=audit, vault=vault)  # P10
+deposits = Deposits(pool=pool, reconcile=reconciler, audit=audit, vault=vault)  # P10
+
+resealers = (
+    *GIVER_RESEALERS,  # P02
+    *auth.resealers(),  # P09
+    *provider_resealers(seal=seal, open_sealed=open_sealed),  # P04
+    *outbox_resealers(seal=seal, open_sealed=open_sealed),  # P11
+    AckNoteResealer(seal=seal, open_sealed=open_sealed),  # P08
+)
+reindexers = (*GIVER_REINDEXERS, *auth.reindexers())  # P02, P09
 ```
 
 Dependency graph (edges = "needs"): P10 → P02 (and P03, P08 for totals and deposits); P01 →
@@ -298,18 +325,21 @@ P11, P10; P08 → P04, P11, P03, P01; P06 → P01, P02, P03, P04, P11; P05 → P
 P06, P08, P11; P07 → P01, P02, P03, P04, P05, P06, P08, P11. No cycle: P10's totals and
 deposits read P03 and P08 through their APIs, which do not depend on P10's totals.
 
-Start-up: migrations 0001 and 0002 applied; both `service_switches` rows present; the `stripe`
+Start-up: migrations 0001, 0002 and 0003 applied; both `service_switches` rows present; the `stripe`
 logger at WARNING; `ConsoleSender`'s stream is not the program log; no transaction-mode pooler.
 
 Per church (operator command, in order): `create_church` (`service_tx`; makes the first keys
 in the same transaction) → invite the first user and grant `officer` (operator principal,
 `role_grant`) → officer: profile, add the processor account (the endpoint address is shown),
 register the webhook endpoint for `checkout.session.*`, `payment_intent.*`, `charge.*`,
-`charge.dispute.*`, `refund.*`, `payment_method.*`, `payout.*`, set its secret, probe and
-activate the account → `set_church_status(active)` (needs an active officer) →
-`set_church_switches(giving_enabled=True)`.
+`charge.dispute.*`, `refund.*`, `payment_method.*`, `payout.*`, set its secret, `church_admin.activate_processor(pool, tid, actor, account_id, at=)` (it
+probes with no transaction open, R5) → `set_church_status(active)` (needs an active officer)
+→ `set_church_switches(giving_enabled=True)`.
 
-Jobs (I1), per church from `churches_for_jobs`:
+Jobs (I1), per church from `churches_for_jobs` (a church still `pending` that was never active
+is skipped by every job that could touch money: lead decision at the integration) or, for the
+two that only send what is queued, `churches_for_mail` (every church: a new church's first
+officer needs a sign-in link):
 
 | Job | Call | Churches | When |
 |---|---|---|---|
@@ -319,14 +349,14 @@ Jobs (I1), per church from `churches_for_jobs`:
 | Abandoned pages | `checkout.expire_abandoned(tid, at=)` | `charging=False` | at least hourly |
 | Payouts | `reconciler.pull_payouts(tid, since=today - 40 days)` | `charging=False` | daily |
 | Self-check | `reconciler.self_check(tid)` | `charging=False` | daily, after payouts |
-| Outbox | `delivery.deliver_due(pool, tid)` | all, pending too | every few minutes |
-| Sign-in queue | `auth.process_sign_in_requests(conn, ...)` | all | every minute |
+| Outbox | `delivery.deliver_due(pool, tid)` | `churches_for_mail` (all, pending too) | every few minutes |
+| Sign-in queue | `auth.process_sign_in_requests(conn, ...)` | `churches_for_mail` | every minute |
 | Sessions | `auth.purge_expired(conn, at=)` | all | daily |
 | Totals | `totals.publish_snapshot(conn, year=, ...)` | `charging=False` | daily |
-| Re-probe | `accounts.reprobe(...)` | active | daily and at start-up |
+| Re-probe | `accounts.reprobe(pool, tid, account_id, at=)` (no transaction open, R5) | `charging=True` | daily and at start-up |
 | Audit chain | `verify_chain(...)`; weekly `AUDIT_DIGEST` | all | daily / weekly |
 | Statements | `statements.issue_year`, `reissue_for_giver` | `charging=False` | January / daily |
-| Rotation | `rotate_seal_key` → `reseal_all(resealers of P02, P04, P08, P09, P11)`; `rotate_index_key(reindexers of P02, P09)` | on demand | |
+| Rotation | `rotate_seal_key` → `reseal_all(resealers)`; `rotate_index_key(reindexers)` (the wiring above) | on demand | |
 
 Route-level (I1): the webhook route reads raw bytes, caps the body, counts
 `WEBHOOK_PER_CHURCH` and `WEBHOOK_PER_ADDRESS` for unsigned posts, answers 400 and 404 with

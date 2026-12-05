@@ -176,7 +176,16 @@ class TenancyApi(Protocol):
         payout pulls, the self-check, the outbox, expiring abandoned pages): every church that
         is not ``pending`` with no history, i.e. ``active``, ``suspended`` and ``closed``
         churches too, so money already in flight is resolved and recorded. Those jobs never
-        start a charge."""
+        start a charge. A church still ``pending`` that was never active is skipped by both
+        (lead decision at the integration): nothing of its money can be in flight."""
+        ...
+
+    def churches_for_mail(self, conn: Conn) -> list[TenantId]:
+        """*Service.* Every church, whatever its status, for the jobs that only send what is
+        already queued: outbox delivery and the sign-in request queue (I1). A church still
+        ``pending`` must get its first officer's sign-in link, or it could never have the
+        active officer its activation needs (decision 27); a closed church's givers still get
+        their statements. These jobs move no money (fix-tenancy shared problem 1)."""
         ...
 
     def tenant_by_slug(self, conn: Conn, slug: str) -> TenantRecord | None:
