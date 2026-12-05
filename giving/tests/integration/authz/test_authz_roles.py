@@ -379,14 +379,11 @@ def test_a_steward_grant_alerts_every_active_officer_through_the_real_outbox(
 ) -> None:
     church = ready_church(real_stack)
     tid, now = church.tenant_id, real_stack.clock.now()
-    roles = Roles(audit=real_stack.audit, vault=real_stack.vault, enqueue_email=real_stack.outbox)
+    roles = real_stack.roles  # wired with the outbox, as the wiring map says
     with tenant_tx(real_stack.pool, tid) as conn:
         alice, bob, carol = (real_user(real_stack, conn, tid, n) for n in (901, 902, 903))
         roles.grant_role(conn, alice, Role.OFFICER, by=operator(tid), at=now)
         roles.grant_role(conn, carol, Role.OFFICER, by=officer(tid, alice), at=now)
-        # The fixture's first officer has no real sealed address yet (a tenancy fix-phase item in
-        # ready_church); this church's officers are the two made here with real addresses.
-        conn.execute("update users set status = 'disabled' where id = %s", (church.officer,))
         roles.grant_role(conn, bob, Role.STEWARD, by=officer(tid, alice), at=now)
         keys = [
             r[0]
@@ -395,5 +392,6 @@ def test_a_steward_grant_alerts_every_active_officer_through_the_real_outbox(
             )
         ]
     assert keys == sorted(
-        f"officer_alert:steward_granted:{bob}:2026-12-01:{who}" for who in (alice, carol)
+        f"officer_alert:steward_granted:{bob}:2026-12-01:{who}"
+        for who in (church.officer, alice, carol)  # ready_church's officer too, invited by P09
     )

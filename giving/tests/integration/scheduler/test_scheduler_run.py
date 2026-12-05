@@ -83,7 +83,6 @@ def test_a_gift_is_dated_and_valued_by_the_processor_never_by_our_clock(world: W
     assert all(world.gifts(s) == [(D, "succeeded")] for s in sids)
 
 
-@pytest.mark.xfail(strict=True, reason="needs ledger fix: succeeded_at from PaymentFacts")
 def test_the_ledger_stores_the_processors_time_of_success(world: World) -> None:
     sid = world.schedule(start=D)
     world.provider.processor_skew = timedelta(hours=-5)

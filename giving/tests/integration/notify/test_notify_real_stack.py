@@ -3,17 +3,13 @@
 decide and audit, wired by ``tests/fixtures/real_stack.py``.
 
 * The PLAN 6.7 statement set runs on the **real ledger** (``statement_lines``,
-  ``totals_by_fund``; review N9), not on notify's own fake. The real ledger does not yet
-  implement ``LedgerApi.unsettled_gifts_in_year`` (``FIX-PHASE(ledger)``), so that one member
-  is supplied by ``SettledLedger``, a narrow stand-in that does exactly what the contract's
-  docstring says and passes everything else to the real ledger. The same run on the plain
-  real stack is marked ``xfail(strict=True)`` until P03's fix is merged (rule 5).
+  ``totals_by_fund``, ``unsettled_gifts_in_year``; review N9), not on notify's own fake: the
+  fix-phase stand-in for ``unsettled_gifts_in_year`` is gone since the integration.
 * Receipts, erasure, officer alerts and the outbox resealer run on the plain real stack.
 """
 
 from __future__ import annotations
 
-import json
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
@@ -42,13 +38,10 @@ from giving.core.ids import FundId, GiftId, GiverId, StatementId, TenantId
 from giving.core.money import Cents
 from giving.db import tenant_tx
 from giving.db.pool import Conn
-from giving.ledger import Ledger
 from giving.notify import (
     BaseUrlLinks,
-    ConsoleSender,
     Delivery,
     NotifyDeps,
-    Outbox,
     OutboxParamsResealer,
     Statements,
     queue_weekly_digest,
@@ -65,27 +58,6 @@ pytestmark = pytest.mark.db
 T = TemplateKind
 NY = "America/New_York"
 JAN_2027 = datetime(2027, 1, 10, 15, 0, tzinfo=UTC)
-
-
-@dataclass
-class SettledLedger:
-    """The real ledger, plus ``unsettled_gifts_in_year`` as ``contracts.ledger`` words it
-    (gifts that would be dated in ``year`` and are still pending, processing or unknown),
-    until P03 implements it. Nothing else is changed."""
-
-    real: Ledger
-
-    def unsettled_gifts_in_year(self, conn: Conn, *, year: int, zone: str) -> int:
-        row = conn.execute(
-            "select count(*) from gifts where status in ('pending', 'processing', 'unknown')"
-            " and extract(year from created_at at time zone %s) = %s",
-            (zone, year),
-        ).fetchone()
-        assert row is not None
-        return int(row[0])
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self.real, name)
 
 
 @dataclass
@@ -118,15 +90,11 @@ def deps_of(stack: RealStack, *, ledger: Any = None) -> NotifyDeps:
 @pytest.fixture
 def world(real_stack: RealStack) -> World:
     church = ready_church(real_stack)
-    deps = deps_of(real_stack, ledger=SettledLedger(real_stack.ledger))
-    outbox = Outbox(deps)
     return World(
         stack=real_stack,
         church=church,
-        statements=Statements(deps, outbox),
-        delivery=Delivery(
-            deps, ConsoleSender(real_stack.sent), clock=real_stack.clock, vault=real_stack.vault
-        ),
+        statements=real_stack.statements,
+        delivery=real_stack.delivery,
     )
 
 
@@ -263,7 +231,6 @@ def test_the_plan_statement_set_against_the_real_ledger(world: World) -> None:
     assert "Corrected: your 2026" in w.stack.sent.getvalue()
 
 
-@pytest.mark.xfail(strict=True, reason="needs ledger fix: LedgerApi.unsettled_gifts_in_year")
 def test_issue_year_on_the_plain_real_stack(real_stack: RealStack) -> None:
     church = ready_church(real_stack)
     w = World(real_stack, church, real_stack.statements, real_stack.delivery)
@@ -330,33 +297,18 @@ def test_a_giver_erased_by_p02_is_sent_nothing_queued_before(real_stack: RealSta
     assert real_stack.sent.getvalue() == ""
 
 
-def give_officer_a_real_identity(w: World, n: int) -> None:
-    """``ready_church`` makes its officer with a placeholder identity no vault can open (see
-    the hand-back, shared problems); seal a real one the way P09 does."""
-    with w.tx() as conn:
-        sealed = seal(
-            json.dumps({"name": f.user_name(n), "email": f.user_email(n)}).encode(),
-            tenant_id=w.tid, purpose=SealPurpose.USER_IDENTITY, vault=w.stack.vault, conn=conn,
-        )  # fmt: skip
-        conn.execute(
-            "update users set identity_sealed = %s where id = %s",
-            (sealed.encode(), w.church.officer),
-        )
-
-
 def test_an_alert_reaches_the_real_officer_with_the_real_chain_head(
     real_stack: RealStack,
 ) -> None:
     church = ready_church(real_stack)
     w = World(real_stack, church, real_stack.statements, real_stack.delivery)
-    with w.tx() as conn:  # ready_church's officer cannot be opened: the contact gets it
+    with w.tx() as conn:  # ready_church's officer was invited through P09: really sealed
         real_stack.outbox(conn, kind=T.OFFICER_ALERT, recipient=Recipient(RecipientKind.OFFICERS),
                           params={"alert": "deposit_mismatch", "subject_id": "po_FAKE1",
                                   "day": "2026-12-01"}, vault=real_stack.vault,
                           at=w.now())  # fmt: skip
         keys = [k for k, _ in repo.keys_like(conn, "officer_alert:deposit_mismatch:po_FAKE1")]
-    assert keys == ["officer_alert:deposit_mismatch:po_FAKE1:2026-12-01:contact"]
-    give_officer_a_real_identity(w, 1)
+    assert keys == [f"officer_alert:deposit_mismatch:po_FAKE1:2026-12-01:{church.officer}"]
     audit = AuditWriter(seal=seal)
     with w.tx() as conn:
         queue_weekly_digest(real_stack.outbox, conn, "2026-W49", audit=audit,

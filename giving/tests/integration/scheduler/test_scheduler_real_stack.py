@@ -2,15 +2,12 @@
 """The scheduler wired exactly as ``tests/fixtures/real_stack`` wires it (R6): the real
 ``DefaultProviderFactory`` opening the church's key, the real P04 ``FakeProvider`` behind it,
 the real ledger, givers, tenancy and outbox, with no stand-in at all. Two schedules in every
-run. Tests that need a neighbour's fix-phase work are marked ``xfail(strict=True)``; the
-integrator removes the marks after the merge."""
+run. (The fix-phase marks waiting for P03 and P11 were removed at the integration.)"""
 
 from __future__ import annotations
 
 import dataclasses
 from datetime import date, timedelta
-
-import pytest
 
 from giving.contracts.fake_provider import ChargeScript, Scenario
 from giving.contracts.provider import DEFAULT_REPLAY_WINDOW, FailureCode
@@ -81,7 +78,6 @@ def test_a_lost_answer_is_replayed_once_through_the_real_factory(world: World) -
     assert fake.calls.count("charge_saved") == 3  # two charges, one replay of the same key
 
 
-@pytest.mark.xfail(strict=True, reason="needs notify fix: gift_skipped in the real outbox")
 def test_a_switched_off_day_tells_the_giver_through_the_real_outbox(world: World) -> None:
     sids = [world.schedule(start=D) for _ in range(2)]
     scheduler, _ = _real(world)
@@ -90,7 +86,6 @@ def test_a_switched_off_day_tells_the_giver_through_the_real_outbox(world: World
     assert len([k for k in _outbox(world) if k.startswith("gift_skipped")]) == len(sids)
 
 
-@pytest.mark.xfail(strict=True, reason="needs notify fix: gift_not_confirmed in the real outbox")
 def test_a_charge_never_confirmed_tells_the_giver_through_the_real_outbox(world: World) -> None:
     sids = [world.schedule(start=D) for _ in range(2)]
     scheduler, fake = _real(world)

@@ -7,10 +7,15 @@ neighbour builds it from here instead: ``build_real_stack(pool, clock)`` wires e
 exactly as the wiring map does (``docs/dev/package-contracts.md`` section "Wiring"), with
 ``FakeProviderRegistry`` in place of Stripe and ``ConsoleSender`` writing to a buffer.
 
-``ready_church(stack)`` makes a church the way the operator and an officer would: the church,
-its first data keys under the real ``LocalKeyVault``, a safe fake processor account with its
-webhook secret, an active officer, ``active``, giving switched on. Every write goes through
-the owning package, so a rule any package enforces applies here too.
+``ready_church(stack)`` makes a church the way the operator and an officer would
+(``docs/dev/package-contracts.md`` "Per church"): ``create_church`` with its first data keys
+under the stack's ``LocalKeyVault`` (decision 26), the first user invited through P09 (so their
+address is really sealed and the real outbox can open it) and made officer by the operator
+through P10's ``Roles``, then the officer's three processor steps and the church's activation
+through P01's ``ChurchAdmin``, and giving switched on. Every write goes through the owning
+package, so a rule any package enforces applies here too. The one step not driven is the
+officer's first sign-in (link, authenticator enrolment): their row is set ``active`` directly,
+as that flow is P09's own subject and would queue sign-in emails into every test.
 
 The pytest fixture ``real_stack`` (``tests/conftest.py``) gives one stack per test.
 """
@@ -22,12 +27,12 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from giving.audit import AuditWriter
-from giving.auth import AuthService, DbRateLimiter
-from giving.authz import decide
-from giving.authz.roles import Roles
+from giving.auth import AuthService, DbRateLimiter, totp
+from giving.authz import Deposits, Guard, Roles, Totals, decide
 from giving.checkout import CheckoutService, HttpsReturnUrls, PgCheckoutReads
 from giving.contracts.authz import Principal, PrincipalKind, Role
 from giving.contracts.states import ProcessorName, ProviderMode, TenantStatus
+from giving.contracts.vault import SealPurpose
 from giving.core.clock import FakeClock
 from giving.core.ids import ProviderAccountId, TenantId, UserId
 from giving.db import service_tx, tenant_tx
@@ -40,15 +45,15 @@ from giving.reconcile import Reconciler
 from giving.scheduler import Scheduler
 from giving.scheduler.charging import SchedulerDeps
 from giving.tenancy import ChurchAdmin, Tenancy
-from giving.vault import LocalKeyVault, blind_index, ensure_church_keys, open_sealed, seal
+from giving.vault import LocalKeyVault, blind_index, first_church_keys, open_sealed, seal
 from giving.webhooks import WebhookService
 from tests.fixtures.factories import (
     church_name,
     church_profile,
-    grant_role_row,
-    insert_user,
     next_church_number,
     restricted_key,
+    user_email,
+    user_name,
     webhook_secret,
 )
 
@@ -100,21 +105,19 @@ class RealStack:
     scheduler: Scheduler
     checkout: CheckoutService
     webhooks: WebhookService
+    guard: Guard
+    totals: Totals
+    deposits: Deposits
 
 
 def build_real_stack(pool: Pool, clock: FakeClock) -> RealStack:
     vault = LocalKeyVault.from_spec(LocalKeyVault.generate_spec())
     audit = AuditWriter(seal=seal)
-    roles = Roles(audit=audit, vault=vault)
-    tenancy, givers = Tenancy(), Givers()
+    tenancy, givers = Tenancy(first_keys=first_church_keys(vault)), Givers()
     ledger = Ledger(seal=seal, open_sealed=open_sealed)
     fakes = FakeProviderRegistry(clock)
     factory = DefaultProviderFactory(
         vault=vault, open_sealed=open_sealed, audit=audit, clock=clock, fakes=fakes
-    )
-    accounts = ProviderAccounts(vault=vault, seal=seal, factory=factory)
-    church_admin = ChurchAdmin(
-        tenancy=tenancy, decide=decide, audit=audit, vault=vault, accounts=accounts
     )
     links = BaseUrlLinks(BASE_URL, slugs=PoolSlugs(pool, tenancy))
     notify_deps = NotifyDeps(
@@ -125,14 +128,22 @@ def build_real_stack(pool: Pool, clock: FakeClock) -> RealStack:
     sent = io.StringIO()
     delivery = Delivery(notify_deps, ConsoleSender(sent), clock=clock, vault=vault)
     statements = Statements(notify_deps, outbox)
+    roles = Roles(audit=audit, vault=vault, enqueue_email=outbox)
+    accounts = ProviderAccounts(
+        vault=vault, seal=seal, factory=factory, tenancy=tenancy, enqueue_email=outbox
+    )
+    church_admin = ChurchAdmin(
+        tenancy=tenancy, decide=decide, audit=audit, vault=vault, accounts=accounts
+    )
     limiter = DbRateLimiter(blind_index=blind_index)
     auth = AuthService(
         givers=givers, enqueue_email=outbox, seal=seal, open_sealed=open_sealed,
-        blind_index=blind_index, rate_limiter=limiter,
+        blind_index=blind_index, rate_limiter=limiter, audit=audit, vault=vault,
     )  # fmt: skip
     reconciler = Reconciler(
-        pool=pool, clock=clock, providers=factory, enqueue_email=outbox, vault=vault
-    )
+        pool=pool, clock=clock, providers=factory, enqueue_email=outbox, vault=vault,
+        audit=audit, tenancy=tenancy,
+    )  # fmt: skip
     scheduler = Scheduler(
         SchedulerDeps(
             pool=pool,
@@ -148,19 +159,23 @@ def build_real_stack(pool: Pool, clock: FakeClock) -> RealStack:
     checkout = CheckoutService(
         tenancy=tenancy, givers=givers, ledger=ledger, scheduler=scheduler,
         reconcile=reconciler, providers=factory, enqueue_email=outbox, vault=vault,
-        return_urls=HttpsReturnUrls(BASE_URL), reads=PgCheckoutReads(),
+        return_urls=HttpsReturnUrls(BASE_URL), reads=PgCheckoutReads(), pool=pool,
     )  # fmt: skip
     webhooks = WebhookService(
         pool=pool, providers=factory, clock=clock, vault=vault, ledger=ledger,
         checkout=checkout, givers=givers, reconcile=reconciler, tenancy=tenancy,
-        enqueue_email=outbox,
+        enqueue_email=outbox, scheduler=scheduler,
     )  # fmt: skip
+    guard = Guard(pool=pool, audit=audit, vault=vault, givers=givers)
+    totals = Totals(pool=pool, ledger=ledger, audit=audit, vault=vault)
+    deposits = Deposits(pool=pool, reconcile=reconciler, audit=audit, vault=vault)
     return RealStack(
         pool=pool, clock=clock, vault=vault, audit=audit, roles=roles, tenancy=tenancy,
         givers=givers, ledger=ledger, fakes=fakes, factory=factory, accounts=accounts,
         church_admin=church_admin, outbox=outbox, sent=sent, delivery=delivery,
         statements=statements, limiter=limiter, auth=auth, reconciler=reconciler,
-        scheduler=scheduler, checkout=checkout, webhooks=webhooks,
+        scheduler=scheduler, checkout=checkout, webhooks=webhooks, guard=guard,
+        totals=totals, deposits=deposits,
     )  # fmt: skip
 
 
@@ -183,10 +198,8 @@ class ReadyChurch:
 
 def ready_church(stack: RealStack, *, time_zone: str = "America/New_York") -> ReadyChurch:
     """An active church with giving on, made through the real packages (module docstring).
-
-    FIX-PHASE(tenancy): once ``create_church`` makes the first keys itself (decision 26) and
-    ``connect_processor`` is split (contract-gaps 14), use those steps here.
-    """
+    The officer's name and address are ``user_name(n)`` / ``user_email(n)`` for the
+    church's number ``n``."""
     clock, n = stack.clock, next_church_number()
     slug = f"test-church-{n:03d}"
     with service_tx(stack.pool) as conn:
@@ -198,20 +211,43 @@ def ready_church(stack: RealStack, *, time_zone: str = "America/New_York") -> Re
             at=clock.now(),
             profile=church_profile(n),
         )
+    operator = Principal(kind=PrincipalKind.OPERATOR, tenant_id=tenant_id, label="operator")
     with tenant_tx(stack.pool, tenant_id) as conn:
-        ensure_church_keys(conn, tenant_id, vault=stack.vault, at=clock.now())
-    with tenant_tx(stack.pool, tenant_id) as conn:
-        officer = insert_user(conn, tenant_id, clock)
-        grant_role_row(conn, officer, Role.OFFICER.value, clock)
-        account_id = stack.accounts.add_account(
-            conn,
-            processor=ProcessorName.FAKE,
-            mode=ProviderMode.TEST,
-            api_key=restricted_key(n),
-            webhook_secret=webhook_secret(n),
-            at=clock.now(),
+        officer = stack.auth.invite_user(
+            conn, name=user_name(n), email=user_email(n), vault=stack.vault, at=clock.now()
         )
-        stack.accounts.probe_and_activate(conn, account_id, at=clock.now())
-        stack.tenancy.set_status(conn, tenant_id, TenantStatus.ACTIVE, at=clock.now())
-        stack.tenancy.set_church_switches(conn, at=clock.now(), giving_enabled=True)
-    return ReadyChurch(tenant_id=tenant_id, slug=slug, account_id=account_id, officer=officer)
+        stack.roles.grant_role(conn, officer, Role.OFFICER, by=operator, at=clock.now())
+        # The first sign-in is not driven here (module docstring): the authenticator seed is
+        # sealed as P09's enrolment seals it, and the row made active as its confirmation does.
+        seed = seal(
+            totp.new_secret().encode("ascii"), tenant_id=tenant_id,
+            purpose=SealPurpose.USER_TOTP_SEED, vault=stack.vault, conn=conn,
+        )  # fmt: skip
+        conn.execute(
+            "update users set totp_secret_sealed = %s, status = 'active' where id = %s",
+            (seed.encode(), officer),
+        )
+    actor = Principal(
+        kind=PrincipalKind.USER,
+        tenant_id=tenant_id,
+        user_id=officer,
+        roles=frozenset({Role.OFFICER}),
+        stepped_up=True,
+    )
+    with tenant_tx(stack.pool, tenant_id) as conn:
+        added = stack.church_admin.add_processor(
+            conn, actor, processor=ProcessorName.FAKE, mode=ProviderMode.TEST,
+            api_key=restricted_key(n), at=clock.now(),
+        )  # fmt: skip
+        stack.church_admin.set_processor_webhook_secret(
+            conn, actor, added.account_id, webhook_secret=webhook_secret(n), at=clock.now()
+        )
+    connected = stack.church_admin.activate_processor(
+        stack.pool, tenant_id, actor, added.account_id, at=clock.now()
+    )
+    if not connected.active:  # pragma: no cover - the fake processor's key is always safe
+        raise AssertionError("the fake processor account did not activate")
+    with tenant_tx(stack.pool, tenant_id) as conn:
+        stack.church_admin.set_church_status(conn, actor, TenantStatus.ACTIVE, at=clock.now())
+        stack.church_admin.set_church_switches(conn, actor, at=clock.now(), giving_enabled=True)
+    return ReadyChurch(tenant_id=tenant_id, slug=slug, account_id=added.account_id, officer=officer)

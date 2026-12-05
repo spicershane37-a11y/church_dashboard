@@ -354,7 +354,6 @@ def test_the_versioned_index_is_the_index_and_the_current_version(
     )
 
 
-@pytest.mark.xfail(strict=True, reason="needs tenancy fix (and the integrator's wiring)")
 def test_the_real_create_church_makes_first_keys_the_vault_opens(real_stack: object) -> None:
     """Decision 26 with the real neighbour (R5, R6): ``Tenancy`` built with
     ``first_church_keys(vault)`` makes the keys in ``create_church``'s own transaction."""

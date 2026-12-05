@@ -4,8 +4,8 @@ database, the viewing logged and committed first, and no way to ask for anything
 
 The ledger here is a narrow stand-in that obeys ``LedgerApi.breakdown``'s docstring exactly
 (the window ``(recorded_after, recorded_until]``, the local date in the church's zone, exact
-giver sets, only cells with something recorded). The same flow against the real ledger is
-the ``xfail`` test at the end until P03 builds ``breakdown`` (rule 5 of the fix brief)."""
+giver sets, only cells with something recorded), so a test can set each cell exactly. The
+same flow against the real ledger is the test at the end."""
 
 from __future__ import annotations
 
@@ -274,7 +274,6 @@ def test_snapshots_cannot_be_changed_by_the_program(app_pool: Pool, clock: FakeC
         conn.execute("update totals_snapshot_cells set net_cents = 1 where hidden = false")
 
 
-@pytest.mark.xfail(strict=True, reason="needs ledger fix: LedgerApi.breakdown")
 def test_published_totals_from_the_real_ledger(real_stack: RealStack) -> None:
     church = ready_church(real_stack)
     t = Totals(

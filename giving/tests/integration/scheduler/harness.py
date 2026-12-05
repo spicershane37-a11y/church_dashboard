@@ -34,16 +34,17 @@ from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from enum import StrEnum
-from typing import Any, Final
+from typing import Any
 from zoneinfo import ZoneInfo
 
 import pytest
 
-from giving.contracts.email import Recipient, RecipientKind, TemplateKind, dedupe_key_for
+from giving.contracts.email import Recipient, TemplateKind, dedupe_key_for
 from giving.contracts.ledger import (
     AttemptKind,
     AttemptOutcome,
     AttemptRecord,
+    AttemptStatus,
     AuthorizationKind,
     Cadence,
     GiftRecord,
@@ -72,9 +73,8 @@ from giving.contracts.provider import (
 from giving.contracts.scheduler import NewSchedule
 from giving.contracts.settings import STANDARD_CARD_RATE, Limits
 from giving.contracts.states import ProcessorName, ProviderMode
-from giving.contracts.vault import SealPurpose
 from giving.core.clock import FakeClock, local_date
-from giving.core.errors import Conflict, InvalidInput, NotFound, PermissionDenied, SwitchedOff
+from giving.core.errors import Conflict, NotFound, SwitchedOff
 from giving.core.ids import (
     AttemptId,
     AuthorizationId,
@@ -92,10 +92,8 @@ from giving.db.tx import service_tx, tenant_tx
 from giving.givers import Givers
 from giving.ledger import Ledger
 from giving.notify import Outbox
-from giving.notify.outbox import validate_params
 from giving.scheduler import Scheduler, SchedulerDeps
 from giving.tenancy import Tenancy
-from giving.vault import seal
 from tests.fixtures.factories import fake_ref, giver_email, giver_name
 from tests.fixtures.real_stack import RealStack, build_real_stack, ready_church
 
@@ -161,20 +159,22 @@ class CrashingLedger:
         return made
 
     def finish_attempt(
-        self, conn: Conn, attempt_id: AttemptId, outcome: AttemptOutcome, *, at: datetime
+        self,
+        conn: Conn,
+        attempt_id: AttemptId,
+        outcome: AttemptOutcome,
+        *,
+        at: datetime,
+        expect: AttemptStatus | None = None,
     ) -> AttemptRecord:
         self._maybe_crash("finish_attempt")
-        return self.real.finish_attempt(conn, attempt_id, outcome, at=at)
+        return self.real.finish_attempt(conn, attempt_id, outcome, at=at, expect=expect)
 
     def set_next_attempt(
         self, conn: Conn, gift_id: GiftId, on: date | None, *, at: datetime
     ) -> None:
         self._maybe_crash("set_next_attempt")
         self.real.set_next_attempt(conn, gift_id, on, at=at)
-
-
-NOTIFY_NOT_YET: Final = frozenset({TemplateKind.GIFT_SKIPPED, TemplateKind.GIFT_NOT_CONFIRMED})
-"""Kinds the real ``Outbox`` cannot queue yet (``notify/outbox.py``: FIX-PHASE(notify))."""
 
 
 @dataclass(frozen=True)
@@ -195,7 +195,6 @@ class RecordingOutbox:
     pool: Pool
     tenant_id: TenantId | None = None
     sent: list[Queued] = field(default_factory=list)
-    stand_in_keys: set[str] = field(default_factory=set)
 
     def __call__(
         self,
@@ -208,47 +207,19 @@ class RecordingOutbox:
         at: datetime,
         send_after: datetime | None = None,
     ) -> object:
-        if kind in NOTIFY_NOT_YET:
-            made: object = self._stand_in(conn, kind, recipient, params)
-        else:
-            made = self.real(
-                conn, kind=kind, recipient=recipient, params=params, vault=vault, at=at,
-                send_after=send_after,
-            )  # fmt: skip
+        made = self.real(
+            conn, kind=kind, recipient=recipient, params=params, vault=vault, at=at,
+            send_after=send_after,
+        )  # fmt: skip
         if made is not None:
             self.sent.append(Queued(kind, recipient, dict(params)))
         return made
-
-    def _stand_in(
-        self, conn: Conn, kind: TemplateKind, recipient: Recipient, params: Mapping[str, Any]
-    ) -> str | None:
-        """``EnqueueEmail``'s rules for the two kinds P11 has not built yet (fix-phase rule
-        5): exactly the kind's ids, a giver recipient, the giver's own record, once per key.
-        The real-stack tests for them are marked ``xfail(strict=True)`` until P11's fix."""
-        validate_params(kind, params)
-        if recipient.kind is not RecipientKind.GIVER:
-            raise InvalidInput(f"{kind.value} goes to a giver")
-        if kind is TemplateKind.GIFT_SKIPPED:
-            owner = conn.execute(
-                "select giver_id from schedules where id = %s", (params["schedule_id"],)
-            ).fetchone()
-        else:
-            owner = conn.execute(
-                "select giver_id from gifts where id = %s", (params["gift_id"],)
-            ).fetchone()
-        if owner is None or owner[0] != recipient.giver_id:
-            raise PermissionDenied("a giver is only ever sent their own records")
-        key = dedupe_key_for(kind, params)
-        if key in self.stand_in_keys:
-            return None
-        self.stand_in_keys.add(key)
-        return key
 
     def _keys(self) -> set[str]:
         assert self.tenant_id is not None
         with tenant_tx(self.pool, self.tenant_id) as conn:
             rows = conn.execute("select dedupe_key from outbox_emails").fetchall()
-        keys = {str(r[0]) for r in rows} | self.stand_in_keys
+        keys = {str(r[0]) for r in rows}
         # An officers' alert is one row per officer, its key ending ":<user id>".
         return keys | {k.rsplit(":", 1)[0] for k in keys if k.startswith("officer_alert:")}
 
@@ -693,16 +664,6 @@ def make_world(pool: Pool, clock: FakeClock, *, ceiling_cents: int | None = None
     church = ready_church(stack, time_zone=ZONE)
     tid = church.tenant_id
     with tenant_tx(pool, tid) as conn:
-        # ready_church's officer has a placeholder identity the real outbox cannot open
-        # (fix-scheduler.md, shared problems): give it a real one, sealed as P09 would.
-        identity = json.dumps({"name": "Test Officer", "email": "officer@example.test"})
-        sealed = seal(
-            identity.encode(), tenant_id=tid, purpose=SealPurpose.USER_IDENTITY,
-            vault=stack.vault, conn=conn,
-        )  # fmt: skip
-        conn.execute(
-            "update users set identity_sealed = %s where id = %s", (sealed.encode(), church.officer)
-        )
         fund = stack.ledger.create_fund(conn, name="General", description=None, at=clock.now())
         if ceiling_cents is not None:
             limits = Limits(daily_run_ceiling_cents=Cents(ceiling_cents))

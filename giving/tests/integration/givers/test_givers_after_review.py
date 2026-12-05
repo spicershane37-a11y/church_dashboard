@@ -15,7 +15,6 @@ from typing import cast
 
 import pytest
 
-from giving.authz import look_up_giver
 from giving.contracts.authz import ChurchPolicy, Principal, PrincipalKind, Role
 from giving.contracts.ledger import GiverStatus, PaymentMethodStatus
 from giving.contracts.reasons import AccessReason
@@ -209,10 +208,10 @@ def test_the_stewards_look_up_through_the_real_authz_and_audit_opens_one_giver(
         giver = stack.givers.find_or_create_by_email(
             conn, email=giver_email(n), name=giver_name(n), vault=stack.vault, at=clock.now()
         )
-        identity = look_up_giver(
-            conn, _steward(tenant), giver.id, ChurchPolicy(), tenant_id=tenant,
-            givers=stack.givers, audit=stack.audit, vault=stack.vault, at=clock.now(),
-        )  # fmt: skip
+    with tenant_tx(stack.pool, tenant) as conn:
+        identity = stack.guard.look_up_giver(
+            conn, _steward(tenant), giver.id, ChurchPolicy(), at=clock.now()
+        )
         logged = conn.execute(
             "select action, subject_id from audit_log where action = 'look_up_giver'"
         ).fetchall()

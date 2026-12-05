@@ -4,8 +4,8 @@ for officers and the bookkeeper, its lines for the steward alone, each read logg
 committed before anything is read.
 
 P08's ``deposit_lines`` is a narrow stand-in that obeys its docstring (one payout's lines,
-with fund and giver); the payout row itself is real. The same flow against the real
-``Reconciler`` is the ``xfail`` test at the end until P08 builds ``deposit_lines``."""
+with fund and giver), so a test can set each line exactly; the payout row itself is real. The
+same flow against the real ``Reconciler`` is the test at the end."""
 
 from __future__ import annotations
 
@@ -190,7 +190,6 @@ def test_only_the_steward_sees_the_lines_with_a_reason_and_it_is_logged_first(
     ]
 
 
-@pytest.mark.xfail(strict=True, reason="needs reconcile fix: ReconcileApi.deposit_lines")
 def test_a_deposit_from_the_real_reconciler(real_stack: RealStack) -> None:
     church = ready_church(real_stack)
     tid, clock = church.tenant_id, real_stack.clock

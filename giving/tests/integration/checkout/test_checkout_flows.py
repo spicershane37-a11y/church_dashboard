@@ -23,7 +23,7 @@ from giving.core.errors import Conflict
 from giving.core.ids import GiftId
 from giving.ledger import Ledger
 from giving.providers.fake import FakeProvider
-from tests.integration.checkout.support import NEEDS_NEIGHBOURS, Giving
+from tests.integration.checkout.support import Giving
 
 pytestmark = pytest.mark.db
 
@@ -138,7 +138,6 @@ def test_a_card_gift_paid_and_returned_is_recorded_once(giving: Giving) -> None:
     assert len(outbox(giving, "gift_receipt")) == 1
 
 
-@NEEDS_NEIGHBOURS
 def test_a_card_gift_paid_is_recorded_on_the_untouched_stack(pure_giving: Giving) -> None:
     giving = pure_giving
     redirect = giving.checkout.start(giving.church.tenant_id, giving.one_time(), at=giving.now())
@@ -210,7 +209,6 @@ def test_the_money_is_recorded_when_the_real_givers_refuse_the_method(giving: Gi
     assert complete(giving, monthly.checkout_ref).already is True
 
 
-@NEEDS_NEIGHBOURS
 def test_the_money_is_recorded_first_on_the_untouched_stack(pure_giving: Giving) -> None:
     giving = pure_giving
     tid = giving.church.tenant_id
@@ -371,7 +369,6 @@ def test_one_stuck_checkout_never_blocks_the_rest(
     ]
 
 
-@NEEDS_NEIGHBOURS
 def test_the_sweep_on_the_untouched_stack(pure_giving: Giving) -> None:
     giving = pure_giving
     redirect = giving.checkout.start(giving.church.tenant_id, giving.one_time(), at=giving.now())

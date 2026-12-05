@@ -5,25 +5,20 @@ pulled and matched; alerts through the real outbox (P11), audit entries through 
 writer (P10), settings from the real tenancy (P01). (The gift is recorded with the ledger
 directly rather than through P05's checkout, whose ``start`` is being changed by its own fix.)
 
-Two members P04 has not built yet are needed for the stack exactly as wired:
-``DefaultProviderFactory.accounts_to_visit`` and the Fake's ``fail_payout``/``add_reserve``.
-Those tests are here as written to the contract, marked ``xfail(strict=True)`` for the
-integrator to unmark once P04's fix is merged (fix-phase brief, rule 5). The others wrap the
-real factory in ``VisitingFactory``, which adds only ``accounts_to_visit`` exactly as its
-docstring says and hands every other call to the real factory.
+Every test runs on the stack exactly as wired: P04's ``accounts_to_visit`` and the Fake's
+``fail_payout``/``add_reserve`` are real since the integration (the fix-phase stand-in and
+marks are gone).
 """
 
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 
 import pytest
 
 from giving.contracts.ledger import GiftStatus, NewGift, PaymentFacts
 from giving.contracts.provider import (
-    BoundProvider,
     CheckoutMode,
     CheckoutRequest,
     MethodKind,
@@ -32,61 +27,21 @@ from giving.contracts.provider import (
 )
 from giving.contracts.reasons import GiftEventReason, LineAcknowledgement
 from giving.contracts.settings import FeeRate
-from giving.contracts.vault import SealPurpose
-from giving.core.ids import ProviderAccountId, TenantId, new_uuid
+from giving.core.ids import new_uuid
 from giving.core.money import BasisPoints, Cents
-from giving.db.pool import Conn
 from giving.db.tx import tenant_tx
-from giving.providers.factory import DefaultProviderFactory
 from giving.providers.fake import FakeProvider
 from giving.reconcile import Reconciler, repository
-from giving.vault import seal
 from tests.fixtures.factories import insert_giver
 from tests.fixtures.real_stack import ReadyChurch, RealStack, ready_church
 from tests.integration.reconcile.conftest import card_payment
 
 pytestmark = pytest.mark.db
 
-NEEDS_PROVIDERS = pytest.mark.xfail(
-    strict=True, reason="needs providers fix (accounts_to_visit, fail_payout, add_reserve)"
-)
 
-
-@dataclass
-class VisitingFactory:
-    """The real factory plus ``ProviderFactory.accounts_to_visit`` as its docstring says:
-    every account of the church that is not ``pending``."""
-
-    real: DefaultProviderFactory
-
-    def provider_for(self, tenant_id: TenantId, conn: Conn) -> BoundProvider:
-        return self.real.provider_for(tenant_id, conn)
-
-    def provider_for_account(
-        self, tenant_id: TenantId, conn: Conn, account_id: ProviderAccountId
-    ) -> BoundProvider:
-        return self.real.provider_for_account(tenant_id, conn, account_id)
-
-    def accounts_to_visit(self, conn: Conn) -> list[ProviderAccountId]:
-        rows = conn.execute(
-            "select id from provider_accounts where status <> 'pending' order by created_at, id"
-        ).fetchall()
-        return [ProviderAccountId(row[0]) for row in rows]
-
-
-def reconciler(stack: RealStack, *, visiting: bool = True) -> Reconciler:
-    """P08 wired with the real outbox, audit writer and tenancy."""
-    if not visiting:
-        return stack.reconciler
-    return Reconciler(
-        pool=stack.pool,
-        clock=stack.clock,
-        providers=VisitingFactory(stack.factory),  # type: ignore[arg-type]
-        enqueue_email=stack.outbox,
-        vault=stack.vault,
-        audit=stack.audit,
-        tenancy=stack.tenancy,
-    )
+def reconciler(stack: RealStack) -> Reconciler:
+    """P08 as the stack wires it: the real factory, outbox, audit writer and tenancy."""
+    return stack.reconciler
 
 
 def fake_of(stack: RealStack, church: ReadyChurch) -> FakeProvider:
@@ -100,7 +55,12 @@ def give(stack: RealStack, church: ReadyChurch, amount: int) -> str:
     P05 does (created, pending, succeeded with the processor's facts); returns its payment."""
     clock, zone = stack.clock, "America/New_York"
     with tenant_tx(stack.pool, church.tenant_id) as conn:
-        fund = stack.ledger.create_fund(conn, name="General", description=None, at=clock.now())
+        funds = [f.id for f in stack.ledger.list_funds(conn) if f.name == "General"]
+        fund = (
+            funds[0]
+            if funds
+            else stack.ledger.create_fund(conn, name="General", description=None, at=clock.now())
+        )  # a second gift goes to the same fund
         giver = insert_giver(conn, church.tenant_id, clock)
         gift = stack.ledger.create_gift(
             conn,
@@ -188,10 +148,9 @@ def test_a_real_gift_is_paid_out_pulled_and_matched(real_stack: RealStack) -> No
     _pull_and_check(real_stack, reconciler(real_stack), church)
 
 
-@NEEDS_PROVIDERS
 def test_the_stack_as_wired_pulls_payouts(real_stack: RealStack) -> None:
     church = ready_church(real_stack)
-    _pull_and_check(real_stack, reconciler(real_stack, visiting=False), church)
+    _pull_and_check(real_stack, reconciler(real_stack), church)
 
 
 def test_alerts_and_the_audit_entry_go_through_the_real_outbox_and_writer(
@@ -207,19 +166,6 @@ def test_alerts_and_the_audit_entry_go_through_the_real_outbox_and_writer(
     since = stack.clock.now().date() - timedelta(days=40)
     p08.pull_payouts(church.tenant_id, since=since)
     with tenant_tx(stack.pool, church.tenant_id) as conn:
-        # ready_church's officer has a fixture identity the stack's vault cannot open (see
-        # the hand-back): seal one P11 can open, as P09 would have.
-        identity = seal(
-            json.dumps({"email": "officer@example.test"}).encode(),
-            tenant_id=church.tenant_id,
-            purpose=SealPurpose.USER_IDENTITY,
-            vault=stack.vault,
-            conn=conn,
-        )
-        conn.execute(
-            "update users set identity_sealed = %s where id = %s",
-            (identity.encode(), church.officer),
-        )
         payout = repository.payout_by_ref(conn, ref)
         assert payout is not None
         p08._signed_payout(  # the branch a failed payout of a signed month takes
@@ -267,7 +213,6 @@ def _with_status(fake: FakeProvider, ref: str, status: PayoutStatus) -> object:
     return replace(summary, status=status)
 
 
-@NEEDS_PROVIDERS
 def test_a_payout_that_fails_after_sign_off_reopens_the_question(real_stack: RealStack) -> None:
     # Decision 8 with the Fake's own failed payout: the signed month is recorded as reopened
     # and the re-sent money in the next payout is explained by the failed one.
@@ -294,7 +239,6 @@ def test_a_payout_that_fails_after_sign_off_reopens_the_question(real_stack: Rea
     assert later.reconcile_status.value == "matched"
 
 
-@NEEDS_PROVIDERS
 def test_a_reserve_keeps_the_payout_open_until_acknowledged(real_stack: RealStack) -> None:
     stack = real_stack
     church = ready_church(stack)

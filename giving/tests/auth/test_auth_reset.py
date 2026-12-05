@@ -151,7 +151,6 @@ def test_the_operator_resets_only_a_churchs_only_officer(kit: Kit) -> None:
         _reset(kit, second, first_officer.user_id, _operator(second))
 
 
-@pytest.mark.xfail(strict=True, reason="needs notify fix: officer mail falls back to contact")
 def test_the_operators_reset_is_noticed_at_the_churchs_contact_address(kit: Kit) -> None:
     """Decision 23 and 27: with its only officer reset the church has no active officer, so
     the operator-access notice (and the reset alert) go to the profile's contact address."""
@@ -181,18 +180,19 @@ def test_a_reset_needs_the_key_vault_from_the_call_or_the_service(kit: Kit) -> N
     church = kit.church()
     officer = kit.signed_in_user(church)
     user = kit.signed_in_user(church, roles=("bookkeeper",))
-    with tenant_tx(kit.pool, church.tenant_id) as conn, pytest.raises(InvalidInput):
-        kit.auth.reset_authenticator(conn, user.user_id, by=_officer(church, officer), at=kit.now())
     stack = kit.stack
-    with_vault = AuthService(
+    without_vault = AuthService(
         givers=stack.givers, enqueue_email=stack.outbox, seal=kit.auth._seal,
         open_sealed=kit.auth._open, blind_index=kit.auth._blind_index,
-        rate_limiter=stack.limiter, audit=stack.audit, vault=kit.vault, stuck=stuck_items,
+        rate_limiter=stack.limiter, audit=stack.audit, stuck=stuck_items,
     )  # fmt: skip
-    with tenant_tx(kit.pool, church.tenant_id) as conn:
-        with_vault.reset_authenticator(
+    with tenant_tx(kit.pool, church.tenant_id) as conn, pytest.raises(InvalidInput):
+        without_vault.reset_authenticator(
             conn, user.user_id, by=_officer(church, officer), at=kit.now()
         )
+    # The stack wires the service with the vault (``docs/dev/package-contracts.md``).
+    with tenant_tx(kit.pool, church.tenant_id) as conn:
+        kit.auth.reset_authenticator(conn, user.user_id, by=_officer(church, officer), at=kit.now())
     assert kit.principal(church, user.session.token) is None
 
 
