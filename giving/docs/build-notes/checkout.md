@@ -218,9 +218,16 @@ integration tests together; the repository is covered by the database tests). No
 from giving.checkout import CheckoutService, HttpsReturnUrls, PgCheckoutReads
 
 checkout = CheckoutService(
-    tenancy=tenancy_api, givers=givers_api, ledger=ledger_api, scheduler=scheduler_api,
-    reconcile=reconcile_api, providers=provider_factory, enqueue_email=notify.enqueue_email,
-    vault=vault, return_urls=HttpsReturnUrls(config.public_base_url), reads=PgCheckoutReads(),
+    tenancy=tenancy_api,
+    givers=givers_api,
+    ledger=ledger_api,
+    scheduler=scheduler_api,
+    reconcile=reconcile_api,
+    providers=provider_factory,
+    enqueue_email=notify.enqueue_email,
+    vault=vault,
+    return_urls=HttpsReturnUrls(config.public_base_url),
+    reads=PgCheckoutReads(),
 )
 ```
 

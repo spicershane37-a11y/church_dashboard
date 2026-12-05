@@ -168,11 +168,15 @@ Notify alone (`pytest tests/unit/notify tests/integration/notify --cov=src/givin
 
 ```python
 deps = NotifyDeps(
-    givers=givers_api, ledger=ledger_api, tenancy=tenancy_api,
-    decide=authz.decide, seal=vault.seal, open_sealed=vault.open_sealed,
-    links=BaseUrlLinks(base_url, slugs),          # or I1's own LinkBuilder
+    givers=givers_api,
+    ledger=ledger_api,
+    tenancy=tenancy_api,
+    decide=authz.decide,
+    seal=vault.seal,
+    open_sealed=vault.open_sealed,
+    links=BaseUrlLinks(base_url, slugs),  # or I1's own LinkBuilder
 )
-enqueue_email = Outbox(deps)                     # hand this to P05, P06, P07, P08, P09
+enqueue_email = Outbox(deps)  # hand this to P05, P06, P07, P08, P09
 delivery = Delivery(deps, ConsoleSender(stream), clock=clock, vault=key_vault)
 statements = Statements(deps, enqueue_email)
 ```

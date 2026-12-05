@@ -181,12 +181,18 @@ allowed by D6).
 
 ```python
 from giving.auth import AuthService, DbRateLimiter
-from giving.vault import seal, open_sealed, blind_index      # P02
-from giving.notify import enqueue_email                       # P11
+from giving.vault import seal, open_sealed, blind_index  # P02
+from giving.notify import enqueue_email  # P11
 
 limiter = DbRateLimiter(blind_index=blind_index)
-auth = AuthService(givers=givers_api, enqueue_email=enqueue_email, seal=seal,
-                   open_sealed=open_sealed, blind_index=blind_index, rate_limiter=limiter)
+auth = AuthService(
+    givers=givers_api,
+    enqueue_email=enqueue_email,
+    seal=seal,
+    open_sealed=open_sealed,
+    blind_index=blind_index,
+    rate_limiter=limiter,
+)
 ```
 
 - Call every method inside `tenant_tx(pool, church_id)` for the church in the address. A

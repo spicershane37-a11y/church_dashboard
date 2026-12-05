@@ -220,7 +220,7 @@ about 90 s.
 
 ```python
 from giving.ledger import Ledger
-from giving.vault import seal, open_sealed     # P02's SealFunction and OpenFunction
+from giving.vault import seal, open_sealed  # P02's SealFunction and OpenFunction
 
 ledger = Ledger(seal=seal, open_sealed=open_sealed)
 ```

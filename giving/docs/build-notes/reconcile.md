@@ -251,8 +251,13 @@ own fresh cluster covers it.
 Construct once at start-up:
 
 ```python
-reconciler = Reconciler(pool=pool, clock=clock, providers=provider_factory,
-                        enqueue_email=notify.enqueue_email, vault=vault)
+reconciler = Reconciler(
+    pool=pool,
+    clock=clock,
+    providers=provider_factory,
+    enqueue_email=notify.enqueue_email,
+    vault=vault,
+)
 ```
 
 - **Jobs (I1's command line or scheduler), per active church:** `pull_payouts(tid,

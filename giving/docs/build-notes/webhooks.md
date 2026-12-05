@@ -190,9 +190,16 @@ How to run: `cd giving && .venv/bin/pytest -q tests/integration/webhooks tests/u
 
 ```python
 webhooks = WebhookService(
-    pool=pool, providers=provider_factory, clock=clock, vault=vault,
-    ledger=ledger_api, checkout=checkout_api, givers=givers_api,
-    reconcile=reconcile_api, tenancy=tenancy_api, enqueue_email=notify.enqueue_email,
+    pool=pool,
+    providers=provider_factory,
+    clock=clock,
+    vault=vault,
+    ledger=ledger_api,
+    checkout=checkout_api,
+    givers=givers_api,
+    reconcile=reconcile_api,
+    tenancy=tenancy_api,
+    enqueue_email=notify.enqueue_email,
 )
 ```
 
