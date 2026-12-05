@@ -4,9 +4,9 @@
 (``giving.vault.rotation`` runs them).
 
 A value is opened only to be sealed again inside this module; it is never returned or
-logged. Each update is a compare and swap on the old sealed bytes, so a value changed by
-someone else in the meantime (an erasure) is left for the next batch rather than
-overwritten.
+logged. ``vault.rotation`` runs these under the church's key lock, held exclusively, and
+every P02 write of these columns (a new giver, an erasure, a saved bank name) holds the
+same lock in shared mode, so no value can change between being read and being re-sealed.
 """
 
 from __future__ import annotations
@@ -46,13 +46,11 @@ class ColumnResealer:
         rows = conn.execute(
             sql.SQL(
                 "select id, {c} from {t} where tenant_id = %s and {c} is not null"
-                " and sealed_key_version({c}) < %s order by id limit %s for update"
+                " and sealed_key_version({c}) < %s order by id limit %s"
             ).format(**names),
             (tenant_id, version, limit),
         ).fetchall()
-        update = sql.SQL(
-            "update {t} set {c} = %s where tenant_id = %s and id = %s and {c} = %s"
-        ).format(**names)
+        update = sql.SQL("update {t} set {c} = %s where tenant_id = %s and id = %s").format(**names)
         for row_id, old in rows:
             plaintext = open_sealed(
                 Sealed.decode(bytes(old)),
@@ -64,7 +62,7 @@ class ColumnResealer:
             new = seal(
                 plaintext, tenant_id=tenant_id, purpose=self._purpose, vault=vault, conn=conn
             )
-            conn.execute(update, (new.encode(), tenant_id, row_id, old))
+            conn.execute(update, (new.encode(), tenant_id, row_id))
         return len(rows)
 
 
@@ -78,7 +76,7 @@ class GiverEmailReindexer:
         key = load_key(conn, tenant_id, DataKeyKind.INDEX, version, vault=vault)
         rows = conn.execute(
             "select id, identity_sealed from givers"
-            " where tenant_id = %s and email_bidx_key_version <> %s for update",
+            " where tenant_id = %s and email_bidx_key_version <> %s",
             (tenant_id, version),
         ).fetchall()
         for giver_id, sealed in rows:

@@ -541,3 +541,12 @@ def test_removed_is_final_even_for_a_direct_write(app_pool: Pool, clock: FakeClo
         API.set_payment_method_status(conn, method.id, PaymentMethodStatus.REMOVED, at=clock.now())
     with tenant_tx(app_pool, tenant) as conn, pytest.raises(errors.RaiseException):
         conn.execute("update payment_methods set status = 'active' where id = %s", (method.id,))
+
+
+def test_a_method_without_last_four_or_brand_is_saved(app_pool: Pool, clock: FakeClock) -> None:
+    tenant = _church(app_pool, clock)
+    giver_id, _, _ = _giver(app_pool, tenant, clock)
+    state = replace(card_state(), last4=None, card_brand=None, funding=Funding.UNKNOWN)
+    with tenant_tx(app_pool, tenant) as conn:
+        saved = API.save_payment_method(conn, giver_id, state, vault=VAULT, at=clock.now())
+    assert (saved.last4, saved.card_brand, saved.funding) == (None, None, Funding.UNKNOWN)
