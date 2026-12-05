@@ -12,7 +12,15 @@ from uuid import uuid4
 
 import pytest
 
-from giving.contracts.authz import Decision, DenyReason, Effect, Field
+from giving.contracts.authz import (
+    Action,
+    Decision,
+    DenyReason,
+    Effect,
+    Field,
+    Resource,
+    ResourceKind,
+)
 from giving.contracts.email import OutboxStatus, Recipient, RecipientKind, TemplateKind
 from giving.contracts.givers import GiverIdentity
 from giving.contracts.ledger import StatementLine
@@ -23,7 +31,8 @@ from giving.core.errors import Conflict, InvalidInput, NotFound, PermissionDenie
 from giving.core.ids import FundId, GiftId, GiverId, StatementId
 from giving.core.money import Cents
 from giving.db.pool import Conn
-from giving.notify import queue_monthly_summary
+from giving.db.tx import service_tx
+from giving.notify import YearReport, queue_monthly_summary
 from giving.notify import repository as repo
 from giving.notify.templates import REQUIRED_SENTENCE
 from tests.fixtures import factories as f
@@ -34,12 +43,25 @@ from tests.integration.notify.fakes import VAULT, at_local
 
 pytestmark = pytest.mark.db
 
-ALLOW = allowed_decision()
 JAN_2027 = datetime(2027, 1, 10, 15, 0, tzinfo=UTC)
 
 
-def issue(env: Env, conn: Conn, year: int = 2026) -> Any:
-    return env.statements.issue_year(conn, year, vault=VAULT, at=env.clock.now())
+def issue(env: Env, conn: Conn, year: int = 2026) -> YearReport:
+    """The year's run with its full report (``issue_year`` returns only how many queued)."""
+    return env.statements.run_year(conn, year, vault=VAULT, at=env.clock.now())
+
+
+def reissue(env: Env, conn: Conn, giver: GiverId) -> list[int]:
+    return env.statements.reissue_for_giver(conn, giver, vault=VAULT, at=env.clock.now())
+
+
+def may_open(env: Env, statement_id: StatementId, **kwargs: Any) -> Decision:
+    """An allowing decision bound to this statement (what I1 gets from ``authz.decide``)."""
+    with env.tx() as conn:
+        giver = repo.get_statement(conn, statement_id).giver_id
+    resource = Resource(ResourceKind.STATEMENT, env.tid, owner_giver_id=giver,
+                        ref=str(statement_id))  # fmt: skip
+    return allowed_decision(Action.RESEND_STATEMENT, resource=resource, **kwargs)
 
 
 def ledger_total(conn: Conn, year: int, giver_id: GiverId | None = None) -> int:
@@ -151,13 +173,11 @@ def test_the_plan_statement_set(year_end: Env) -> None:
         first = latest(conn, refunded)
         assert first.sent_at is not None
         assert first.delivery == "email"
-        assert (
-            env.statements.correct_for_giver(conn, refunded, vault=VAULT, at=env.clock.now()) == []
-        )
+        assert reissue(env, conn, refunded) == []
         env.adjust(conn, to_refund, "refund", -3333, env.clock.now())
-        made = env.statements.correct_for_giver(conn, refunded, vault=VAULT, at=env.clock.now())
-        assert [(p.version, p.corrected, p.total_cents) for p in made] == [(2, True, 4444)]
+        assert reissue(env, conn, refunded) == [2026]
         corrected = latest(conn, refunded)
+        assert corrected.version == 2
         assert corrected.total_cents == ledger_total(conn, 2026, refunded) == 4444
         text = content_of(env, corrected)
         assert "Corrected giving statement for 2026" in text
@@ -226,8 +246,16 @@ def test_a_version_replaced_before_it_went_out_is_never_sent(env: Env) -> None:
         assert [v.version for v in versions] == [1, 2]
     with env.tx() as conn, pytest.raises(Conflict):
         env.statements.mark_printed(conn, versions[0].id, at=env.clock.now())
+    # The first version's email was cancelled when the second was made (decision 11).
+    assert sorted(statement_emails(env), key=str) == sorted(
+        [
+            (f"year_end_statement:{versions[0].id}", "cancelled", "statement_superseded"),
+            (f"year_end_statement:{versions[1].id}", "queued", None),
+        ],
+        key=str,
+    )
     report = env.deliver()
-    assert (report.sent, report.cancelled, report.codes) == (1, 1, ["statement_superseded"])
+    assert (report.sent, report.cancelled) == (1, 0)
     (msg,) = env.sender.sent
     assert msg.kind is TemplateKind.YEAR_END_STATEMENT  # nothing had gone out: not "corrected"
     assert "Total: $45.00 (2 gifts)." in msg.text_body
@@ -236,6 +264,41 @@ def test_a_version_replaced_before_it_went_out_is_never_sent(env: Env) -> None:
         first, second = repo.statement_versions(conn, giver, 2026)
     assert first.sent_at is None
     assert second.sent_at is not None
+
+
+def statement_emails(env: Env) -> list[tuple[str, str, str | None]]:
+    with env.tx() as conn:
+        return [
+            (r["dedupe_key"], r["status"], r["last_error_code"])
+            for r in env.outbox_rows(conn)
+            if "statement" in r["kind"]
+        ]
+
+
+def test_a_version_replaced_while_its_email_is_being_sent_is_cancelled_by_the_sender(
+    env: Env,
+) -> None:
+    """A worker holding the old version's row is skipped by the re-make (``skip locked``);
+    the sender then re-reads the versions under the statement lock and cancels it."""
+    with env.tx() as conn:
+        giver = env.giver(conn)
+        gift = env.gift(conn, giver, env.fund(conn), amount=2000, succeeded=env.clock.now())
+    env.clock.set(JAN_2027)
+    with env.tx() as conn:
+        issue(env, conn)
+    with env.pool.connection() as holder, holder.transaction():
+        holder.execute("select set_config('app.tenant_id', %s, true)", (str(env.tid),))
+        holder.execute("select set_config('app.scope', 'tenant', true)")
+        holder.execute("select id from outbox_emails for update").fetchall()
+        with env.tx() as conn:
+            env.adjust(conn, gift, "refund", -500, env.clock.now())
+            assert reissue(env, conn, giver) == [2026]
+    keys = statement_emails(env)
+    assert [status for _, status, _ in keys] == ["queued", "queued"]
+    report = env.deliver()
+    assert (report.sent, report.cancelled, report.codes) == (1, 1, ["statement_superseded"])
+    (msg,) = env.sender.sent
+    assert "Total: $15.00 (1 gift)." in msg.text_body
 
 
 def test_a_statement_whose_gifts_were_all_refunded_before_sending_is_kept_not_sent(
@@ -251,7 +314,8 @@ def test_a_statement_whose_gifts_were_all_refunded_before_sending_is_kept_not_se
         report = issue(env, conn)
         assert (report.created, report.queued, report.total_cents) == (1, 0, 0)
     report = env.deliver()
-    assert (report.sent, report.cancelled) == (0, 1)
+    assert (report.sent, report.cancelled) == (0, 0)
+    assert [status for _, status, _ in statement_emails(env)] == ["cancelled"]
 
 
 def test_givers_with_nothing_to_say_and_erased_givers_get_no_statement(env: Env) -> None:
@@ -318,24 +382,46 @@ def test_a_statement_is_printed_once_and_only_its_latest_version(env: Env) -> No
     assert (report.cancelled, report.codes) == (1, ["statement_already_sent"])
     with env.tx() as conn:
         env.gift(conn, giver, env.fund(conn), succeeded=datetime(2026, 6, 1, tzinfo=UTC))
-        env.statements.correct_for_giver(conn, giver, vault=VAULT, at=env.clock.now())
+        reissue(env, conn, giver)
         with pytest.raises(Conflict):
             env.statements.mark_printed(conn, statement_id, at=env.clock.now())
 
 
-def test_a_kept_statement_opens_only_with_a_decision_that_shows_name_and_amounts(env: Env) -> None:
+def test_printing_is_refused_from_a_transaction_of_no_one_church(env: Env) -> None:
+    """Review N13: ``mark_printed`` works only in the statement's own church transaction."""
     _, statement_id = made_and_sent(env)
+    with service_tx(env.pool) as conn, pytest.raises(NotFound):
+        env.statements.mark_printed(conn, statement_id, at=env.clock.now())
+    with env.tx() as conn:
+        assert repo.get_statement(conn, statement_id).sent_at is None
+
+
+def test_a_kept_statement_opens_only_with_a_decision_bound_to_it(env: Env) -> None:
+    giver, statement_id = made_and_sent(env)
     env.deliver()
     (msg,) = env.sender.sent
     with env.tx() as conn:
+        second = env.giver(conn)
+        env.gift(conn, second, env.fund(conn), succeeded=datetime(2026, 6, 1, tzinfo=UTC))
+        env.gift(conn, giver, env.fund(conn), succeeded=datetime(2025, 6, 1, tzinfo=UTC))
+        issue(env, conn)
+        issue(env, conn, 2025)
+        another = latest(conn, second).id
+        own_other_year = latest(conn, giver, 2025).id
+    with env.tx() as conn:
         assert (
-            env.statements.open_statement(conn, statement_id, decision=ALLOW, vault=VAULT)
+            env.statements.open_statement(
+                conn, statement_id, decision=may_open(env, statement_id), vault=VAULT
+            )
             == msg.text_body
         )
         for decision in (
             Decision(Effect.DENY, deny_reason=DenyReason.NOT_OWNER),
-            allowed_decision(redact=frozenset({Field.INDIVIDUAL_AMOUNT})),
-            allowed_decision(redact=frozenset({Field.GIVER_NAME})),
+            may_open(env, statement_id, redact=frozenset({Field.INDIVIDUAL_AMOUNT})),
+            may_open(env, statement_id, redact=frozenset({Field.GIVER_NAME})),
+            may_open(env, another),  # made for another giver's statement (decision 14)
+            may_open(env, own_other_year),  # the same giver, but another statement
+            allowed_decision(tenant_id=env.tid),  # a giver record, not this statement
         ):
             with pytest.raises(PermissionDenied):
                 env.statements.open_statement(conn, statement_id, decision=decision, vault=VAULT)
@@ -357,7 +443,9 @@ def test_another_church_cannot_see_or_open_a_statement(env: Env) -> None:
     other = build_env(env.pool, env.clock)
     with other.tx() as conn:
         with pytest.raises(NotFound):
-            other.statements.open_statement(conn, statement_id, decision=ALLOW, vault=VAULT)
+            other.statements.open_statement(
+                conn, statement_id, decision=may_open(env, statement_id), vault=VAULT
+            )
         assert conn.execute("select count(*) from statements").fetchone() == (0,)
 
 

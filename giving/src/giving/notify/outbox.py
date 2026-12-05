@@ -6,7 +6,7 @@ change the email is about, so the email exists exactly when the change commits. 
 module:
 
 1. refuses parameters that are not exactly the kind's (``check_params``) or not ids and
-   codes of the right shape;
+   codes of the right shape, and writes every id in its one spelling (review N8);
 2. refuses a recipient of the wrong kind for the template, and **refuses to send a giver
    something about another giver's record** (a receipt for someone else's gift, a
    statement that is not theirs);
@@ -15,6 +15,15 @@ module:
 4. opens the recipient's address (with an allowing ``SEND_MESSAGE`` decision from
    ``authz.decide``), seals it and the parameters under the church's key, and inserts one
    ``queued`` outbox row (one per officer for ``officers``, the key ending ``:<user id>``).
+
+**Officers' emails are never dropped** (decision 27, contract-gaps 75): a church with no
+active officer has them sent to its profile's contact address, in a row whose key ends
+``:contact`` (that row is the record). With no contact address either, nothing can be sent;
+the failure is recorded in ``stuck_items`` (``no_recipient``), which the self-check counts.
+
+**Queueing again** (``queue_again``): a giver's email that must go out again as a new row (a
+statement given up after its tries, review N4; an email whose giver changed address after it
+was queued, review N5) gets the original key plus ``:<tag>``, so each re-queue is one row.
 
 Nothing is rendered here: the template reads the current rows when it is sent.
 """
@@ -40,8 +49,9 @@ from giving.contracts.email import (
 )
 from giving.contracts.ledger import GiverStatus
 from giving.contracts.provider import FailureCode
+from giving.contracts.stuck import StuckKind
 from giving.contracts.vault import KeyVault, Sealed, SealPurpose
-from giving.core.errors import InvalidInput, PermissionDenied
+from giving.core.errors import GivingError, InvalidInput, PermissionDenied
 from giving.core.ids import (
     GiftId,
     GiverId,
@@ -52,6 +62,7 @@ from giving.core.ids import (
     parse_id,
 )
 from giving.db.pool import Conn
+from giving.db.stuck import stuck_items
 from giving.notify import repository as repo
 from giving.notify.deps import NotifyDeps, require_send
 from giving.notify.templates import TEMPLATE_VERSIONS
@@ -70,7 +81,6 @@ GIVER_KINDS: Final[frozenset[TemplateKind]] = frozenset(
         T.YEAR_END_STATEMENT,
         T.CORRECTED_STATEMENT,
         T.GIVER_SIGN_IN_LINK,
-        # FIX-PHASE(notify): templates and delivery for the kinds added after review.
         T.GIFT_NOT_CONFIRMED,
         T.GIFT_SKIPPED,
         T.STATEMENT_RESEND,
@@ -91,6 +101,16 @@ SIGN_IN_KINDS: Final[frozenset[TemplateKind]] = frozenset(
 )
 """The kinds whose parameters hold a secret (the token): wiped once sent or given up."""
 
+STATEMENT_KINDS: Final[frozenset[TemplateKind]] = frozenset(
+    {T.YEAR_END_STATEMENT, T.CORRECTED_STATEMENT, T.STATEMENT_RESEND}
+)
+GIFT_KINDS: Final[frozenset[TemplateKind]] = frozenset(
+    {T.GIFT_RECEIPT, T.GIFT_FAILED, T.GIFT_NOT_CONFIRMED}
+)
+SCHEDULE_KINDS: Final[frozenset[TemplateKind]] = frozenset(
+    {T.SCHEDULE_CONFIRMATION, T.SCHEDULE_CHANGED, T.SCHEDULE_CANCELLED, T.GIFT_SKIPPED}
+)
+
 ID_PARAMS: Final = frozenset(
     {
         "gift_id",
@@ -102,11 +122,13 @@ ID_PARAMS: Final = frozenset(
         "login_token_id",
     }
 )
-_CODE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
+CONTACT_SUFFIX: Final = "contact"
+_CODE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")  # the de-duplication part's own shape (N11)
 _TOKEN = re.compile(r"^[A-Za-z0-9_-]{20,200}$")
 _HASH = re.compile(r"^[0-9a-f]{64}$")
 _DAY = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _MONTH = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
+_TAG = re.compile(r"^[a-z][0-9]{1,4}$")
 
 
 def _whole(value: JsonValue, name: str, minimum: int) -> None:
@@ -129,6 +151,15 @@ def validate_params(kind: TemplateKind, params: Mapping[str, JsonValue]) -> None
             _check_one(name, value)
         except ValueError as exc:  # an unknown code, or a date that does not exist
             raise InvalidInput(f"{name} is not a known code or date") from exc
+
+
+def canonical_params(params: Mapping[str, JsonValue]) -> dict[str, JsonValue]:
+    """The parameters with every id in its one spelling (lower case), so the key, the sealed
+    copy and every comparison use the same text (review N8). Call after ``validate_params``."""
+    return {
+        name: str(parse_id(_text(value, name))) if name in ID_PARAMS else value
+        for name, value in params.items()
+    }
 
 
 def _check_one(name: str, value: JsonValue) -> None:
@@ -164,8 +195,8 @@ def _check_one(name: str, value: JsonValue) -> None:
             raise InvalidInput("a sign-in token is URL-safe base64")
 
 
-def _param_id(params: Mapping[str, JsonValue], name: str) -> UUID:
-    return parse_id(_text(params[name], name))
+def _param_id(params: Mapping[str, object], name: str) -> UUID:
+    return parse_id(str(params[name]))
 
 
 class Outbox:
@@ -189,14 +220,50 @@ class Outbox:
         at: datetime,
         send_after: datetime | None = None,
     ) -> OutboxEmailId | None:
+        return self._queue(conn, kind, recipient, params, vault, at, send_after, tag=None)
+
+    def queue_again(
+        self,
+        conn: Conn,
+        *,
+        kind: TemplateKind,
+        recipient: Recipient,
+        params: Mapping[str, JsonValue],
+        tag: str,
+        vault: KeyVault,
+        at: datetime,
+        send_after: datetime | None = None,
+    ) -> OutboxEmailId | None:
+        """Queue a giver's email again as a new row keyed ``<key>:<tag>`` (a letter and a
+        number, such as ``t2`` for a statement's second try). Every check of a first queueing
+        applies; ``None`` if that tag was used already."""
+        if not _TAG.match(tag) or recipient.kind is not RecipientKind.GIVER:
+            raise InvalidInput("only a giver's email is queued again, with a short tag")
+        return self._queue(conn, kind, recipient, params, vault, at, send_after, tag=tag)
+
+    def _queue(
+        self,
+        conn: Conn,
+        kind: TemplateKind,
+        recipient: Recipient,
+        params: Mapping[str, JsonValue],
+        vault: KeyVault,
+        at: datetime,
+        send_after: datetime | None,
+        *,
+        tag: str | None,
+    ) -> OutboxEmailId | None:
         validate_params(kind, params)
         if RECIPIENT_FOR[kind] is not recipient.kind:
             raise InvalidInput(f"{kind.value} does not go to a {recipient.kind.value} recipient")
+        canon = canonical_params(params)
         tenant_id = repo.current_church(conn)
-        self._check_owner(conn, kind, recipient, params)
-        key = dedupe_key_for(kind, params)
-        params_json = json.dumps(dict(params), sort_keys=True, separators=(",", ":"))
-        targets = self._targets(conn, tenant_id, recipient, key, vault)
+        self._check_owner(conn, kind, recipient, canon)
+        key = dedupe_key_for(kind, canon)
+        if tag is not None:
+            key = f"{key}:{tag}"
+        params_json = json.dumps(canon, sort_keys=True, separators=(",", ":"))
+        targets = self._targets(conn, tenant_id, recipient, key, vault, at)
         first: OutboxEmailId | None = None
         for row_key, address in targets:
             made = repo.insert_outbox(
@@ -204,10 +271,10 @@ class Outbox:
                 tenant_id=tenant_id,
                 kind=kind,
                 template_version=TEMPLATE_VERSIONS[kind],
-                recipient_sealed=self._seal(
+                recipient_sealed=self.seal(
                     conn, tenant_id, address.encode(), SealPurpose.OUTBOX_RECIPIENT, vault
                 ),
-                params_sealed=self._seal(
+                params_sealed=self.seal(
                     conn, tenant_id, params_json.encode(), SealPurpose.OUTBOX_PARAMS, vault
                 ),
                 dedupe_key=row_key,
@@ -235,17 +302,18 @@ class Outbox:
             if user != recipient.user_id:
                 raise PermissionDenied("this sign-in link is not this user's")
             return
-        owner = self._giver_owner(conn, kind, params)
-        if owner != recipient.giver_id:
+        if self.owner_of(conn, kind, params) != recipient.giver_id:
             raise PermissionDenied("a giver is only ever sent their own records")
 
-    def _giver_owner(
-        self, conn: Conn, kind: TemplateKind, params: Mapping[str, JsonValue]
+    def owner_of(
+        self, conn: Conn, kind: TemplateKind, params: Mapping[str, object]
     ) -> GiverId | None:
+        """The giver whose record a giver email is about (``None`` for a sign-in link that
+        is a user's). A confirmation's authorization must be its schedule's own."""
         ledger, givers = self._deps.ledger, self._deps.givers
-        if kind in {T.GIFT_RECEIPT, T.GIFT_FAILED}:
+        if kind in GIFT_KINDS:
             return ledger.get_gift(conn, GiftId(_param_id(params, "gift_id"))).giver_id
-        if kind in {T.SCHEDULE_CONFIRMATION, T.SCHEDULE_CHANGED, T.SCHEDULE_CANCELLED}:
+        if kind in SCHEDULE_KINDS:
             schedule = repo.get_schedule(conn, _param_id(params, "schedule_id"))
             if (
                 "authorization_id" in params
@@ -256,7 +324,7 @@ class Outbox:
         if kind is T.PAYMENT_METHOD_BLOCKED:
             method_id = PaymentMethodId(_param_id(params, "payment_method_id"))
             return givers.get_payment_method(conn, method_id).giver_id
-        if kind in {T.YEAR_END_STATEMENT, T.CORRECTED_STATEMENT}:
+        if kind in STATEMENT_KINDS:
             return repo.get_statement(conn, _param_id(params, "statement_id")).giver_id
         giver, _ = repo.login_token_owner(conn, _param_id(params, "login_token_id"))
         return giver
@@ -270,15 +338,12 @@ class Outbox:
         recipient: Recipient,
         key: str,
         vault: KeyVault,
+        at: datetime,
     ) -> list[tuple[str, str]]:
         """``(dedupe key, address)`` for each email to queue, leaving out any already
         queued. An erased giver, or a user who is not active or invited, gets nothing."""
         if recipient.kind is RecipientKind.OFFICERS:
-            return [
-                (f"{key}:{officer.id}", self._user_address(conn, tenant_id, officer, vault))
-                for officer in repo.active_officers(conn)
-                if not repo.outbox_key_exists(conn, f"{key}:{officer.id}")
-            ]
+            return self._officer_targets(conn, tenant_id, key, vault, at)
         if repo.outbox_key_exists(conn, key):
             return []
         if recipient.kind is RecipientKind.USER:
@@ -286,9 +351,60 @@ class Outbox:
             if user.status == "disabled":
                 return []
             return [(key, self._user_address(conn, tenant_id, user, vault))]
-        giver_id = cast(GiverId, recipient.giver_id)
-        if self._deps.givers.get_giver(conn, giver_id).status is GiverStatus.ERASED:
+        address = self.giver_address(conn, tenant_id, cast(GiverId, recipient.giver_id), vault)
+        return [] if address is None else [(key, address)]
+
+    def _officer_targets(
+        self, conn: Conn, tenant_id: TenantId, key: str, vault: KeyVault, at: datetime
+    ) -> list[tuple[str, str]]:
+        """One row per active officer; with none whose address opens, the church's contact
+        address (decision 27). An officer whose sealed identity will not open is recorded
+        (``address_unreadable``) and passed over, so one damaged row never stops an alert
+        to the others or the caller's change (R2). With no contact address either, the
+        failure is recorded, never silent. A ``PermissionDenied`` from ``decide`` is not
+        passed over: that is a policy, not damage."""
+        targets: list[tuple[str, str]] = []
+        readable = 0
+        for officer in repo.active_officers(conn):
+            row_key = f"{key}:{officer.id}"
+            if repo.outbox_key_exists(conn, row_key):
+                readable += 1  # queued for this officer already
+                continue
+            try:
+                address = self._user_address(conn, tenant_id, officer, vault)
+            except PermissionDenied:
+                raise
+            except (GivingError, ValueError):
+                stuck_items.record_failure(
+                    conn,
+                    kind=StuckKind.OUTBOX_EMAIL,
+                    subject_id=row_key,
+                    error_code="address_unreadable",
+                    at=at,
+                )
+                continue
+            readable += 1
+            targets.append((row_key, address))
+        if readable:
+            return targets
+        contact_key = f"{key}:{CONTACT_SUFFIX}"
+        if repo.outbox_key_exists(conn, contact_key):
             return []
+        contact = self._deps.tenancy.get_profile(conn).contact_email
+        if contact is None:
+            stuck_items.record_failure(
+                conn, kind=StuckKind.OUTBOX_EMAIL, subject_id=key, error_code="no_recipient", at=at
+            )
+            return []
+        return [(contact_key, contact)]
+
+    def giver_address(
+        self, conn: Conn, tenant_id: TenantId, giver_id: GiverId, vault: KeyVault
+    ) -> str | None:
+        """The giver's current address, opened with an allowing ``SEND_MESSAGE`` decision;
+        ``None`` for an erased giver."""
+        if self._deps.givers.get_giver(conn, giver_id).status is GiverStatus.ERASED:
+            return None
         decision = require_send(
             self._deps,
             conn,
@@ -300,14 +416,14 @@ class Outbox:
             ),
         )
         identity = self._deps.givers.read_identity(conn, giver_id, decision=decision, vault=vault)
-        return [(key, identity.email)]
+        return identity.email
 
     def _user_address(
         self, conn: Conn, tenant_id: TenantId, user: repo.UserRow, vault: KeyVault
     ) -> str:
         """A church user's address. No frozen contract opens a user's identity for sending
-        (hand-back "Contract problems"), so notify opens ``users.identity_sealed`` itself,
-        only after ``authz.decide`` allows ``SEND_MESSAGE`` on that user."""
+        (contract-gaps 79), so notify opens ``users.identity_sealed`` itself, only after
+        ``authz.decide`` allows ``SEND_MESSAGE`` on that user."""
         require_send(
             self._deps,
             conn,
@@ -326,9 +442,53 @@ class Outbox:
             raise InvalidInput("a user's sealed identity has no address")
         return email
 
-    def _seal(
+    def seal(
         self, conn: Conn, tenant_id: TenantId, data: bytes, purpose: SealPurpose, vault: KeyVault
     ) -> bytes:
         return self._deps.seal(
             data, tenant_id=tenant_id, purpose=purpose, vault=vault, conn=conn
         ).encode()
+
+    def open_params(
+        self, conn: Conn, tenant_id: TenantId, sealed: bytes, vault: KeyVault
+    ) -> dict[str, object]:
+        raw = self._deps.open_sealed(
+            Sealed.decode(sealed),
+            tenant_id=tenant_id,
+            purpose=SealPurpose.OUTBOX_PARAMS,
+            vault=vault,
+            conn=conn,
+        )
+        params = json.loads(raw)
+        if not isinstance(params, dict):
+            raise InvalidInput("an outbox row's parameters are an object")
+        return params
+
+    # --- An erased giver ------------------------------------------------------------------
+
+    def forget_giver(self, conn: Conn, giver_id: GiverId, *, vault: KeyVault) -> int:
+        """Cancel every queued email about this giver's records and wipe its parameters
+        (review N6). I1 calls it in the same transaction as ``GiversApi.erase``; delivery
+        also cancels any it meets later. Returns how many were cancelled.
+
+        The sealed address (``recipient_sealed``) cannot be wiped: the program's login may
+        not update that column (migration 0001; see the hand-back, shared problems)."""
+        tenant_id = repo.current_church(conn)
+        cancelled = 0
+        for row in repo.queued_of_kinds(conn, GIVER_KINDS):
+            try:
+                params = self.open_params(conn, tenant_id, row.params_sealed, vault)
+                owner = self.owner_of(conn, row.kind, params)
+            except (GivingError, ValueError):
+                continue  # a row about nothing this giver owns, or one delivery gives up
+            if owner == giver_id:
+                repo.cancel_with_params(
+                    conn,
+                    row.id,
+                    error_code="giver_erased",
+                    params_sealed=self.seal(
+                        conn, tenant_id, b"{}", SealPurpose.OUTBOX_PARAMS, vault
+                    ),
+                )
+                cancelled += 1
+        return cancelled

@@ -1,38 +1,69 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Year-end statements (PLAN 4.5; BUILD.md P11).
+"""Year-end statements (PLAN 4.5; BUILD.md P11; ``contracts.email.StatementsApi``).
 
 * One statement per giver per year: every gift with its date, amount and fund, the total,
   and the required sentence. The gifts come from ``LedgerApi.statement_lines`` (succeeded,
-  by ``effective_date`` in the church's time zone, after refunds and returns; a gift wholly
-  refunded or returned is left off).
+  by ``effective_date`` in the church's time zone, each less every refund, return and lost
+  dispute whatever its date; a gift wholly taken back is left off; decision 11). A statement
+  therefore counts a correction against the gift's year, while the year's totals count it
+  when it was recorded: the two can differ by later corrections, and that is the rule.
+* **Not before the year has settled** (decision 11, review N2): ``issue_year`` refuses while
+  the year has not ended in the church's zone, or while any gift that would be dated in it is
+  still pending, processing or unknown (``LedgerApi.unsettled_gifts_in_year``).
 * What was sent is kept: the exact text, sealed under the church's key, with its SHA-256
   and total, in ``statements`` (one row per version; rows never change except to record,
   once, how and when the version went out).
-* **Corrected versions.** Running a year again makes a new version only when the content
-  would differ from the latest one. If an earlier version has gone out, the new one says it
-  is a correction and goes out as ``corrected_statement``. A version that was replaced
-  before it went out is never sent (its email is cancelled at sending time).
-* Nothing is sent twice: the outbox key is the statement's id.
+* **Corrected versions** (review N1). Re-issuing a giver's years (``reissue_for_giver``,
+  after every correction and every gift that succeeds into a year that has statements;
+  ``reissue_all`` for the daily job) makes a new version whenever the content would differ
+  from the latest one, **whether the latest was queued or sent**. If an earlier version has
+  gone out, the new one says it is a correction and goes out as ``corrected_statement``. The
+  queued email of a version that is replaced is cancelled at once (and again, under the lock,
+  if delivery meets it): never sent stale.
+* **One (giver, year) at a time** (review N3): making, sending and printing a statement take
+  ``LockName.STATEMENT`` for that giver and year and read the versions under it.
+* **Never abandoned** (review N4): a statement whose email was given up (and alerted by
+  delivery) is queued again by the next ``issue_year`` or re-issue, under the key plus
+  ``:t<try>``.
+* **One giver never stops the others** (review N14, R2): each giver is made in a savepoint
+  (``issue_year``) or a transaction of its own (``issue_year_in_turns``); a failure is
+  recorded in ``stuck_items`` (``STATEMENT``, ``<giver>:<year>``) and alerted
+  (``STATEMENT_UNSENT``), and the run carries on.
 """
 
 from __future__ import annotations
 
 import hashlib
+import json
 from dataclasses import dataclass, field
 from datetime import datetime
 
-from giving.contracts.authz import Decision, Field, Resource, ResourceKind
-from giving.contracts.email import Recipient, RecipientKind, TemplateKind
+from giving.contracts.authz import (
+    Action,
+    Decision,
+    Field,
+    Resource,
+    ResourceKind,
+    require_decision_for,
+)
+from giving.contracts.email import AlertCode, OutboxStatus, Recipient, RecipientKind, TemplateKind
 from giving.contracts.ledger import GiverStatus, StatementLine
+from giving.contracts.stuck import StuckKind
 from giving.contracts.vault import KeyVault, Sealed, SealPurpose
 from giving.core.clock import local_date
 from giving.core.errors import Conflict, InvalidInput, PermissionDenied
-from giving.core.ids import GiverId, StatementId, TenantId
-from giving.db.pool import Conn
+from giving.core.ids import GiverId, OutboxEmailId, StatementId, TenantId, parse_id
+from giving.db.pool import Conn, Pool
+from giving.db.stuck import stuck_items
+from giving.db.tx import tenant_tx
 from giving.notify import repository as repo
 from giving.notify import templates as t
+from giving.notify.delivery import error_code_of
 from giving.notify.deps import NotifyDeps, require_send
 from giving.notify.outbox import Outbox
+
+_STATEMENT_EMAILS = (TemplateKind.YEAR_END_STATEMENT, TemplateKind.CORRECTED_STATEMENT)
+_WAITING = frozenset({OutboxStatus.QUEUED, OutboxStatus.SENT})
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,20 +75,23 @@ class PreparedStatement:
     total_cents: int
     created: bool  # a new version was made just now
     corrected: bool  # it replaces a version that already went out
+    sent: bool = False  # this version has gone out (by email or print)
 
 
 @dataclass
 class YearReport:
+    year: int = 0
     created: int = 0
     unchanged: int = 0
     queued: int = 0
     total_cents: int = 0  # the sum of every giver's latest statement for the year
     statements: list[PreparedStatement] = field(default_factory=list)
+    failed: list[GiverId] = field(default_factory=list)  # set aside for this run (N14)
 
 
-# FIX-PHASE(notify): StatementsApi: issue_year(conn, year, *, vault, at), reissue_for_giver,
-#   resend_statement (decision 11).
 class Statements:
+    """``contracts.email.StatementsApi``."""
+
     def __init__(self, deps: NotifyDeps, outbox: Outbox) -> None:
         self._deps = deps
         self._outbox = outbox
@@ -69,7 +103,10 @@ class Statements:
     ) -> PreparedStatement | None:
         """Make this giver's statement for ``year`` if it does not exist or its content has
         changed; otherwise return the latest version as it is. ``None`` when the giver gave
-        nothing that year and was never sent a statement for it, or has been erased."""
+        nothing that year and was never sent a statement for it, or has been erased. Takes
+        the (giver, year) lock first."""
+        tenant_id = repo.current_church(conn)
+        repo.lock_statement(conn, tenant_id, giver_id, year)
         if self._deps.givers.get_giver(conn, giver_id).status is GiverStatus.ERASED:
             return None
         versions = repo.statement_versions(conn, giver_id, year)
@@ -79,7 +116,6 @@ class Statements:
         profile = self._deps.tenancy.get_profile(conn)
         if not profile.is_complete():
             raise Conflict("the church's details must be complete before statements are made")
-        tenant_id = repo.current_church(conn)
         rows = self._rows(conn, lines, year)
         name = self._giver_name(conn, tenant_id, giver_id, vault)
         sent_before = any(v.sent_at is not None for v in versions)
@@ -96,6 +132,7 @@ class Statements:
                     latest.total_cents,
                     created=False,
                     corrected=latest_corrected,
+                    sent=latest.sent_at is not None,
                 )
         content = t.statement_content(
             profile, year=year, giver_name=name, rows=rows, corrected=sent_before
@@ -120,7 +157,20 @@ class Statements:
             content_sealed=sealed.encode(),
             at=at,
         )
+        self._cancel_older(conn, versions)
         return PreparedStatement(statement_id, version, total, created=True, corrected=sent_before)
+
+    def _cancel_older(self, conn: Conn, versions: list[repo.StatementRecord]) -> None:
+        """A replaced version's queued email is cancelled now (decision 11)."""
+        keys = [
+            key
+            for v in versions
+            for kind in _STATEMENT_EMAILS
+            for key, status in repo.keys_like(conn, f"{kind.value}:{v.id}")
+            if status is OutboxStatus.QUEUED
+        ]
+        if keys:
+            repo.cancel_queued(conn, keys, error_code="statement_superseded")
 
     def send(
         self,
@@ -132,27 +182,31 @@ class Statements:
         at: datetime,
         send_after: datetime | None = None,
     ) -> bool:
-        """Queue the email for a version just made. A first statement with no gifts (every
-        gift was refunded before anything went out) is kept but not sent. True if queued."""
-        if not prepared.created or not (prepared.total_cents or prepared.corrected):
+        """Queue the email for the latest version unless it has gone out or is already
+        queued. A first statement with no gifts (every gift was taken back before anything
+        went out) is kept but not sent. A version whose emails were all given up is queued
+        again with the next try number (review N4). True if queued."""
+        if prepared.sent or not (prepared.total_cents or prepared.corrected):
             return False
-        kind = (
-            TemplateKind.CORRECTED_STATEMENT
-            if prepared.corrected
-            else TemplateKind.YEAR_END_STATEMENT
-        )
-        queued = self._outbox(
-            conn,
-            kind=kind,
-            recipient=Recipient(RecipientKind.GIVER, giver_id=giver_id),
-            params={"statement_id": str(prepared.statement_id)},
-            vault=vault,
-            at=at,
-            send_after=send_after,
-        )
+        kind = _STATEMENT_EMAILS[1] if prepared.corrected else _STATEMENT_EMAILS[0]
+        rows = repo.keys_like(conn, f"{kind.value}:{prepared.statement_id}")
+        if any(status in _WAITING for _, status in rows):
+            return False
+        args = {
+            "kind": kind,
+            "recipient": Recipient(RecipientKind.GIVER, giver_id=giver_id),
+            "params": {"statement_id": str(prepared.statement_id)},
+            "vault": vault,
+            "at": at,
+            "send_after": send_after,
+        }
+        if rows:
+            queued = self._outbox.queue_again(conn, tag=f"t{len(rows) + 1}", **args)  # type: ignore[arg-type]
+        else:
+            queued = self._outbox(conn, **args)  # type: ignore[arg-type]
         return queued is not None
 
-    # --- A whole year, and corrections --------------------------------------------------
+    # --- A whole year -------------------------------------------------------------------
 
     def issue_year(
         self,
@@ -162,55 +216,209 @@ class Statements:
         vault: KeyVault,
         at: datetime,
         send_after: datetime | None = None,
+    ) -> int:
+        """``StatementsApi.issue_year``: make (or correct) and queue every giver's statement
+        for ``year``; returns how many emails were queued. See ``run_year``."""
+        return self.run_year(conn, year, vault=vault, at=at, send_after=send_after).queued
+
+    def run_year(
+        self,
+        conn: Conn,
+        year: int,
+        *,
+        vault: KeyVault,
+        at: datetime,
+        send_after: datetime | None = None,
     ) -> YearReport:
-        """Make (or correct) and queue every giver's statement for ``year``. Refused until
-        the year has ended in the church's time zone. Safe to run again: unchanged
-        statements are left alone, changed ones get a corrected version."""
+        """``issue_year`` with its full report. Refused (``Conflict``) until the year has
+        ended in the church's zone and settled, and while the church's details are
+        incomplete. Safe to run again: unchanged statements are left alone, changed ones get
+        a new version, given-up ones are queued again. Each giver in a savepoint."""
+        self._check_year(conn, year, at)
+        report = YearReport(year=year)
+        for giver_id, status in repo.givers_with_status(conn):
+            if status is not GiverStatus.ERASED:
+                self._isolated(
+                    conn, giver_id, year, report, vault=vault, at=at, send_after=send_after
+                )
+        return report
+
+    def issue_year_in_turns(
+        self,
+        pool: Pool,
+        tenant_id: TenantId,
+        year: int,
+        *,
+        vault: KeyVault,
+        at: datetime,
+        send_after: datetime | None = None,
+    ) -> YearReport:
+        """``run_year`` with one transaction per giver (review N14), so no lock is held for
+        the whole church's run. For the January job."""
+        with tenant_tx(pool, tenant_id) as conn:
+            self._check_year(conn, year, at)
+            givers = [g for g, s in repo.givers_with_status(conn) if s is not GiverStatus.ERASED]
+        report = YearReport(year=year)
+        for giver_id in givers:
+            with tenant_tx(pool, tenant_id) as conn:
+                self._isolated(
+                    conn, giver_id, year, report, vault=vault, at=at, send_after=send_after
+                )
+        return report
+
+    def _check_year(self, conn: Conn, year: int, at: datetime) -> None:
         zone = self._deps.tenancy.get_settings(conn).time_zone
         if local_date(at, zone).year <= year:
             raise Conflict("a year's statements are made only after the year has ended")
-        report = YearReport()
-        for giver_id, status in repo.givers_with_status(conn):
-            if status is GiverStatus.ERASED:
-                continue
+        if not self._deps.tenancy.get_profile(conn).is_complete():
+            raise Conflict("the church's details must be complete before statements are made")
+        if self._deps.ledger.unsettled_gifts_in_year(conn, year=year, zone=zone):
+            raise Conflict("some gifts of that year have not settled yet; statements must wait")
+
+    def _isolated(
+        self,
+        conn: Conn,
+        giver_id: GiverId,
+        year: int,
+        report: YearReport,
+        *,
+        vault: KeyVault,
+        at: datetime,
+        send_after: datetime | None,
+    ) -> None:
+        subject = f"{giver_id}:{year}"
+        try:
+            with conn.transaction():
+                prepared = self.prepare(conn, giver_id, year, vault=vault, at=at)
+                queued = prepared is not None and self.send(
+                    conn, giver_id, prepared, vault=vault, at=at, send_after=send_after
+                )
+        except Exception as exc:  # noqa: BLE001 - R2: one giver never stops the others
+            report.failed.append(giver_id)
+            self._giver_failed(conn, giver_id, subject, error_code_of(exc), vault=vault, at=at)
+            return
+        stuck_items.resolve(conn, kind=StuckKind.STATEMENT, subject_id=subject, at=at)
+        if prepared is None:
+            return
+        report.statements.append(prepared)
+        report.total_cents += prepared.total_cents
+        if prepared.created:
+            report.created += 1
+        else:
+            report.unchanged += 1
+        if queued:
+            report.queued += 1
+
+    def _giver_failed(
+        self,
+        conn: Conn,
+        giver_id: GiverId,
+        subject: str,
+        code: str,
+        *,
+        vault: KeyVault,
+        at: datetime,
+    ) -> None:
+        """Record the failure and tell the officers (R1), once a day per giver."""
+        stuck_items.record_failure(
+            conn, kind=StuckKind.STATEMENT, subject_id=subject, error_code=code, at=at
+        )
+        try:
+            with conn.transaction():
+                zone = self._deps.tenancy.get_settings(conn).time_zone
+                self._outbox(
+                    conn,
+                    kind=TemplateKind.OFFICER_ALERT,
+                    recipient=Recipient(RecipientKind.OFFICERS),
+                    params={
+                        "alert": AlertCode.STATEMENT_UNSENT.value,
+                        "subject_id": str(giver_id),
+                        "day": local_date(at, zone).isoformat(),
+                    },
+                    vault=vault,
+                    at=at,
+                )
+        except Exception as exc:  # noqa: BLE001 - recorded, never silent
+            stuck_items.record_failure(
+                conn,
+                kind=StuckKind.STATEMENT,
+                subject_id=f"{subject}:alert",
+                error_code=error_code_of(exc),
+                at=at,
+            )
+
+    # --- Corrections ----------------------------------------------------------------------
+
+    def reissue_for_giver(
+        self, conn: Conn, giver_id: GiverId, *, vault: KeyVault, at: datetime
+    ) -> list[int]:
+        """``StatementsApi.reissue_for_giver``: re-make every year in which this giver has a
+        statement, queued or sent (review N1), and queue the new version (corrected if an
+        earlier one went out). Also queues again a version whose email was given up. Returns
+        the years that got a new version."""
+        made = []
+        for year in sorted({s.year for s in repo.statements_for_giver(conn, giver_id)}):
             prepared = self.prepare(conn, giver_id, year, vault=vault, at=at)
             if prepared is None:
                 continue
-            report.statements.append(prepared)
-            report.total_cents += prepared.total_cents
+            self.send(conn, giver_id, prepared, vault=vault, at=at)
             if prepared.created:
-                report.created += 1
-            else:
-                report.unchanged += 1
-            if self.send(conn, giver_id, prepared, vault=vault, at=at, send_after=send_after):
-                report.queued += 1
-        return report
-
-    def correct_for_giver(
-        self, conn: Conn, giver_id: GiverId, *, vault: KeyVault, at: datetime
-    ) -> list[PreparedStatement]:
-        """After a refund, return or other correction to one giver's gifts: re-make each year
-        whose statement already went out, and queue a corrected one where it changed. The
-        integrator calls this when an adjustment is recorded (hand-back)."""
-        sent_years = sorted(
-            {s.year for s in repo.statements_for_giver(conn, giver_id) if s.sent_at is not None}
-        )
-        made = []
-        for year in sent_years:
-            prepared = self.prepare(conn, giver_id, year, vault=vault, at=at)
-            if prepared is not None and prepared.created:
-                self.send(conn, giver_id, prepared, vault=vault, at=at)
-                made.append(prepared)
+                made.append(year)
         return made
+
+    def reissue_all(self, conn: Conn, *, vault: KeyVault, at: datetime) -> list[YearReport]:
+        """The daily job (contract-gaps 78, review N2): for every year that has statements,
+        every giver's statement is made again if it changed (a correction, or a gift that
+        succeeded into the year after it was issued, including a giver who had none) and any
+        given-up email is queued again. Each giver in a savepoint; unchanged ones cost a
+        read. Refuses nothing: a year is only here once ``issue_year`` passed its checks."""
+        reports = []
+        for year in repo.statement_years(conn):
+            report = YearReport(year=year)
+            for giver_id, status in repo.givers_with_status(conn):
+                if status is not GiverStatus.ERASED:
+                    self._isolated(
+                        conn, giver_id, year, report, vault=vault, at=at, send_after=None
+                    )
+            reports.append(report)
+        return reports
+
+    def resend_statement(
+        self, conn: Conn, statement_id: str, *, audit_seq: int, vault: KeyVault, at: datetime
+    ) -> OutboxEmailId | None:
+        """``StatementsApi.resend_statement``: queue ``STATEMENT_RESEND`` of the latest
+        version, keyed by the steward's ``resend_statement`` entry in the record, which must
+        name this statement (contract-gaps 77). Each deliberate re-send is one email."""
+        asked = repo.get_statement(conn, parse_id(statement_id))
+        entry = repo.audit_entry(conn, audit_seq)
+        data = json.loads(entry.data)
+        if entry.action != Action.RESEND_STATEMENT.value or data.get("statement_id") != str(
+            asked.id
+        ):
+            raise PermissionDenied("a re-send needs its own entry in the record")
+        tenant_id = repo.current_church(conn)
+        repo.lock_statement(conn, tenant_id, asked.giver_id, asked.year)
+        latest = repo.statement_versions(conn, asked.giver_id, asked.year)[-1]
+        return self._outbox(
+            conn,
+            kind=TemplateKind.STATEMENT_RESEND,
+            recipient=Recipient(RecipientKind.GIVER, giver_id=asked.giver_id),
+            params={"statement_id": str(latest.id), "audit_seq": audit_seq},
+            vault=vault,
+            at=at,
+        )
 
     # --- Print and download -------------------------------------------------------------
 
     def mark_printed(self, conn: Conn, statement_id: StatementId, *, at: datetime) -> None:
         """The church printed and posted this version (a giver without email, PLAN 4.5).
-        Only the latest version, and only once."""
-        statement = repo.get_statement(conn, statement_id)
-        latest = repo.statement_versions(conn, statement.giver_id, statement.year)[-1]
-        if latest.id != statement_id:
+        Only the latest version, and only once; under the (giver, year) lock, so a print and
+        an email never both go out (reviews N10, N13)."""
+        tenant_id = repo.current_church(conn)
+        asked = repo.get_statement(conn, statement_id)
+        repo.lock_statement(conn, tenant_id, asked.giver_id, asked.year)
+        versions = repo.statement_versions(conn, asked.giver_id, asked.year)
+        if versions[-1].id != statement_id:
             raise Conflict("only the latest version of a statement is printed")
         if not repo.mark_statement_sent(
             conn, statement_id, at=at, delivery="print", outbox_id=None
@@ -227,18 +435,24 @@ class Statements:
     ) -> str:
         """The exact text kept for a version (for the giver's download, or the steward's
         look-up). ``decision`` is ``authz.decide`` for ``VIEW_OWN_STATEMENTS`` or
-        ``RESEND_STATEMENT`` on this statement; the text names the giver and their amounts,
-        so a decision that withholds either is refused."""
-        if not decision.allowed or decision.redact & {
-            Field.GIVER_NAME,
-            Field.INDIVIDUAL_AMOUNT,
-        }:
-            raise PermissionDenied("not allowed to open this statement")
+        ``RESEND_STATEMENT`` on this statement (``ResourceKind.STATEMENT``, its giver, its id
+        as ``ref``); the text names the giver and their amounts, so a decision for another
+        statement, or one that withholds either, is refused (decision 14)."""
+        tenant_id = repo.current_church(conn)
         statement = repo.get_statement(conn, statement_id)
+        require_decision_for(
+            decision,
+            tenant_id=tenant_id,
+            actions=frozenset({Action.VIEW_OWN_STATEMENTS, Action.RESEND_STATEMENT}),
+            kind=ResourceKind.STATEMENT,
+            owner_giver_id=statement.giver_id,
+            ref=str(statement.id),
+            unredacted=frozenset({Field.GIVER_NAME, Field.INDIVIDUAL_AMOUNT}),
+        )
         return (
             self._deps.open_sealed(
                 Sealed.decode(statement.content_sealed),
-                tenant_id=repo.current_church(conn),
+                tenant_id=tenant_id,
                 purpose=SealPurpose.STATEMENT_CONTENT,
                 vault=vault,
                 conn=conn,

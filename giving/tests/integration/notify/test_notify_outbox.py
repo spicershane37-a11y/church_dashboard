@@ -19,6 +19,7 @@ from giving.core.ids import UserId
 from giving.db.tx import service_tx
 from giving.notify import Outbox
 from giving.notify import repository as repo
+from giving.notify.templates import TEMPLATE_VERSIONS
 from tests.fixtures import factories as f
 from tests.fixtures.strict import allowed_decision
 from tests.integration.notify.conftest import Env, build_env
@@ -48,7 +49,7 @@ def test_a_receipt_is_queued_sealed_with_its_kind_version_and_key(env: Env) -> N
         (row,) = env.outbox_rows(conn)
     assert made == row["id"]
     assert row["kind"] == "gift_receipt"
-    assert row["template_version"] == "draft-1"
+    assert row["template_version"] == TEMPLATE_VERSIONS[T.GIFT_RECEIPT] == "draft-2"
     assert row["dedupe_key"] == f"gift_receipt:{gift}"
     assert row["status"] == "queued"
     assert row["tries"] == 0
@@ -154,6 +155,72 @@ def test_a_giver_is_never_sent_another_givers_record(env: Env) -> None:
     assert other not in env.givers.reads
 
 
+def test_the_new_kinds_go_only_to_the_giver_whose_record_it_is(env: Env) -> None:
+    with env.tx() as conn:
+        owner, other = env.giver(conn), env.giver(conn)
+        fund = env.fund(conn)
+        gift = env.gift(conn, owner, fund)
+        attempt = env.attempt(conn, gift)
+        schedule = f.insert_active_schedule(conn, env.tid, owner, fund, env.clock)
+        cases = [
+            (T.GIFT_NOT_CONFIRMED, {"gift_id": str(gift), "attempt_id": str(attempt)}),
+            (T.GIFT_SKIPPED, {"schedule_id": str(schedule.schedule_id), "day": "2026-12-01"}),
+        ]
+        for kind, params in cases:
+            with pytest.raises(PermissionDenied):
+                env.outbox(conn, kind=kind, recipient=giver_to(other), params=params,
+                           vault=VAULT, at=env.clock.now())  # fmt: skip
+            assert env.outbox(conn, kind=kind, recipient=giver_to(owner), params=params,
+                              vault=VAULT, at=env.clock.now())  # fmt: skip
+        assert {r["dedupe_key"] for r in env.outbox_rows(conn)} == {
+            f"gift_not_confirmed:{attempt}",
+            f"gift_skipped:{schedule.schedule_id}:2026-12-01",
+        }
+
+
+def test_an_id_in_upper_case_is_the_same_email(env: Env) -> None:
+    """Review N8: one gift, written two ways, is one receipt; the sealed copy is canonical."""
+    with env.tx() as conn:
+        giver = env.giver(conn)
+        gift = env.gift(conn, giver, env.fund(conn))
+        for spelling in (str(gift).upper(), str(gift)):
+            env.outbox(conn, kind=T.GIFT_RECEIPT, recipient=giver_to(giver),
+                       params={"gift_id": spelling}, vault=VAULT, at=env.clock.now())  # fmt: skip
+        (row,) = env.outbox_rows(conn)
+        mine = f.insert_active_schedule(conn, env.tid, giver, env.fund(conn), env.clock)
+        assert env.outbox(
+            conn,
+            kind=T.SCHEDULE_CONFIRMATION,
+            recipient=giver_to(giver),
+            params={"schedule_id": str(mine.schedule_id).upper(),
+                    "authorization_id": str(mine.auth_id).upper()},
+            vault=VAULT,
+            at=env.clock.now(),
+        )  # fmt: skip
+    assert row["dedupe_key"] == f"gift_receipt:{gift}"
+    assert params_of(env.sealer, env.tid, bytes(row["params_sealed"])) == {"gift_id": str(gift)}
+
+
+def test_a_giver_email_is_queued_again_only_with_a_tag_and_only_for_a_giver(env: Env) -> None:
+    with env.tx() as conn:
+        giver = env.giver(conn)
+        gift = env.gift(conn, giver, env.fund(conn))
+        args = {"kind": T.GIFT_RECEIPT, "recipient": giver_to(giver),
+                "params": {"gift_id": str(gift)}, "vault": VAULT,
+                "at": env.clock.now()}  # fmt: skip
+        assert env.outbox.queue_again(conn, tag="t2", **args)  # type: ignore[arg-type]
+        assert env.outbox.queue_again(conn, tag="t2", **args) is None  # type: ignore[arg-type]
+        for tag in ("x", "T2", "t2:x", "t12345"):
+            with pytest.raises(InvalidInput):
+                env.outbox.queue_again(conn, tag=tag, **args)  # type: ignore[arg-type]
+        with pytest.raises(InvalidInput):
+            env.outbox.queue_again(
+                conn, kind=T.OPERATOR_ACCESS_NOTICE, recipient=Recipient(RecipientKind.OFFICERS),
+                params={"audit_seq": 1}, tag="t2", vault=VAULT, at=env.clock.now(),
+            )  # fmt: skip
+        assert [r["dedupe_key"] for r in env.outbox_rows(conn)] == [f"gift_receipt:{gift}:t2"]
+
+
 def test_a_confirmation_copies_only_the_schedules_own_authorization(env: Env) -> None:
     with env.tx() as conn:
         giver = env.giver(conn)
@@ -237,13 +304,31 @@ def test_officers_each_get_one_email_and_only_active_officers(env: Env) -> None:
         assert len(env.outbox_rows(conn)) == 3
 
 
-def test_no_officers_means_nothing_is_queued(env: Env) -> None:
+def test_with_no_active_officer_the_contact_address_gets_it_and_it_is_recorded(env: Env) -> None:
+    """Decision 27, contract-gaps 75: an officer email is never dropped."""
+    with env.tx() as conn:
+        env.user(conn, 1, status="disabled")  # an officer, but not an active one
+        args = {"kind": T.OPERATOR_ACCESS_NOTICE, "recipient": Recipient(RecipientKind.OFFICERS),
+                "params": {"audit_seq": 1}, "vault": VAULT, "at": env.clock.now()}  # fmt: skip
+        made = env.outbox(conn, **args)  # type: ignore[arg-type]
+        assert made is not None
+        (row,) = env.outbox_rows(conn)
+        assert row["dedupe_key"] == "operator_access_notice:1:contact"
+        assert env.address_of(row) == env.tenancy.profile.contact_email
+        assert env.outbox(conn, **args) is None  # type: ignore[arg-type]
+        assert len(env.outbox_rows(conn)) == 1
+
+
+def test_with_no_officer_and_no_contact_address_the_failure_is_recorded(env: Env) -> None:
+    env.tenancy.profile = replace(env.tenancy.profile, contact_email=None)
     with env.tx() as conn:
         made = env.outbox(conn, kind=T.OPERATOR_ACCESS_NOTICE,
                           recipient=Recipient(RecipientKind.OFFICERS), params={"audit_seq": 1},
                           vault=VAULT, at=env.clock.now())  # fmt: skip
         assert made is None
         assert env.outbox_rows(conn) == []
+        found = conn.execute("select kind, subject_id, last_error_code from stuck_items").fetchall()
+    assert found == [("outbox_email", "operator_access_notice:1", "no_recipient")]
 
 
 def test_a_users_sign_in_link_goes_only_to_that_user_while_not_disabled(env: Env) -> None:
@@ -271,18 +356,37 @@ def test_a_users_sign_in_link_goes_only_to_that_user_while_not_disabled(env: Env
     assert env.address_of(row) == f.user_email(1)
 
 
-def test_a_user_whose_sealed_identity_has_no_address_is_refused(env: Env) -> None:
+@pytest.mark.parametrize("identity", [b'{"name": "Test Officer 001"}', b"[]", b"not json"])
+def test_an_officer_whose_identity_will_not_open_is_recorded_and_passed_over(
+    env: Env, identity: bytes
+) -> None:
+    """One damaged officer row never stops an alert to the others, nor the caller's change
+    (R2); with no readable officer at all, the contact address gets it (decision 27)."""
+    summary = {"kind": T.AUDIT_MONTHLY_SUMMARY, "recipient": Recipient(RecipientKind.OFFICERS),
+               "vault": VAULT, "at": env.clock.now()}  # fmt: skip
     with env.tx() as conn:
-        user = env.user(conn, 1)
-        sealed = env.sealer.seal(b'{"name": "Test Officer 001"}', tenant_id=env.tid,
-                                 purpose=SealPurpose.USER_IDENTITY, vault=VAULT,
-                                 conn=conn)  # fmt: skip
-        conn.execute("update users set identity_sealed = %s where id = %s", (sealed.encode(), user))
-        with pytest.raises(InvalidInput):
-            env.outbox(conn, kind=T.AUDIT_MONTHLY_SUMMARY,
-                       recipient=Recipient(RecipientKind.OFFICERS),
-                       params={"month": "2026-11", "head_seq": 0, "head_hash": "0" * 64},
-                       vault=VAULT, at=env.clock.now())  # fmt: skip
+        damaged = env.user(conn, 1)
+        sealed = env.sealer.seal(identity, tenant_id=env.tid, purpose=SealPurpose.USER_IDENTITY,
+                                 vault=VAULT, conn=conn)  # fmt: skip
+        conn.execute(
+            "update users set identity_sealed = %s where id = %s", (sealed.encode(), damaged)
+        )
+        params = {"month": "2026-11", "head_seq": 0, "head_hash": "0" * 64}
+        assert env.outbox(conn, params=params, **summary)  # type: ignore[arg-type]
+        assert [r["dedupe_key"] for r in env.outbox_rows(conn)] == [
+            "audit_monthly_summary:2026-11:contact"
+        ]
+        healthy = env.user(conn, 2)
+        later = {**params, "month": "2026-12"}
+        assert env.outbox(conn, params=later, **summary)  # type: ignore[arg-type]
+        assert sorted(r["dedupe_key"] for r in env.outbox_rows(conn))[-1] == (
+            f"audit_monthly_summary:2026-12:{healthy}"
+        )
+        found = conn.execute("select subject_id, last_error_code, tries from stuck_items")
+        assert sorted(found.fetchall()) == [
+            (f"audit_monthly_summary:2026-11:{damaged}", "address_unreadable", 1),
+            (f"audit_monthly_summary:2026-12:{damaged}", "address_unreadable", 1),
+        ]
 
 
 def test_an_erased_giver_is_sent_nothing(env: Env) -> None:

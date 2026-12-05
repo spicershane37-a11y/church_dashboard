@@ -5,14 +5,16 @@ the Protocols, never another package's implementation).
 * ``FakeSealer`` really seals (AES-256-GCM, the church, purpose and version in the
   associated data, as ``contracts.vault`` describes), with a key derived per church from a
   fixed test key. A value sealed for one church or purpose will not open as another.
-* ``fake_decide`` follows ``DecideFunction``'s first two rules, the only ones a system
-  principal meets: another church is denied; a system principal gets exactly
-  ``SYSTEM_ACTIONS``.
+* ``fake_decide`` is the real, pure ``authz.decide`` (R6).
 * ``FakeGivers`` and ``FakeLedger`` read the real tables (written by the shared factories
-  the way P02 and P03 must write them), so totals are checked against the database.
-* ``StatementLedger.statement_lines`` is P03's contract as written: succeeded gifts with an
+  the way P02 and P03 must write them). They enforce the neighbours' real rules (R6):
+  ``read_identity`` checks the decision's binding with ``require_decision_for`` exactly as
+  P02 must; ``unsettled_gifts_in_year`` is P03's contract as written.
+* ``FakeLedger.statement_lines`` is P03's contract as written: succeeded gifts with an
   ``effective_date`` in the year, the gift's total after every adjustment, a gift wholly
-  refunded or returned left off.
+  refunded or returned left off. The PLAN 6.7 statement set also runs against the real
+  ledger (``test_notify_real_stack.py``).
+* ``RecordingSender`` can fail with any exception, not only ``GivingError`` (review N7).
 """
 
 from __future__ import annotations
@@ -37,6 +39,8 @@ from giving.contracts.authz import (
     Field,
     Principal,
     Resource,
+    ResourceKind,
+    require_decision_for,
 )
 from giving.contracts.email import OutgoingEmail
 from giving.contracts.givers import GiverIdentity, GiverRecord, PaymentMethodRecord
@@ -51,7 +55,8 @@ from giving.contracts.ledger import (
 )
 from giving.contracts.provider import CardBrand, Funding, MethodKind
 from giving.contracts.settings import ChurchProfile
-from giving.contracts.states import SubjectKind
+from giving.contracts.states import SubjectKind, TenantStatus
+from giving.contracts.tenancy import TenantRecord
 from giving.contracts.vault import KeyVault, Sealed, SealPurpose, aad_for
 from giving.core.errors import GivingError, InvalidInput, NotFound, PermissionDenied
 from giving.core.ids import (
@@ -154,7 +159,18 @@ class FakeGivers:
     ) -> GiverIdentity:
         if not decision.allowed or decision.redact & {Field.GIVER_NAME, Field.GIVER_EMAIL}:
             raise PermissionDenied("decision does not allow identity")
-        self.get_giver(conn, giver_id)  # another church's giver is not found
+        record = self.get_giver(conn, giver_id)  # another church's giver is not found
+        (church,) = conn.execute("select id from tenants").fetchone()  # type: ignore[misc]
+        require_decision_for(
+            decision,
+            tenant_id=TenantId(church),
+            actions=frozenset({Action.LOOK_UP_GIVER, Action.SEND_MESSAGE}),
+            kind=ResourceKind.GIVER_RECORD,
+            owner_giver_id=giver_id,
+            unredacted=frozenset({Field.GIVER_NAME, Field.GIVER_EMAIL}),
+        )
+        if record.status is GiverStatus.ERASED:
+            raise NotFound("this giver's name and email were erased")
         self.reads.append(giver_id)
         return self.identities[giver_id]
 
@@ -239,15 +255,35 @@ class FakeLedger:
     ) -> str:
         return self.authorization_texts[authorization_id]
 
+    def unsettled_gifts_in_year(self, conn: Conn, *, year: int, zone: str) -> int:
+        """P03's contract: gifts that would be dated in ``year`` and are still pending,
+        processing or unknown (here: begun in that year, in the church's zone)."""
+        row = conn.execute(
+            "select count(*) from gifts where status in ('pending', 'processing', 'unknown')"
+            " and extract(year from created_at at time zone %s) = %s",
+            (zone, year),
+        ).fetchone()
+        assert row is not None
+        return int(row[0])
+
 
 @dataclass
 class FakeTenancy:
     profile: ChurchProfile
     time_zone: str = "America/New_York"
     policy: ChurchPolicy = field(default_factory=ChurchPolicy)
+    display_name: str = "Test Church"
 
     def get_profile(self, conn: Conn) -> ChurchProfile:
         return self.profile
+
+    def get_tenant(self, conn: Conn) -> TenantRecord:
+        (church, slug, status, created) = conn.execute(
+            "select id, slug, status, created_at from tenants"
+        ).fetchone()  # type: ignore[misc]
+        return TenantRecord(
+            TenantId(church), slug, self.display_name, TenantStatus(status), created
+        )
 
     def get_policy(self, conn: Conn) -> ChurchPolicy:
         return self.policy
@@ -275,11 +311,12 @@ class RecordingSender:
     def __init__(self) -> None:
         self.sent: list[OutgoingEmail] = []
         self.fail_next = 0
+        self.fail_with: type[Exception] = GivingError
 
     def send(self, msg: OutgoingEmail) -> None:
         if self.fail_next:
             self.fail_next -= 1
-            raise GivingError("the mail server said no")
+            raise self.fail_with("the mail server said no")
         self.sent.append(msg)
 
 
