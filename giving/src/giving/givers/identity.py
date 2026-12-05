@@ -7,6 +7,7 @@ Error messages never repeat the value that failed: it may be a name or an email.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import re
 import unicodedata
@@ -23,6 +24,8 @@ _LAST4 = re.compile(r"[0-9]{4}")
 
 ERASED_IDENTITY: Final = b"{}"
 """What an erased giver's identity is sealed as."""
+
+_NOT_JSON: Final = object()
 
 
 def _has_hidden_or_control(text: str) -> bool:
@@ -68,11 +71,16 @@ def identity_bytes(name: str, email: str) -> bytes:
 
 
 def parse_identity(plaintext: bytes) -> GiverIdentity | None:
-    """Read ``identity_bytes`` back. ``None`` for an erased giver (``{}``)."""
-    try:
+    """Read ``identity_bytes`` back. ``None`` for an erased giver (``{}``).
+
+    The refusal is raised outside the ``except`` (review F13): raised inside it, even
+    ``from None``, its ``__context__`` would keep the decoding error, whose ``doc`` or
+    ``object`` is the opened plaintext, for any error reporter that walks the chain."""
+    data: object = _NOT_JSON
+    with contextlib.suppress(UnicodeDecodeError, ValueError):
         data = json.loads(plaintext)
-    except (UnicodeDecodeError, ValueError):
-        raise InvalidInput("a sealed identity is not valid JSON") from None
+    if data is _NOT_JSON:
+        raise InvalidInput("a sealed identity is not valid JSON")
     if data == {}:
         return None
     if (

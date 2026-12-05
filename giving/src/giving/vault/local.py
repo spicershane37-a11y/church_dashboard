@@ -7,9 +7,20 @@ from an environment variable read by the entry point (Phase 2 adds ``GIVING_MAST
 implementing the same ``KeyVault`` protocol replaces it before real money.
 
 Master keys are versioned. New data keys are always wrapped under the newest version; older
-versions are kept so the data keys they wrapped still open. ``tenant_keys.wrapped_key`` can
-never be rewritten (the database grants only ``retired_at``), so a master key version can be
-dropped only once every data key it wrapped is no longer needed.
+versions are kept so the data keys they wrapped still open. To drop an old master version,
+add the new one, run ``vault.rewrap_church_keys`` for every church (migration 0002 grants
+re-wrapping and nothing else), then remove the old version from the setting. The
+``service_mac`` key comes from the **lowest** version held (review F12), so dropping that
+version resets the global rate-limit buckets (they last one window; nothing else is lost).
+
+**The wrap format** (fixed; stored in ``tenant_keys``): ``blob = nonce(12) || AES-256-GCM(
+master[kek_version], nonce, data_key, aad)`` with ``aad = "giving-wrap-v1|<kek_id>|
+<kek_version>|<tenant uuid>"`` and a fresh random nonce per wrap. Accepted limits (review
+F8, F9): the wrap does not bind the data key's kind or version, and a sealed value's
+associated data does not bind its row. Both need write access to the database to exploit
+(copying a wrapped key or a sealed value within one church); migration 0002's
+``tenant_keys_guard`` refuses inserting a key version out of order. Changing either would
+change the stored format of every church's keys and values.
 
 The vault never returns or prints a master key: ``repr`` hides them and the object cannot
 be pickled or copied.
@@ -77,9 +88,12 @@ class LocalKeyVault:
             _check_master_key(version, key)
         self._keys: dict[int, bytes] = dict(master_keys)
         self._current = max(self._keys)
+        # From the lowest version, not the current one (review F12): adding a master key
+        # version must not change every ``rate_buckets_global`` key, and two processes
+        # holding different newest versions during a roll-out must agree.
         self._service_mac_key = HKDF(
             algorithm=hashes.SHA256(), length=32, salt=None, info=_SERVICE_MAC_INFO
-        ).derive(self._keys[self._current])
+        ).derive(self._keys[min(self._keys)])
 
     @classmethod
     def from_spec(cls, spec: str) -> LocalKeyVault:

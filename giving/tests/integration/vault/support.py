@@ -6,21 +6,47 @@ from __future__ import annotations
 import secrets
 from dataclasses import dataclass
 
-from giving.contracts.authz import Action, Field
+from giving.authz import decide
+from giving.contracts.authz import (
+    Action,
+    ChurchPolicy,
+    Decision,
+    Principal,
+    PrincipalKind,
+    Resource,
+    ResourceKind,
+    Role,
+)
 from giving.contracts.provider import CardBrand, Funding, MethodKind, PaymentMethodState
+from giving.contracts.reasons import AccessReason
 from giving.contracts.vault import KeyVault, WrappedKey
-from giving.core.ids import TenantId
+from giving.core.ids import GiverId, TenantId, UserId, new_uuid
 from giving.vault.local import LocalKeyVault
 from tests.fixtures.factories import fake_ref
-from tests.fixtures.strict import allowed_decision
 
-# FIX-PHASE(vault-givers): bind these to the church and giver each test opens, once
-# read_identity checks the binding (decision 14).
-ALLOW = allowed_decision()
-ALLOW_AUDITED = allowed_decision(Action.LOOK_UP_GIVER, must_audit=True)
-REDACT_NAME = allowed_decision(redact=frozenset({Field.GIVER_NAME}))
-REDACT_EMAIL = allowed_decision(redact=frozenset({Field.GIVER_EMAIL}))
-REDACT_AMOUNT = allowed_decision(redact=frozenset({Field.INDIVIDUAL_AMOUNT}))
+
+def giver_record(tenant: TenantId, giver: GiverId) -> Resource:
+    """The resource every caller of ``read_identity`` asks about (authz guard, notify)."""
+    return Resource(ResourceKind.GIVER_RECORD, tenant, owner_giver_id=giver, ref=str(giver))
+
+
+def send_to(tenant: TenantId, giver: GiverId) -> Decision:
+    """What P11 gets from the real ``authz.decide`` to send a giver their own email."""
+    system = Principal(kind=PrincipalKind.SYSTEM, tenant_id=tenant, label="tests")
+    return decide(system, Action.SEND_MESSAGE, giver_record(tenant, giver), ChurchPolicy())
+
+
+def steward_looks_up(tenant: TenantId, giver: GiverId) -> Decision:
+    """What the steward gets from the real ``authz.decide`` to look a giver up (audited)."""
+    steward = Principal(
+        kind=PrincipalKind.USER,
+        tenant_id=tenant,
+        user_id=UserId(new_uuid()),
+        roles=frozenset({Role.STEWARD}),
+        stepped_up=True,
+        reason_code=AccessReason.GIVER_ASKED,
+    )
+    return decide(steward, Action.LOOK_UP_GIVER, giver_record(tenant, giver), ChurchPolicy())
 
 
 def new_vault() -> LocalKeyVault:
@@ -73,6 +99,25 @@ class FailingVault:
         if self.unwraps_left <= 0:
             raise RuntimeError("simulated crash")
         self.unwraps_left -= 1
+        return self.inner.unwrap(wrapped, tenant_id)
+
+    def service_mac(self, message: bytes) -> bytes:
+        return self.inner.service_mac(message)
+
+
+@dataclass
+class CountingVault:
+    """Wraps a real vault and counts unwraps: a call that handles many values unwraps each
+    data key version it needs once (review F7)."""
+
+    inner: KeyVault
+    unwraps: int = 0
+
+    def wrap(self, data_key: bytes, tenant_id: TenantId) -> WrappedKey:
+        return self.inner.wrap(data_key, tenant_id)
+
+    def unwrap(self, wrapped: WrappedKey, tenant_id: TenantId) -> bytes:
+        self.unwraps += 1
         return self.inner.unwrap(wrapped, tenant_id)
 
     def service_mac(self, message: bytes) -> bytes:

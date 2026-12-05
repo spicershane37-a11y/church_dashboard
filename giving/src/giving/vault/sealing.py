@@ -9,7 +9,16 @@ church's transaction the key is simply not there (``NoDataKey``).
 from __future__ import annotations
 
 from giving.contracts.states import DataKeyKind
-from giving.contracts.vault import IndexPurpose, KeyVault, Sealed, SealPurpose
+from giving.contracts.vault import (
+    BlindIndexFunction,
+    BlindIndexVersionedFunction,
+    IndexPurpose,
+    KeyVault,
+    OpenFunction,
+    Sealed,
+    SealFunction,
+    SealPurpose,
+)
 from giving.core.ids import TenantId
 from giving.db.pool import Conn
 from giving.vault.crypto import (
@@ -55,11 +64,13 @@ def open_sealed(
 
 def blind_index_versioned(
     value: str, *, tenant_id: TenantId, purpose: IndexPurpose, vault: KeyVault, conn: Conn
-) -> tuple[int, bytes]:
-    """The blind index under the church's current index key, and that key's version (stored
-    beside the index, for example ``givers.email_bidx_key_version``)."""
+) -> tuple[bytes, int]:
+    """``contracts.vault.BlindIndexVersionedFunction``: the blind index under the church's
+    current index key, and that key's version, read in the same statement as the key
+    (stored beside the index, for example ``givers.email_bidx_key_version``). The caller
+    holds ``share_church_keys`` for its transaction."""
     version, key = current_key(conn, tenant_id, DataKeyKind.INDEX, vault=vault)
-    return version, index_with_key(key, value, purpose=purpose)
+    return index_with_key(key, value, purpose=purpose), version
 
 
 def blind_index(
@@ -68,4 +79,11 @@ def blind_index(
     """HMAC-SHA256 under the church's current index key of ``index_message(purpose, value)``."""
     return blind_index_versioned(
         value, tenant_id=tenant_id, purpose=purpose, vault=vault, conn=conn
-    )[1]
+    )[0]
+
+
+# mypy checks that each function is the contract's (contract-gaps 39).
+_SEAL: SealFunction = seal
+_OPEN: OpenFunction = open_sealed
+_INDEX: BlindIndexFunction = blind_index
+_INDEX_VERSIONED: BlindIndexVersionedFunction = blind_index_versioned

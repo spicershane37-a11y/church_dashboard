@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """``Givers``: the ``contracts.givers.GiversApi`` implementation (P02). The only writer of
 ``givers`` and ``payment_methods`` and the only code that opens a giver's identity. All of
-the package's SQL is in this module.
+the package's SQL but key rotation's (``givers.rotation``) is in this module.
 
 Every method takes the church's ``tenant_tx``. The church is read from that transaction
 itself (a church transaction sees exactly its own ``tenants`` row, decision D31), never
@@ -9,12 +9,21 @@ taken from the caller, so a method cannot be pointed at another church.
 
 Rules kept here beyond the contract's docstrings (each has a test):
 
-* Identity opens only with an allowing ``Decision`` that redacts neither name nor email.
+* Identity opens only with a ``Decision`` that ``contracts.authz.require_decision_for``
+  accepts for this church, this giver and an action that reveals identity (decision 14).
 * An erased giver's email index is replaced by random bytes, so the erased person can no
   longer be found by their address and a later gift with it makes a new giver; their saved
-  bank names are cleared.
+  bank names are cleared and every saved method is ``removed``. Backups keep what they
+  held (``vault.keys`` module docstring, review F15).
+* Erasing and saving a method are kept apart by the giver's row lock: ``erase`` takes it
+  ``for update`` before anything else, ``save_payment_method`` ``for share`` before reading
+  the status (review F2). Either the save sees the erasure and is refused, or the erasure
+  sees the saved method and removes it.
 * A payment method whose processor customer differs from the giver's is refused
-  (``Conflict``): one giver's card can never be saved against another.
+  (``Conflict``), and so is one naming a customer when the giver has none yet (review F3):
+  one giver's card can never be saved against another. ``set_customer_ref`` needs no check
+  of saved methods: by that rule no saved method names a customer, or it names the giver's
+  own, which is set once. (``payment_methods`` stores no customer, so none could be made.)
 * ``removed`` is final; ``blocked`` can only become ``removed``.
 * Creating, finding and erasing a giver hold the church's key lock in shared mode, so a
   key rotation (which holds it exclusively) never commits between computing an index or
@@ -31,13 +40,19 @@ from typing import Any, Final
 
 from psycopg.errors import UniqueViolation
 
-from giving.contracts.authz import Decision, Field
+from giving.contracts.authz import (
+    Action,
+    Decision,
+    Field,
+    ResourceKind,
+    require_decision_for,
+)
 from giving.contracts.givers import GiverIdentity, GiverRecord, PaymentMethodRecord
 from giving.contracts.ledger import GiverStatus, PaymentMethodStatus
 from giving.contracts.provider import CardBrand, Funding, MethodKind, PaymentMethodState
 from giving.contracts.states import DataKeyKind
 from giving.contracts.vault import IndexPurpose, KeyVault, Sealed, SealPurpose
-from giving.core.errors import Conflict, InvalidInput, NotFound, PermissionDenied
+from giving.core.errors import Conflict, InvalidInput, NotFound
 from giving.core.ids import GiverId, PaymentMethodId, TenantId
 from giving.db.pool import Conn
 from giving.givers.identity import (
@@ -71,6 +86,8 @@ METHOD_TRANSITIONS: Final[dict[PaymentMethodStatus, frozenset[PaymentMethodStatu
 """Where a saved method may go next (the same status again is a no-op)."""
 
 IDENTITY_FIELDS: Final = frozenset({Field.GIVER_NAME, Field.GIVER_EMAIL})
+IDENTITY_ACTIONS: Final = frozenset({Action.LOOK_UP_GIVER, Action.SEND_MESSAGE})
+"""The actions whose decision may open a giver's identity (``GiversApi.read_identity``)."""
 
 
 def church_of(conn: Conn) -> TenantId:
@@ -128,8 +145,28 @@ def _check_method_state(state: PaymentMethodState) -> None:
         raise InvalidInput("a verified bank account needs its mandate")
 
 
-# FIX-PHASE(vault-givers): implement GiversApi.payment_method_by_ref; read_identity must call
-#   require_decision_for (decision 14).
+def _locked_giver(
+    conn: Conn, tenant_id: TenantId, giver_id: GiverId, *, for_update: bool
+) -> GiverRecord:
+    """The giver row, locked ``for update`` (or ``for share``) until the transaction ends."""
+    if for_update:
+        found = conn.execute(
+            "select id, status, processor_customer_ref, created_at from givers"
+            " where tenant_id = %s and id = %s for update",
+            (tenant_id, giver_id),
+        )
+    else:
+        found = conn.execute(
+            "select id, status, processor_customer_ref, created_at from givers"
+            " where tenant_id = %s and id = %s for share",
+            (tenant_id, giver_id),
+        )
+    row = found.fetchone()
+    if row is None:
+        raise NotFound("no such giver")
+    return _giver(row)
+
+
 class Givers:
     """``GiversApi``. Holds nothing: the vault and the time are passed to each call."""
 
@@ -143,7 +180,7 @@ class Givers:
         tenant_id = church_of(conn)
         ensure_church_keys(conn, tenant_id, vault=vault, at=at)
         share_church_keys(conn, tenant_id)
-        version, bidx = blind_index_versioned(
+        bidx, version = blind_index_versioned(
             email, tenant_id=tenant_id, purpose=IndexPurpose.GIVER_EMAIL, vault=vault, conn=conn
         )
         sealed = seal(
@@ -199,9 +236,15 @@ class Givers:
     def read_identity(
         self, conn: Conn, giver_id: GiverId, *, decision: Decision, vault: KeyVault
     ) -> GiverIdentity:
-        if not decision.allowed or decision.redact & IDENTITY_FIELDS:
-            raise PermissionDenied("not allowed to see this giver's name and email")
         tenant_id = church_of(conn)
+        require_decision_for(
+            decision,
+            tenant_id=tenant_id,
+            actions=IDENTITY_ACTIONS,
+            kind=ResourceKind.GIVER_RECORD,
+            owner_giver_id=giver_id,
+            unredacted=IDENTITY_FIELDS,
+        )
         row = conn.execute(
             "select identity_sealed from givers where tenant_id = %s and id = %s",
             (tenant_id, giver_id),
@@ -246,11 +289,21 @@ class Givers:
 
     def erase(self, conn: Conn, giver_id: GiverId, *, vault: KeyVault, at: datetime) -> None:
         tenant_id = church_of(conn)
-        giver = self.get_giver(conn, giver_id)
-        if giver.status is GiverStatus.ERASED:
-            return
+        # The key lock before the row lock, as every P02 writer takes them: a re-seal holds
+        # the key lock and then updates giver rows, so the other order could deadlock.
         ensure_church_keys(conn, tenant_id, vault=vault, at=at)
         share_church_keys(conn, tenant_id)
+        # The row lock before the methods (review F2): a method being saved right now either
+        # committed before this (and is removed below) or waits and then sees ``erased``.
+        giver = _locked_giver(conn, tenant_id, giver_id, for_update=True)
+        if giver.status is GiverStatus.ERASED:
+            return
+        conn.execute(
+            "update payment_methods set status = 'removed', bank_name_sealed = null,"
+            " updated_at = %s where tenant_id = %s and giver_id = %s"
+            " and (status <> 'removed' or bank_name_sealed is not null)",
+            (at, tenant_id, giver_id),
+        )
         sealed = seal(
             ERASED_IDENTITY,
             tenant_id=tenant_id,
@@ -272,11 +325,6 @@ class Givers:
                 giver_id,
             ),
         )
-        conn.execute(
-            "update payment_methods set bank_name_sealed = null, updated_at = %s"
-            " where tenant_id = %s and giver_id = %s and bank_name_sealed is not null",
-            (at, tenant_id, giver_id),
-        )
         log.info("erased giver %s in church %s", giver_id, tenant_id)
 
     # --- Saved payment methods ----------------------------------------------------------
@@ -292,14 +340,16 @@ class Givers:
     ) -> PaymentMethodRecord:
         _check_method_state(state)
         tenant_id = church_of(conn)
-        giver = self.get_giver(conn, giver_id)
+        # Any key lock before the row lock, as in ``erase``.
+        ensure_church_keys(conn, tenant_id, vault=vault, at=at)
+        # Shared row lock before reading the status (review F2): an erasure waits for this
+        # transaction, or this waits for the erasure and then sees ``erased``.
+        giver = _locked_giver(conn, tenant_id, giver_id, for_update=False)
         if giver.status is not GiverStatus.ACTIVE:
             raise Conflict("this giver cannot save a payment method")
-        if (
-            state.customer_ref is not None
-            and giver.processor_customer_ref is not None
-            and state.customer_ref != giver.processor_customer_ref
-        ):
+        # A method naming a customer must name this giver's, which must already be set
+        # (review F3): a giver with no customer yet cannot take another customer's card.
+        if state.customer_ref is not None and state.customer_ref != giver.processor_customer_ref:
             raise Conflict("that payment method belongs to another processor customer")
         status = (
             PaymentMethodStatus.ACTIVE
@@ -308,7 +358,6 @@ class Givers:
         )
         bank_name = None
         if state.bank_name is not None:
-            ensure_church_keys(conn, tenant_id, vault=vault, at=at)
             bank_name = seal(
                 state.bank_name.encode(),
                 tenant_id=tenant_id,
@@ -367,6 +416,18 @@ class Givers:
             ).fetchall()
             return _method(rows[0])
         return existing
+
+    def payment_method_by_ref(self, conn: Conn, processor_ref: str) -> PaymentMethodRecord | None:
+        try:
+            check_ref(processor_ref, "the payment method")
+        except InvalidInput:
+            return None  # no saved method has a reference of that shape
+        row = conn.execute(
+            "select id, giver_id, kind, processor_ref, card_brand, last4, funding, mandate_ref,"
+            " status from payment_methods where tenant_id = %s and processor_ref = %s",
+            (church_of(conn), processor_ref),
+        ).fetchone()
+        return None if row is None else _method(row)
 
     def get_payment_method(self, conn: Conn, method_id: PaymentMethodId) -> PaymentMethodRecord:
         row = conn.execute(

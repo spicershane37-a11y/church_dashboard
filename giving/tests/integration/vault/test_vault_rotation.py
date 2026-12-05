@@ -31,7 +31,7 @@ from giving.vault import (
 from giving.vault.keys import current_version, list_keys
 from giving.vault.rotation import INDEXED_COLUMNS, SEALED_COLUMNS, ColumnStatus
 from tests.fixtures.factories import giver_email, giver_name, insert_user, make_church
-from tests.integration.vault.support import ALLOW, FailingVault, bank_state, new_vault
+from tests.integration.vault.support import FailingVault, bank_state, new_vault, send_to
 
 VAULT = new_vault()
 API = Givers()
@@ -75,7 +75,9 @@ def _assert_nothing_lost(pool: Pool, church: Church) -> None:
     still found by email."""
     with tenant_tx(pool, church.tenant) as conn:
         for giver_id, (name, email) in church.people.items():
-            identity = API.read_identity(conn, giver_id, decision=ALLOW, vault=VAULT)
+            identity = API.read_identity(
+                conn, giver_id, decision=send_to(church.tenant, giver_id), vault=VAULT
+            )
             assert (identity.name, identity.email) == (name, email)
             found = API.find_by_email(conn, email=email, vault=VAULT)
             assert found is not None
@@ -180,7 +182,9 @@ def test_a_reseal_interrupted_at_any_point_resumes_with_nothing_lost(
         if not crashed:
             break
         crash_after += 1
-    assert crash_after >= 10  # 5 values, each opened and sealed again
+    # Each batch that finds work unwraps the old and the new key once (review F7): givers
+    # 2 + 1 values and banks 2, at 2 a batch, make three such batches.
+    assert crash_after == 6
 
 
 def test_a_rotation_twice_before_resealing_ends_on_the_newest_key(
@@ -242,7 +246,7 @@ def test_an_erasure_during_a_reseal_batch_is_not_undone(app_pool: Pool, clock: F
     assert racing.thread is not None
     racing.thread.join(10)
     with tenant_tx(app_pool, church.tenant) as conn, pytest.raises(NotFound):
-        API.read_identity(conn, giver_id, decision=ALLOW, vault=VAULT)
+        API.read_identity(conn, giver_id, decision=send_to(church.tenant, giver_id), vault=VAULT)
 
 
 # --- Index keys ---------------------------------------------------------------------------
@@ -276,7 +280,7 @@ def test_an_index_rotation_that_crashes_changes_nothing(app_pool: Pool, clock: F
         rotate_index_key(
             conn,
             church.tenant,
-            vault=FailingVault(VAULT, 2),
+            vault=FailingVault(VAULT, 1),
             reindexers=GIVER_REINDEXERS,
             at=clock.now(),
         )
