@@ -160,6 +160,7 @@ class TenantTransactions(Protocol):
     def __call__(self, tenant_id: TenantId) -> AbstractContextManager[Conn]: ...
 
 
+# VERIFY-WITH-STRIPE: 15 (Checkout fills in this template in the success address)
 CHECKOUT_SESSION_PLACEHOLDER: Final = "{CHECKOUT_SESSION_ID}"
 """The processor puts the page's id here in the success address (Stripe's template)."""
 
@@ -827,6 +828,7 @@ class CheckoutService:
             raise ProviderError("the processor returned another method")
         if state.kind is MethodKind.BANK and state.mandate_ref is None:
             # The mandate is on the checkout, not the method, with Stripe (contract-gaps 10).
+            # VERIFY-WITH-STRIPE: 13
             state = replace(state, mandate_ref=result.mandate_ref)
         return self._givers.save_payment_method(
             conn, schedule.giver_id, state, vault=self._vault, at=at
@@ -1386,6 +1388,7 @@ def _replayed(bound: BoundProvider, request: CheckoutRequest, key: str) -> str |
     """Ask again for the page a crashed start asked for, with the same key and request: the
     processor answers with the same page (its idempotency). ``None`` if it refuses: then no
     page ever reached the giver (``start`` had not returned), so the start is abandoned."""
+    # VERIFY-WITH-STRIPE: 5 (the same key and parameters return the first session)
     try:
         return _checked(bound.provider.create_checkout(request, idempotency_key=key)).checkout_ref
     except ProviderError:

@@ -1,5 +1,13 @@
 # P05 hand-back: Checkout flows (`checkout/`)
 
+> **Fix phase (2026-12-06).** This note describes Phase 1. The fix phase changed the API and
+> the flows: `start(tenant_id, ...)` and `expire_abandoned(tenant_id, ...)` open their own
+> transactions (the service is built with `pool=`), the money is recorded before the method
+> is saved, `complete_from_return` returns a `ReturnOutcome`, the set-up page is stored, and
+> the `# CONTRACT GAP:` work-arounds in section 3 are gone. Where this note and
+> `fix-checkout.md` differ, `fix-checkout.md` is current, including the wiring in its
+> section 6.
+
 Builder: one Claude Opus session, 2026-12-05, branch `worktree-agent-a484f0d1ff94f41ff`,
 built on `77ed73f` (the Phase 1 brief). Not pushed; no pull request.
 
