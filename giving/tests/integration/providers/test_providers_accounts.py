@@ -438,6 +438,21 @@ def test_another_churchs_account_is_not_found(world: World) -> None:
     assert world.audit.entries == []
 
 
+def test_a_church_id_that_is_not_the_transactions_finds_nothing(world: World) -> None:
+    """Row security alone would serve my row; the factory's own church filter refuses to
+    open my key under another church's name (and audit it there)."""
+    mine, theirs = make_church(world.pool, world.clock), make_church(world.pool, world.clock)
+    my_account = add(world, mine.tenant_id)
+    activate(world, mine.tenant_id, my_account)
+    world.audit.entries.clear()
+    with tenant_tx(world.pool, mine.tenant_id) as conn:
+        with pytest.raises(NotFound):
+            world.factory.provider_for_account(theirs.tenant_id, conn, my_account)
+        with pytest.raises(SwitchedOff):
+            world.factory.provider_for(theirs.tenant_id, conn)
+    assert world.audit.entries == []
+
+
 def test_a_stripe_account_becomes_a_stripe_provider_with_its_own_key(world: World) -> None:
     church = make_church(world.pool, world.clock)
     account_id = add(world, church.tenant_id, processor=ProcessorName.STRIPE)
