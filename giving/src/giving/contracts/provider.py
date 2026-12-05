@@ -908,3 +908,38 @@ class ProviderFactory(Protocol):
         replaced, and for reading an old gift's payment. Raises ``NotFound`` if the church
         has no such account. Never used to start a new charge."""
         ...
+
+
+class ProviderAccountsApi(Protocol):
+    """A church's processor accounts (P04, ``providers.accounts``): the only writer of
+    ``provider_accounts``, except the catch-up columns ``events_cursor`` and
+    ``events_caught_up_at``, which P07 moves. P01's settings screen and I1's command line
+    call it after ``decide`` allowed ``MANAGE_PROCESSOR``."""
+
+    def add_account(
+        self,
+        conn: Conn,
+        *,
+        processor: ProcessorName,
+        mode: ProviderMode,
+        api_key: str,
+        webhook_secret: str,
+        at: datetime,
+    ) -> ProviderAccountId:
+        """Seal and store a new ``pending`` account. Refuses (``InvalidInput``) any key that
+        ``classify_key`` does not call restricted, and a key whose mode differs from
+        ``mode``. The key and secret are never logged or returned."""
+        ...
+
+    def probe_and_activate(
+        self, conn: Conn, account_id: ProviderAccountId, *, at: datetime
+    ) -> Capabilities:
+        """Run ``probe_capabilities``, store the result, and make the account ``active``
+        (disabling the previous active one in the same transaction) only if
+        ``Capabilities.is_usable``; the database checks the same."""
+        ...
+
+    def disable_account(self, conn: Conn, account_id: ProviderAccountId, *, at: datetime) -> None:
+        """An active church must first be set ``pending`` (or have another account made
+        active in the same transaction); the database checks at commit."""
+        ...
