@@ -109,3 +109,31 @@ def test_a_signature_never_carries_over_to_another_body(body: bytes, other: byte
     else:
         with pytest.raises(WebhookRejected):
             signature.verify(other, headers, SECRET, now=NOW)
+
+
+def test_a_valid_signature_sent_twice_under_two_spellings_is_refused() -> None:
+    """R2 of the review: refused as ambiguous even when each copy would pass on its own."""
+    value = headers_at(NOW)["Stripe-Signature"]
+    signature.verify(BODY, {"stripe-signature": value}, SECRET, now=NOW)
+    with pytest.raises(WebhookRejected, match="ambiguous"):
+        signature.verify(
+            BODY, {"Stripe-Signature": value, "stripe-signature": value}, SECRET, now=NOW
+        )
+
+
+def test_a_body_too_large_is_refused_before_it_is_hashed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Review P04-20: the size is checked first, so a huge post costs no HMAC."""
+    big = b"x" * (signature.MAX_BODY + 1)
+    headers = headers_at(NOW, body=big)
+
+    def no_hashing(*_args: object) -> str:
+        raise AssertionError("the body was hashed")
+
+    monkeypatch.setattr(signature, "_mac", no_hashing)
+    with pytest.raises(WebhookRejected, match="too large"):
+        signature.verify(big, headers, SECRET, now=NOW)
+
+
+def test_a_body_of_the_largest_size_is_checked() -> None:
+    body = b"x" * signature.MAX_BODY
+    signature.verify(body, headers_at(NOW, body=body), SECRET, now=NOW)

@@ -8,7 +8,9 @@ Stripe signs each delivery with the endpoint's signing secret (``whsec_...``) an
 with one ``v1`` entry per active secret (two while a secret is being rolled). The check
 here is computed over the **exact raw bytes** received, compares in constant time, and
 refuses a timestamp more than ``TOLERANCE`` away from the injected clock in either
-direction (a replayed old message, or one dated in the future).
+direction (a replayed old message, or one dated in the future). A body larger than
+``MAX_BODY`` is refused **before** any hashing (review P04-20), and a signature header sent
+twice under different spellings is refused as ambiguous.
 
 There is no way to skip it: no flag, no "test mode" bypass. ``FakeProvider`` signs its
 events with ``sign`` and checks them with ``verify``, exactly as for Stripe.
@@ -32,6 +34,9 @@ SCHEME: Final = "v1"
 TOLERANCE: Final = timedelta(minutes=5)
 """Stripe's documented default tolerance for its own libraries."""
 
+MAX_BODY: Final = 1024 * 1024
+"""The largest webhook body we read (Stripe's events are a few kilobytes)."""
+
 _MAX_HEADER: Final = 4096
 
 
@@ -40,6 +45,8 @@ def _mac(secret: str, timestamp: int, raw_body: bytes) -> str:
     return hmac.new(secret.encode("utf-8"), message, hashlib.sha256).hexdigest()
 
 
+# VERIFY-WITH-STRIPE: 20 - the scheme: "t=..,v1=.." over "<t>." + raw body, HMAC-SHA256 with
+# the endpoint secret, several v1 entries while a secret rolls, five minutes tolerance.
 def sign(raw_body: bytes, secret: str, *, at: datetime) -> dict[str, str]:
     """The headers Stripe would send with ``raw_body`` signed at ``at``."""
     timestamp = int(at.timestamp())
@@ -83,6 +90,8 @@ def verify(
     with ``secret``. A missing secret refuses everything."""
     if not secret:
         raise WebhookRejected("this account has no webhook secret")
+    if len(raw_body) > MAX_BODY:
+        raise WebhookRejected("the event body is too large")
     header = header_value(headers, HEADER)
     if header is None or len(header) > _MAX_HEADER:
         raise WebhookRejected("missing or ambiguous signature header")
