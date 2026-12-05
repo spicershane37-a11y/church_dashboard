@@ -1,0 +1,67 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# Checks for the giving platform (giving/). Runs only when giving/ or this file changes.
+# Every action is pinned to a full commit hash (ENGINEERING-STANDARDS S20); the comment
+# after each hash is the release it was taken from. No secrets are used.
+name: giving
+
+on:
+  push:
+    paths:
+      - "giving/**"
+      - ".github/workflows/giving.yml"
+  pull_request:
+    paths:
+      - "giving/**"
+      - ".github/workflows/giving.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: giving-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: giving
+    services:
+      postgres:
+        # postgres:16, pinned by digest (looked up 2026-12-05).
+        image: postgres:16@sha256:ce81150802644ddfac1db4da9e63be6f2a3818aa6ee98a7a28838aeea65dc37a
+        env:
+          # A throwaway password for a throwaway test server that holds only fake data.
+          POSTGRES_PASSWORD: giving-ci-only
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      GIVING_TEST_DATABASE_URL: postgresql://postgres:giving-ci-only@localhost:5432/postgres
+      HYPOTHESIS_PROFILE: ci
+      PIP_DISABLE_PIP_VERSION_CHECK: "1"
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          # The lock files are resolved for 3.13; see giving/docs/dev/setup.md.
+          python-version: "3.13"
+
+      - name: Install the hash-locked dependencies
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install --require-hashes --no-deps \
+            -r requirements.txt -r requirements-dev.txt
+
+      - name: Run every check (BUILD.md 2.2)
+        run: scripts/check.sh

@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# Optional local hooks. They call the tools already locked in requirements-dev.txt through
+# the virtual environment, so pre-commit itself downloads nothing. pre-commit is not a
+# dependency of the project (decision D6 does not list it); install it yourself if you want
+# it, then from the repository root:
+#
+#   pre-commit install --config giving/.pre-commit-config.yaml
+#
+# The full set of checks is scripts/check.sh; these are the fast ones.
+repos:
+  - repo: local
+    hooks:
+      - id: giving-ruff
+        name: ruff check (giving)
+        entry: bash -c 'cd giving && .venv/bin/ruff check .'
+        language: system
+        files: ^giving/
+        pass_filenames: false
+      - id: giving-ruff-format
+        name: ruff format --check (giving)
+        entry: bash -c 'cd giving && .venv/bin/ruff format --check .'
+        language: system
+        files: ^giving/
+        pass_filenames: false
+      - id: giving-mypy
+        name: mypy --strict src (giving)
+        entry: bash -c 'cd giving && .venv/bin/mypy --strict src'
+        language: system
+        files: ^giving/src/
+        pass_filenames: false
