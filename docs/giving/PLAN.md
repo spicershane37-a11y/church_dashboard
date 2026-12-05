@@ -27,6 +27,9 @@ Shane's direction, 2026-12-05:
 | 2026-12-05 | The aim is to build it, prove it works, and hand it to the church. Once the church does not need Shane, he steps back. | Shane |
 | 2026-12-05 | Stripe is not assumed. Other processors are being compared on price and on whether they can keep the same safety rules: `docs/giving/PROCESSORS.md` (in progress). | Shane |
 
+| 2026-12-05 | **Two stages.** Stage one: Lakeland Family Church only, its own copy, Shane pays. Stage two, only if stage one works: offer it free to other churches. How (open source that each church runs itself, or a shared service run by a small nonprofit) is decided then, with an attorney. Shane wants nothing from it; the aim is that more of each gift reaches the church. | Shane |
+| 2026-12-05 | Build so stage two is not blocked: every record is tagged with its church from day one, so the same code can run as one copy per church or as a shared service. | Shane |
+
 What "Shane pays for hosting" and "hand it to them" mean for the design: the hosting account is set up so it
 can be handed over without rebuilding anything. Either it is opened in the church's name from the start with
 Shane's card on it, or it is opened by Shane and transferred at handover. The first is simpler and means the
