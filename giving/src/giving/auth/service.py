@@ -331,7 +331,7 @@ class AuthService:
                     )
             else:
                 user = repo.user_by_email_index(conn, tenant_id, request.email_bidx)
-                if user is not None and user.status is not UserStatus.DISABLED:
+                if user is not None:  # never a disabled one (the lookup leaves them out)
                     self._send_link(
                         conn, tenant_id, giver_id=None, user_id=user.id, vault=vault, at=at
                     )

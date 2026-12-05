@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from datetime import timedelta
 
+import psycopg
 import pytest
 
 from giving.auth import repo
@@ -220,24 +221,57 @@ def test_a_disabled_user_loses_every_session_and_link_and_cannot_sign_in(kit: Ki
     with tenant_tx(kit.pool, church.tenant_id) as conn:
         kit.auth.disable_user(conn, user.user_id, at=kit.now())
     assert kit.principal(church, user.session.token) is None
-    # The session and the link are revoked, not merely refused while the user is disabled:
-    # they stay dead if the user is made active again.
+    # The session and the link are revoked, not merely refused while the user is disabled.
     with tenant_tx(kit.pool, church.tenant_id) as conn:
-        conn.execute("update users set status = 'active' where id = %s", (user.user_id,))
         assert conn.execute(
             "select count(*) from sessions where user_id = %s and revoked_at is null",
             (user.user_id,),
         ).fetchone() == (0,)
-    assert kit.principal(church, user.session.token) is None
+        assert conn.execute(
+            "select count(*) from login_tokens where user_id = %s and used_at is null",
+            (user.user_id,),
+        ).fetchone() == (0,)
     with pytest.raises(NotFound):
         kit.redeem(church, unused_link, expect=SubjectKind.USER)
-    with tenant_tx(kit.pool, church.tenant_id) as conn:
-        conn.execute("update users set status = 'disabled' where id = %s", (user.user_id,))
+    # A disabled user is never brought back (lead decision; migration 0003).
+    with (
+        pytest.raises(psycopg.errors.RaiseException, match="never brought back"),
+        tenant_tx(kit.pool, church.tenant_id) as conn,
+    ):
+        conn.execute("update users set status = 'active' where id = %s", (user.user_id,))
     sent = len(kit.sent)
     kit.request_user_link(church, user.email)
     assert len(kit.sent) == sent
     with tenant_tx(kit.pool, church.tenant_id) as conn, pytest.raises(NotFound):
         kit.auth.disable_user(conn, kit.invite(kit.church())[0], at=kit.now())
+
+
+def test_inviting_a_disabled_users_address_again_makes_a_fresh_account(kit: Kit) -> None:
+    """Lead decision: a disabled user is never brought back; a new invitation creates a new
+    account (new id, no roles, its own sign-in), and the old one stays disabled."""
+    church = kit.church()
+    user = kit.signed_in_user(church)
+    with tenant_tx(kit.pool, church.tenant_id) as conn:
+        kit.auth.disable_user(conn, user.user_id, at=kit.now())
+    fresh, _ = kit.invite(church, email=user.email)
+    assert fresh != user.user_id
+    with tenant_tx(kit.pool, church.tenant_id) as conn:
+        rows = dict(conn.execute("select id, status from users where id in (%s, %s)",
+                                 (user.user_id, fresh)).fetchall())  # fmt: skip
+        held = conn.execute("select count(*) from user_roles where user_id = %s", (fresh,))
+        assert held.fetchone() == (0,)
+    assert rows == {user.user_id: "disabled", fresh: "invited"}
+    pending = kit.user_link_session(church, user.email)  # the link names the fresh account
+    secret = kit.enrol(church, pending.token)
+    assert kit.confirm(church, pending.token, kit.code(secret)) is not None
+    with tenant_tx(kit.pool, church.tenant_id) as conn:
+        statuses = dict(conn.execute("select id, status from users where id in (%s, %s)",
+                                     (user.user_id, fresh)).fetchall())  # fmt: skip
+    assert statuses == {user.user_id: "disabled", fresh: "active"}
+    with tenant_tx(kit.pool, church.tenant_id) as conn, pytest.raises(Conflict):
+        kit.auth.invite_user(
+            conn, email=user.email, name="Test Officer 501", vault=kit.vault, at=kit.now()
+        )  # the address is in use again, by the fresh account
 
 
 def test_a_disabled_user_with_a_live_session_row_is_still_refused(kit: Kit) -> None:

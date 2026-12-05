@@ -57,7 +57,17 @@ EXPECTED: dict[str, tuple[set[str], str | set[str]]] = {
     "audit_log": ({S}, set()),  # appended only by append_audit (decision 17)
     "outbox_emails": (
         {S, INS},
-        {"status", "tries", "last_error_code", "send_after", "sent_at", "params_sealed"},
+        # recipient_sealed: migration 0003 (wiped for an erased giver, or re-sealed; a
+        # trigger allows nothing else)
+        {
+            "status",
+            "tries",
+            "last_error_code",
+            "send_after",
+            "sent_at",
+            "params_sealed",
+            "recipient_sealed",
+        },
     ),
     "statements": ({S, INS}, {"sent_at", "delivery", "outbox_email_id"}),
     "rate_buckets_global": ({S, INS, U, D}, ALL_COLUMNS),
@@ -90,11 +100,13 @@ EXPECTED: dict[str, tuple[set[str], str | set[str]]] = {
     ),
     "totals_snapshots": ({S, INS}, set()),
     "totals_snapshot_cells": ({S, INS}, set()),
+    # migration 0003
+    "payout_pulls": ({S, INS}, set()),
 }
 
 APPEND_ONLY = {
     "gift_events", "adjustments", "audit_log", "month_signoffs", "authorizations",
-    "rate_check_payments", "totals_snapshots", "totals_snapshot_cells",
+    "rate_check_payments", "totals_snapshots", "totals_snapshot_cells", "payout_pulls",
 }  # fmt: skip
 
 

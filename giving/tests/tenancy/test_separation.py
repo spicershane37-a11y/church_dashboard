@@ -29,6 +29,8 @@ CHURCH_TABLES = {
     # migration 0002
     "sign_in_requests", "payout_status_changes", "rate_check_payments", "stuck_items",
     "totals_snapshots", "totals_snapshot_cells",
+    # migration 0003
+    "payout_pulls",
 }  # fmt: skip
 
 

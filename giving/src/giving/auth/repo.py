@@ -79,9 +79,11 @@ def _user(row: tuple[object, ...]) -> UserRow:
 
 
 def user_by_email_index(conn: Conn, tenant_id: TenantId, email_bidx: bytes) -> UserRow | None:
+    """The church's user with this email who is not disabled (at most one: migration 0003).
+    A disabled account is never brought back; inviting the address again makes a new one."""
     row = conn.execute(
         "select id, status, totp_secret_sealed, totp_last_step, totp_locked_until from users"
-        " where tenant_id = %s and email_bidx = %s",
+        " where tenant_id = %s and email_bidx = %s and status <> 'disabled'",
         (tenant_id, email_bidx),
     ).fetchone()
     return None if row is None else _user(row)
@@ -105,11 +107,13 @@ def insert_user(
     identity_sealed: bytes,
     at: datetime,
 ) -> UserId | None:
-    """A new ``invited`` user, or ``None`` if the church already has one with this email."""
+    """A new ``invited`` user, or ``None`` if the church already has one with this email that
+    is not disabled (a disabled one is never brought back: the new invitation is a fresh
+    account, migration 0003)."""
     row = conn.execute(
         "insert into users (tenant_id, email_bidx, email_bidx_key_version, identity_sealed,"
         " status, created_at, updated_at) values (%s, %s, %s, %s, 'invited', %s, %s)"
-        " on conflict (tenant_id, email_bidx) do nothing returning id",
+        " on conflict (tenant_id, email_bidx) where status <> 'disabled' do nothing returning id",
         (tenant_id, email_bidx, email_bidx_key_version, identity_sealed, at, at),
     ).fetchone()
     return None if row is None else UserId(row[0])

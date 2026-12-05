@@ -148,11 +148,15 @@ class AuthApi(Protocol):
     ) -> UserId:
         """A new ``invited`` church user (sealed identity, blind index under
         ``share_church_keys`` with ``blind_index_versioned``). ``Conflict`` for an address
-        already used in this church. The caller decided ``MANAGE_USERS`` and audits."""
+        already used in this church by a user who is not disabled. Inviting the address of a
+        disabled user makes a **fresh** account (new id, no roles); the disabled one stays
+        disabled for good (lead decision at the integration; migration 0003). The caller
+        decided ``MANAGE_USERS`` and audits."""
         ...
 
     def disable_user(self, conn: Conn, user_id: UserId, *, at: datetime) -> None:
-        """``disabled``; every session and unused link revoked. The caller audits."""
+        """``disabled`` for good (the database refuses any way back: invite again for a fresh
+        account); every session and unused link revoked. The caller audits."""
         ...
 
     def reset_authenticator(
