@@ -20,9 +20,9 @@ The rules, each also enforced by the database where it can be:
   or returned;
 * an account becomes ``active`` only when the probe proves it safe on every money route and
   able to take gifts **and** its mode matches the account's (the ``provider_accounts``
-  CHECKs); the probe's network calls are made before the account's row is locked, and the
-  row is re-checked under the lock afterwards (review P04-16, as far as the contract's
-  ``conn`` allows: see the hand-back);
+  CHECKs); the probe's network calls are made with no transaction open (R5): ``probe`` opens
+  the key in a short transaction of its own and commits, and ``activate_probed`` locks and
+  re-checks the row in the caller's transaction afterwards (review P04-16);
 * activating disables the church's previous active account in the same transaction (one
   active account per church, a unique index);
 * an active church keeps an active account (a deferred trigger, checked at commit);
@@ -34,9 +34,16 @@ from __future__ import annotations
 
 import json
 from datetime import datetime
+from typing import Final
 
 from giving.contracts.email import AlertCode, EnqueueEmail, Recipient, RecipientKind, TemplateKind
-from giving.contracts.provider import Capabilities, PaymentProvider, ProviderFactory
+from giving.contracts.provider import (
+    BoundProvider,
+    Capabilities,
+    PaymentProvider,
+    ProbedAccount,
+    ProviderFactory,
+)
 from giving.contracts.states import (
     ProcessorName,
     ProviderAccountStatus,
@@ -48,7 +55,8 @@ from giving.contracts.vault import KeyVault, SealFunction, SealPurpose
 from giving.core.clock import local_date
 from giving.core.errors import ConfigError, Conflict, InvalidInput, NotFound
 from giving.core.ids import ProviderAccountId, TenantId, new_uuid
-from giving.db.pool import Conn
+from giving.db.pool import Conn, Pool
+from giving.db.tx import tenant_tx
 from giving.providers.fake import FakeProvider
 from giving.providers.keys import check_api_key, check_webhook_secret
 from giving.providers.stripe_provider import StripeProvider, probed_account_ref
@@ -58,6 +66,8 @@ _PENDING = ProviderAccountStatus.PENDING.value
 _DISABLED = ProviderAccountStatus.DISABLED.value
 _SELECT = "select status, mode from provider_accounts where tenant_id = %s and id = %s"
 _SELECT_LOCKED = _SELECT + " for update"
+_PROOF: Final = object()
+"""Set only on a ``ProbedAccount`` this module made (``activate_probed`` checks it)."""
 
 
 def church_of(conn: Conn) -> TenantId:
@@ -162,24 +172,39 @@ class ProviderAccounts:
             (sealed, at, tenant_id, account_id),
         )
 
-    def probe_and_activate(
-        self, conn: Conn, account_id: ProviderAccountId, *, at: datetime
-    ) -> Capabilities:
+    def probe(
+        self, pool: Pool, tenant_id: TenantId, account_id: ProviderAccountId
+    ) -> ProbedAccount:
         """Only a ``pending`` account with its webhook secret is probed: an active one is
         replaced by adding and activating a new one, a disabled one stays disabled, and one
-        without a secret could not hear from the processor (``Conflict`` for each)."""
+        without a secret could not hear from the processor (``Conflict`` for each, before any
+        key is opened). The key is opened (and its opening audited) in a transaction of its
+        own, committed before the probe's network calls, which run with none open (R5)."""
+        with tenant_tx(pool, tenant_id) as conn:
+            self._require_status(conn, tenant_id, account_id, _PENDING, lock=False)
+            has_secret = conn.execute(
+                "select webhook_secret_sealed is not null from provider_accounts"
+                " where tenant_id = %s and id = %s",
+                (tenant_id, account_id),
+            ).fetchone()
+            if has_secret != (True,):
+                raise Conflict("set the account's webhook signing secret before activating it")
+            bound = self._factory.provider_for_account(tenant_id, conn, account_id)
+        capabilities, account_ref = _probe(bound)
+        return ProbedAccount(tenant_id, account_id, capabilities, account_ref, _PROOF)
+
+    def activate_probed(self, conn: Conn, probed: ProbedAccount, *, at: datetime) -> Capabilities:
+        """Store what ``probe`` found and activate the account if it is usable (contract).
+        The row is locked and its status checked again: it may have changed while the probe
+        ran with no transaction open."""
+        if probed.proof is not _PROOF:
+            raise InvalidInput("only a probe made by the providers package can activate")
         tenant_id = church_of(conn)
-        self._require_status(conn, tenant_id, account_id, _PENDING, lock=False)
-        has_secret = conn.execute(
-            "select webhook_secret_sealed is not null from provider_accounts"
-            " where tenant_id = %s and id = %s",
-            (tenant_id, account_id),
-        ).fetchone()
-        if has_secret != (True,):
-            raise Conflict("set the account's webhook signing secret before activating it")
-        capabilities, account_ref = self._probe(conn, tenant_id, account_id)
+        if probed.tenant_id != tenant_id:
+            raise InvalidInput("the probe was made for another church")
+        account_id, capabilities = probed.account_id, probed.capabilities
         mode = self._require_status(conn, tenant_id, account_id, _PENDING, lock=True)
-        self._store(conn, tenant_id, account_id, capabilities, account_ref, at)
+        self._store(conn, tenant_id, account_id, capabilities, probed.account_ref, at)
         if _usable(capabilities, mode):
             conn.execute(
                 "update provider_accounts set status = %s, updated_at = %s"
@@ -189,37 +214,28 @@ class ProviderAccounts:
             self._set_status(conn, tenant_id, account_id, _ACTIVE, at)
         return capabilities
 
-    def reprobe(self, conn: Conn, account_id: ProviderAccountId, *, at: datetime) -> Capabilities:
+    def reprobe(
+        self, pool: Pool, tenant_id: TenantId, account_id: ProviderAccountId, *, at: datetime
+    ) -> Capabilities:
         """Probe an ``active`` account again. If it is no longer usable it goes back to
         ``pending``, an active church goes ``pending`` with it (it has no active account
-        left), and the officers are alerted (``AlertCode.PROVIDER_KEY_UNSAFE``)."""
-        if self._tenancy is None or self._enqueue_email is None:
+        left), and the officers are alerted (``AlertCode.PROVIDER_KEY_UNSAFE``). Three steps,
+        as ``probe``: open the key and commit, probe with no transaction open, then record."""
+        tenancy, enqueue_email = self._tenancy, self._enqueue_email
+        if tenancy is None or enqueue_email is None:
             raise ConfigError("reprobe needs the tenancy and email packages")
-        tenant_id = church_of(conn)
-        self._require_status(conn, tenant_id, account_id, _ACTIVE, lock=False)
-        capabilities, account_ref = self._probe(conn, tenant_id, account_id)
-        mode = self._require_status(conn, tenant_id, account_id, _ACTIVE, lock=True)
-        if _usable(capabilities, mode):
+        with tenant_tx(pool, tenant_id) as conn:
+            self._require_status(conn, tenant_id, account_id, _ACTIVE, lock=False)
+            bound = self._factory.provider_for_account(tenant_id, conn, account_id)
+        capabilities, account_ref = _probe(bound)
+        with tenant_tx(pool, tenant_id) as conn:
+            mode = self._require_status(conn, tenant_id, account_id, _ACTIVE, lock=True)
+            if _usable(capabilities, mode):
+                self._store(conn, tenant_id, account_id, capabilities, account_ref, at)
+                return capabilities
+            self._set_status(conn, tenant_id, account_id, _PENDING, at)  # before: unsafe
             self._store(conn, tenant_id, account_id, capabilities, account_ref, at)
-            return capabilities
-        # Pending first: the database refuses an active account recorded as unsafe.
-        self._set_status(conn, tenant_id, account_id, _PENDING, at)
-        self._store(conn, tenant_id, account_id, capabilities, account_ref, at)
-        if self._tenancy.get_tenant(conn).status is TenantStatus.ACTIVE:
-            self._tenancy.set_status(conn, tenant_id, TenantStatus.PENDING, at=at)
-        zone = self._tenancy.get_settings(conn).time_zone
-        self._enqueue_email(
-            conn,
-            kind=TemplateKind.OFFICER_ALERT,
-            recipient=Recipient(RecipientKind.OFFICERS),
-            params={
-                "alert": AlertCode.PROVIDER_KEY_UNSAFE.value,
-                "subject_id": str(account_id),
-                "day": local_date(at, zone).isoformat(),
-            },
-            vault=self._vault,
-            at=at,
-        )
+            _stop_and_alert(conn, tenancy, enqueue_email, self._vault, tenant_id, account_id, at)
         return capabilities
 
     def disable_account(self, conn: Conn, account_id: ProviderAccountId, *, at: datetime) -> None:
@@ -237,15 +253,6 @@ class ProviderAccounts:
             text.encode("ascii"), tenant_id=tenant_id, purpose=purpose, vault=self._vault, conn=conn
         )
         return sealed.encode()
-
-    def _probe(
-        self, conn: Conn, tenant_id: TenantId, account_id: ProviderAccountId
-    ) -> tuple[Capabilities, str | None]:
-        """Open the key (audited by the factory) and probe it, with the account's row not
-        locked: the probe makes network calls."""
-        bound = self._factory.provider_for_account(tenant_id, conn, account_id)
-        capabilities = bound.provider.probe_capabilities()
-        return capabilities, account_ref_of(bound.provider)
 
     def _require_status(
         self,
@@ -295,6 +302,40 @@ class ProviderAccounts:
         if row is None:
             raise NotFound("no such processor account")
         return str(row[0]), ProviderMode(row[1])
+
+
+def _stop_and_alert(
+    conn: Conn,
+    tenancy: TenancyApi,
+    enqueue_email: EnqueueEmail,
+    vault: KeyVault,
+    tenant_id: TenantId,
+    account_id: ProviderAccountId,
+    at: datetime,
+) -> None:
+    """A key found unsafe: an active church goes ``pending`` (it has no active account
+    left) and its officers are told (``AlertCode.PROVIDER_KEY_UNSAFE``)."""
+    if tenancy.get_tenant(conn).status is TenantStatus.ACTIVE:
+        tenancy.set_status(conn, tenant_id, TenantStatus.PENDING, at=at)
+    zone = tenancy.get_settings(conn).time_zone
+    enqueue_email(
+        conn,
+        kind=TemplateKind.OFFICER_ALERT,
+        recipient=Recipient(RecipientKind.OFFICERS),
+        params={
+            "alert": AlertCode.PROVIDER_KEY_UNSAFE.value,
+            "subject_id": str(account_id),
+            "day": local_date(at, zone).isoformat(),
+        },
+        vault=vault,
+        at=at,
+    )
+
+
+def _probe(bound: BoundProvider) -> tuple[Capabilities, str | None]:
+    """Probe the bound key (network calls: never with a transaction open, R5)."""
+    capabilities = bound.provider.probe_capabilities()
+    return capabilities, account_ref_of(bound.provider)
 
 
 def _usable(capabilities: Capabilities, mode: ProviderMode) -> bool:

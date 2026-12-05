@@ -34,8 +34,6 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Final
 
-from psycopg import errors as pg
-
 from giving.contracts.audit import AuditFunction, JsonValue, SubjectRef
 from giving.contracts.authz import (
     Action,
@@ -57,9 +55,10 @@ from giving.contracts.states import ProcessorName, ProviderMode, TenantStatus
 from giving.contracts.tenancy import ACTIVATION_ACTION, TenancyApi, TenantSettings
 from giving.contracts.vault import KeyVault
 from giving.contracts.webhooks import WEBHOOK_PATH
-from giving.core.errors import Conflict, InvalidInput, NotFound, PermissionDenied
+from giving.core.errors import InvalidInput, NotFound, PermissionDenied
 from giving.core.ids import ProviderAccountId, TenantId
-from giving.db.pool import Conn
+from giving.db.pool import Conn, Pool
+from giving.db.tx import tenant_tx
 from giving.tenancy.rules import fee_rate_changes, known, policy_changes
 
 SWITCH_OFF_WORDING: Final = (
@@ -69,10 +68,6 @@ SWITCH_OFF_WORDING: Final = (
 )
 """What the switch screen says beside the church's off switch and "pause all recurring"
 (decision 35). The operator's global switch has the same effect on every church."""
-
-ACCOUNT_NOT_READY: Final = (
-    "this processor account cannot become active yet: store its webhook secret first"
-)
 
 
 @dataclass(frozen=True, slots=True)
@@ -258,29 +253,42 @@ class ChurchAdmin:
         self._processor_change(conn, actor, account_id, at, "webhook_secret_set")
 
     def activate_processor(
-        self, conn: Conn, actor: Principal, account_id: ProviderAccountId, *, at: datetime
+        self,
+        pool: Pool,
+        tenant_id: TenantId,
+        actor: Principal,
+        account_id: ProviderAccountId,
+        *,
+        at: datetime,
     ) -> ProcessorConnected:
         """Step 3: probe what the key can do and make the account active only if it is safe
         and can take gifts. An unsafe key is recorded as unusable and the church's active
-        account, if any, stays. Activating the church itself is ``set_church_status``."""
-        self._allow(conn, actor, Action.MANAGE_PROCESSOR, ResourceKind.PROCESSOR_ACCOUNT)
-        try:
-            with conn.transaction():
-                capabilities = self._accounts.probe_and_activate(conn, account_id, at=at)
-        except pg.CheckViolation as exc:
-            # Migration 0002: an active account needs its webhook secret (step 2).
-            raise Conflict(ACCOUNT_NOT_READY) from exc
-        outcome = ProcessorConnected(account_id, capabilities)
-        self._record(
-            conn,
-            actor,
-            "processor.connect",
-            "processor_account",
-            account_id,
-            at,
-            provider_account_id=str(account_id),
-            usable=outcome.active,
-        )
+        account, if any, stays. Activating the church itself is ``set_church_status``.
+
+        R5: no transaction is held while the processor is asked. ``decide`` is asked first in
+        a short transaction (a refused actor opens no key), P04 opens the key in its own and
+        probes with none open, then ``decide`` is asked again and the result is stored and
+        recorded together in a last transaction. ``tenant_id`` is the church whose screen
+        asked (the request's church), not the actor's: ``decide`` refuses an actor of another."""
+        with tenant_tx(pool, tenant_id) as conn:
+            self._allow(conn, actor, Action.MANAGE_PROCESSOR, ResourceKind.PROCESSOR_ACCOUNT)
+        # P04 refuses (Conflict) an account that is not pending or has no webhook secret yet
+        # (step 2), before any key is opened; that refusal reaches the screen as it is.
+        probed = self._accounts.probe(pool, tenant_id, account_id)
+        with tenant_tx(pool, tenant_id) as conn:
+            self._allow(conn, actor, Action.MANAGE_PROCESSOR, ResourceKind.PROCESSOR_ACCOUNT)
+            capabilities = self._accounts.activate_probed(conn, probed, at=at)
+            outcome = ProcessorConnected(account_id, capabilities)
+            self._record(
+                conn,
+                actor,
+                "processor.connect",
+                "processor_account",
+                account_id,
+                at,
+                provider_account_id=str(account_id),
+                usable=outcome.active,
+            )
         return outcome
 
     # --- Helpers -------------------------------------------------------------------------

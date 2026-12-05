@@ -28,7 +28,7 @@ from giving.contracts.authz import (
     Resource,
     Role,
 )
-from giving.contracts.provider import Capabilities, KeyKind, classify_key
+from giving.contracts.provider import Capabilities, KeyKind, ProbedAccount, classify_key
 from giving.contracts.settings import Features, FeeRate, FeeRates, Limits
 from giving.contracts.states import ProcessorName, ProviderMode, TenantStatus
 from giving.contracts.vault import KeyVault
@@ -74,13 +74,14 @@ class Decisions:
 class StrictAccounts:
     """``ProviderAccountsApi`` as its docstrings say, on real rows, with a scripted probe:
     ``add_account`` refuses a key that is not restricted or not of ``mode``;
-    ``set_webhook_secret`` only for a ``pending`` account, once; ``probe_and_activate`` only
-    a ``pending`` account, active only if usable (the database refuses an active account
-    without a webhook secret)."""
+    ``set_webhook_secret`` only for a ``pending`` account, once; ``probe`` only a ``pending``
+    account with its secret, in a transaction of its own; ``activate_probed`` only its own
+    probe's result, for a still ``pending`` account, active only if usable."""
 
     def __init__(self) -> None:
         self.probe_result: Capabilities = SAFE_CAPABILITIES
         self.keys_seen: list[str] = []
+        self.proof = object()
 
     def add_account(
         self,
@@ -128,20 +129,35 @@ class StrictAccounts:
         if changed != 1:
             raise Conflict("the secret is set once, on a pending account")
 
-    def reprobe(self, conn: Conn, account_id: ProviderAccountId, *, at: datetime) -> Capabilities:
+    def reprobe(
+        self, pool: Pool, tenant_id: TenantId, account_id: ProviderAccountId, *, at: datetime
+    ) -> Capabilities:
         raise NotImplementedError
 
-    def probe_and_activate(
-        self, conn: Conn, account_id: ProviderAccountId, *, at: datetime
-    ) -> Capabilities:
-        caps = self.probe_result
-        row = conn.execute(
-            "select status from provider_accounts where id = %s", (account_id,)
-        ).fetchone()
+    def probe(
+        self, pool: Pool, tenant_id: TenantId, account_id: ProviderAccountId
+    ) -> ProbedAccount:
+        with tenant_tx(pool, tenant_id) as conn:
+            row = conn.execute(
+                "select status, webhook_secret_sealed is not null from provider_accounts"
+                " where id = %s",
+                (account_id,),
+            ).fetchone()
         if row is None:
             raise NotFound("no such processor account")
-        if row[0] != "pending":
-            raise Conflict("only a pending account is probed")
+        if row[0] != "pending" or not row[1]:
+            raise Conflict("only a pending account with its webhook signing secret is probed")
+        return ProbedAccount(tenant_id, account_id, self.probe_result, None, self.proof)
+
+    def activate_probed(self, conn: Conn, probed: ProbedAccount, *, at: datetime) -> Capabilities:
+        if probed.proof is not self.proof:
+            raise InvalidInput("not a probe of this package")
+        caps, account_id = probed.capabilities, probed.account_id
+        row = conn.execute(
+            "select status from provider_accounts where id = %s for update", (account_id,)
+        ).fetchone()
+        if row is None or row[0] != "pending":
+            raise Conflict("only a pending account is activated")
         conn.execute(
             "update provider_accounts set capabilities = %s, capabilities_probed_at = %s,"
             " status = %s, updated_at = %s where id = %s",
@@ -347,10 +363,11 @@ def test_a_refused_change_changes_nothing_and_records_nothing(
         lambda conn: admin.set_processor_webhook_secret(
             conn, actor, pending, webhook_secret=webhook_secret(1), at=clock.now()
         ),
-        lambda conn: admin.activate_processor(conn, actor, pending, at=clock.now()),
     ):
         with pytest.raises(error), tenant_tx(app_pool, church.tenant_id) as conn:
             call(conn)
+    with pytest.raises(error):
+        admin.activate_processor(app_pool, church.tenant_id, actor, pending, at=clock.now())
     assert limits_of(app_pool, church.tenant_id) == Limits()
     assert audit.entries == []
     assert accounts.keys_seen == []
@@ -515,7 +532,8 @@ def test_activation_without_an_officer_or_keys_gives_the_plain_reason(
         admin.set_processor_webhook_secret(
             conn, actor, added.account_id, webhook_secret=webhook_secret(5), at=clock.now()
         )
-        admin.activate_processor(conn, actor, added.account_id, at=clock.now())
+    admin.activate_processor(app_pool, church.tenant_id, actor, added.account_id, at=clock.now())
+    with tenant_tx(app_pool, church.tenant_id) as conn:
         if missing == "officer":
             prepare_for_activation(conn, church.tenant_id, clock)
             conn.execute("update users set status = 'disabled'")
@@ -581,8 +599,10 @@ def test_connecting_a_safe_key_in_three_steps_then_activating_the_church(
         admin.set_processor_webhook_secret(
             conn, actor, added.account_id, webhook_secret=webhook_secret(2), at=clock.now()
         )
+    outcome = admin.activate_processor(
+        app_pool, church.tenant_id, actor, added.account_id, at=clock.now()
+    )
     with tenant_tx(app_pool, church.tenant_id) as conn:
-        outcome = admin.activate_processor(conn, actor, added.account_id, at=clock.now())
         prepare_for_activation(conn, church.tenant_id, clock)
         admin.set_church_status(conn, actor, TenantStatus.ACTIVE, at=clock.now())
         assert Tenancy().get_tenant(conn).status is TenantStatus.ACTIVE
@@ -612,7 +632,9 @@ def test_connecting_a_safe_key_in_three_steps_then_activating_the_church(
         ),
     ]
     assert [action for action, _ in decisions.decided] == [
-        *[Action.MANAGE_PROCESSOR] * 3,
+        # add, secret, and activation asks twice: before the key is opened and again in the
+        # transaction that stores the probe's result (R5: none is open during the probe).
+        *[Action.MANAGE_PROCESSOR] * 4,
         Action.MANAGE_SETTINGS,
     ]
 
@@ -639,7 +661,9 @@ def test_an_unsafe_key_is_recorded_and_the_church_cannot_activate(
         admin.set_processor_webhook_secret(
             conn, actor, added.account_id, webhook_secret=webhook_secret(3), at=clock.now()
         )
-        outcome = admin.activate_processor(conn, actor, added.account_id, at=clock.now())
+    outcome = admin.activate_processor(
+        app_pool, church.tenant_id, actor, added.account_id, at=clock.now()
+    )
     assert not outcome.active
     assert entries(audit)[-1][2] == (
         f'{{"provider_account_id":"{added.account_id}","usable":false}}'
@@ -652,8 +676,8 @@ def test_an_unsafe_key_is_recorded_and_the_church_cannot_activate(
 def test_an_account_cannot_be_activated_before_its_webhook_secret(
     app_pool: Pool, clock: FakeClock, admin: ChurchAdmin, audit: StrictAudit
 ) -> None:
-    """The database refuses an active account without a secret (migration 0002); the
-    screen says what to do, and the transaction goes on (the refusal ran in a savepoint)."""
+    """An account without its webhook secret is refused before any key is opened (P04's
+    ``probe``; the database refuses it too, migration 0002); the screen says what to do."""
     church = make_church(app_pool, clock)
     actor = officer(church.tenant_id)
     with tenant_tx(app_pool, church.tenant_id) as conn:
@@ -665,12 +689,17 @@ def test_an_account_cannot_be_activated_before_its_webhook_secret(
             api_key=restricted_key(8),
             at=clock.now(),
         )
-        with pytest.raises(Conflict, match="store its webhook secret first"):
-            admin.activate_processor(conn, actor, added.account_id, at=clock.now())
+    with pytest.raises(Conflict, match="webhook signing secret"):
+        admin.activate_processor(
+            app_pool, church.tenant_id, actor, added.account_id, at=clock.now()
+        )
+    with tenant_tx(app_pool, church.tenant_id) as conn:
         admin.set_processor_webhook_secret(
             conn, actor, added.account_id, webhook_secret=webhook_secret(8), at=clock.now()
         )
-        assert admin.activate_processor(conn, actor, added.account_id, at=clock.now()).active
+    assert admin.activate_processor(
+        app_pool, church.tenant_id, actor, added.account_id, at=clock.now()
+    ).active
     assert [action for action, _, _ in entries(audit)] == [
         "manage_processor",
         "manage_processor",

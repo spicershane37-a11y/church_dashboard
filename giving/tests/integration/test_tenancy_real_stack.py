@@ -12,16 +12,13 @@ import pytest
 from giving.contracts.authz import Action, ChurchPolicy, Role
 from giving.contracts.settings import FeeRate, FeeRates
 from giving.contracts.states import ProcessorName, ProviderMode, TenantStatus
-from giving.contracts.tenancy import FirstChurchKeys
 from giving.contracts.vault import SealPurpose
 from giving.core.errors import Conflict, InvalidInput
-from giving.core.ids import TenantId
 from giving.core.money import BasisPoints, Cents
 from giving.db import service_tx, tenant_tx
 from giving.db.pool import Conn
 from giving.tenancy import Tenancy
-from giving.vault import LocalKeyVault, open_sealed, seal
-from giving.vault.crypto import new_data_key
+from giving.vault import first_church_keys, open_sealed, seal
 from tests.fixtures.factories import (
     church_name,
     church_profile,
@@ -101,17 +98,10 @@ def test_stepping_back_and_activating_again_is_logged(real_stack: RealStack) -> 
         )
         stack.church_admin.set_church_status(conn, actor, TenantStatus.ACTIVE, at=stack.clock.now())
         assert [entry for entry in logged(conn) if entry[0] == "church.status"] == [
+            ("church.status", {"from_status": "pending", "to_status": "active"}),  # ready_church
             ("church.status", {"from_status": "active", "to_status": "pending"}),
             ("church.status", {"from_status": "pending", "to_status": "active"}),
         ]
-
-
-def first_keys_from(vault: LocalKeyVault) -> FirstChurchKeys:
-    def make(tenant_id: TenantId) -> tuple[str, int, bytes, bytes]:
-        seal_key, index_key = (vault.wrap(new_data_key(), tenant_id) for _ in range(2))
-        return seal_key.kek_id, seal_key.kek_version, seal_key.blob, index_key.blob
-
-    return make
 
 
 def test_a_church_set_up_with_its_first_keys_from_create_church_goes_live(
@@ -120,7 +110,7 @@ def test_a_church_set_up_with_its_first_keys_from_create_church_goes_live(
     """Decision 26: the keys ``create_church`` makes are the ones the real vault, sealing and
     processor accounts use; no ``ensure_church_keys`` step is needed before activation."""
     stack, clock = real_stack, real_stack.clock
-    tenancy = Tenancy(first_keys_from(stack.vault))
+    tenancy = Tenancy(first_church_keys(stack.vault))  # P02's, as the stack wires it
     n = next_church_number()
     with service_tx(stack.pool) as conn:
         tenant_id = tenancy.create_church(
@@ -142,7 +132,9 @@ def test_a_church_set_up_with_its_first_keys_from_create_church_goes_live(
             webhook_secret=webhook_secret(n),
             at=clock.now(),
         )
-        stack.accounts.probe_and_activate(conn, account_id, at=clock.now())
+    probed = stack.accounts.probe(stack.pool, tenant_id, account_id)
+    with tenant_tx(stack.pool, tenant_id) as conn:
+        stack.accounts.activate_probed(conn, probed, at=clock.now())
         church = ReadyChurch(tenant_id, f"test-church-{n:03d}", account_id, officer)
         stack.church_admin.set_church_status(
             conn, church.officer_principal(), TenantStatus.ACTIVE, at=clock.now()
@@ -165,7 +157,6 @@ def test_a_church_set_up_with_its_first_keys_from_create_church_goes_live(
     assert opened == b"test"
 
 
-@pytest.mark.xfail(strict=True, reason="needs providers fix (set_webhook_secret, contract-gaps 14)")
 def test_connecting_a_processor_in_three_steps_through_the_real_accounts(
     real_stack: RealStack,
 ) -> None:
@@ -183,15 +174,23 @@ def test_connecting_a_processor_in_three_steps_through_the_real_accounts(
             at=stack.clock.now(),
         )
     assert added.webhook_path == f"/hooks/{church.tenant_id}/{added.account_id}"
-    with pytest.raises(Conflict), tenant_tx(stack.pool, church.tenant_id) as conn:
-        stack.church_admin.activate_processor(conn, actor, added.account_id, at=stack.clock.now())
+    with pytest.raises(Conflict):
+        stack.church_admin.activate_processor(
+            stack.pool, church.tenant_id, actor, added.account_id, at=stack.clock.now()
+        )
     with tenant_tx(stack.pool, church.tenant_id) as conn:
         stack.church_admin.set_processor_webhook_secret(
             conn, actor, added.account_id, webhook_secret=webhook_secret(n), at=stack.clock.now()
         )
-        outcome = stack.church_admin.activate_processor(
-            conn, actor, added.account_id, at=stack.clock.now()
-        )
+    outcome = stack.church_admin.activate_processor(
+        stack.pool, church.tenant_id, actor, added.account_id, at=stack.clock.now()
+    )
+    with tenant_tx(stack.pool, church.tenant_id) as conn:
         actions = [action for action, _ in logged(conn)]
     assert outcome.active
-    assert actions[-3:] == ["manage_processor", "manage_processor", "processor.connect"]
+    assert actions[-4:] == [
+        "manage_processor",
+        "manage_processor",
+        "provider.key_opened",
+        "processor.connect",
+    ]

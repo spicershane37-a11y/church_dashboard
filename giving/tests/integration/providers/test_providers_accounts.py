@@ -20,6 +20,7 @@ from giving.contracts.provider import (
     Capabilities,
     KeyKind,
     MethodKind,
+    ProbedAccount,
     SavedChargeRequest,
     WebhookRejected,
 )
@@ -27,7 +28,7 @@ from giving.contracts.states import ProcessorName, ProviderMode, TenantStatus
 from giving.contracts.vault import Sealed, SealPurpose
 from giving.core.clock import FakeClock
 from giving.core.errors import ConfigError, Conflict, InvalidInput, NotFound, SwitchedOff
-from giving.core.ids import ProviderAccountId, TenantId, UserId, new_uuid
+from giving.core.ids import ProviderAccountId, TenantId, new_uuid
 from giving.core.money import Cents
 from giving.db.pool import Pool
 from giving.db.tx import service_tx, tenant_tx
@@ -140,8 +141,10 @@ def row(world: World, tenant_id: TenantId, account_id: ProviderAccountId) -> dic
 
 
 def activate(world: World, tenant_id: TenantId, account_id: ProviderAccountId) -> Capabilities:
+    """Probe (no transaction open, R5), then store and activate in the church's transaction."""
+    probed = world.accounts.probe(world.pool, tenant_id, account_id)
     with tenant_tx(world.pool, tenant_id) as conn:
-        return world.accounts.probe_and_activate(conn, account_id, at=world.clock.now())
+        return world.accounts.activate_probed(conn, probed, at=world.clock.now())
 
 
 def audit_rows(world: World, tenant_id: TenantId) -> list[dict[str, Any]]:
@@ -350,6 +353,77 @@ def test_the_probed_account_id_is_stored(world: World) -> None:
     assert row(world, tenant_id, account_id)["account_ref"] == expected
 
 
+def _open_transactions(world: World) -> int:
+    """How many of the program's connections sit inside a transaction right now."""
+    with world.pool.connection() as other:
+        row = other.execute(
+            "select count(*) from pg_stat_activity where datname = current_database()"
+            " and usename = 'giving_app' and state like 'idle in transaction%'"
+        ).fetchone()
+    assert row is not None
+    return int(row[0])
+
+
+def test_no_transaction_is_open_while_the_key_is_probed(world: World) -> None:
+    """R5 (review P04-16): the key is opened in a committed transaction of its own, the
+    processor is asked with none open, and the answer is stored afterwards."""
+    tenant_id = new_church(world)
+    account_id = add(world, tenant_id)
+    fake = fake_of(world, tenant_id, account_id)
+    probe = fake.probe_capabilities
+    seen: list[int] = []
+
+    def probe_and_look() -> Capabilities:
+        seen.append(_open_transactions(world))
+        return probe()
+
+    fake.probe_capabilities = probe_and_look  # type: ignore[method-assign]
+    activate(world, tenant_id, account_id)
+    assert seen == [0]
+    assert len(key_openings(world, tenant_id)) == 1  # committed before the probe
+
+
+def test_no_transaction_is_open_while_a_key_is_probed_again(world: World) -> None:
+    church = ready_church(world.stack)
+    fake = world.stack.fakes.get(church.tenant_id, church.account_id)
+    probe = fake.probe_capabilities
+    seen: list[int] = []
+
+    def probe_and_look() -> Capabilities:
+        seen.append(_open_transactions(world))
+        return probe()
+
+    fake.probe_capabilities = probe_and_look  # type: ignore[method-assign]
+    world.accounts.reprobe(world.pool, church.tenant_id, church.account_id, at=world.clock.now())
+    assert seen == [0]
+
+
+def test_only_a_probe_made_by_the_package_activates(world: World) -> None:
+    """A hand-made "safe" result, or one probed for another church, is refused."""
+    tenant_id = new_church(world)
+    account_id = add(world, tenant_id)
+    forged = ProbedAccount(tenant_id, account_id, safe_capabilities(), None)
+    with tenant_tx(world.pool, tenant_id) as conn, pytest.raises(InvalidInput):
+        world.accounts.activate_probed(conn, forged, at=world.clock.now())
+    probed = world.accounts.probe(world.pool, tenant_id, account_id)
+    other = new_church(world)
+    with tenant_tx(world.pool, other) as conn, pytest.raises(InvalidInput):
+        world.accounts.activate_probed(conn, probed, at=world.clock.now())
+    assert row(world, tenant_id, account_id)["status"] == "pending"
+
+
+def test_an_account_changed_while_it_was_probed_is_not_activated(world: World) -> None:
+    """The row is re-checked under its lock after the probe (no transaction was open)."""
+    tenant_id = new_church(world)
+    account_id = add(world, tenant_id)
+    probed = world.accounts.probe(world.pool, tenant_id, account_id)
+    with tenant_tx(world.pool, tenant_id) as conn:
+        world.accounts.disable_account(conn, account_id, at=world.clock.now())
+    with tenant_tx(world.pool, tenant_id) as conn, pytest.raises(Conflict):
+        world.accounts.activate_probed(conn, probed, at=world.clock.now())
+    assert row(world, tenant_id, account_id)["status"] == "disabled"
+
+
 def test_the_probe_runs_with_the_account_row_unlocked(world: World) -> None:
     """Review P04-16: the probe's network calls happen before the row is locked (the lock is
     taken afterwards, and the status checked again under it)."""
@@ -470,24 +544,6 @@ def stripe_safe_answers(account: str) -> list[tuple[str, Any, int]]:
     ]
 
 
-def officer_with_an_address(world: World, tenant_id: TenantId, officer: UserId) -> None:
-    """``ready_church`` makes its officer with placeholder sealed bytes (a fixture insert,
-    FIX-PHASE(tenancy) in ``real_stack``), which P11's real outbox cannot open to send an
-    alert. Seal a real (fake) identity for that officer, as P09 would."""
-    identity = json.dumps({"name": "Test Officer", "email": "officer001@example.test"})
-    with tenant_tx(world.pool, tenant_id) as conn:
-        sealed = seal(
-            identity.encode(),
-            tenant_id=tenant_id,
-            purpose=SealPurpose.USER_IDENTITY,
-            vault=world.stack.vault,
-            conn=conn,
-        )
-        conn.execute(
-            "update users set identity_sealed = %s where id = %s", (sealed.encode(), officer)
-        )
-
-
 def church_status(world: World, tenant_id: TenantId) -> TenantStatus:
     with service_tx(world.pool) as conn:
         found = conn.execute("select status from tenants where id = %s", (tenant_id,)).fetchone()
@@ -521,8 +577,9 @@ def test_a_safe_stripe_key_is_activated_and_its_account_id_kept(world: World) ->
 def test_a_reprobe_of_a_still_safe_key_changes_nothing_but_the_record(world: World) -> None:
     church = ready_church(world.stack)
     world.clock.advance(timedelta(days=1))
-    with tenant_tx(world.pool, church.tenant_id) as conn:
-        caps = world.accounts.reprobe(conn, church.account_id, at=world.clock.now())
+    caps = world.accounts.reprobe(
+        world.pool, church.tenant_id, church.account_id, at=world.clock.now()
+    )
     assert caps.is_usable()
     stored = row(world, church.tenant_id, church.account_id)
     assert (stored["status"], stored["capabilities_probed_at"]) == ("active", world.clock.now())
@@ -535,11 +592,11 @@ def test_a_reprobe_that_finds_a_key_grown_unsafe_stops_the_church_and_alerts(
     world: World,
 ) -> None:
     church = ready_church(world.stack)
-    officer_with_an_address(world, church.tenant_id, church.officer)
     fake = world.stack.fakes.get(church.tenant_id, church.account_id)
     fake.set_capabilities(replace(safe_capabilities(), can_refund=True))
-    with tenant_tx(world.pool, church.tenant_id) as conn:
-        caps = world.accounts.reprobe(conn, church.account_id, at=world.clock.now())
+    caps = world.accounts.reprobe(
+        world.pool, church.tenant_id, church.account_id, at=world.clock.now()
+    )
     assert caps.can_refund
     stored = row(world, church.tenant_id, church.account_id)
     assert stored["status"] == "pending"
@@ -562,23 +619,22 @@ def test_a_reprobe_of_a_pending_church_leaves_its_status(world: World) -> None:
     fake_of(world, tenant_id, account_id).set_capabilities(
         replace(safe_capabilities(), refused_routes=frozenset())
     )
-    with tenant_tx(world.pool, tenant_id) as conn:
-        world.accounts.reprobe(conn, account_id, at=world.clock.now())
+    world.accounts.reprobe(world.pool, tenant_id, account_id, at=world.clock.now())
     assert row(world, tenant_id, account_id)["status"] == "pending"
 
 
 def test_only_an_active_account_is_reprobed(world: World) -> None:
     tenant_id = new_church(world)
     account_id = add(world, tenant_id)
-    with tenant_tx(world.pool, tenant_id) as conn, pytest.raises(Conflict):
-        world.accounts.reprobe(conn, account_id, at=world.clock.now())
+    with pytest.raises(Conflict):
+        world.accounts.reprobe(world.pool, tenant_id, account_id, at=world.clock.now())
 
 
 def test_a_reprobe_needs_the_tenancy_and_email_packages(world: World) -> None:
     church = ready_church(world.stack)
     bare = ProviderAccounts(vault=world.stack.vault, seal=seal, factory=world.factory)
-    with tenant_tx(world.pool, church.tenant_id) as conn, pytest.raises(ConfigError):
-        bare.reprobe(conn, church.account_id, at=world.clock.now())
+    with pytest.raises(ConfigError):
+        bare.reprobe(world.pool, church.tenant_id, church.account_id, at=world.clock.now())
 
 
 # --- Disabling -----------------------------------------------------------------------------------

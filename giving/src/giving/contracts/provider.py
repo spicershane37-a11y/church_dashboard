@@ -46,7 +46,7 @@ from giving.core.ids import ProviderAccountId, TenantId
 from giving.core.money import Cents, SignedCents
 
 if TYPE_CHECKING:
-    from giving.db.pool import Conn
+    from giving.db.pool import Conn, Pool
 
 Currency = Literal["usd"]
 
@@ -1016,6 +1016,19 @@ class BoundProvider:
     provider: PaymentProvider
 
 
+@dataclass(frozen=True, slots=True)
+class ProbedAccount:
+    """What ``ProviderAccountsApi.probe`` found, for ``activate_probed`` (R5: the probe runs
+    with no transaction open, between the two). ``proof`` is set only by the providers
+    package, so a hand-made "safe" result is refused."""
+
+    tenant_id: TenantId
+    account_id: ProviderAccountId
+    capabilities: Capabilities
+    account_ref: str | None
+    proof: object = field(default=None, repr=False, compare=False)
+
+
 class ProviderFactory(Protocol):
     """Builds ``PaymentProvider`` objects for a church. Implemented by P04
     (``providers.factory``), constructed once at start-up with the ``KeyVault``, the
@@ -1091,21 +1104,33 @@ class ProviderAccountsApi(Protocol):
         refuses an ``active`` account without one (migration 0002)."""
         ...
 
-    def reprobe(self, conn: Conn, account_id: ProviderAccountId, *, at: datetime) -> Capabilities:
-        """Probe an ``active`` account again (daily and at start-up; review P04-6). If it is
-        no longer safe the account is set ``pending``, the church ``pending`` too, and the
-        officers alerted (``AlertCode.PROVIDER_KEY_UNSAFE``). The probe runs with no
-        transaction open (R5)."""
+    def probe(
+        self, pool: Pool, tenant_id: TenantId, account_id: ProviderAccountId
+    ) -> ProbedAccount:
+        """Step one of activating a ``pending`` account (R5, review P04-16): in a short
+        ``tenant_tx`` of its own, check the account is ``pending`` with its webhook secret
+        (``Conflict`` otherwise, before any key is opened), open its key (the factory's audit
+        entry is committed with it), then run ``probe_capabilities`` with **no transaction
+        open**. Nothing about the account is stored; ``activate_probed`` does that."""
         ...
 
-    def probe_and_activate(
-        self, conn: Conn, account_id: ProviderAccountId, *, at: datetime
-    ) -> Capabilities:
-        """Run ``probe_capabilities``, store the result (and the probed ``account_ref``), and
+    def activate_probed(self, conn: Conn, probed: ProbedAccount, *, at: datetime) -> Capabilities:
+        """Step two, in the caller's ``tenant_tx`` of the same church: lock the account, check
+        it is still ``pending``, store the probe's result (and the probed ``account_ref``), and
         make the account ``active`` (disabling the previous active one in the same
-        transaction) only if ``Capabilities.is_usable``; the database checks the same.
-        ``credential_version`` stays 1: one restricted key per account (decision D36). The
-        probe's network calls run with no transaction open (R5, review P04-16)."""
+        transaction) only if ``Capabilities.is_usable`` and the mode matches; the database
+        checks the same. Refuses (``InvalidInput``) a ``ProbedAccount`` that ``probe`` did not
+        make, or one for another church. ``credential_version`` stays 1: one restricted key
+        per account (decision D36)."""
+        ...
+
+    def reprobe(
+        self, pool: Pool, tenant_id: TenantId, account_id: ProviderAccountId, *, at: datetime
+    ) -> Capabilities:
+        """Probe an ``active`` account again (daily and at start-up; review P04-6), with its
+        own transactions and none open during the probe (R5). If it is no longer safe the
+        account is set ``pending``, the church ``pending`` too, and the officers alerted
+        (``AlertCode.PROVIDER_KEY_UNSAFE``)."""
         ...
 
     def disable_account(self, conn: Conn, account_id: ProviderAccountId, *, at: datetime) -> None:
