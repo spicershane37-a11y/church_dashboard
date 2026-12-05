@@ -36,6 +36,54 @@ Nothing has been released yet.
   charge twice (to be checked against Stripe's real test mode).
 - Python 3.13.
 
+### Changed after the Phase 1 reviews (fix phase and integration)
+
+- Churches: a new church gets its data keys when it is made; jobs keep visiting suspended
+  and closed churches, and skip a new church that was never active (it still gets its email);
+  the settings log shows what a policy or fee change did; the time zone is fixed once a gift
+  has succeeded; connecting a processor is three steps, and the key is probed with no
+  database transaction held open. Widening who may see names needs a second officer, and
+  every change to who may see what is told to the officers.
+- Givers: a name is opened only with a decision made for that giver; erasing a giver removes
+  their saved methods and wipes their address from emails not yet sent; a card of another
+  processor customer is refused; each giver has one processor customer, made before their
+  first page; key rotation skips values that will not open and never overwrites a concurrent
+  change; a new master key can re-wrap a church's keys; every sealed column can now be
+  re-sealed under a new key, deposit notes and email addresses included.
+- Ledger: gifts are dated by the processor's time; a payment of another amount, another live
+  payment, a second attempt after money, a second checkout page and corrections beyond the
+  gift are refused; a payment that needed the giver and went through late is recorded; an
+  officer can settle an unknown charge; a run can never overwrite what the resolver found;
+  totals come from a recorded-time breakdown.
+- Providers: the key probe tries every money route; events Stripe sends about objects
+  without an id no longer break webhooks or catch-up; the test processor behaves like Stripe
+  in the cases the reviews found.
+- Checkout records a payment before saving the giver's method and alerts the officers if the
+  method cannot be saved; starting a gift no longer holds a database transaction open while
+  the processor is asked; the hourly sweep handles each page separately and sets aside one
+  that keeps failing; repeating gifts refuse wording that differs from what the giver was
+  shown. The card and bank permissions both say a failed gift may be tried again within
+  10 days of its due date (DRAFT wording).
+- Scheduler: runs only for the church's today; a charge whose result was lost is never
+  charged again; retries expire 10 days after the due date; skipped gifts are told to the
+  giver and the officers.
+- Webhooks: the signature is checked before any key is opened; events we do not act on are
+  recorded as skipped; one stuck event or account no longer stops catch-up; late failures go
+  through the scheduler's rules only; every failed event is alerted.
+- Deposits: officers can acknowledge processor lines and reopened payouts, with a sealed note
+  and an audit entry; a payout that fails after its month is signed reopens the question;
+  a month is signed only after a complete payout pull, even a month with no payout.
+- Sign-in: confirming a code replaces the session; five wrong codes lock a user for 15
+  minutes and tell the officers; asking for a link does the same work for any address; a
+  lost authenticator can be reset by another officer; a disabled user is never brought back,
+  and inviting the address again makes a new account.
+- Totals come only from published snapshots; deposits are shown by fund; every showing read
+  and every refusal is logged before anything is shown; steward grants wait a day and alert
+  officers.
+- Statements wait for bank gifts to settle, are corrected while queued, and are never sent
+  twice or abandoned; one failing email no longer stops the others; officers' emails show the
+  record check; an alert to a church with no officer goes to its contact address.
+
 ### Being phased out
 
 Nothing yet.

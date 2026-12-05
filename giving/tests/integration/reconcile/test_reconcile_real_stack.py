@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 from datetime import UTC, date, datetime, timedelta
+from typing import Any
 
 import psycopg
 import pytest
@@ -367,3 +368,59 @@ def test_both_acknowledgement_notes_are_resealed_under_a_new_key_even_in_a_signe
             tenant_tx(stack.pool, church.tenant_id) as conn,
         ):
             conn.execute(change_sql, args)
+
+
+def test_a_note_resealed_meanwhile_by_another_run_is_left_and_nothing_fails(
+    real_stack: RealStack,
+) -> None:
+    """Compare and swap: another re-seal run moves the note to the current key while this
+    one is between reading and writing it. The database would refuse this run's write (not
+    newer), so without the swap the whole batch fails; with it, the row is simply left."""
+    stack = real_stack
+    church = ready_church(stack)
+    p08 = reconciler(stack)
+    _ = give(stack, church, 2_500)
+    fake = fake_of(stack, church)
+    fake.add_reserve(-500)
+    ref = paid_out(stack, church)
+    p08.pull_payouts(church.tenant_id, since=stack.clock.now().date() - timedelta(days=40))
+    with tenant_tx(stack.pool, church.tenant_id) as conn:
+        payout = repository.payout_by_ref(conn, ref)
+        assert payout is not None
+        (reserve,) = [
+            line
+            for line in p08.deposit_lines(conn, payout.id)
+            if line.category is PayoutLineCategory.RESERVE
+        ]
+        p08.acknowledge_line(
+            conn, reserve.line_id, code=LineAcknowledgement.PROCESSOR_RESERVE,
+            note_sealed=_note(stack, church, conn, b"held for disputes"),
+            by=church.officer_principal(), at=stack.clock.now(),
+        )  # fmt: skip
+        new = rotate_seal_key(conn, church.tenant_id, vault=stack.vault, at=stack.clock.now())
+    other_run = AckNoteResealer(seal=seal, open_sealed=open_sealed)
+
+    def open_while_another_run_reseals(sealed: Sealed, **kw: Any) -> bytes:
+        reseal_all(stack.pool, church.tenant_id, vault=stack.vault, resealers=[other_run])
+        return open_sealed(sealed, **kw)
+
+    slow = AckNoteResealer(seal=seal, open_sealed=open_while_another_run_reseals)
+    with tenant_tx(stack.pool, church.tenant_id) as conn:
+        assert slow.reseal_batch(
+            conn, church.tenant_id, vault=stack.vault, version=new, limit=10
+        ) == 1  # fmt: skip
+    notes = _notes_of(stack, church, "payout_lines")
+    assert notes == (new, b"held for disputes")
+
+
+def _notes_of(stack: RealStack, church: ReadyChurch, table: str) -> tuple[int, bytes]:
+    with tenant_tx(stack.pool, church.tenant_id) as conn:
+        (stored,) = conn.execute(
+            f"select ack_note_sealed from {table} where ack_note_sealed is not null"  # noqa: S608
+        ).fetchone()  # type: ignore[misc]
+        sealed = Sealed.decode(bytes(stored))
+        words = open_sealed(
+            sealed, tenant_id=church.tenant_id, purpose=SealPurpose.AUDIT_REASON_NOTE,
+            vault=stack.vault, conn=conn,
+        )  # fmt: skip
+    return sealed.key_version, words

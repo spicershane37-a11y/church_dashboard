@@ -273,6 +273,17 @@ def test_a_status_change_is_acknowledged_once(world: World) -> None:
     stranger = world.officer(world.church())
     with pytest.raises(Conflict):
         answer(stranger)
+    # A principal of another church naming this church's officer is refused before anything
+    # is written (the audit entry would name the wrong church).
+    elsewhere = replace(world.acting(church, officer), tenant_id=world.church().tenant_id)
+    with (
+        pytest.raises(Conflict, match="only a user of this church"),
+        tenant_tx(world.pool, church.tenant_id) as conn,
+    ):
+        world.reconciler.acknowledge_status_change(
+            conn, change, code=LineAcknowledgement.PAYOUT_FAILED, note_sealed=NOTE,
+            by=elsewhere, at=world.clock.now(),
+        )  # fmt: skip
     assert answer(officer) == payout_id
     with tenant_tx(world.pool, church.tenant_id) as conn:
         logged = conn.execute(
