@@ -7,23 +7,32 @@ state is applied. Because the state is current, events can arrive in any order, 
 not at all (the catch-up job fills gaps): applying an older event after a newer one applies
 the same current state again, and every step below is a no-op when it has already happened.
 
+**No processor call inside a transaction (R5, review F8).** The applier never calls the
+processor. Everything it needs fetched is handed to it in ``fetched`` (the service fetches
+with no transaction open); when it finds it needs something more (the checkout of a gift
+still on its page, the payment a refund is about) it raises ``NeedsFetch``, the service
+rolls the try back, fetches, and runs the applier again in a new transaction.
+
 **Who writes what.** Nothing here writes a table. Checkouts go to
 ``CheckoutApi.complete_checkout`` (the one completion path); gifts and attempts to
 ``LedgerApi.move_gift`` / ``finish_attempt``; a payment that can be no gift's to
 ``LedgerApi.record_unmatched_payment`` and an officer alert; refunds, disputes and returns
 to ``LedgerApi.record_adjustment``; fees to ``ReconcileApi.observe_payment_fee``; a payment
-method that can no longer be used to ``GiversApi.set_payment_method_status``; emails to
-``enqueue_email``, in the same transaction.
+method's state to ``GiversApi.set_payment_method_status`` and
+``SchedulerApi.block_schedules_using``; **a failure learned late to
+``SchedulerApi.record_failure``, the single owner of the retry rules** (decision 7: this
+package keeps none of its own); emails to ``enqueue_email``, in the same transaction.
 
 **Not ready yet.** If the event is about something of ours that is not recorded yet (a
 payment naming a gift we cannot see, a refund of a payment our books do not yet show as
 succeeded), the applier raises ``RetryLater`` while the event is younger than the grace
 period, so the processor sends it again. After the grace period it is not waiting for us:
-a payment is recorded as unmatched, anything else fails and is kept as ``failed``.
+a payment is recorded as unmatched, anything else fails (with an alert, R1).
 """
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Final
@@ -33,7 +42,6 @@ from giving.contracts.ledger import (
     ADJUSTMENT_SIGN,
     OPEN_ATTEMPT_STATUSES,
     AdjustmentKind,
-    AttemptKind,
     AttemptOutcome,
     AttemptRecord,
     AttemptStatus,
@@ -49,30 +57,33 @@ from giving.contracts.provider import (
     DisputeStatus,
     FailureCode,
     MethodKind,
+    PaymentMethodState,
     PaymentState,
     PaymentStatus,
+    ProviderObject,
     RefundState,
     RefundStatus,
 )
 from giving.contracts.reasons import GiftEventReason, UnmatchedReason
-from giving.contracts.scheduler import BLOCKS_PAYMENT_METHOD, next_retry_in_days
 from giving.contracts.states import ProviderEventOutcome
 from giving.core.clock import local_date
-from giving.core.errors import Conflict, InvalidId, NotFound
+from giving.core.errors import ConfigError, Conflict, GivingError, InvalidId, InvalidInput, NotFound
 from giving.core.ids import AttemptId, GiftId, parse_id
 from giving.core.money import Cents, SignedCents
-from giving.webhooks import repository
 
 if TYPE_CHECKING:
     from giving.contracts.checkout import CheckoutApi
     from giving.contracts.email import EnqueueEmail
     from giving.contracts.givers import GiversApi
     from giving.contracts.ledger import LedgerApi
-    from giving.contracts.provider import BoundProvider, ProviderEvent, ProviderObject
+    from giving.contracts.provider import BoundProvider, ProviderEvent
     from giving.contracts.reconcile import ReconcileApi
+    from giving.contracts.scheduler import SchedulerApi
     from giving.contracts.tenancy import TenancyApi
     from giving.contracts.vault import KeyVault
     from giving.db.pool import Conn
+
+log = logging.getLogger(__name__)
 
 NOT_READY_GRACE: Final = timedelta(hours=1)
 """How long an event about something of ours that is not recorded yet is answered "try
@@ -80,13 +91,34 @@ later". Our own rows are written and committed before the processor is asked (M4
 real wait is seconds; an hour leaves a wide margin and stays well inside the processor's
 own retries (Stripe: about three days)."""
 
+FetchKey = tuple[str, str]
+"""What the service fetches for the applier: ``("event", object_ref)`` (the event's own
+object), ``("checkout", ref)`` or ``("payment", ref)``."""
+
+EVENT_OBJECT: Final = "event"
+CHECKOUT: Final = "checkout"
+PAYMENT: Final = "payment"
+
 _O = ProviderEventOutcome
 _SUCCEEDED = GiftStatus.SUCCEEDED
+_USABLE_METHOD: Final = frozenset(
+    {PaymentMethodStatus.ACTIVE, PaymentMethodStatus.PENDING_VERIFICATION}
+)
 
 
 class RetryLater(Exception):  # noqa: N818 - "raise RetryLater" reads plainly
     """Our own record is not ready yet: answer 503 so the processor tries again. Raised out
     of the apply savepoint, so nothing the attempt wrote is kept."""
+
+
+class NeedsFetch(Exception):  # noqa: N818 - "raise NeedsFetch" reads plainly
+    """The applier needs one more object from the processor. Raised out of the apply
+    savepoint (nothing kept); the service fetches ``key`` with no transaction open and runs
+    the applier again (R5)."""
+
+    def __init__(self, key: FetchKey) -> None:
+        super().__init__(f"needs the processor's {key[0]}")
+        self.key = key
 
 
 @dataclass(slots=True)
@@ -97,6 +129,8 @@ class _Ctx:
     bound: BoundProvider
     event: ProviderEvent
     now: datetime
+    fetched: dict[FetchKey, object]
+    subject: str
     zone_name: str | None = field(default=None)
 
 
@@ -123,6 +157,7 @@ class EventApplier:
         tenancy: TenancyApi,
         enqueue_email: EnqueueEmail,
         vault: KeyVault,
+        scheduler: SchedulerApi | None = None,
         not_ready_grace: timedelta = NOT_READY_GRACE,
     ) -> None:
         if not_ready_grace <= timedelta(0):
@@ -134,19 +169,29 @@ class EventApplier:
         self._tenancy = tenancy
         self._enqueue = enqueue_email
         self._vault = vault
+        self._scheduler = scheduler
         self._grace = not_ready_grace
 
     # --- Entry point ------------------------------------------------------------------------
 
     def apply(
-        self, conn: Conn, bound: BoundProvider, event: ProviderEvent, *, now: datetime
+        self,
+        conn: Conn,
+        bound: BoundProvider,
+        event: ProviderEvent,
+        *,
+        fetched: dict[FetchKey, object],
+        subject: str,
+        now: datetime,
     ) -> ProviderEventOutcome:
-        """Fetch the event's object and apply its current state. Returns ``applied`` or
-        ``ignored``; raises ``RetryLater``, a ``ProviderError`` (the fetch failed: try
-        later) or another ``GivingError`` (the owners refused: the event failed)."""
-        ctx = _Ctx(conn=conn, bound=bound, event=event, now=now)
-        obj = bound.provider.fetch_event_object(event)
-        self._check_object(event, obj)
+        """Apply the current state of the event's object (``fetched[("event", ref)]``).
+        Returns ``applied`` or ``ignored``; raises ``NeedsFetch``, ``RetryLater``, or another
+        ``GivingError`` (the owners refused: the event failed). ``subject`` names the event
+        in any alert raised while applying it."""
+        ctx = _Ctx(conn=conn, bound=bound, event=event, now=now, fetched=fetched, subject=subject)
+        obj = self._fetched(ctx, EVENT_OBJECT, event.object_ref, ProviderObject)
+        if obj.kind is not event.object_kind or obj.ref != event.object_ref:
+            raise Conflict("the processor returned a different object than the event named")
         if obj.checkout is not None:
             return self._checkout_result(ctx, obj.checkout)
         if obj.payment is not None:
@@ -155,14 +200,36 @@ class EventApplier:
             return self._refund(ctx, obj.refund)
         if obj.dispute is not None:
             return self._dispute(ctx, obj.dispute)
-        # Payment methods, payouts and everything else: recorded and not acted on (P08
-        # pulls payouts itself; see the hand-back note for payment methods).
+        if obj.payment_method is not None:
+            return self._payment_method(ctx, obj.payment_method)
+        # Payouts and objects without an id are recorded ``skipped`` before anything is
+        # fetched (decision 31); one that reaches here changes nothing.
         return _O.IGNORED
 
+    def alert(self, conn: Conn, code: AlertCode, subject_id: str, *, at: datetime) -> None:
+        """Queue one officer alert, one per (code, subject, church day) (R1)."""
+        zone = self._tenancy.get_settings(conn).time_zone
+        self._enqueue(
+            conn,
+            kind=TemplateKind.OFFICER_ALERT,
+            recipient=Recipient(kind=RecipientKind.OFFICERS),
+            params={
+                "alert": code.value,
+                "subject_id": subject_id,
+                "day": local_date(at, zone).isoformat(),
+            },
+            vault=self._vault,
+            at=at,
+        )
+
     @staticmethod
-    def _check_object(event: ProviderEvent, obj: ProviderObject) -> None:
-        if obj.kind is not event.object_kind or obj.ref != event.object_ref:
-            raise Conflict("the processor returned a different object than the event named")
+    def _fetched[T](ctx: _Ctx, kind: str, ref: str, of: type[T]) -> T:
+        found = ctx.fetched.get((kind, ref))
+        if found is None:
+            raise NeedsFetch((kind, ref))
+        if not isinstance(found, of):
+            raise Conflict("the processor returned another kind of object than asked for")
+        return found
 
     # --- Checkouts --------------------------------------------------------------------------
 
@@ -202,9 +269,10 @@ class EventApplier:
                 if routed is None:
                     return _O.IGNORED, None
                 gift = routed
-            refusal = self._cannot_take(gift, payment)
-            if refusal is not None:
-                return self._unmatched(ctx, payment, gift.id, refusal), None
+        # One rule for every gift, however it was found (contract-gaps 16, decision 6).
+        refusal = _cannot_take(gift, payment)
+        if refusal is not None:
+            return self._unmatched(ctx, payment, gift.id, refusal), None
         return self._apply_payment(ctx, gift, payment)
 
     def _claimed_gift(self, ctx: _Ctx, payment: PaymentState) -> GiftRecord | None:
@@ -228,7 +296,7 @@ class EventApplier:
     def _through_checkout(
         self, ctx: _Ctx, gift_id: GiftId, checkout_ref: str, payment: PaymentState
     ) -> GiftRecord | None:
-        result = ctx.bound.provider.fetch_checkout(checkout_ref)
+        result = self._fetched(ctx, CHECKOUT, checkout_ref, CheckoutResult)
         if result.status is CheckoutStatus.OPEN:
             if payment.status in {PaymentStatus.SUCCEEDED, PaymentStatus.PROCESSING}:
                 # Money moved but the page has not closed yet: it will, very soon.
@@ -238,18 +306,6 @@ class EventApplier:
         self._complete_checkout(ctx, result)
         return self._ledger.get_gift(ctx.conn, gift_id)
 
-    @staticmethod
-    def _cannot_take(gift: GiftRecord, payment: PaymentState) -> UnmatchedReason | None:
-        """Why this gift cannot be this payment's (two tabs, a closed gift, another
-        amount), or ``None``."""
-        if gift.status is GiftStatus.SUCCEEDED and gift.payment_ref != payment.payment_ref:
-            return UnmatchedReason.DUPLICATE_PAYMENT
-        if gift.status is GiftStatus.CANCELLED:
-            return UnmatchedReason.UNKNOWN_REFERENCE
-        if payment.amount_cents != gift.total_cents:
-            return UnmatchedReason.AMOUNT_DIFFERS
-        return None
-
     def _unmatched(
         self,
         ctx: _Ctx,
@@ -257,8 +313,10 @@ class EventApplier:
         claimed: GiftId | None,
         reason: UnmatchedReason,
     ) -> ProviderEventOutcome:
-        """A payment that is no gift's. Recorded once it has taken money, with an alert to
-        the officers, who refund it in the processor's dashboard if it was a mistake."""
+        """A payment that is no gift's. Recorded once it has taken money (contract-gaps
+        16), with an alert to the officers whose subject is the unmatched row's id
+        (contract-gaps 17); they refund it in the processor's dashboard if it was a
+        mistake."""
         if payment.status is not PaymentStatus.SUCCEEDED:
             return _O.IGNORED
         new = self._ledger.record_unmatched_payment(
@@ -270,35 +328,32 @@ class EventApplier:
             reason=reason,
             at=ctx.now,
         )
-        if not new:
+        if new is None:
             return _O.IGNORED
-        self._enqueue(
-            ctx.conn,
-            kind=TemplateKind.OFFICER_ALERT,
-            recipient=Recipient(kind=RecipientKind.OFFICERS),
-            params={
-                "alert": AlertCode.UNMATCHED_PAYMENT.value,
-                "subject_id": payment.payment_ref,
-                "day": local_date(ctx.now, self._zone(ctx)).isoformat(),
-            },
-            vault=self._vault,
-            at=ctx.now,
-        )
+        self.alert(ctx.conn, AlertCode.UNMATCHED_PAYMENT, str(new), at=ctx.now)
         return _O.APPLIED
 
     def _apply_payment(
         self, ctx: _Ctx, gift: GiftRecord, payment: PaymentState
-    ) -> tuple[ProviderEventOutcome, GiftRecord]:
+    ) -> tuple[ProviderEventOutcome, GiftRecord | None]:
         target = _target_for(payment)
         if target is None:
             return _O.IGNORED, gift
         changed = False
         if gift.status is not target.gift_status:
             attempt = self._finish_attempt(ctx, gift, payment, target.outcome)
+            if attempt is None and target.gift_status is _SUCCEEDED:
+                # Money taken on an attempt that is no longer open (or that the ledger would
+                # not finish). If an attempt of the gift is open, this payment cannot be the
+                # gift's now (review F9).
+                latest = self._ledger.latest_attempt(ctx.conn, gift.id)
+                if latest is not None and latest.status in OPEN_ATTEMPT_STATUSES:
+                    reason = UnmatchedReason.DUPLICATE_PAYMENT
+                    return self._unmatched(ctx, payment, gift.id, reason), None
             # A failure or a still-processing state is applied only through the attempt it
             # belongs to: an old attempt's late news must not move a gift a newer attempt
             # has already moved on. Money taken is applied whatever the attempt's state.
-            if attempt is not None or target.gift_status is GiftStatus.SUCCEEDED:
+            if attempt is not None or target.gift_status is _SUCCEEDED:
                 gift = self._ledger.move_gift(
                     ctx.conn,
                     gift.id,
@@ -311,7 +366,7 @@ class EventApplier:
                     payment=_facts(payment, gift) if target.gift_status is _SUCCEEDED else None,
                 )
                 changed = True
-                self._after_move(ctx, gift, payment, target, attempt)
+                self._after_move(ctx, gift, target, attempt)
         if gift.status is GiftStatus.SUCCEEDED and payment.status is PaymentStatus.SUCCEEDED:
             changed = self._after_success(ctx, gift, payment) or changed
         return (_O.APPLIED if changed else _O.IGNORED), gift
@@ -322,20 +377,19 @@ class EventApplier:
         """Finish the payment's attempt if it is still open; ``None`` if it is not (it was
         finished before, or the ledger refuses this outcome for it).
 
-        The attempt's state is read first rather than inferred from ``finish_attempt``'s
-        answer, so this does not depend on whether the ledger treats finishing a finished
-        attempt the same way again as an error or as a harmless repeat. The attempt must be
-        one of this gift's. The call runs in its own savepoint so a refusal leaves the
-        transaction usable."""
+        The attempt is read first (``LedgerApi.get_attempt``, review F13) rather than
+        inferred from ``finish_attempt``'s answer. It must be one of this gift's: another
+        gift's attempt is never touched. The call runs in its own savepoint so a refusal
+        leaves the transaction usable."""
         attempt_id = _attempt_id(payment)
-        found = repository.attempt_state(ctx.conn, attempt_id)
-        if found is None:
+        try:
+            found = self._ledger.get_attempt(ctx.conn, attempt_id)
+        except NotFound:
             self._not_ready(ctx)
-            raise NotFound("the payment's attempt is not one of ours")
-        attempt_gift, status = found
-        if attempt_gift != gift.id:
+            raise
+        if found.gift_id != gift.id:
             raise Conflict("the payment's attempt belongs to another gift")
-        if status not in OPEN_ATTEMPT_STATUSES:
+        if found.status not in OPEN_ATTEMPT_STATUSES:
             return None
         try:
             with ctx.conn.transaction():
@@ -347,7 +401,6 @@ class EventApplier:
         self,
         ctx: _Ctx,
         gift: GiftRecord,
-        payment: PaymentState,
         target: _Target,
         attempt: AttemptRecord | None,
     ) -> None:
@@ -361,49 +414,57 @@ class EventApplier:
                 TemplateKind.GIFT_FAILED,
                 {"gift_id": str(gift.id), "attempt_id": str(attempt.id), "failure_code": code},
             )
-            self._after_recurring_failure(ctx, gift, payment, attempt, code)
+            self._record_failure(ctx, gift, attempt, code)
 
-    def _after_recurring_failure(
-        self,
-        ctx: _Ctx,
-        gift: GiftRecord,
-        payment: PaymentState,
-        attempt: AttemptRecord,
-        code: FailureCode,
+    def _record_failure(
+        self, ctx: _Ctx, gift: GiftRecord, attempt: AttemptRecord, code: FailureCode
     ) -> None:
-        """A saved charge of a recurring gift that failed after the scheduler had left it
-        (a bank debit failing days later): block the method if the failure says it cannot
-        be used again, and set the next try by the retry rules (``contracts.scheduler``)."""
-        if attempt.kind is not AttemptKind.SAVED_CHARGE or gift.schedule_id is None:
-            return
-        if code in BLOCKS_PAYMENT_METHOD and gift.payment_method_id is not None:
-            self._givers.set_payment_method_status(
-                ctx.conn, gift.payment_method_id, PaymentMethodStatus.BLOCKED, at=ctx.now
+        """A failure learned after we had moved on (a bank debit failing days later) goes to
+        the scheduler, the single owner of the retry and block rules (decision 7, review
+        F1/F6). Its side effects run in their own savepoint: a refusal there is alerted and
+        never undoes the gift's move (R1, R4)."""
+        try:
+            with ctx.conn.transaction():
+                self._require_scheduler().record_failure(
+                    ctx.conn, gift.id, attempt.id, code, at=ctx.now
+                )
+        except GivingError as exc:
+            log.warning(
+                "webhook event %s: the retry rules refused a failed gift (%s)",
+                ctx.event.event_id,
+                type(exc).__name__,
             )
-        kind = payment.method_kind or gift.method_kind
-        days = None if kind is None else next_retry_in_days(kind, code, attempt.attempt_no)
-        retry_on = None if days is None else local_date(ctx.now, self._zone(ctx)) + timedelta(days)
-        # FIX-PHASE(webhooks): replace this whole retry rule with SchedulerApi.record_failure
-        # (decision 7, review F1/F6); no retry rules of its own.
-        self._ledger.set_next_attempt(ctx.conn, gift.id, retry_on, at=ctx.now)
+            self.alert(ctx.conn, AlertCode.EVENT_FAILED, ctx.subject, at=ctx.now)
+
+    def _require_scheduler(self) -> SchedulerApi:
+        if self._scheduler is None:
+            raise ConfigError("webhooks were built without the scheduler")
+        return self._scheduler
 
     def _after_success(self, ctx: _Ctx, gift: GiftRecord, payment: PaymentState) -> bool:
-        """The fee (for the rate check) and a return after success. True if a new return
-        was recorded."""
+        """The fee (for the rate check, card payments only) and a return after success.
+        True if a new return was recorded. A return the ledger refuses (more than is left
+        after earlier refunds, review F11) is alerted; the gift's success stays."""
         if payment.method_kind is MethodKind.CARD and (
             payment.fee_cents is not None or payment.fee_billed_separately
         ):
             self._reconcile.observe_payment_fee(ctx.conn, payment, at=ctx.now)
         if not payment.returned_after_success:
             return False
-        return self._adjust(
-            ctx,
-            gift,
-            AdjustmentKind.RETURN,
-            payment.amount_cents,
-            payment.payment_ref,
-            occurred_at=ctx.event.created_at,
-        )
+        try:
+            with ctx.conn.transaction():
+                return self._adjust(
+                    ctx,
+                    gift,
+                    AdjustmentKind.RETURN,
+                    payment.amount_cents,
+                    payment.payment_ref,
+                    occurred_at=ctx.event.created_at,
+                )
+        except Conflict:
+            log.warning("webhook event %s: the ledger refused a return", ctx.event.event_id)
+            self.alert(ctx.conn, AlertCode.EVENT_FAILED, ctx.subject, at=ctx.now)
+            return False
 
     # --- Refunds and disputes ---------------------------------------------------------------
 
@@ -434,6 +495,10 @@ class EventApplier:
         return _O.APPLIED if recorded else _O.IGNORED
 
     def _dispute(self, ctx: _Ctx, dispute: DisputeState) -> ProviderEventOutcome:
+        """Only a dispute that took the money is booked (an inquiry takes none; review
+        F10); its reversal only when it was won."""
+        if not dispute.funds_withdrawn:
+            return _O.IGNORED
         gift = self._succeeded_gift(ctx, dispute.payment_ref)
         if gift is None:
             return _O.IGNORED
@@ -465,7 +530,7 @@ class EventApplier:
         ``None`` when the payment is no gift's (it is then an unmatched payment)."""
         gift = self._ledger.gift_by_payment_ref(ctx.conn, payment_ref)
         if gift is None or gift.status is not GiftStatus.SUCCEEDED:
-            payment = ctx.bound.provider.fetch_payment(payment_ref)
+            payment = self._fetched(ctx, PAYMENT, payment_ref, PaymentState)
             _, gift = self._payment_and_gift(ctx, payment)
             if gift is None:
                 return None
@@ -496,6 +561,29 @@ class EventApplier:
         )
         return made is not None
 
+    # --- Payment methods (contract-gaps 13) -------------------------------------------------
+
+    def _payment_method(self, ctx: _Ctx, state: PaymentMethodState) -> ProviderEventOutcome:
+        """A saved method's current state, status only: one the processor can no longer use
+        (detached, expired) is blocked with its schedules; a bank account the processor has
+        verified becomes active. A method we do not hold, or one already removed or
+        blocked, changes nothing."""
+        method = self._givers.payment_method_by_ref(ctx.conn, state.payment_method_ref)
+        if method is None or method.status not in _USABLE_METHOD:
+            return _O.IGNORED
+        if not state.usable:
+            self._givers.set_payment_method_status(
+                ctx.conn, method.id, PaymentMethodStatus.BLOCKED, at=ctx.now
+            )
+            self._require_scheduler().block_schedules_using(ctx.conn, method.id, at=ctx.now)
+            return _O.APPLIED
+        if state.verified and method.status is PaymentMethodStatus.PENDING_VERIFICATION:
+            self._givers.set_payment_method_status(
+                ctx.conn, method.id, PaymentMethodStatus.ACTIVE, at=ctx.now
+            )
+            return _O.APPLIED
+        return _O.IGNORED
+
     # --- Helpers ----------------------------------------------------------------------------
 
     def _email_giver(
@@ -522,7 +610,25 @@ class EventApplier:
             raise RetryLater
 
 
-# --- Pure mapping ---------------------------------------------------------------------------
+# --- Pure rules -----------------------------------------------------------------------------
+
+
+def _cannot_take(gift: GiftRecord, payment: PaymentState) -> UnmatchedReason | None:
+    """Why this gift cannot be this payment's, or ``None`` (one rule for every caller,
+    contract-gaps 16; decisions 5 and 6)."""
+    if gift.status is GiftStatus.CANCELLED:
+        return UnmatchedReason.GIFT_CANCELLED
+    if gift.payment_ref is not None and gift.payment_ref != payment.payment_ref:
+        return UnmatchedReason.DUPLICATE_PAYMENT
+    if (
+        gift.method_kind is not None
+        and payment.method_kind is not None
+        and gift.method_kind is not payment.method_kind
+    ):
+        return UnmatchedReason.METHOD_KIND_DIFFERS
+    if payment.amount_cents != gift.total_cents:
+        return UnmatchedReason.AMOUNT_DIFFERS
+    return None
 
 
 def _target_for(payment: PaymentState) -> _Target | None:
@@ -578,16 +684,18 @@ def _attempt_id(payment: PaymentState) -> AttemptId:
 
 
 def _facts(payment: PaymentState, gift: GiftRecord) -> PaymentFacts | None:
+    """The payment's facts for a move to ``succeeded``: the processor's own time of taking
+    the money (decision 1; never our clock, never a stand-in)."""
     kind = payment.method_kind or gift.method_kind
     if kind is None:
         return None
+    if payment.succeeded_at is None:
+        raise InvalidInput("a succeeded payment must say when the money was taken")
     return PaymentFacts(
         payment_ref=payment.payment_ref,
         method_kind=kind,
         payment_created_at=payment.created_at,
-        # FIX-PHASE(webhooks): PaymentState.succeeded_at must be present for a succeeded
-        # payment (providers fix); the created time is only the interim stand-in.
-        succeeded_at=payment.succeeded_at or payment.created_at,
+        succeeded_at=payment.succeeded_at,
         amount_cents=payment.amount_cents,
         payment_method_id=gift.payment_method_id,
         funding=payment.funding,

@@ -43,11 +43,31 @@ def _count_events(world: World) -> int:
 # --- Verification ---------------------------------------------------------------------------
 
 
-def test_a_good_event_is_recorded_and_answered_200(world: World) -> None:
+def test_an_event_we_do_not_act_on_is_recorded_skipped_without_opening_the_key(
+    world: World,
+) -> None:
+    """Decision 31: no object id, or a kind we do not act on: ``skipped``, answered 200,
+    nothing fetched, and the key is not opened (only acting opens it, decision 32)."""
     delivery = world.processor.emit("customer.updated", _other(world))
     reply = world.receive(delivery)
-    assert (reply.status_code, reply.outcome) == (200, "ignored")
-    assert world.event_row(delivery.event_id) == ("ignored", 1, True)
+    assert (reply.status_code, reply.outcome) == (200, "skipped")
+    assert world.event_row(delivery.event_id) == ("skipped", 1, True)
+    assert world.processor.fetches == []
+    assert world.factory.opened == []
+    assert world.receive(delivery).outcome == "skipped"  # a repeat is answered from the record
+
+
+def test_a_verified_event_opens_the_key_once_to_act(world: World) -> None:
+    gift = world.charged_gift(method=MethodKind.CARD)
+    delivery = world.processor.emit(
+        "payment_intent.succeeded",
+        payment_obj(ref("pi"), status=PaymentStatus.SUCCEEDED, amount=5000, gift_id=gift.id,
+                    attempt_id=gift.attempt_id, created_at=world.clock.now()),
+    )  # fmt: skip
+    assert world.receive(delivery).outcome == "applied"
+    assert world.factory.opened == [world.account_id]
+    assert world.receive(delivery).outcome == "applied"  # a repeat opens nothing
+    assert world.factory.opened == [world.account_id]
 
 
 @pytest.mark.parametrize(
@@ -88,6 +108,7 @@ def test_an_event_that_fails_verification_is_refused_and_not_recorded(
     assert (reply.status_code, reply.outcome) == (400, None)
     assert _count_events(world) == 0
     assert world.processor.fetches == []
+    assert world.factory.opened == []  # review F5: no key opened for an unsigned post
 
 
 def test_verification_happens_on_the_exact_raw_bytes(world: World) -> None:

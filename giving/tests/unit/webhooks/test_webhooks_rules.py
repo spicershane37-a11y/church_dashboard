@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import re
 import uuid
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -13,7 +14,8 @@ import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
-from giving.contracts.ledger import AttemptStatus, GiftStatus
+from giving.contracts.email import TemplateKind, dedupe_key_for
+from giving.contracts.ledger import AttemptStatus, GiftRecord, GiftStatus
 from giving.contracts.provider import (
     BoundProvider,
     FailureCode,
@@ -21,31 +23,35 @@ from giving.contracts.provider import (
     PaymentState,
     PaymentStatus,
     ProviderEvent,
+    ProviderObject,
     ProviderObjectKind,
 )
+from giving.contracts.reasons import UnmatchedReason
 from giving.contracts.states import ProcessorName, ProviderEventOutcome, ProviderMode
-from giving.core.ids import ProviderAccountId
+from giving.core.errors import Conflict, InvalidInput
+from giving.core.ids import GiftId, ProviderAccountId, ProviderEventRowId
 from giving.core.money import Cents
 from giving.webhooks import EventApplier, repository
-from giving.webhooks.apply import _target_for
-from giving.webhooks.service import mode_matches, reply_for
+from giving.webhooks.apply import NeedsFetch, _cannot_take, _facts, _target_for
+from giving.webhooks.service import alert_subject, mode_matches, reply_for
 
 NOW = datetime(2026, 12, 1, 12, tzinfo=UTC)
 
 
 def _payment(status: PaymentStatus, **more: Any) -> PaymentState:
-    return PaymentState(
-        payment_ref="pi_FAKE000001",
-        status=status,
-        amount_cents=Cents(5000),
-        reference=None,
-        attempt_reference=None,
-        customer_ref=None,
-        payment_method_ref=None,
-        method_kind=MethodKind.CARD,
-        created_at=NOW,
-        **more,
-    )
+    fields: dict[str, Any] = {
+        "payment_ref": "pi_FAKE000001",
+        "status": status,
+        "amount_cents": Cents(5000),
+        "reference": None,
+        "attempt_reference": None,
+        "customer_ref": None,
+        "payment_method_ref": None,
+        "method_kind": MethodKind.CARD,
+        "created_at": NOW,
+    }
+    fields.update(more)
+    return PaymentState(**fields)
 
 
 @pytest.mark.parametrize(
@@ -97,6 +103,7 @@ def test_a_cancelled_payment_means_nothing_for_the_gift() -> None:
     [
         (ProviderEventOutcome.APPLIED, 200),
         (ProviderEventOutcome.IGNORED, 200),
+        (ProviderEventOutcome.SKIPPED, 200),
         (ProviderEventOutcome.FAILED, 200),
         (ProviderEventOutcome.RETRY_LATER, 503),
         (ProviderEventOutcome.RECEIVED, 503),
@@ -125,15 +132,149 @@ def _event(livemode: bool = False, **more: Any) -> ProviderEvent:
 @pytest.mark.parametrize("account_mode", list(ProviderMode))
 @pytest.mark.parametrize("livemode", [True, False])
 def test_mode_must_match_the_account(account_mode: ProviderMode, livemode: bool) -> None:
-    bound = BoundProvider(
-        account_id=ProviderAccountId(uuid.uuid4()),
-        processor=ProcessorName.STRIPE,
-        mode=account_mode,
-        provider=None,  # type: ignore[arg-type]
-    )
-    assert mode_matches(bound, _event(livemode)) is (
+    assert mode_matches(account_mode, _event(livemode)) is (
         livemode == (account_mode is ProviderMode.LIVE)
     )
+    assert mode_matches(None, _event(livemode)) is False  # no such account
+
+
+@pytest.mark.parametrize(
+    ("event_id", "fits"),
+    [
+        ("evt_1NqT2c2eZvKYlo2C0XjWBqzp", True),
+        ("e" * 64, True),
+        ("e" * 65, False),
+        ("evt with space", False),
+        ("evt:colon", False),
+    ],
+)
+def test_an_alert_names_the_event_or_our_row_when_the_id_would_not_fit(
+    event_id: str, fits: bool
+) -> None:
+    """An alert must never be what fails (R1): its subject must fit the outbox's
+    de-duplication key, checked here against the contract's own function."""
+    row = ProviderEventRowId(uuid.uuid4())
+    subject = alert_subject(event_id, row)
+    assert subject == (event_id if fits else str(row))
+    dedupe_key_for(
+        TemplateKind.OFFICER_ALERT, {"alert": "event_failed", "subject_id": subject, "day": "d"}
+    )
+    if not fits:
+        with pytest.raises(InvalidInput):
+            dedupe_key_for(
+                TemplateKind.OFFICER_ALERT,
+                {"alert": "event_failed", "subject_id": event_id, "day": "d"},
+            )
+
+
+def _gift(**more: Any) -> GiftRecord:
+    fields: dict[str, Any] = {
+        "id": GiftId(uuid.uuid4()), "giver_id": uuid.uuid4(), "fund_id": uuid.uuid4(),
+        "schedule_id": None, "due_date": None, "provider_account_id": uuid.uuid4(),
+        "amount_cents": Cents(5000), "fee_cover_cents": Cents(0), "total_cents": Cents(5000),
+        "method_kind": MethodKind.CARD, "payment_method_id": None, "status": GiftStatus.PENDING,
+        "checkout_ref": None, "payment_ref": None, "next_attempt_on": None,
+        "effective_date": None, "created_at": NOW,
+    }  # fmt: skip
+    fields.update(more)
+    return GiftRecord(**fields)
+
+
+@pytest.mark.parametrize(
+    ("gift", "payment", "reason"),
+    [
+        pytest.param({}, {}, None, id="fits"),
+        pytest.param({"status": GiftStatus.CANCELLED}, {}, UnmatchedReason.GIFT_CANCELLED,
+                     id="cancelled"),
+        pytest.param({"payment_ref": "pi_FAKE000009", "status": GiftStatus.FAILED}, {},
+                     UnmatchedReason.DUPLICATE_PAYMENT, id="another-payment-any-status"),
+        pytest.param({"payment_ref": "pi_FAKE000001"}, {}, None, id="its-own-payment"),
+        pytest.param({"method_kind": MethodKind.BANK}, {}, UnmatchedReason.METHOD_KIND_DIFFERS,
+                     id="another-kind"),
+        pytest.param({"method_kind": None}, {}, None, id="kind-not-yet-known"),
+        pytest.param({}, {"method_kind": None}, None, id="payment-kind-unknown"),
+        pytest.param({}, {"amount_cents": Cents(4999)}, UnmatchedReason.AMOUNT_DIFFERS,
+                     id="another-amount"),
+    ],
+)  # fmt: skip
+def test_one_rule_says_which_payment_a_gift_cannot_take(
+    gift: dict[str, Any], payment: dict[str, Any], reason: UnmatchedReason | None
+) -> None:
+    """Contract-gaps 16, decisions 5 and 6: the same rule for every gift, however found."""
+    assert _cannot_take(_gift(**gift), _payment(PaymentStatus.SUCCEEDED, **payment)) is reason
+
+
+def test_a_succeeded_payment_without_its_time_is_refused_not_guessed() -> None:
+    """Decision 1: the processor's time of taking the money, never a stand-in."""
+    with pytest.raises(InvalidInput, match="when the money was taken"):
+        _facts(_payment(PaymentStatus.SUCCEEDED), _gift())
+    facts = _facts(_payment(PaymentStatus.SUCCEEDED, succeeded_at=NOW + timedelta(1)), _gift())
+    assert facts is not None
+    assert facts.succeeded_at == NOW + timedelta(1)
+    assert _facts(_payment(PaymentStatus.SUCCEEDED, method_kind=None), _gift(method_kind=None)) is (
+        None
+    )
+
+
+def _applier() -> EventApplier:
+    return EventApplier(
+        ledger=None,  # type: ignore[arg-type]
+        checkout=None,  # type: ignore[arg-type]
+        givers=None,  # type: ignore[arg-type]
+        reconcile=None,  # type: ignore[arg-type]
+        tenancy=None,  # type: ignore[arg-type]
+        enqueue_email=None,  # type: ignore[arg-type]
+        vault=None,  # type: ignore[arg-type]
+    )
+
+
+def _bound() -> BoundProvider:
+    return BoundProvider(
+        account_id=ProviderAccountId(uuid.uuid4()),
+        processor=ProcessorName.FAKE,
+        mode=ProviderMode.TEST,
+        provider=None,  # type: ignore[arg-type]
+    )
+
+
+def test_an_object_we_never_act_on_that_reaches_the_applier_changes_nothing() -> None:
+    event = _event(type="payout.paid", object_kind=ProviderObjectKind.PAYOUT, object_ref="po_1")
+    obj = ProviderObject(kind=ProviderObjectKind.OTHER, ref="po_1")
+    other = replace(event, object_kind=ProviderObjectKind.OTHER)
+    outcome = _applier().apply(
+        None,  # type: ignore[arg-type]
+        _bound(),
+        other,
+        fetched={("event", "po_1"): obj},
+        subject="evt_FAKE000001",
+        now=NOW,
+    )
+    assert outcome is ProviderEventOutcome.IGNORED
+
+
+def test_the_applier_asks_for_what_it_has_not_been_given() -> None:
+    with pytest.raises(NeedsFetch) as asked:
+        _applier().apply(
+            None,  # type: ignore[arg-type]
+            _bound(),
+            _event(),
+            fetched={},
+            subject="evt_FAKE000001",
+            now=NOW,
+        )
+    assert asked.value.key == ("event", "pi_FAKE000001")
+
+
+def test_an_object_of_another_kind_than_asked_for_is_refused() -> None:
+    with pytest.raises(Conflict, match="another kind"):
+        _applier().apply(
+            None,  # type: ignore[arg-type]
+            _bound(),
+            _event(),
+            fetched={("event", "pi_FAKE000001"): _payment(PaymentStatus.SUCCEEDED)},
+            subject="evt_FAKE000001",
+            now=NOW,
+        )
 
 
 _DB_TYPE = re.compile(r"^[a-z0-9_.]{1,200}$")  # provider_events.type CHECK, copied

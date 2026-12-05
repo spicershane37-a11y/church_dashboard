@@ -3,10 +3,11 @@
 (decision D4: one repository module per package).
 
 P07 is the only writer of ``provider_events`` and of ``provider_accounts.events_cursor`` /
-``events_caught_up_at`` (``docs/dev/package-contracts.md``). It also **reads** one fact the
-ledger's API does not offer, an attempt's gift and status (``attempt_state``); it never
-writes the ledger's tables. Every function takes the church's ``tenant_tx`` connection;
-row-level security limits each to that church.
+``events_caught_up_at`` (``docs/dev/package-contracts.md``); it reads an account's status
+only to leave pending accounts out of catch-up. It never reads or writes another package's
+tables (attempts are read through ``LedgerApi.get_attempt``, review F13). Every function
+takes the church's ``tenant_tx`` connection; row-level security limits each to that
+church.
 
 **No body is ever stored (decision D15).** A row holds the event id, its type, the kind and
 id of the object it is about, its mode, the processor's time for it, when we received it,
@@ -18,12 +19,11 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Final
+from typing import Any, Final
 
-from giving.contracts.ledger import AttemptStatus
 from giving.contracts.provider import ProviderEvent
-from giving.contracts.states import ProviderEventOutcome
-from giving.core.ids import AttemptId, GiftId, ProviderAccountId, ProviderEventRowId, TenantId
+from giving.contracts.states import ProviderEventOutcome, ProviderMode
+from giving.core.ids import ProviderAccountId, ProviderEventRowId, TenantId
 from giving.db.pool import Conn
 
 EVENT_TYPE: Final = re.compile(r"^[a-z0-9_.]{1,200}$")
@@ -33,7 +33,12 @@ MAX_REF_LENGTH: Final = 200
 """The longest event id or object id ``provider_events`` (and ``events_cursor``) can hold."""
 
 FINAL_OUTCOMES: Final = frozenset(
-    {ProviderEventOutcome.APPLIED, ProviderEventOutcome.IGNORED, ProviderEventOutcome.FAILED}
+    {
+        ProviderEventOutcome.APPLIED,
+        ProviderEventOutcome.IGNORED,
+        ProviderEventOutcome.SKIPPED,
+        ProviderEventOutcome.FAILED,
+    }
 )
 """An event recorded with one of these is finished: a repeat changes nothing. An event left
 ``retry_later`` (or, never committed, ``received``) is tried again when it comes back."""
@@ -66,6 +71,7 @@ on conflict (tenant_id, event_id) do nothing
 """
 
 _LOCK = "select id, outcome, tries from provider_events where event_id = %s for update"
+_LOCK_ROW = "select id, outcome, tries from provider_events where id = %s for update"
 
 
 def claim_event(
@@ -96,9 +102,18 @@ def claim_event(
             received_at,
         ),
     )
-    row = conn.execute(_LOCK, (event.event_id,)).fetchone()
-    if row is None:  # pragma: no cover - the row was just inserted or already existed
-        raise RuntimeError("the event row vanished inside its own transaction")
+    return _recorded(conn.execute(_LOCK, (event.event_id,)).fetchone())
+
+
+def lock_event(conn: Conn, row_id: ProviderEventRowId) -> RecordedEvent:
+    """Lock our row for an event recorded earlier (a new transaction re-locks it before
+    applying, review F8) and return its current outcome and tries."""
+    return _recorded(conn.execute(_LOCK_ROW, (row_id,)).fetchone())
+
+
+def _recorded(row: tuple[Any, ...] | None) -> RecordedEvent:
+    if row is None:  # pragma: no cover - rows of provider_events are never deleted
+        raise RuntimeError("the event row vanished")
     return RecordedEvent(
         row_id=ProviderEventRowId(row[0]), outcome=ProviderEventOutcome(row[1]), tries=row[2]
     )
@@ -120,11 +135,21 @@ def finish_event(
     conn.execute(_FINISH, (outcome.value, outcome in FINAL_OUTCOMES, at, row_id))
 
 
+def account_mode(conn: Conn, account_id: ProviderAccountId) -> ProviderMode | None:
+    """The account's mode (``None``: no such account in this church), read only: an event
+    of the other mode is refused before the account's key is opened."""
+    row = conn.execute("select mode from provider_accounts where id = %s", (account_id,))
+    found = row.fetchone()
+    return None if found is None else ProviderMode(found[0])
+
+
 def accounts(conn: Conn) -> list[tuple[ProviderAccountId, str | None]]:
-    """Every processor account of the church, whatever its status, with its catch-up
-    cursor, oldest first."""
+    """Every processor account of the church that is not ``pending`` (active and disabled:
+    a replaced account's last events still matter), with its catch-up cursor, oldest
+    first."""
     rows = conn.execute(
-        "select id, events_cursor from provider_accounts order by created_at, id"
+        "select id, events_cursor from provider_accounts where status <> 'pending'"
+        " order by created_at, id"
     ).fetchall()
     return [(ProviderAccountId(row[0]), row[1]) for row in rows]
 
@@ -143,12 +168,3 @@ def set_cursor(
         " events_caught_up_at = coalesce(%s, events_caught_up_at) where id = %s",
         (cursor, caught_up_at, account_id),
     )
-
-
-def attempt_state(conn: Conn, attempt_id: AttemptId) -> tuple[GiftId, AttemptStatus] | None:
-    """Read-only: which gift an attempt belongs to and its status (``None``: no such
-    attempt in this church). ``LedgerApi`` has no getter for one attempt."""
-    row = conn.execute(
-        "select gift_id, status from gift_attempts where id = %s", (attempt_id,)
-    ).fetchone()
-    return None if row is None else (GiftId(row[0]), AttemptStatus(row[1]))
