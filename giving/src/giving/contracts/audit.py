@@ -15,12 +15,20 @@ as a 4-byte big-endian length followed by its UTF-8 bytes (a NULL field is the f
     seq           8 bytes, big-endian
     occurred_at   UTC, exactly ``YYYY-MM-DDTHH:MM:SS.ffffffZ`` (microseconds, always 6 digits)
     actor_kind    ``Principal.kind`` value
-    actor_id      ``Principal.actor_id``
+    actor_id      ``Principal.actor_id``: a uuid or a lower-case label, never a name
     action        lower-case words and dots, for example ``look_up_giver`` or ``switch.off``
     subject_kind
-    subject_id
-    reason        NULL when none was given
+    subject_id    our id or the processor's id: letters, digits, ``_ . : -`` only
+    reason_code   ``contracts.reasons.AccessReason`` value, NULL when none was needed
+    reason_sealed lower-case hex of the sealed note (``Sealed.encode()``), NULL if none
     data          ``canonical_json(data)``: keys sorted, no spaces, ASCII only
+
+**No free text** (decision D27; review B4). A person's own words (the steward's
+explanation) are sealed under the church's key with ``SealPurpose.AUDIT_REASON_NOTE`` and
+stored as ``reason_sealed``; the chain hashes the sealed bytes, so the note is protected
+against tampering but unreadable in a copy of the database. ``data`` holds ids, codes, cents,
+dates and booleans only: ``canonical_json`` refuses any string with a space or an ``@``,
+and the database refuses the same.
 
 **The database computes ``seq``, ``prev_hash`` and ``hash`` itself** in a trigger on insert,
 using the same definition, under a per-church lock. The writer inserts the other columns
@@ -46,12 +54,15 @@ from giving.core.errors import InvalidInput
 from giving.core.ids import TenantId
 
 if TYPE_CHECKING:
+    from giving.contracts.vault import KeyVault
     from giving.db.pool import Conn
 
 HASH_DOMAIN: Final = b"giving-audit-v1"
 ZERO_HASH: Final = bytes(32)
 _NULL: Final = b"\xff\xff\xff\xff"
 _NAME = re.compile(r"^[a-z][a-z0-9_.]{0,63}$")
+_SUBJECT_ID = re.compile(r"^[A-Za-z0-9_.:-]{1,200}$")
+_DATA_TEXT = re.compile(r"^[^\s@]*$")
 
 type JsonValue = bool | int | str | list[JsonValue] | dict[str, JsonValue] | None
 
@@ -67,14 +78,18 @@ class SubjectRef:
     def __post_init__(self) -> None:
         if not _NAME.match(self.kind):
             raise InvalidInput("subject kind must be lower-case words")
-        if not self.id or len(self.id) > 200:
-            raise InvalidInput("subject id must be 1 to 200 characters")
+        if not _SUBJECT_ID.match(self.id):
+            raise InvalidInput("subject id must be an id: letters, digits and _ . : - only")
 
 
 def _check_json(value: object, depth: int = 0) -> None:
     if depth > 20:
         raise InvalidInput("audit data is nested too deeply")
-    if value is None or isinstance(value, bool | int | str):
+    if value is None or isinstance(value, bool | int):
+        return
+    if isinstance(value, str):
+        if not _DATA_TEXT.match(value):
+            raise InvalidInput("audit data holds ids, codes, cents and booleans: no free text")
         return
     if isinstance(value, list):
         for item in value:
@@ -82,8 +97,8 @@ def _check_json(value: object, depth: int = 0) -> None:
         return
     if isinstance(value, dict):
         for key, item in value.items():
-            if not isinstance(key, str):
-                raise InvalidInput("audit data keys must be strings")
+            if not isinstance(key, str) or not _NAME.match(key):
+                raise InvalidInput("audit data keys must be lower-case words")
             _check_json(item, depth + 1)
         return
     raise InvalidInput(f"audit data cannot hold {type(value).__name__} values")
@@ -93,6 +108,8 @@ def canonical_json(data: Mapping[str, JsonValue]) -> str:
     """The one text form of audit ``data``: sorted keys, ``,`` and ``:`` separators, ASCII.
 
     Only strings, whole numbers, booleans, null, lists and objects are allowed (no floats).
+    Keys are lower-case words; strings may not contain a space or an ``@`` (no names, no
+    emails, no sentences).
     """
     as_dict = dict(data)
     _check_json(as_dict)
@@ -123,7 +140,8 @@ def audit_payload(
     action: str,
     subject_kind: str,
     subject_id: str,
-    reason: str | None,
+    reason_code: str | None,
+    reason_sealed: bytes | None,
     data_json: str,
 ) -> bytes:
     """The bytes hashed for one row (see the module docstring)."""
@@ -137,7 +155,8 @@ def audit_payload(
             _field(action),
             _field(subject_kind),
             _field(subject_id),
-            _field(reason),
+            _field(reason_code),
+            _field(None if reason_sealed is None else reason_sealed.hex()),
             _field(data_json),
         ]
     )
@@ -151,12 +170,22 @@ def audit_hash(prev_hash: bytes, payload: bytes) -> bytes:
 
 
 class AuditFunction(Protocol):
-    """The signature of ``audit.audit`` (BUILD.md 4.5).
+    """The signature of ``audit.audit`` (BUILD.md 4.5). Built by P10; every package calls it.
 
     Appends one entry to the church's chain inside the caller's transaction (``conn`` is a
     ``tenant_tx`` for the actor's church), so the entry and the change it records commit or
     roll back together. ``occurred_at`` comes from the injected clock. ``action`` matches
-    ``^[a-z][a-z0-9_.]{0,63}$``; ``data`` holds no names, emails or keys.
+    ``^[a-z][a-z0-9_.]{0,63}$``; ``data`` passes ``canonical_json``; P10 also keeps a list of
+    the keys each action may use and refuses others.
+
+    The reason is taken from the principal: ``actor.reason_code`` becomes ``reason_code``,
+    and ``actor.reason_note``, if any, is sealed with ``vault`` under
+    ``SealPurpose.AUDIT_REASON_NOTE`` and stored as ``reason_sealed``. The note never
+    appears in plain text anywhere. Returns the entry's ``seq``.
+
+    The church's audit transaction is READ COMMITTED (``tenant_tx``), which the chain's
+    per-church lock relies on (review L7); under REPEATABLE READ two writers would fail
+    with a unique violation rather than fork the chain.
     """
 
     def __call__(
@@ -166,7 +195,7 @@ class AuditFunction(Protocol):
         actor: Principal,
         action: str,
         subject: SubjectRef,
-        reason: str | None,
         data: Mapping[str, JsonValue],
         occurred_at: datetime,
-    ) -> None: ...
+        vault: KeyVault,
+    ) -> int: ...

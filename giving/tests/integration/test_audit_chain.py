@@ -14,13 +14,14 @@ from giving.core.clock import FakeClock
 from giving.core.ids import TenantId
 from giving.db import tenant_tx
 from giving.db.pool import Conn, Pool
-from tests.fixtures.factories import make_church
+from tests.fixtures.factories import fake_sealed, make_church
 
 INSERT = (
     "insert into audit_log (tenant_id, occurred_at, actor_kind, actor_id, action, subject_kind,"
-    " subject_id, reason, data) values (%s, %s, %s, %s, %s, %s, %s, %s, %s)"
-    " returning seq, prev_hash, hash"
+    " subject_id, reason_code, reason_sealed, data)"
+    " values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s) returning seq, prev_hash, hash"
 )
+Reason = tuple[str, bytes | None] | None
 
 
 def write(
@@ -28,13 +29,14 @@ def write(
     tenant_id: TenantId,
     occurred_at: datetime,
     *,
-    reason: str | None = None,
+    reason: Reason = None,
     data: str = "{}",
     action: str = "look_up_giver",
 ) -> tuple[int, bytes, bytes]:
+    code, sealed = reason or (None, None)
     row = conn.execute(
         INSERT,
-        (tenant_id, occurred_at, "user", "u-1", action, "giver", "g-1", reason, data),
+        (tenant_id, occurred_at, "user", "u-1", action, "giver", "g-1", code, sealed, data),
     ).fetchone()
     assert row is not None
     return row[0], bytes(row[1]), bytes(row[2])
@@ -45,10 +47,11 @@ def expected_hash(
     seq: int,
     prev: bytes,
     occurred_at: datetime,
-    reason: str | None,
+    reason: Reason,
     data: str,
     action: str = "look_up_giver",
 ) -> bytes:
+    code, sealed = reason or (None, None)
     payload = audit_payload(
         tenant_id=tenant_id,
         seq=seq,
@@ -58,7 +61,8 @@ def expected_hash(
         action=action,
         subject_kind="giver",
         subject_id="g-1",
-        reason=reason,
+        reason_code=code,
+        reason_sealed=sealed,
         data_json=data,
     )
     return audit_hash(prev, payload)
@@ -68,10 +72,10 @@ def test_the_database_chain_matches_the_contract_and_has_no_gaps(
     app_pool: Pool, clock: FakeClock
 ) -> None:
     a, b = make_church(app_pool, clock), make_church(app_pool, clock)
-    entries = [
+    entries: list[tuple[Reason, str]] = [
         (None, canonical_json({})),
-        ("Giver asked for a copy of their statement", canonical_json({"year": 2026})),
-        (None, canonical_json({"note": "café ✓", "list": [1, True, None]})),
+        (("giver_asked", None), canonical_json({"year": 2026})),
+        (("other", fake_sealed()), canonical_json({"code": "café✓", "list": [1, True, None]})),
     ]
     for church in (a, b):
         prev = ZERO_HASH
@@ -132,3 +136,54 @@ def test_audit_data_must_be_a_json_object(app_pool: Pool, clock: FakeClock) -> N
             tenant_tx(app_pool, church.tenant_id) as conn,
         ):
             write(conn, church.tenant_id, clock.now(), data=data)
+
+
+@pytest.mark.parametrize(
+    ("column", "value"),
+    [
+        ("actor_id", "Test Officer 001"),
+        ("subject_id", "Test Giver 001"),
+        ("data", '{"note":"Test Giver 001"}'),
+        ("data", '{"email":"giver001@example.test"}'),
+        ("reason_code", "because"),
+    ],
+)
+def test_the_audit_log_refuses_free_text(
+    app_pool: Pool, clock: FakeClock, column: str, value: str
+) -> None:
+    """Review B4: the log is append-only and hashed, so a name written there could never be
+    removed. Everything but the sealed note is an id, a code or canonical JSON of codes."""
+    church = make_church(app_pool, clock)
+    values = {
+        "actor_id": "u-1",
+        "subject_id": "g-1",
+        "data": "{}",
+        "reason_code": None,
+        column: value,
+    }
+    with (
+        pytest.raises((errors.CheckViolation, errors.InvalidTextRepresentation)),
+        tenant_tx(app_pool, church.tenant_id) as conn,
+    ):
+        conn.execute(
+            "insert into audit_log (tenant_id, occurred_at, actor_kind, actor_id, action,"
+            " subject_kind, subject_id, reason_code, data)"
+            " values (%s, %s, 'user', %s, 'look_up_giver', 'giver', %s, %s, %s)",
+            (
+                church.tenant_id,
+                clock.now(),
+                values["actor_id"],
+                values["subject_id"],
+                values["reason_code"],
+                values["data"],
+            ),
+        )
+
+
+def test_other_needs_a_sealed_note_and_a_note_needs_a_code(
+    app_pool: Pool, clock: FakeClock
+) -> None:
+    church = make_church(app_pool, clock)
+    for code, sealed in (("other", None), (None, fake_sealed())):
+        with pytest.raises(errors.CheckViolation), tenant_tx(app_pool, church.tenant_id) as conn:
+            write(conn, church.tenant_id, clock.now(), reason=(code, sealed))  # type: ignore[arg-type]

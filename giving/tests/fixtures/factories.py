@@ -613,8 +613,8 @@ def populate_church(pool: Pool, clock: FakeClock) -> PopulatedChurch:
         )
         conn.execute(
             "insert into audit_log (tenant_id, occurred_at, actor_kind, actor_id, action,"
-            " subject_kind, subject_id, reason, data)"
-            " values (%s, %s, 'system', 'tests', 'test.populate', 'church', %s, null, '{}')",
+            " subject_kind, subject_id, data)"
+            " values (%s, %s, 'system', 'tests', 'test.populate', 'church', %s, '{}')",
             (tid, now, str(tid)),
         )
         conn.execute(

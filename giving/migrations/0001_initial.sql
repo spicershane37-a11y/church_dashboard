@@ -1031,7 +1031,7 @@ create table provider_events (
   tenant_id uuid not null references tenants (id),
   provider_account_id uuid not null,
   event_id text not null check (length(event_id) between 1 and 200),
-  type text not null check (length(type) between 1 and 200),
+  type text not null check (type ~ '^[a-z0-9_.]{1,200}$'),
   object_kind text not null
     check (object_kind in ('checkout', 'payment', 'payment_method', 'refund', 'dispute',
                            'payout', 'other')),
@@ -1257,15 +1257,30 @@ create table audit_log (
   occurred_at timestamptz not null,
   actor_kind text not null
     check (actor_kind in ('giver', 'user', 'operator', 'system', 'anonymous')),
-  actor_id text not null check (length(actor_id) between 1 and 200),
+  -- Our id of the actor, or an operator/system label: never a name (decision D27).
+  actor_id text not null
+    check (actor_id ~ '^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
+                      '|[a-z][a-z0-9_.-]{0,63})$'),
   action text not null check (action ~ '^[a-z][a-z0-9_.]{0,63}$'),
   subject_kind text not null check (subject_kind ~ '^[a-z][a-z0-9_.]{0,63}$'),
-  subject_id text not null check (length(subject_id) between 1 and 200),
-  reason text check (length(reason) <= 1000),
-  data text not null check (jsonb_typeof(data::jsonb) = 'object'),
+  -- Our id or the processor's id of the subject: no spaces, no @.
+  subject_id text not null check (subject_id ~ '^[A-Za-z0-9_.:-]{1,200}$'),
+  -- Why (contracts.reasons.AccessReason), and the person's own words sealed under the
+  -- church's key (purpose audit.reason_note) when they gave any. Never plain text.
+  reason_code text
+    check (reason_code in ('giver_asked', 'fix_failed_gift', 'resend_statement',
+                           'correct_record', 'board_review', 'legal_request',
+                           'operator_emergency', 'other')),
+  reason_sealed bytea,
+  -- Canonical JSON of ids, codes, cents and booleans: no spaces and no @ anywhere, so no
+  -- name or email can be put here (contracts.audit.canonical_json refuses them too).
+  data text not null
+    check (jsonb_typeof(data::jsonb) = 'object' and data !~ '[[:space:]@]'),
   prev_hash bytea not null check (length(prev_hash) = 32),
   hash bytea not null check (length(hash) = 32),
-  primary key (tenant_id, seq)
+  primary key (tenant_id, seq),
+  check (reason_sealed is null or reason_code is not null),
+  check (reason_code is distinct from 'other' or reason_sealed is not null)
 );
 comment on table audit_log is
   'Who did what, per church. seq has no gaps; hash = sha256(''giving-audit-v1'' || prev_hash '
@@ -1321,7 +1336,8 @@ create function audit_log_chain() returns trigger
       || audit_field(new.action)
       || audit_field(new.subject_kind)
       || audit_field(new.subject_id)
-      || audit_field(new.reason)
+      || audit_field(new.reason_code)
+      || audit_field(encode(new.reason_sealed, 'hex'))
       || audit_field(new.data);
     expected := sha256(convert_to('giving-audit-v1', 'UTF8') || last_hash || payload);
     if new.hash is not null and new.hash <> expected then
@@ -1353,14 +1369,16 @@ create table outbox_emails (
                     'schedule_cancelled', 'payment_method_blocked', 'year_end_statement',
                     'corrected_statement', 'giver_sign_in_link', 'user_sign_in_link',
                     'officer_alert', 'audit_monthly_summary', 'operator_access_notice')),
-  template_version text not null check (length(template_version) between 1 and 100),
+  template_version text not null check (template_version ~ '^[a-z0-9][a-z0-9._-]{0,99}$'),
   recipient_sealed bytea not null,
   params_sealed bytea not null,
-  dedupe_key text not null check (length(dedupe_key) between 1 and 300),
+  -- contracts.email.dedupe_key_for: '<kind>:<id or code>[:...]', never an address.
+  dedupe_key text not null
+    check (dedupe_key ~ '^[a-z][a-z0-9_]{0,63}(:[A-Za-z0-9_.-]{1,64}){1,4}$'),
   status text not null default 'queued'
     check (status in ('queued', 'sent', 'failed', 'cancelled')),
   tries integer not null default 0 check (tries >= 0),
-  last_error_code text check (length(last_error_code) <= 100),
+  last_error_code text check (last_error_code ~ '^[a-z][a-z0-9_.]{0,99}$'),
   created_at timestamptz not null,
   send_after timestamptz not null,
   sent_at timestamptz,
@@ -1456,7 +1474,7 @@ create table scheduler_runs (
   gifts_due integer not null default 0 check (gifts_due >= 0),
   gifts_charged integer not null default 0 check (gifts_charged >= 0),
   total_cents bigint not null default 0 check (total_cents >= 0),
-  error_code text check (length(error_code) <= 100),
+  error_code text check (error_code ~ '^[a-z][a-z0-9_.]{0,99}$'),
   unique (tenant_id, id),
   check (finished_at is null or finished_at >= started_at),
   check ((outcome = 'running') = (finished_at is null))

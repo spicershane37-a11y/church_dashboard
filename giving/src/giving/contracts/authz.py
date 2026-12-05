@@ -11,13 +11,17 @@ The default table (``DEFAULT_PERMISSIONS``) is PLAN 5.3 written as data. A churc
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Final, Protocol
 
+from giving.contracts.reasons import AccessReason
 from giving.core.errors import InvalidInput
 from giving.core.ids import GiverId, TenantId, UserId
+
+_LABEL = re.compile(r"^[a-z][a-z0-9_.-]{0,63}$")
 
 
 class Role(StrEnum):
@@ -74,7 +78,10 @@ REASON_REQUIRED: Final[frozenset[Action]] = frozenset(
         Action.EXPORT_CHURCH_DATA,
     }
 )
-"""The principal must have typed a reason (``Principal.stated_reason``); it goes in the log."""
+"""The principal must give a reason: ``Principal.reason_code`` (a
+``contracts.reasons.AccessReason``), plus their own words in ``Principal.reason_note`` when
+the code is in ``REASON_NOTE_REQUIRED``. The code goes in the audit log; the words are
+sealed there (decision D27)."""
 
 STEP_UP_REQUIRED: Final[frozenset[Action]] = frozenset(
     {
@@ -128,8 +135,10 @@ DEFAULT_PERMISSIONS: Final[Mapping[Role, frozenset[Action]]] = {
 * ``officer`` is not a row in PLAN 5.3; this build gives officers the running of the church's
   giving (settings, switches, sign-off, the monthly log summary) and totals, no names.
 * ``reviewer`` holds nothing unless ``ChurchPolicy.reviewer_enabled`` is true.
-* An officer can grant roles, including steward, to anyone, themselves included; every grant
-  is logged. That is the church's control, not the software's.
+* An officer can grant roles to others and is logged doing so. **An officer may never grant
+  themselves the steward role** (decision D34): the database refuses a ``user_roles`` row for
+  ``steward`` whose ``granted_by`` is missing or is the user themselves, so a second officer
+  must do it. P10 refuses it first with a clear message.
 """
 
 
@@ -147,9 +156,15 @@ class Principal:
 
     ``giver_id`` is set exactly for ``giver``; ``user_id`` exactly for ``user``. ``roles`` is
     ``{giver}`` for a giver, the church roles held for a user, and empty otherwise.
-    ``stepped_up``: a fresh authenticator code was confirmed recently enough (``auth``
-    decides "recently"). ``stated_reason``: the reason the person typed for this request,
-    if any. ``label`` names an operator or system actor (for example ``"scheduler"``).
+    ``stepped_up``: a fresh authenticator code was confirmed within
+    ``contracts.auth.STEP_UP_MAX_AGE``. ``reason_code`` / ``reason_note``: why the person is
+    doing this, for ``REASON_REQUIRED`` actions (the note is their own words; it is hidden
+    from ``repr`` and only ever stored sealed). ``label`` names an operator or system actor
+    (for example ``"scheduler"``): lower-case letters, digits, ``_ . -``.
+
+    How a request gets its principal is ``contracts.auth.SessionLookup``: the session row
+    names a giver or a user; a user's roles are read from ``user_roles`` on every request,
+    never kept in the session.
     """
 
     kind: PrincipalKind
@@ -158,10 +173,15 @@ class Principal:
     user_id: UserId | None = None
     roles: frozenset[Role] = frozenset()
     stepped_up: bool = False
-    stated_reason: str | None = None
+    reason_code: AccessReason | None = None
+    reason_note: str | None = field(default=None, repr=False)
     label: str | None = None
 
     def __post_init__(self) -> None:
+        if self.label is not None and not _LABEL.match(self.label):
+            raise InvalidInput("a label is lower-case letters, digits and _ . -")
+        if self.reason_note is not None and self.reason_code is None:
+            raise InvalidInput("a reason note goes with a reason code")
         if (self.kind is PrincipalKind.GIVER) != (self.giver_id is not None):
             raise InvalidInput("giver_id is set exactly for a giver")
         if (self.kind is PrincipalKind.USER) != (self.user_id is not None):
@@ -357,8 +377,9 @@ class DecideFunction(Protocol):
     a reviewer is denied while ``reviewer_enabled`` is false; the action must be in the
     effective permissions of one of the principal's roles; own-record actions need
     ``resource.owner_giver_id == principal.giver_id``; ``REASON_REQUIRED`` actions need a
-    stated reason of at least ``MIN_REASON_LENGTH`` characters; ``STEP_UP_REQUIRED`` actions
-    need ``stepped_up``. Allowed decisions set ``must_audit`` for ``AUDITED`` actions and
+    ``reason_code``, and for a code in ``REASON_NOTE_REQUIRED`` a ``reason_note`` of at least
+    ``MIN_REASON_LENGTH`` characters (``reason_required`` otherwise); ``STEP_UP_REQUIRED``
+    actions need ``stepped_up``. Allowed decisions set ``must_audit`` for ``AUDITED`` actions and
     redact by role: identity fields for everyone but the steward and the record's own
     giver; ``total_figure`` when ``group_size`` is below ``small_group_threshold``.
     """

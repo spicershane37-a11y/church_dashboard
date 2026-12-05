@@ -55,6 +55,7 @@ VOCABULARIES: dict[tuple[str, str], type[StrEnum] | frozenset[str]] = {
     ("gift_attempts", "kind"): ledger.AttemptKind,
     ("gift_attempts", "failure_code"): provider.FailureCode,
     ("gift_events", "reason_code"): reasons.GiftEventReason,
+    ("audit_log", "reason_code"): reasons.AccessReason,
     ("unmatched_payments", "reason_code"): reasons.UnmatchedReason,
     ("unmatched_payments", "resolution_code"): reasons.UnmatchedResolution,
     ("unmatched_payments", "status"): states.UnmatchedStatus,

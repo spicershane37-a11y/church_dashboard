@@ -47,6 +47,9 @@ class SealPurpose(StrEnum):
     OUTBOX_RECIPIENT = "outbox.recipient"
     OUTBOX_PARAMS = "outbox.params"
     STATEMENT_CONTENT = "statement.content"
+    AUTHORIZATION_TEXT = "authorization.text"  # the exact wording the giver accepted
+    BANK_NAME = "payment_method.bank_name"
+    AUDIT_REASON_NOTE = "audit.reason_note"  # a person's own words about why they looked
 
 
 class IndexPurpose(StrEnum):

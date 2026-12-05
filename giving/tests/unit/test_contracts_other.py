@@ -46,6 +46,7 @@ from giving.contracts.ledger import (
     idempotency_key_for,
 )
 from giving.contracts.provider import FailureCode, MethodKind
+from giving.contracts.reasons import AccessReason
 from giving.contracts.scheduler import (
     BLOCKS_PAYMENT_METHOD,
     CATCH_UP_MISSED_GIFTS,
@@ -251,6 +252,15 @@ def test_principals_are_consistent() -> None:
     assert officer.actor_id == str(user_id)
     system = Principal(PrincipalKind.SYSTEM, TENANT, label="scheduler")
     assert system.actor_id == "scheduler"
+    steward = Principal(
+        PrincipalKind.USER,
+        TENANT,
+        user_id=user_id,
+        roles=frozenset({Role.STEWARD}),
+        reason_code=AccessReason.OTHER,
+        reason_note="Test Giver 001 asked about a gift",
+    )
+    assert "Test Giver" not in repr(steward)
     assert Principal(PrincipalKind.ANONYMOUS, TENANT).actor_id == "anonymous"
 
 
@@ -264,6 +274,8 @@ def test_principals_are_consistent() -> None:
         {"kind": PrincipalKind.USER, "user_id": GIVER, "roles": frozenset({Role.GIVER})},
         {"kind": PrincipalKind.ANONYMOUS, "roles": frozenset({Role.LEADER})},
         {"kind": PrincipalKind.SYSTEM},
+        {"kind": PrincipalKind.SYSTEM, "label": "Test Officer 001"},
+        {"kind": PrincipalKind.ANONYMOUS, "reason_note": "no code given"},
     ],
 )
 def test_inconsistent_principals_are_refused(fields: dict[str, object]) -> None:
@@ -294,7 +306,10 @@ def _nested(depth: int) -> object:
     return value
 
 
-@pytest.mark.parametrize("value", [1.5, {1: "x"}, object(), _nested(25)])
+@pytest.mark.parametrize(
+    "value",
+    [1.5, {1: "x"}, {"Name": 1}, object(), _nested(25), "Test Giver 001", "giver001@example.test"],
+)
 def test_canonical_json_refuses_floats_odd_keys_and_deep_nesting(value: object) -> None:
     with pytest.raises(InvalidInput):
         canonical_json({"v": value})  # type: ignore[dict-item]
@@ -311,7 +326,8 @@ def test_the_audit_hash_follows_the_documented_layout() -> None:
         action="test.write",
         subject_kind="church",
         subject_id="c",
-        reason=None,
+        reason_code="other",
+        reason_sealed=b"\x01\xab",
         data_json="{}",
     )
 
@@ -327,7 +343,8 @@ def test_the_audit_hash_follows_the_documented_layout() -> None:
         + field("test.write")
         + field("church")
         + field("c")
-        + b"\xff\xff\xff\xff"
+        + field("other")
+        + field("01ab")
         + field("{}")
     )
     assert payload == expected
@@ -351,7 +368,10 @@ def test_a_subject_names_a_kind_and_our_id() -> None:
     assert SubjectRef("giver", str(GIVER)).id == str(GIVER)
 
 
-@pytest.mark.parametrize(("kind", "ident"), [("Giver", "g"), ("giver", ""), ("giver", "x" * 201)])
+@pytest.mark.parametrize(
+    ("kind", "ident"),
+    [("Giver", "g"), ("giver", ""), ("giver", "x" * 201), ("giver", "Test Giver 001")],
+)
 def test_bad_subjects_are_refused(kind: str, ident: str) -> None:
     with pytest.raises(InvalidInput):
         SubjectRef(kind, ident)
