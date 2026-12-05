@@ -12,8 +12,10 @@
 --         tenant_id = nullif(current_setting('app.tenant_id', true), '')::uuid
 --     With no church set the comparison is NULL, so nothing is visible and nothing can be
 --     written: the database fails closed.
---   * tenants and service_switches are visible only when app.scope is 'service' and no church
---     is set: that is giving.db.service_tx, and nothing else. A tenant_tx cannot see them.
+--   * tenants: a service_tx sees every church; a tenant_tx sees only its own row; neither can
+--     insert a church or change its status directly. Those go through the two SECURITY
+--     DEFINER functions create_tenant() and set_tenant_status() (decision D31).
+--   * service_switches can be read in any transaction and changed only in a service_tx.
 --   * References between church tables are composite (tenant_id, id) foreign keys, so a row
 --     can never point at another church's row, even though foreign key checks are not
 --     subject to row-level security.
@@ -27,6 +29,10 @@
 
 revoke all on schema public from public;
 grant usage on schema public to giving_app;
+
+-- Functions are not callable by PUBLIC by default: every grant of EXECUTE is explicit, so a
+-- later SECURITY DEFINER function cannot be called by anyone by accident (review L6).
+alter default privileges revoke execute on functions from public;
 
 -- No temporary tables: a temporary table can shadow a real one in an unqualified query.
 do $$
@@ -83,38 +89,82 @@ comment on table tenants is
 create table service_switches (
   name text primary key check (name in ('all_giving', 'recurring_runs')),
   is_off boolean not null,
-  reason text,
+  -- contracts.reasons.SwitchReason: a code, never free text (decision D27).
+  reason_code text
+    check (reason_code in ('incident', 'maintenance', 'church_request', 'security_review',
+                           'test', 'resolved')),
   changed_at timestamptz not null,
-  changed_by text not null check (length(changed_by) between 1 and 200)
+  -- Who changed it: an operator or system label, never a person's name.
+  changed_by text not null check (changed_by ~ '^[a-z][a-z0-9_.-]{0,63}$')
 );
 comment on table service_switches is
-  'The service-wide off switches (S21). Visible only through service_tx.';
+  'The service-wide off switches (S21). Readable in any transaction; changed only in '
+  'service_tx.';
 
-insert into service_switches (name, is_off, reason, changed_at, changed_by) values
-  ('all_giving', false, null, now(), 'migration 0001'),
-  ('recurring_runs', false, null, now(), 'migration 0001');
+insert into service_switches (name, is_off, reason_code, changed_at, changed_by) values
+  ('all_giving', false, null, now(), 'migration'),
+  ('recurring_runs', false, null, now(), 'migration');
 
 -- ---------------------------------------------------------------------------------------
 -- Church settings and keys
 -- ---------------------------------------------------------------------------------------
 
+-- An IANA time zone name the database knows (review L10).
+create function valid_time_zone(tz text) returns boolean
+  language sql stable parallel safe
+  set search_path = pg_catalog, pg_temp
+  as $$
+    select tz ~ '^[A-Za-z_]+(/[A-Za-z0-9_+-]+)*$'
+       and exists (select 1 from pg_timezone_names where name = tz)
+  $$;
+
+-- A settings JSON object of the current version (contracts.settings.SETTINGS_JSON_VERSION).
+create function settings_json_ok(j jsonb) returns boolean
+  language sql immutable parallel safe
+  as $$ select jsonb_typeof(j) = 'object' and j -> 'version' = '1'::jsonb $$;
+
+-- contracts.settings.Limits: 0 < min <= max <= $1,000,000; 0 < ceiling <= $1,000,000.
+create function settings_limits_ok(j jsonb) returns boolean
+  language sql immutable parallel safe
+  as $$
+    select coalesce(
+      jsonb_typeof(j -> 'min_gift_cents') = 'number'
+      and jsonb_typeof(j -> 'max_gift_cents') = 'number'
+      and jsonb_typeof(j -> 'daily_run_ceiling_cents') = 'number'
+      and (j ->> 'min_gift_cents')::bigint > 0
+      and (j ->> 'max_gift_cents')::bigint >= (j ->> 'min_gift_cents')::bigint
+      and (j ->> 'max_gift_cents')::bigint <= 100000000
+      and (j ->> 'daily_run_ceiling_cents')::bigint between 1 and 100000000,
+      false)
+  $$;
+
+-- contracts.authz.MIN_SMALL_GROUP_THRESHOLD: no church may hide groups smaller than 3 less.
+create function settings_policy_ok(j jsonb) returns boolean
+  language sql immutable parallel safe
+  as $$
+    select coalesce(jsonb_typeof(j -> 'small_group_threshold') = 'number'
+                    and (j ->> 'small_group_threshold')::integer between 3 and 100, false)
+  $$;
+
 create table tenant_settings (
   tenant_id uuid primary key references tenants (id),
-  time_zone text not null check (length(time_zone) between 1 and 64),
-  profile jsonb not null default '{}' check (jsonb_typeof(profile) = 'object'),
-  policy jsonb not null default '{}' check (jsonb_typeof(policy) = 'object'),
-  features jsonb not null default '{}' check (jsonb_typeof(features) = 'object'),
-  fee_rates jsonb not null default '{}' check (jsonb_typeof(fee_rates) = 'object'),
-  min_gift_cents bigint not null default 500 check (min_gift_cents > 0),
-  max_gift_cents bigint not null check (max_gift_cents >= min_gift_cents),
-  daily_run_ceiling_cents bigint not null check (daily_run_ceiling_cents > 0),
+  time_zone text not null check (valid_time_zone(time_zone)),
+  -- Each JSON object is the to_json() of one contracts type (decision D26).
+  profile jsonb not null check (settings_json_ok(profile)),             -- ChurchProfile
+  policy jsonb not null
+    check (settings_json_ok(policy) and settings_policy_ok(policy)),    -- authz.ChurchPolicy
+  features jsonb not null check (settings_json_ok(features)),           -- Features
+  fee_rates jsonb not null check (settings_json_ok(fee_rates)),         -- FeeRates
+  limits jsonb not null
+    check (settings_json_ok(limits) and settings_limits_ok(limits)),    -- Limits
   giving_enabled boolean not null default false,
   recurring_paused boolean not null default false,
   updated_at timestamptz not null
 );
 comment on table tenant_settings is
-  'One row per church: profile, privacy policy (contracts.authz.ChurchPolicy JSON), feature '
-  'switches, fee rates, limits, time zone, the church off switch and the recurring pause.';
+  'One row per church, made by create_tenant(): profile, privacy policy, feature switches, '
+  'fee rates and limits (typed JSON, contracts.settings), time zone, the church off switch '
+  'and the recurring pause.';
 
 create table tenant_keys (
   id uuid primary key default gen_random_uuid(),
@@ -160,9 +210,12 @@ create table provider_accounts (
       and capabilities -> 'can_transfer' = 'false'::jsonb
       and capabilities -> 'can_edit_bank' = 'false'::jsonb
       and capabilities ->> 'key_kind' = 'restricted'
+      and capabilities -> 'can_create_payments' = 'true'::jsonb
       and capabilities_probed_at is not null,
       false)
   ),
+  -- FakeProvider exists for tests and development: it is never a live account (review L5).
+  constraint provider_accounts_fake_is_test_only check (processor <> 'fake' or mode = 'test'),
   -- A live account must have been probed as live, and a test account as test.
   constraint provider_accounts_mode_matches_probe check (
     status <> 'active'
@@ -961,18 +1014,149 @@ create index statements_giver on statements (tenant_id, giver_id, year);
 create index scheduler_runs_date on scheduler_runs (tenant_id, run_date);
 
 -- ---------------------------------------------------------------------------------------
+-- Creating a church and changing its status (decision D31; review B8)
+--
+-- giving_app cannot insert into tenants or change tenants.status. These two functions run
+-- as giving_owner (SECURITY DEFINER) with a fixed search_path; EXECUTE is granted only to
+-- giving_app. giving_owner is still bound by FORCE ROW LEVEL SECURITY, so to write one
+-- church's rows they set app.tenant_id to that church for the statement and put the
+-- caller's value back afterwards.
+-- ---------------------------------------------------------------------------------------
+
+-- contracts.states.TENANT_TRANSITIONS (a test compares the two).
+create function tenant_transition_allowed(from_status text, to_status text) returns boolean
+  language sql immutable parallel safe
+  as $$
+    select (from_status, to_status) in (
+      ('pending', 'active'), ('pending', 'closed'),
+      ('active', 'pending'), ('active', 'suspended'), ('active', 'closed'),
+      ('suspended', 'active'), ('suspended', 'closed')
+    )
+  $$;
+
+-- One church and its settings and rate-check rows, atomically, as 'pending'. Service scope
+-- only (the operator's command line). Returns the new church's id.
+create function create_tenant(
+  p_slug text, p_display_name text, p_time_zone text, p_profile jsonb, p_policy jsonb,
+  p_features jsonb, p_fee_rates jsonb, p_limits jsonb, p_at timestamptz
+) returns uuid
+  language plpgsql security definer
+  set search_path = pg_catalog, public, pg_temp
+  as $$
+  declare
+    new_id uuid;
+    saved text := coalesce(current_setting('app.tenant_id', true), '');
+  begin
+    if not public.app_is_service() then
+      raise exception 'a church is created only in service scope' using errcode = '42501';
+    end if;
+    insert into public.tenants (slug, display_name, status, created_at, updated_at)
+      values (p_slug, p_display_name, 'pending', p_at, p_at)
+      returning id into new_id;
+    perform set_config('app.tenant_id', new_id::text, true);
+    insert into public.tenant_settings (tenant_id, time_zone, profile, policy, features,
+                                        fee_rates, limits, updated_at)
+      values (new_id, p_time_zone, p_profile, p_policy, p_features, p_fee_rates, p_limits,
+              p_at);
+    insert into public.rate_check (tenant_id, updated_at) values (new_id, p_at);
+    perform set_config('app.tenant_id', saved, true);
+    return new_id;
+  end
+  $$;
+
+-- Change a church's status. In service scope: any church. In a tenant_tx: only that church.
+-- 'active' needs an active processor account (its CHECK proves the key safe and able to
+-- take payments) and a complete church profile (contracts.settings.ChurchProfile).
+create function set_tenant_status(p_tenant uuid, p_status text, p_at timestamptz)
+  returns void
+  language plpgsql security definer
+  set search_path = pg_catalog, public, pg_temp
+  as $$
+  declare
+    current_status text;
+    saved text := coalesce(current_setting('app.tenant_id', true), '');
+    usable boolean;
+  begin
+    if not (public.app_is_service() or p_tenant = public.app_tenant_id()) then
+      raise exception 'no such church' using errcode = 'P0002';
+    end if;
+    select t.status into current_status from public.tenants t where t.id = p_tenant for update;
+    if current_status is null then
+      raise exception 'no such church' using errcode = 'P0002';
+    end if;
+    if not public.tenant_transition_allowed(current_status, p_status) then
+      raise exception 'church status cannot move from % to %', current_status, p_status
+        using errcode = 'P0001';
+    end if;
+    if p_status = 'active' then
+      perform set_config('app.tenant_id', p_tenant::text, true);
+      select exists (
+               select 1 from public.provider_accounts a
+               where a.tenant_id = p_tenant and a.status = 'active')
+         and exists (
+               select 1 from public.tenant_settings s
+               where s.tenant_id = p_tenant
+                 and coalesce(length(s.profile ->> 'legal_name') > 0
+                              and jsonb_array_length(s.profile -> 'address_lines') > 0
+                              and length(s.profile ->> 'phone') > 0
+                              and length(s.profile ->> 'contact_email') > 0, false))
+        into usable;
+      perform set_config('app.tenant_id', saved, true);
+      if not usable then
+        raise exception 'a church becomes active only with a verified, safe processor account'
+                        ' and a complete profile'
+          using errcode = 'P0001';
+      end if;
+    end if;
+    update public.tenants set status = p_status, updated_at = p_at where id = p_tenant;
+  end
+  $$;
+
+-- An active church always keeps an active processor account: checked when the transaction
+-- commits, so an account can be replaced (old one disabled, new one activated) in one go.
+create function provider_accounts_keep_church_usable() returns trigger
+  language plpgsql
+  set search_path = pg_catalog, public, pg_temp
+  as $$
+  begin
+    if exists (select 1 from public.tenants t
+               where t.id = new.tenant_id and t.status = 'active')
+       and not exists (select 1 from public.provider_accounts a
+                       where a.tenant_id = new.tenant_id and a.status = 'active') then
+      raise exception 'an active church needs an active processor account; set the church to'
+                      ' pending first'
+        using errcode = 'P0001';
+    end if;
+    return null;
+  end
+  $$;
+create constraint trigger provider_accounts_keep_church_usable
+  after update on provider_accounts
+  deferrable initially deferred
+  for each row execute function provider_accounts_keep_church_usable();
+
+-- ---------------------------------------------------------------------------------------
 -- Row-level security: enabled AND forced on every table (D9, S1, S2)
 -- ---------------------------------------------------------------------------------------
 
--- Global tables: only service_tx.
+-- tenants: service_tx reads every church, a tenant_tx only its own row (decision D31).
+-- Only service_tx may rename a church. Inserting a church and changing its status happen
+-- only inside create_tenant() and set_tenant_status(), which run as giving_owner.
 alter table tenants enable row level security;
 alter table tenants force row level security;
-create policy service_only on tenants
+create policy read_own_or_service on tenants for select
+  using (app_is_service() or id = app_tenant_id());
+create policy service_renames on tenants for update
   using (app_is_service()) with check (app_is_service());
+create policy definer_functions on tenants for all to giving_owner
+  using (true) with check (true);
 
+-- service_switches: readable everywhere (require_giving_enabled reads them inside the
+-- church's own transaction), changed only in service_tx.
 alter table service_switches enable row level security;
 alter table service_switches force row level security;
-create policy service_only on service_switches
+create policy readable_everywhere on service_switches for select using (true);
+create policy service_changes on service_switches for update
   using (app_is_service()) with check (app_is_service());
 
 -- schema_migrations is created by the runner before this file runs. Enabled, not forced:
@@ -1009,14 +1193,18 @@ $$;
 
 revoke all on all tables in schema public from public;
 revoke all on all functions in schema public from public;
-grant execute on function app_tenant_id(), app_is_service(), gift_transition_allowed(text, text),
-  audit_field(text) to giving_app;
+-- Every function, including create_tenant() and set_tenant_status(), is callable by
+-- giving_app and by nobody else. Trigger functions cannot be called directly.
+grant execute on all functions in schema public to giving_app;
 
 grant select on schema_migrations to giving_app;
-grant select, insert, update (slug, display_name, status, updated_at) on tenants to giving_app;
-grant select, update (is_off, reason, changed_at, changed_by) on service_switches to giving_app;
+grant select, update (display_name, updated_at) on tenants to giving_app;
+grant select, update (is_off, reason_code, changed_at, changed_by) on service_switches
+  to giving_app;
 
-grant select, insert, update on tenant_settings to giving_app;
+-- tenant_settings and rate_check rows are made only by create_tenant().
+grant select, update (time_zone, profile, policy, features, fee_rates, limits, giving_enabled,
+  recurring_paused, updated_at) on tenant_settings to giving_app;
 grant select, insert, update (retired_at) on tenant_keys to giving_app;
 grant select, insert, update on provider_accounts to giving_app;
 grant select, insert, update on funds to giving_app;
@@ -1041,6 +1229,8 @@ grant select, insert on audit_log to giving_app;
 grant select, insert, update (status, tries, last_error_code, send_after, sent_at)
   on outbox_emails to giving_app;
 grant select, insert, update (sent_at) on statements to giving_app;
-grant select, insert, update on rate_check to giving_app;
+grant select, update (state, applied_on, approved_on, verified_on, expected_card_pct_bp,
+  expected_card_fixed_cents, clean_match_count, last_mismatch_at, last_mismatch_payment_ref,
+  updated_at) on rate_check to giving_app;
 grant select, insert, update, delete on rate_buckets to giving_app;
 grant select, insert, update on scheduler_runs to giving_app;

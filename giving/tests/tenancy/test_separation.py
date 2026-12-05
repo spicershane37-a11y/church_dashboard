@@ -160,20 +160,28 @@ def test_with_no_church_set_writes_are_refused(test_db: TestDatabase, clock: Fak
         )
 
 
-def test_the_global_tables_show_nothing_inside_a_tenant_transaction(
+def test_a_church_transaction_sees_only_its_own_church_row_and_the_switches(
     app_pool: Pool, clock: FakeClock
 ) -> None:
-    church = make_church(app_pool, clock)
+    church, other = make_church(app_pool, clock), make_church(app_pool, clock)
     with tenant_tx(app_pool, church.tenant_id) as conn:
-        for table in sorted(GLOBAL_TABLES):
-            assert count(conn, table) == 0, table
+        assert [r[0] for r in conn.execute("select id from tenants")] == [church.tenant_id]
+        assert count(conn, "service_switches") == 2
+        assert count(conn, "schema_migrations") == 0
+        renamed = conn.execute(
+            "update tenants set display_name = 'Test Renamed', updated_at = updated_at"
+        ).rowcount
+        assert renamed == 0
+        assert conn.execute("update service_switches set is_off = true").rowcount == 0
         with pytest.raises(errors.InsufficientPrivilege):
-            conn.execute(
-                "insert into tenants (slug, display_name, created_at, updated_at)"
-                " values ('test-sneaky', 'Test Sneaky', now(), now())"
-            )
+            conn.execute("update tenants set status = 'active'")
+    with pytest.raises(errors.InsufficientPrivilege), tenant_tx(app_pool, other.tenant_id) as conn:
+        conn.execute(
+            "insert into tenants (slug, display_name, created_at, updated_at)"
+            " values ('test-sneaky', 'Test Sneaky', now(), now())"
+        )
     with service_tx(app_pool) as conn:
-        assert count(conn, "tenants") >= 1
+        assert count(conn, "tenants") >= 2
         assert count(conn, "service_switches") == 2
         assert count(conn, "schema_migrations") >= 1
 
@@ -286,3 +294,47 @@ def test_the_pool_refuses_a_role_that_bypasses_row_security(test_db: TestDatabas
     finally:
         with admin_connect(test_db.admin_url) as admin:
             admin.execute("drop role giving_test_bypass")
+
+
+@pytest.mark.parametrize(
+    ("setup", "message"),
+    [
+        ("grant giving_owner to giving_test_unsafe", "member of another role"),
+        ("alter role giving_test_unsafe createrole", "new roles or databases"),
+        ("alter role giving_test_unsafe createdb", "new roles or databases"),
+        ("alter role giving_test_unsafe set row_security = off", "stored per-role settings"),
+    ],
+)
+def test_the_pool_refuses_a_login_that_could_change_its_own_powers(
+    test_db: TestDatabase, setup: str, message: str
+) -> None:
+    password = uuid.uuid4().hex
+    with admin_connect(test_db.admin_url) as admin:
+        admin.execute(
+            sql.SQL("create role giving_test_unsafe login password {}").format(
+                sql.Literal(password)
+            )
+        )
+        admin.execute(setup)  # type: ignore[arg-type]
+    try:
+        url = psycopg.conninfo.make_conninfo(
+            test_db.app_url, user="giving_test_unsafe", password=password
+        )
+        with pytest.raises(UnsafeDatabaseRole, match=message):
+            make_pool(url)
+    finally:
+        with admin_connect(test_db.admin_url) as admin:
+            admin.execute("drop owned by giving_test_unsafe")
+            admin.execute("drop role giving_test_unsafe")
+
+
+def test_a_pooled_connection_gives_back_any_advisory_lock(test_db: TestDatabase) -> None:
+    pool = make_pool(test_db.app_url, min_size=1, max_size=1)
+    try:
+        with pool.connection() as conn:
+            conn.execute("select pg_advisory_lock(42)")
+        with psycopg.Connection.connect(test_db.app_url, autocommit=True) as other:
+            row = other.execute("select pg_try_advisory_lock(42)").fetchone()
+            assert row == (True,)
+    finally:
+        pool.close()

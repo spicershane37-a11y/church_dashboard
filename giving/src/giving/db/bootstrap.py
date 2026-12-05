@@ -15,6 +15,7 @@ operator's command line (Phase 2) will.
 from __future__ import annotations
 
 import re
+from typing import LiteralString
 
 from psycopg import sql
 
@@ -44,7 +45,8 @@ def ensure_roles(admin: Conn, *, owner_password: str, app_password: str) -> None
 
 
 def create_database(admin: Conn, name: str) -> None:
-    """Create an empty database owned by ``giving_owner``, ready for migration 0001."""
+    """Create an empty database owned by ``giving_owner``. Then run ``harden_database`` on
+    it, then migration 0001."""
     if not _DATABASE_NAME.match(name):
         raise DatabaseError("database names are lower-case letters, digits and underscores")
     admin.execute(
@@ -52,6 +54,27 @@ def create_database(admin: Conn, name: str) -> None:
             sql.Identifier(name), sql.Identifier(OWNER_ROLE)
         )
     )
+
+
+# Large objects live outside every table, so row-level security cannot bind them. Nothing in
+# this program uses them; PUBLIC (and so giving_app) may not create them (review L3).
+_HARDENING: tuple[LiteralString, ...] = (
+    "revoke execute on function lo_create(oid) from public",
+    "revoke execute on function lo_creat(integer) from public",
+    "revoke execute on function lo_import(text) from public",
+    "revoke execute on function lo_import(text, oid) from public",
+    "revoke execute on function lo_from_bytea(oid, bytea) from public",
+)
+
+
+def harden_database(admin_on_database: Conn) -> None:
+    """Revoke what PostgreSQL grants PUBLIC by default and this program never needs.
+
+    Run once per database, after ``create_database``, on a superuser connection **to that
+    database** (the large-object functions are per database).
+    """
+    for statement in _HARDENING:
+        admin_on_database.execute(statement)
 
 
 def drop_database(admin: Conn, name: str) -> None:

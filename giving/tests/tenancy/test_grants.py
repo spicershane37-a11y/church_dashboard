@@ -13,9 +13,22 @@ ALL_COLUMNS = "*"
 # table -> (table-level privileges, columns giving_app may UPDATE: "*" for all, or a set)
 EXPECTED: dict[str, tuple[set[str], str | set[str]]] = {
     "schema_migrations": ({S}, set()),
-    "tenants": ({S, INS}, {"slug", "display_name", "status", "updated_at"}),
-    "service_switches": ({S}, {"is_off", "reason", "changed_at", "changed_by"}),
-    "tenant_settings": ({S, INS, U}, ALL_COLUMNS),
+    "tenants": ({S}, {"display_name", "updated_at"}),
+    "service_switches": ({S}, {"is_off", "reason_code", "changed_at", "changed_by"}),
+    "tenant_settings": (
+        {S},
+        {
+            "time_zone",
+            "profile",
+            "policy",
+            "features",
+            "fee_rates",
+            "limits",
+            "giving_enabled",
+            "recurring_paused",
+            "updated_at",
+        },
+    ),
     "tenant_keys": ({S, INS}, {"retired_at"}),
     "provider_accounts": ({S, INS, U}, ALL_COLUMNS),
     "funds": ({S, INS, U}, ALL_COLUMNS),
@@ -38,7 +51,21 @@ EXPECTED: dict[str, tuple[set[str], str | set[str]]] = {
     "audit_log": ({S, INS}, set()),
     "outbox_emails": ({S, INS}, {"status", "tries", "last_error_code", "send_after", "sent_at"}),
     "statements": ({S, INS}, {"sent_at"}),
-    "rate_check": ({S, INS, U}, ALL_COLUMNS),
+    "rate_check": (
+        {S},
+        {
+            "state",
+            "applied_on",
+            "approved_on",
+            "verified_on",
+            "expected_card_pct_bp",
+            "expected_card_fixed_cents",
+            "clean_match_count",
+            "last_mismatch_at",
+            "last_mismatch_payment_ref",
+            "updated_at",
+        },
+    ),
     "rate_buckets": ({S, INS, U, D}, ALL_COLUMNS),
     "scheduler_runs": ({S, INS, U}, ALL_COLUMNS),
 }
@@ -125,3 +152,32 @@ def test_every_foreign_key_and_every_tenant_id_has_an_index(test_db: TestDatabas
             if not any(ix[0] == tenant_attnum[0] for ix in index_prefixes[table]):
                 missing.append(f"{table}.tenant_id")
     assert missing == []
+
+
+SECURITY_DEFINER = {"create_tenant", "set_tenant_status"}
+
+
+def test_no_function_is_callable_by_public_and_only_two_run_as_the_owner(
+    test_db: TestDatabase,
+) -> None:
+    with psycopg.Connection.connect(test_db.owner_url) as conn:
+        public_execute = conn.execute(
+            "select p.proname from pg_proc p where p.pronamespace = 'public'::regnamespace"
+            " and has_function_privilege('public', p.oid, 'EXECUTE')"
+        ).fetchall()
+        assert public_execute == []
+        definers = conn.execute(
+            "select p.proname, r.rolname, p.proconfig from pg_proc p"
+            " join pg_roles r on r.oid = p.proowner"
+            " where p.pronamespace = 'public'::regnamespace and p.prosecdef"
+        ).fetchall()
+        assert {name for name, _owner, _config in definers} == SECURITY_DEFINER
+        for name, owner, config in definers:
+            assert owner == "giving_owner", name
+            assert config == ["search_path=pg_catalog, public, pg_temp"], name
+        future = conn.execute(
+            "select count(*) from pg_default_acl d join pg_roles r on r.oid = d.defaclrole"
+            " where r.rolname = 'giving_owner' and d.defaclobjtype = 'f'"
+            " and not exists (select 1 from aclexplode(d.defaclacl) a where a.grantee = 0)"
+        ).fetchone()
+        assert future == (1,), "functions made later must not be callable by PUBLIC"

@@ -11,13 +11,32 @@ from typing import Final
 
 
 class TenantStatus(StrEnum):
-    """A church. Starts ``pending``; becomes ``active`` only with a verified processor
-    account whose capabilities are safe (P01)."""
+    """A church. Created ``pending`` by the database function ``create_tenant``; every change
+    goes through ``set_tenant_status``, which refuses ``active`` unless the church has an
+    active processor account (whose ``CHECK`` proves the key safe and able to take
+    payments) and a complete profile (decision D31)."""
 
-    PENDING = "pending"
-    ACTIVE = "active"
-    SUSPENDED = "suspended"
-    CLOSED = "closed"
+    PENDING = "pending"  # being set up; takes no gifts
+    ACTIVE = "active"  # takes gifts (subject to the switches)
+    SUSPENDED = "suspended"  # stopped by the operator; nothing is charged, nothing is lost
+    CLOSED = "closed"  # final
+
+
+_T = TenantStatus
+
+TENANT_TRANSITIONS: Final[frozenset[tuple[TenantStatus, TenantStatus]]] = frozenset(
+    {
+        (_T.PENDING, _T.ACTIVE),
+        (_T.PENDING, _T.CLOSED),
+        (_T.ACTIVE, _T.PENDING),  # for example while its processor account is replaced
+        (_T.ACTIVE, _T.SUSPENDED),
+        (_T.ACTIVE, _T.CLOSED),
+        (_T.SUSPENDED, _T.ACTIVE),
+        (_T.SUSPENDED, _T.CLOSED),
+    }
+)
+"""Every allowed church status change; the database function ``tenant_transition_allowed``
+is generated from it (a test compares them). ``closed`` is final."""
 
 
 class ProcessorName(StrEnum):

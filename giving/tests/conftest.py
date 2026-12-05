@@ -26,7 +26,14 @@ from hypothesis import HealthCheck, settings
 from psycopg.conninfo import make_conninfo
 
 from giving.core.clock import FakeClock
-from giving.db.bootstrap import APP_ROLE, OWNER_ROLE, create_database, drop_database, ensure_roles
+from giving.db.bootstrap import (
+    APP_ROLE,
+    OWNER_ROLE,
+    create_database,
+    drop_database,
+    ensure_roles,
+    harden_database,
+)
 from giving.db.migrate import migrate
 from giving.db.pool import Conn, Pool, make_pool
 
@@ -122,8 +129,11 @@ def empty_database(admin_url: str, role_passwords: tuple[str, str]) -> Iterator[
     name = f"giving_test_{secrets.token_hex(6)}"
     with admin_connect(admin_url) as admin:
         create_database(admin, name)
+    db = database_urls(admin_url, name, role_passwords)
+    with admin_connect(db.admin_url) as admin:
+        harden_database(admin)
     try:
-        yield database_urls(admin_url, name, role_passwords)
+        yield db
     finally:
         with admin_connect(admin_url) as admin:
             drop_database(admin, name)
@@ -136,6 +146,8 @@ def test_db(admin_url: str, role_passwords: tuple[str, str]) -> Iterator[TestDat
     with admin_connect(admin_url) as admin:
         create_database(admin, name)
     db = database_urls(admin_url, name, role_passwords)
+    with admin_connect(db.admin_url) as admin:
+        harden_database(admin)
     try:
         migrate(db.owner_url, FakeClock(EPOCH))
         yield db

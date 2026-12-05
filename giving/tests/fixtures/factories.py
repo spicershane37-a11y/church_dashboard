@@ -22,8 +22,10 @@ import json
 from dataclasses import dataclass
 from datetime import date, timedelta
 
+from giving.contracts.authz import ChurchPolicy
 from giving.contracts.ledger import idempotency_key_for
 from giving.contracts.provider import Capabilities, KeyKind
+from giving.contracts.settings import ChurchProfile, Features, FeeRates, Limits
 from giving.contracts.vault import IndexPurpose, Sealed, index_message
 from giving.core.clock import FakeClock
 from giving.core.ids import (
@@ -114,26 +116,46 @@ class Church:
     slug: str
 
 
+def church_profile(n: int) -> ChurchProfile:
+    """A complete, obviously fake church profile."""
+    return ChurchProfile(
+        legal_name=church_name(n),
+        address_lines=(f"{n} Test Street", "Testville, TS 00000"),
+        phone="555-0100",
+        contact_email=f"office{n:03d}@example.test",
+    )
+
+
+CREATE_TENANT = "select create_tenant(%s, %s, %s, %s, %s, %s, %s, %s, %s)"
+
+
+def create_tenant_args(
+    n: int, slug: str, time_zone: str, now: object, *, profile: ChurchProfile | None = None
+) -> tuple[object, ...]:
+    """Arguments for ``create_tenant()``: default settings, limits $5 to $10,000, daily
+    ceiling $50,000."""
+    return (
+        slug,
+        church_name(n),
+        time_zone,
+        json.dumps((profile or church_profile(n)).to_json()),
+        json.dumps(ChurchPolicy().to_json()),
+        json.dumps(Features().to_json()),
+        json.dumps(FeeRates().to_json()),
+        json.dumps(Limits().to_json()),
+        now,
+    )
+
+
 def make_church(pool: Pool, clock: FakeClock, *, time_zone: str = "America/New_York") -> Church:
-    """A pending church with settings: limits $5 to $10,000, daily ceiling $50,000."""
+    """A pending church with its settings and rate-check rows, made as the operator does."""
     n = next(_church_numbers)
     slug = f"test-church-{n:03d}"
-    now = clock.now()
     with service_tx(pool) as conn:
-        row = conn.execute(
-            "insert into tenants (slug, display_name, created_at, updated_at)"
-            " values (%s, %s, %s, %s) returning id",
-            (slug, church_name(n), now, now),
-        ).fetchone()
-    assert row is not None
-    tenant_id = TenantId(row[0])
-    with tenant_tx(pool, tenant_id) as conn:
-        conn.execute(
-            "insert into tenant_settings (tenant_id, time_zone, max_gift_cents,"
-            " daily_run_ceiling_cents, updated_at) values (%s, %s, %s, %s, %s)",
-            (tenant_id, time_zone, 1_000_000, 5_000_000, now),
-        )
-    return Church(tenant_id=tenant_id, number=n, slug=slug)
+        row = conn.execute(CREATE_TENANT, create_tenant_args(n, slug, time_zone, clock.now()))
+        created = row.fetchone()
+    assert created is not None
+    return Church(tenant_id=TenantId(created[0]), number=n, slug=slug)
 
 
 def insert_fund(
@@ -463,7 +485,6 @@ def populate_church(pool: Pool, clock: FakeClock) -> PopulatedChurch:
             " values (%s, %s, 2026, 1, 4900, %s, %s, %s)",
             (tid, giver_id, hashlib.sha256(b"FAKE statement").digest(), fake_sealed(), now),
         )
-        conn.execute("insert into rate_check (tenant_id, updated_at) values (%s, %s)", (tid, now))
         conn.execute(
             "insert into rate_buckets (tenant_id, bucket_key, window_start, hits)"
             " values (%s, %s, %s, 1)",
