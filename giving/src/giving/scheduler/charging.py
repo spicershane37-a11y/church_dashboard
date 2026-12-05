@@ -36,6 +36,7 @@ from giving.contracts.provider import (
 )
 from giving.contracts.reasons import GiftEventReason, RevocationReason
 from giving.contracts.scheduler import BLOCKS_PAYMENT_METHOD, next_retry_in_days
+from giving.core.clock import local_date
 from giving.core.errors import InvalidInput
 from giving.scheduler import repository as repo
 
@@ -322,6 +323,26 @@ def after_failure(
     deps.ledger.set_next_attempt(
         conn, gift.id, None if days is None else place.today + timedelta(days=days)
     )
+
+
+def failure_learned_later(
+    deps: SchedulerDeps,
+    conn: Conn,
+    gift_id: GiftId,
+    attempt_id: AttemptId,
+    code: FailureCode,
+    *,
+    at: datetime,
+) -> None:
+    """The retry rules for a failure learned after the run (a bank debit that came back
+    days later), once the caller has finished the attempt and moved the gift to
+    ``failed``. A gift that is not a schedule's is not the scheduler's to retry."""
+    gift = deps.ledger.get_gift(conn, gift_id)
+    if gift.schedule_id is None or gift.payment_method_id is None:
+        return
+    method = deps.givers.get_payment_method(conn, gift.payment_method_id)
+    zone = deps.tenancy.get_settings(conn).time_zone
+    after_failure(deps, conn, Place(zone, local_date(at, zone), at), gift, attempt_id, method, code)
 
 
 def block_method(

@@ -5,13 +5,21 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from giving.scheduler import resolver, runner, schedules
+from giving.scheduler import charging, resolver, runner, schedules
 
 if TYPE_CHECKING:
     from datetime import date, datetime
 
+    from giving.contracts.provider import FailureCode
     from giving.contracts.scheduler import NewSchedule, SchedulerApi
-    from giving.core.ids import AuthorizationId, PaymentMethodId, ScheduleId, TenantId
+    from giving.core.ids import (
+        AttemptId,
+        AuthorizationId,
+        GiftId,
+        PaymentMethodId,
+        ScheduleId,
+        TenantId,
+    )
     from giving.db.pool import Conn
     from giving.scheduler.charging import SchedulerDeps
     from giving.scheduler.schedules import ScheduleChange
@@ -70,6 +78,21 @@ class Scheduler:
         self, conn: Conn, payment_method_id: PaymentMethodId, *, at: datetime
     ) -> list[ScheduleId]:
         return schedules.block_schedules_using(self.deps, conn, payment_method_id, at=at)
+
+    def record_failure(
+        self,
+        conn: Conn,
+        gift_id: GiftId,
+        attempt_id: AttemptId,
+        failure_code: FailureCode,
+        *,
+        at: datetime,
+    ) -> None:
+        """Not in ``SchedulerApi`` (a contract gap, reported): for P07, after it finished an
+        attempt as ``failed`` and moved its gift to ``failed`` (a bank debit that came back
+        days later). Emails the giver, then retries, or blocks the method and its
+        schedules, by the same rules as a failure the run saw itself."""
+        charging.failure_learned_later(self.deps, conn, gift_id, attempt_id, failure_code, at=at)
 
     def run_day(self, tenant_id: TenantId, *, run_date: date) -> None:
         self.run(tenant_id, run_date=run_date)

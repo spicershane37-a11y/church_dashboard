@@ -192,3 +192,21 @@ def test_a_switch_turned_off_during_the_run_stops_it_and_skips_the_rest(world: W
         assert world.one("select next_due_date from schedules where id = %s", sid) == date(
             2027, 1, 1
         )
+
+
+def test_a_date_already_given_is_never_given_again(world: World) -> None:
+    """Even if a schedule's next date were set back (a bug elsewhere, a restored backup),
+    a date that already has its gift is not charged again; the database would refuse a
+    second gift too, but the run checks first and carries on."""
+    sids = [world.schedule(start=D) for _ in range(2)]
+    world.run()
+    with world.tx() as conn:
+        conn.execute("update schedules set next_due_date = %s", (D,))
+    world.clock.advance(timedelta(hours=1))
+    assert world.run().outcome is Outcome.COMPLETED
+    for sid in sids:
+        assert world.gifts(sid) == [(D, "succeeded")]
+        assert world.one("select next_due_date from schedules where id = %s", sid) == date(
+            2027, 1, 1
+        )
+    assert len(world.provider.payments) == 2
