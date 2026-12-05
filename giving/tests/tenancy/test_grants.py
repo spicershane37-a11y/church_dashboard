@@ -1,0 +1,127 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""giving_app has exactly the privileges each table needs, and no more (D9, S1, S14)."""
+
+from __future__ import annotations
+
+import psycopg
+
+from tests.conftest import TestDatabase
+
+S, INS, U, D = "SELECT", "INSERT", "UPDATE", "DELETE"
+ALL_COLUMNS = "*"
+
+# table -> (table-level privileges, columns giving_app may UPDATE: "*" for all, or a set)
+EXPECTED: dict[str, tuple[set[str], str | set[str]]] = {
+    "schema_migrations": ({S}, set()),
+    "tenants": ({S, INS}, {"slug", "display_name", "status", "updated_at"}),
+    "service_switches": ({S}, {"is_off", "reason", "changed_at", "changed_by"}),
+    "tenant_settings": ({S, INS, U}, ALL_COLUMNS),
+    "tenant_keys": ({S, INS}, {"retired_at"}),
+    "provider_accounts": ({S, INS, U}, ALL_COLUMNS),
+    "funds": ({S, INS, U}, ALL_COLUMNS),
+    "givers": ({S, INS, U}, ALL_COLUMNS),
+    "payment_methods": ({S, INS, U}, ALL_COLUMNS),
+    "authorizations": ({S, INS}, {"revoked_at", "revoked_reason"}),
+    "schedules": ({S, INS, U}, ALL_COLUMNS),
+    "gifts": ({S, INS, U}, ALL_COLUMNS),
+    "gift_attempts": ({S, INS, U}, ALL_COLUMNS),
+    "gift_events": ({S, INS}, set()),
+    "adjustments": ({S, INS}, set()),
+    "provider_events": ({S, INS, U}, ALL_COLUMNS),
+    "payouts": ({S, INS, U}, ALL_COLUMNS),
+    "payout_lines": ({S, INS}, {"gift_id", "adjustment_id"}),
+    "month_signoffs": ({S, INS}, set()),
+    "users": ({S, INS, U}, ALL_COLUMNS),
+    "user_roles": ({S, INS, D}, set()),
+    "login_tokens": ({S, INS, D}, {"used_at"}),
+    "sessions": ({S, INS, D}, {"last_seen_at", "stepped_up_at", "revoked_at", "expires_at"}),
+    "audit_log": ({S, INS}, set()),
+    "outbox_emails": ({S, INS}, {"status", "tries", "last_error_code", "send_after", "sent_at"}),
+    "statements": ({S, INS}, {"sent_at"}),
+    "rate_check": ({S, INS, U}, ALL_COLUMNS),
+    "rate_buckets": ({S, INS, U, D}, ALL_COLUMNS),
+    "scheduler_runs": ({S, INS, U}, ALL_COLUMNS),
+}
+
+APPEND_ONLY = {"gift_events", "adjustments", "audit_log", "month_signoffs", "authorizations"}
+
+
+def test_giving_app_has_exactly_the_expected_privileges(test_db: TestDatabase) -> None:
+    with psycopg.Connection.connect(test_db.owner_url) as conn:
+        table_grants: dict[str, set[str]] = {}
+        for table, privilege in conn.execute(
+            "select table_name, privilege_type from information_schema.role_table_grants"
+            " where grantee = 'giving_app' and table_schema = 'public'"
+        ):
+            table_grants.setdefault(table, set()).add(privilege)
+        column_updates: dict[str, set[str]] = {}
+        for table, column in conn.execute(
+            "select table_name, column_name from information_schema.column_privileges"
+            " where grantee = 'giving_app' and table_schema = 'public'"
+            " and privilege_type = 'UPDATE'"
+        ):
+            column_updates.setdefault(table, set()).add(column)
+        all_columns: dict[str, set[str]] = {}
+        for table, column in conn.execute(
+            "select table_name, column_name from information_schema.columns"
+            " where table_schema = 'public'"
+        ):
+            all_columns.setdefault(table, set()).add(column)
+
+    assert set(table_grants) == set(EXPECTED)
+    for table, (privileges, updatable) in EXPECTED.items():
+        expected_table_level = privileges | ({U} if updatable == ALL_COLUMNS else set())
+        assert table_grants[table] == expected_table_level, table
+        expected_columns = all_columns[table] if updatable == ALL_COLUMNS else updatable
+        assert column_updates.get(table, set()) == expected_columns, table
+
+
+def test_append_only_tables_grant_no_update_or_delete(test_db: TestDatabase) -> None:
+    with psycopg.Connection.connect(test_db.app_url) as conn:
+        for table in APPEND_ONLY:
+            row = conn.execute(
+                "select has_table_privilege(%s, 'UPDATE'), has_table_privilege(%s, 'DELETE'),"
+                " has_table_privilege(%s, 'TRUNCATE')",
+                (table, table, table),
+            ).fetchone()
+            assert row == (False, False, False), table
+        row = conn.execute(
+            "select has_any_column_privilege('audit_log', 'UPDATE'),"
+            " has_any_column_privilege('gift_events', 'UPDATE'),"
+            " has_any_column_privilege('adjustments', 'UPDATE'),"
+            " has_any_column_privilege('month_signoffs', 'UPDATE')"
+        ).fetchone()
+        assert row == (False, False, False, False)
+
+
+def test_every_foreign_key_and_every_tenant_id_has_an_index(test_db: TestDatabase) -> None:
+    with psycopg.Connection.connect(test_db.owner_url) as conn:
+        index_prefixes: dict[str, list[list[int]]] = {}
+        for table, keys in conn.execute(
+            "select indrelid::regclass::text, indkey::int2[] from pg_index"
+            " join pg_class c on c.oid = indrelid join pg_namespace n on n.oid = c.relnamespace"
+            " where n.nspname = 'public'"
+        ):
+            index_prefixes.setdefault(table, []).append(list(keys))
+        missing = []
+        for table, name, columns in conn.execute(
+            "select conrelid::regclass::text, conname, conkey::int2[] from pg_constraint c"
+            " join pg_namespace n on n.oid = c.connamespace"
+            " where n.nspname = 'public' and contype = 'f'"
+        ):
+            wanted = sorted(columns)
+            if not any(sorted(ix[: len(wanted)]) == wanted for ix in index_prefixes[table]):
+                missing.append(f"{table}.{name}")
+        for (table,) in conn.execute(
+            "select table_name from information_schema.columns"
+            " where table_schema = 'public' and column_name = 'tenant_id'"
+        ):
+            tenant_attnum = conn.execute(
+                "select attnum from pg_attribute where attrelid = %s::regclass"
+                " and attname = 'tenant_id'",
+                (table,),
+            ).fetchone()
+            assert tenant_attnum is not None
+            if not any(ix[0] == tenant_attnum[0] for ix in index_prefixes[table]):
+                missing.append(f"{table}.tenant_id")
+    assert missing == []

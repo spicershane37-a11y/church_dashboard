@@ -49,6 +49,7 @@ select = [
   "S105", "S106",  # fake secrets in fixtures are deliberate and guarded by tests/security
   "S603", "S607",  # the test harness starts a local PostgreSQL
   "TID251",  # tests may build FakeClock values from fixed dates
+  "PT012",  # a refused write is checked inside the transaction block that makes it
 ]
 "scripts/**" = ["T20"]
 
