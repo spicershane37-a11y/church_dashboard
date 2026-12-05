@@ -19,6 +19,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
+from giving.contracts.authz import Principal, PrincipalKind, Role
 from giving.contracts.email import (
     Recipient,
     RecipientKind,
@@ -50,6 +51,7 @@ from giving.core.ids import (
     OutboxEmailId,
     ProviderAccountId,
     TenantId,
+    UserId,
     new_uuid,
 )
 from giving.core.money import Cents, SignedCents
@@ -283,18 +285,28 @@ class World:
         with tenant_tx(self.pool, church.tenant_id) as conn:
             return insert_user(conn, church.tenant_id, self.clock)
 
+    @staticmethod
+    def acting(church: Church, user: UserId) -> Principal:
+        """``user`` as the stepped-up officer an acknowledgement is decided for (reconcile
+        writes the audit entry with this actor)."""
+        return Principal(
+            kind=PrincipalKind.USER,
+            tenant_id=church.tenant_id,
+            user_id=user,
+            roles=frozenset({Role.OFFICER}),
+            stepped_up=True,
+        )
+
     def settle(self, church: Church, month: date = date(2026, 11, 1)) -> None:
         """Make ``month`` signable as far as the pull goes (review F5): move the clock past
-        the month's end plus a day in the church's zone and pull. A church with no payout
-        at all gets an empty one in the next month, so the pull leaves its mark."""
+        the month's end plus a day in the church's zone and pull (the pull records itself in
+        ``payout_pulls``, so a church with no payout at all needs nothing more)."""
         end = date(month.year + month.month // 12, month.month % 12 + 1, 1)
         settled = datetime.combine(end, time(0), ZoneInfo("America/New_York")) + timedelta(
             days=1, minutes=1
         )
         if self.clock.now() < settled:
             self.clock.set(settled)
-        if not church.processor.payouts:
-            church.processor.add_payout([], arrival=end + timedelta(days=1))
         self.reconciler.pull_payouts(church.tenant_id, since=month)
 
 

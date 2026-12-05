@@ -19,6 +19,9 @@ from giving.core.ids import FundId, GiverId, PayoutId, PayoutLineId
 from giving.core.money import SignedCents
 
 if TYPE_CHECKING:
+    from uuid import UUID
+
+    from giving.contracts.authz import Principal
     from giving.contracts.provider import PaymentState
     from giving.contracts.reasons import LineAcknowledgement
     from giving.contracts.settings import FeeRate, RateCheck
@@ -95,14 +98,33 @@ class ReconcileApi(Protocol):
         *,
         code: LineAcknowledgement,
         note_sealed: bytes,
-        by: UserId,
+        by: Principal,
         at: datetime,
     ) -> None:
         """An officer explains a processor line the books cannot (decision 8): the code, the
-        officer's sealed note (``SealPurpose.AUDIT_REASON_NOTE``) and who, once; then the
-        payout is matched again. The caller decided ``ACKNOWLEDGE_DEPOSIT_LINE`` (officer,
-        fresh code) and writes the ``acknowledge_deposit_line`` audit entry in the same
-        transaction. The database refuses it in a signed month."""
+        officer's sealed note (``SealPurpose.AUDIT_REASON_NOTE``) and who (``by``, a church
+        user of this church), once; then the payout is matched again. The caller had
+        ``decide`` allow ``ACKNOWLEDGE_DEPOSIT_LINE`` for ``by`` (officer, fresh code) and
+        calls ``decide`` itself, not ``Guard.require``: **reconcile writes the
+        ``acknowledge_deposit_line`` audit entry**, in the same transaction (lead decision at
+        the integration). The database refuses it in a signed month."""
+        ...
+
+    def acknowledge_status_change(
+        self,
+        conn: Conn,
+        change_id: UUID,
+        *,
+        code: LineAcknowledgement,
+        note_sealed: bytes,
+        by: Principal,
+        at: datetime,
+    ) -> PayoutId:
+        """An officer answers a signed month's payout that changed status afterwards
+        (``payout_status_changes``, decision 8): the code, the sealed note and who, once;
+        returns the payout. ``NotFound`` for no such change still unanswered. Decided as
+        ``ACKNOWLEDGE_DEPOSIT_LINE`` (the caller, with ``decide``); reconcile writes the
+        ``payout.status_change_acknowledged`` audit entry in the same transaction."""
         ...
 
     def deposit_lines(self, conn: Conn, payout_id: PayoutId) -> list[DepositLine]:

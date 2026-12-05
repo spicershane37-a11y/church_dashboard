@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 from datetime import UTC, date, datetime, timedelta
 
+import psycopg
 import pytest
 
 from giving.contracts.ledger import GiftStatus, NewGift, PaymentFacts
@@ -27,11 +28,16 @@ from giving.contracts.provider import (
 )
 from giving.contracts.reasons import GiftEventReason, LineAcknowledgement
 from giving.contracts.settings import FeeRate
+from giving.contracts.vault import Sealed, SealPurpose
 from giving.core.ids import new_uuid
 from giving.core.money import BasisPoints, Cents
+from giving.db.pool import Conn
 from giving.db.tx import tenant_tx
 from giving.providers.fake import FakeProvider
 from giving.reconcile import Reconciler, repository
+from giving.reconcile.resealer import AckNoteResealer
+from giving.vault import open_sealed, seal
+from giving.vault.rotation import reseal_all, rotate_seal_key
 from tests.fixtures.factories import insert_giver
 from tests.fixtures.real_stack import ReadyChurch, RealStack, ready_church
 from tests.integration.reconcile.conftest import card_payment
@@ -262,7 +268,102 @@ def test_a_reserve_keeps_the_payout_open_until_acknowledged(real_stack: RealStac
             reserve.line_id,
             code=LineAcknowledgement.PROCESSOR_RESERVE,
             note_sealed=b"sealed-note",
-            by=church.officer,
+            by=church.officer_principal(),
             at=stack.clock.now(),
         )
         assert repository.payout_by_id(conn, payout.id).reconcile_status.value == "matched"
+
+
+def _note(stack: RealStack, church: ReadyChurch, conn: Conn, words: bytes) -> bytes:
+    return seal(
+        words, tenant_id=church.tenant_id, purpose=SealPurpose.AUDIT_REASON_NOTE,
+        vault=stack.vault, conn=conn,
+    ).encode()  # fmt: skip
+
+
+def _notes(stack: RealStack, church: ReadyChurch) -> dict[str, tuple[int, bytes]]:
+    """Each acknowledgement note's key version and words, by table."""
+    found: dict[str, tuple[int, bytes]] = {}
+    with tenant_tx(stack.pool, church.tenant_id) as conn:
+        for table in ("payout_lines", "payout_status_changes"):
+            (stored,) = conn.execute(
+                f"select ack_note_sealed from {table} where ack_note_sealed is not null"  # noqa: S608
+            ).fetchone()  # type: ignore[misc]
+            sealed = Sealed.decode(bytes(stored))
+            words = open_sealed(
+                sealed, tenant_id=church.tenant_id, purpose=SealPurpose.AUDIT_REASON_NOTE,
+                vault=stack.vault, conn=conn,
+            )  # fmt: skip
+            found[table] = (sealed.key_version, words)
+    return found
+
+
+def test_both_acknowledgement_notes_are_resealed_under_a_new_key_even_in_a_signed_month(
+    real_stack: RealStack,
+) -> None:
+    """The FIX-PHASE marker in ``vault/rotation.py``, finished: migration 0003 lets an
+    acknowledged note be re-sealed under the church's current key (and nothing else), in a
+    signed month too, and P08's resealer does it with P02's real rotation."""
+    stack = real_stack
+    church = ready_church(stack)
+    p08 = reconciler(stack)
+    _ = give(stack, church, 2_500)
+    fake = fake_of(stack, church)
+    fake.add_reserve(-500)
+    ref = paid_out(stack, church)  # arrives in December
+    since = date(2026, 11, 1)
+    p08.pull_payouts(church.tenant_id, since=since)
+    with tenant_tx(stack.pool, church.tenant_id) as conn:
+        payout = repository.payout_by_ref(conn, ref)
+        assert payout is not None
+        (reserve,) = [
+            line
+            for line in p08.deposit_lines(conn, payout.id)
+            if line.category is PayoutLineCategory.RESERVE
+        ]
+        p08.acknowledge_line(
+            conn, reserve.line_id, code=LineAcknowledgement.PROCESSOR_RESERVE,
+            note_sealed=_note(stack, church, conn, b"held for disputes"),
+            by=church.officer_principal(), at=stack.clock.now(),
+        )  # fmt: skip
+    stack.clock.set(datetime(2027, 1, 3, 12, tzinfo=UTC))
+    p08.pull_payouts(church.tenant_id, since=since)
+    with tenant_tx(stack.pool, church.tenant_id) as conn:
+        p08.sign_off_month(conn, date(2026, 12, 1), by=church.officer, at=stack.clock.now())
+    fake.fail_payout(ref)
+    p08.pull_payouts(church.tenant_id, since=since)
+    with tenant_tx(stack.pool, church.tenant_id) as conn:
+        (change,) = conn.execute("select id from payout_status_changes").fetchone()  # type: ignore[misc]
+        p08.acknowledge_status_change(
+            conn, change, code=LineAcknowledgement.PAYOUT_FAILED,
+            note_sealed=_note(stack, church, conn, b"bank closed the account"),
+            by=church.officer_principal(), at=stack.clock.now(),
+        )  # fmt: skip
+        old_line_note = conn.execute(
+            "select ack_note_sealed from payout_lines where ack_note_sealed is not null"
+        ).fetchone()
+        new = rotate_seal_key(conn, church.tenant_id, vault=stack.vault, at=stack.clock.now())
+    before = _notes(stack, church)
+    reseal_all(
+        stack.pool, church.tenant_id, vault=stack.vault,
+        resealers=[AckNoteResealer(seal=seal, open_sealed=open_sealed)],
+    )  # fmt: skip
+    after = _notes(stack, church)
+    assert {t: v for t, (v, _) in after.items()} == {
+        "payout_lines": new,
+        "payout_status_changes": new,
+    }
+    assert {t: w for t, (_, w) in after.items()} == {t: w for t, (_, w) in before.items()}
+    # Nothing else gets through: the old (older-key) note back, or another code.
+    assert old_line_note is not None
+    for change_sql, args in (
+        ("update payout_lines set ack_note_sealed = %s where ack_note_sealed is not null",
+         (bytes(old_line_note[0]),)),
+        ("update payout_lines set ack_code = 'other' where ack_code is not null", ()),
+        ("update payout_status_changes set ack_code = 'other'", ()),
+    ):  # fmt: skip
+        with (
+            pytest.raises(psycopg.errors.RaiseException),
+            tenant_tx(stack.pool, church.tenant_id) as conn,
+        ):
+            conn.execute(change_sql, args)

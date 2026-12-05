@@ -25,12 +25,13 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from typing import TYPE_CHECKING, Final, Protocol
+from uuid import UUID
 
 from psycopg import Error as DbError
 from psycopg import errors as pg_errors
 
 from giving.contracts.audit import AuditFunction, SubjectRef
-from giving.contracts.authz import ChurchPolicy, Principal, PrincipalKind
+from giving.contracts.authz import Action, ChurchPolicy, Principal, PrincipalKind
 from giving.contracts.email import AlertCode, EnqueueEmail, Recipient, RecipientKind, TemplateKind
 from giving.contracts.ledger import AdjustmentKind, GiftStatus
 from giving.contracts.provider import (
@@ -89,6 +90,7 @@ is listed by the self-check and settled by an officer's acknowledgement, not re-
 
 ACTOR_LABEL: Final = "reconcile"
 REOPENED: Final = "payout.reopened"
+STATUS_CHANGE_ACKNOWLEDGED: Final = "payout.status_change_acknowledged"
 
 
 @dataclass(frozen=True, slots=True)
@@ -249,10 +251,11 @@ class Reconciler:
 
     def pull_payouts(self, tenant_id: TenantId, *, since: date) -> int:
         """Under ``LockName.PAYOUT_PULL`` (another worker holding it: return 0 at once).
-        See the module docstring for the transactions. Looks back to ``since``, and further
-        to the oldest payout still pending or mismatched in an unsigned month, but never
-        more than ``PULL_LOOKBACK_LIMIT``. Returns how many payouts were recorded or checked
-        again (a payout already matched and unchanged is only marked seen)."""
+                See the module docstring for the transactions. Looks back to ``since``, and further
+                to the oldest payout still pending or mismatched in an unsigned month, but never
+                more than ``PULL_LOOKBACK_LIMIT``. Returns how many payouts were recorded or checked
+                again (a payout already matched and unchanged is left as it is). Each account read whole,
+        every payout of it recorded, gets a ``payout_pulls`` row: month sign-off's proof (F5)."""
         key = lock_text(LockName.PAYOUT_PULL, tenant_id)
         with self._pool.connection() as lock_conn:
             got = lock_conn.execute(ADVISORY_TRY_LOCK, (key,)).fetchone()
@@ -286,6 +289,7 @@ class Reconciler:
         start = since if oldest is None else min(since, oldest)
         fetched: list[_Fetched] = []
         visited: list[str] = []
+        troubled: set[ProviderAccountId] = set()  # an account the pull did not read whole
         for account in bound:  # no transaction open (R5)
             try:
                 summaries = list(account.provider.list_payouts(start))
@@ -295,6 +299,7 @@ class Reconciler:
             visited.append(_account_subject(account.account_id))
             for summary in summaries:
                 if summary.payout_ref in aside:
+                    troubled.add(account.account_id)
                     continue
                 if first_of_month(summary.arrival_date) in signed:
                     fetched.append(_Fetched(account.account_id, summary, None))
@@ -303,12 +308,25 @@ class Reconciler:
                     lines = list(account.provider.list_payout_lines(summary.payout_ref))
                 except ProviderError as exc:
                     failures.append((summary.payout_ref, error_code(exc)))
+                    troubled.add(account.account_id)
                     continue
                 fetched.append(_Fetched(account.account_id, summary, lines))
-        done = sum(1 for item in fetched if self._record_one(tenant_id, item, at=at))
+        done = 0
+        for item in fetched:
+            recorded = self._record_one(tenant_id, item, at=at)
+            if recorded is None:
+                troubled.add(item.account_id)
+            done += bool(recorded)
         with tenant_tx(self._pool, tenant_id) as conn:
             for subject in visited:
                 stuck_items.resolve(conn, kind=StuckKind.PAYOUT, subject_id=subject, at=at)
+            for account in bound:
+                if _account_subject(account.account_id) in visited and (
+                    account.account_id not in troubled
+                ):
+                    # Every payout of this account was read and recorded: sign-off may rely
+                    # on it (review F5; migration 0003).
+                    repository.record_pull(conn, tenant_id, account.account_id, start, at=at)
             for subject, code in failures:
                 self._failed(conn, subject, code, at=at)
         return done
@@ -323,7 +341,9 @@ class Reconciler:
         if state.newly_set_aside:
             self._alert(conn, AlertCode.ITEM_SET_ASIDE, about, at=at)
 
-    def _record_one(self, tenant_id: TenantId, item: _Fetched, *, at: datetime) -> bool:
+    def _record_one(self, tenant_id: TenantId, item: _Fetched, *, at: datetime) -> bool | None:
+        """Record one payout in its own transaction: whether anything was new, or ``None``
+        if it could not be recorded (counted and alerted; the others go on, R2)."""
         ref = item.summary.payout_ref
         try:
             with tenant_tx(self._pool, tenant_id) as conn:
@@ -337,7 +357,7 @@ class Reconciler:
             code = "signed_month" if signed else error_code(exc)
             with tenant_tx(self._pool, tenant_id) as conn:
                 self._failed(conn, ref, code, at=at)
-            return False
+            return None
 
     def _record(self, conn: Conn, tenant_id: TenantId, item: _Fetched, *, at: datetime) -> bool:
         summary = item.summary
@@ -366,7 +386,6 @@ class Reconciler:
                 and stored.processor_status == summary.status
                 and _same_line_set(recorded, lines)
             ):
-                repository.mark_seen(conn, stored.id, at=at)
                 return False  # already matched to the cent; nothing new
             problems = [] if same else [PayoutProblem.FACTS_CHANGED]
         changed, gone = _store_lines(conn, tenant_id, payout_id, lines, at=at)
@@ -432,7 +451,6 @@ class Reconciler:
         *,
         previous: repository.StoredPayout | None,
         at: datetime,
-        seen: bool = True,
     ) -> None:
         recorded = repository.lines_of(conn, payout_id)
         for match in verdict.lines:
@@ -449,7 +467,6 @@ class Reconciler:
             processor_status=processor_status,
             verdict=verdict,
             at=at,
-            seen=seen,
         )
         # Alert when the verdict changes, not every day (review F7).
         changed = (
@@ -490,7 +507,7 @@ class Reconciler:
         *,
         code: LineAcknowledgement,
         note_sealed: bytes,
-        by: UserId,
+        by: Principal,
         at: datetime,
     ) -> None:
         """See the contract. Refuses (``InvalidInput``) a charge line (a gift's money is fixed
@@ -498,16 +515,18 @@ class Reconciler:
         acknowledged or already explained, someone not an active church user, a signed
         month, a payout's own line unless the payout never arrived and the code is
         ``payout_failed``, and a payout whose stored verdict the rows no longer show (the
-        processor changed its report: the next pull must see it first)."""
+        processor changed its report: the next pull must see it first). Writes the
+        ``acknowledge_deposit_line`` audit entry in the caller's transaction."""
         if not note_sealed:
             raise InvalidInput("an acknowledgement needs the officer's note")
+        user = _church_user(conn, by)
         stored_line = repository.line_by_id(conn, line_id)
         line = stored_line.line
         if line.category is PayoutLineCategory.CHARGE:
             raise InvalidInput("a gift's line is never acknowledged")
         if stored_line.acknowledged:
             raise Conflict("this line is already acknowledged")
-        if not repository.user_is_active(conn, by):
+        if not repository.user_is_active(conn, user):
             raise Conflict("only an active church user can acknowledge a line")
         payout = repository.payout_by_id(conn, stored_line.payout_id)
         if repository.month_is_signed(conn, first_of_month(payout.arrival_date)):
@@ -529,37 +548,57 @@ class Reconciler:
         try:
             with conn.transaction():
                 repository.acknowledge_line(
-                    conn, line_id, code=code, note_sealed=note_sealed, by=by, at=at
+                    conn, line_id, code=code, note_sealed=note_sealed, by=user, at=at
                 )
         except pg_errors.RaiseException as exc:
             raise Conflict("the database refused the acknowledgement") from exc
         after = self.payout_verdict(conn, payout.id)
-        self._save_verdict(
-            conn, payout.id, payout.processor_status, after, previous=payout, at=at, seen=False
+        self._save_verdict(conn, payout.id, payout.processor_status, after, previous=payout, at=at)
+        self._audit(
+            conn,
+            actor=by,
+            action=Action.ACKNOWLEDGE_DEPOSIT_LINE.value,
+            subject=SubjectRef(kind="payout_line", id=str(line_id)),
+            data={"payout_id": str(payout.id), "line_id": str(line_id), "ack_code": code.value},
+            occurred_at=at,
+            vault=self._vault,
         )
 
     def acknowledge_status_change(
         self,
         conn: Conn,
-        change_id: object,
+        change_id: UUID,
         *,
         code: LineAcknowledgement,
         note_sealed: bytes,
-        by: UserId,
+        by: Principal,
         at: datetime,
     ) -> PayoutId:
-        """An officer answers a signed month's payout that changed status (decision 8): the
-        code, the sealed note and who, once. Not yet in ``ReconcileApi`` (see the hand-back);
-        the caller decides ``ACKNOWLEDGE_DEPOSIT_LINE`` and audits, as for a line."""
+        """See the contract: the code, the sealed note and who, once, with the
+        ``payout.status_change_acknowledged`` audit entry in the caller's transaction."""
         if not note_sealed:
             raise InvalidInput("an acknowledgement needs the officer's note")
-        if not repository.user_is_active(conn, by):
+        user = _church_user(conn, by)
+        if not repository.user_is_active(conn, user):
             raise Conflict("only an active church user can acknowledge a change")
         payout_id = repository.acknowledge_status_change(
-            conn, change_id, code=code, note_sealed=note_sealed, by=by, at=at
+            conn, change_id, code=code, note_sealed=note_sealed, by=user, at=at
         )
         if payout_id is None:
             raise NotFound("no such change waiting for an acknowledgement")
+        self._audit(
+            conn,
+            actor=by,
+            action=STATUS_CHANGE_ACKNOWLEDGED,
+            subject=SubjectRef(kind="payout", id=str(payout_id)),
+            data={
+                "payout_id": str(payout_id),
+                "change_id": str(change_id),
+                "ack_code": code.value,
+            },
+            occurred_at=at,
+            vault=self._vault,
+        )
         return payout_id
 
     def deposit_lines(self, conn: Conn, payout_id: PayoutId) -> list[DepositLine]:
@@ -587,7 +626,8 @@ class Reconciler:
             raise Conflict("this person has already signed off this month")
         repository.lock_payouts(conn, settings.tenant_id)
         settled = datetime.combine(end, time(0), zone(settings.time_zone)) + PAYOUT_SETTLE
-        if not repository.pulled_since(conn, month, end, since=settled):
+        accounts = self._providers.accounts_to_visit(conn)
+        if not repository.pulled_since(conn, month, end, since=settled, accounts=accounts):
             raise Conflict("payouts must be pulled once the month has settled")
         totals, adds_up = repository.month_totals(conn, month, end)
         if not adds_up:
@@ -662,6 +702,15 @@ class Reconciler:
 
 
 _ACCOUNT: Final = "account:"
+
+
+def _church_user(conn: Conn, by: Principal) -> UserId:
+    """The church user acting in ``conn``'s church (an acknowledgement is a person's)."""
+    if by.kind is not PrincipalKind.USER or by.user_id is None:
+        raise InvalidInput("an acknowledgement is made by a church user")
+    if not repository.is_this_church(conn, by.tenant_id):
+        raise Conflict("only a user of this church can acknowledge here")
+    return by.user_id
 
 
 def _account_subject(account_id: ProviderAccountId) -> str:

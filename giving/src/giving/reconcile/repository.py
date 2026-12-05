@@ -9,14 +9,15 @@ insert. P08 writes only ``payouts``, ``payout_lines``, ``month_signoffs``, ``rat
 P07 (package-contracts rule 2). No statement reads the database clock: every time comes from
 the caller.
 
-``payouts.updated_at`` is the last time a payout pull saw the payout (the pull stamps every
-payout it lists in a month nobody has signed); an officer's acknowledgement does not move
-it. Month sign-off reads it as the proof that a pull ran after the month ended (review F5).
+Month sign-off's proof that a pull ran after the month ended is ``payout_pulls`` (one row per
+account each time a pull read all its payouts; migration 0003, review F5). It replaced the
+fix phase's stand-in, ``payouts.updated_at`` as "last seen by a pull", which could not
+let a month with no payout at all be signed.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Final
@@ -62,6 +63,15 @@ from giving.reconcile.matching import (
 from giving.reconcile.rate import RateRow
 
 
+def is_this_church(conn: Conn, tenant_id: TenantId | None) -> bool:
+    """Whether ``conn`` is ``tenant_id``'s own ``tenant_tx`` (row security shows a church's
+    transaction its own ``tenants`` row only; never a service transaction)."""
+    row = conn.execute(
+        "select 1 from tenants where id = %s and not app_is_service()", (tenant_id,)
+    ).fetchone()
+    return row is not None
+
+
 def user_is_active(conn: Conn, user_id: UserId) -> bool:
     row = conn.execute("select status from users where id = %s", (user_id,)).fetchone()
     return row is not None and row[0] == "active"
@@ -80,7 +90,7 @@ class StoredPayout:
     processor_status: PayoutStatus
     reconcile_status: ReconcileStatus
     mismatch_cents: SignedCents
-    seen_at: datetime  # payouts.updated_at: the last pull that saw it
+    seen_at: datetime  # payouts.updated_at: when a pull or an acknowledgement last wrote it
 
 
 _SELECT_PAYOUTS: Final = (
@@ -149,32 +159,21 @@ def set_payout_verdict(
     processor_status: PayoutStatus,
     verdict: PayoutVerdict,
     at: datetime,
-    seen: bool = True,
 ) -> None:
-    """Store a verdict. ``seen``: written by a pull, which moves ``updated_at``; an
-    officer's acknowledgement passes ``False`` and leaves it."""
+    """Store a verdict (a pull's, or one an officer's acknowledgement made)."""
     pending = verdict.status is ReconcileStatus.PENDING
     conn.execute(
         "update payouts set processor_status = %s, reconcile_status = %s, mismatch_cents = %s,"
-        " reconciled_at = %s, updated_at = case when %s then %s else updated_at end"
+        " reconciled_at = %s, updated_at = %s"
         " where id = %s",
         (
             processor_status.value,
             verdict.status.value,
             verdict.mismatch_cents,
             None if pending else at,
-            seen,
             at,
             payout_id,
         ),
-    )
-
-
-def mark_seen(conn: Conn, payout_id: PayoutId, *, at: datetime) -> None:
-    """A pull saw this payout again, unchanged (module docstring)."""
-    conn.execute(
-        "update payouts set updated_at = %s where id = %s and updated_at < %s",
-        (at, payout_id, at),
     )
 
 
@@ -506,17 +505,48 @@ def lock_payouts(conn: Conn, tenant_id: TenantId) -> None:
     conn.execute("select lock_church_payouts(%s)", (tenant_id,))
 
 
-def pulled_since(conn: Conn, start: date, end: date, *, since: datetime) -> bool:
-    """A payout pull ran at or after ``since`` and saw every payout of the month: each payout
-    arriving in ``[start, end)`` was seen at or after ``since``, and (for a month with no
-    payout) some payout of the church was (review F5; module docstring)."""
+def record_pull(
+    conn: Conn,
+    tenant_id: TenantId,
+    account_id: ProviderAccountId,
+    pulled_from: date,
+    *,
+    at: datetime,
+) -> None:
+    """A pull read and recorded every payout of ``account_id`` arriving from
+    ``pulled_from`` on (``payout_pulls``, migration 0003)."""
+    conn.execute(
+        "insert into payout_pulls (tenant_id, provider_account_id, pulled_from, finished_at)"
+        " values (%s, %s, %s, %s)",
+        (tenant_id, account_id, pulled_from, at),
+    )
+
+
+def pulled_since(
+    conn: Conn,
+    start: date,
+    end: date,
+    *,
+    since: datetime,
+    accounts: Sequence[ProviderAccountId],
+) -> bool:
+    """Review F5: every account that could hold a payout of the month ``[start, end)`` (the
+    church's non-pending ``accounts``, and any account a payout of the month came from) had
+    a complete pull finished at or after ``since`` that reached back to ``start``. A month
+    with no payout at all is signable once such a pull ran (the old ``updated_at`` stand-in
+    could not tell). No account at all: never."""
     row = conn.execute(
-        "select coalesce(bool_and(updated_at >= %s) filter"
-        "   (where arrival_date >= %s and arrival_date < %s), true),"
-        " coalesce(bool_or(updated_at >= %s), false) from payouts",
-        (since, start, end, since),
+        "with needed as ("
+        "  select unnest(%(accounts)s::uuid[]) as id"
+        "  union select provider_account_id from payouts"
+        "  where arrival_date >= %(start)s and arrival_date < %(end)s)"
+        " select count(*) > 0 and coalesce(bool_and(exists("
+        "   select 1 from payout_pulls p where p.provider_account_id = n.id"
+        "   and p.finished_at >= %(since)s and p.pulled_from <= %(start)s)), false)"
+        " from needed n",
+        {"accounts": list(accounts), "start": start, "end": end, "since": since},
     ).fetchone()
-    return row is not None and bool(row[0]) and bool(row[1])
+    return row is not None and bool(row[0])
 
 
 def month_totals(conn: Conn, start: date, end: date) -> tuple[dict[str, object], bool]:

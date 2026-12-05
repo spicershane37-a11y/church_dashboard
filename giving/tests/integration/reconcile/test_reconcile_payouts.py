@@ -112,7 +112,7 @@ def test_a_payout_of_every_line_type_is_recorded_and_matched(world: World) -> No
                 fee.id,
                 code=LineAcknowledgement.PROCESSOR_ADJUSTMENT,
                 note_sealed=b"sealed-note",
-                by=officer,
+                by=world.acting(church, officer),
                 at=world.clock.now(),
             )
     payout = stored(world, church, summary.payout_ref)
@@ -725,7 +725,7 @@ def test_a_failed_payout_resent_in_a_later_one_matches_both_once_acknowledged(
             line.id,
             code=LineAcknowledgement.PAYOUT_FAILED,
             note_sealed=b"sealed-note",
-            by=officer,
+            by=world.acting(church, officer),
             at=world.clock.now(),
         )
     assert stored(world, church, failed.payout_ref).reconcile_status.value == "matched"

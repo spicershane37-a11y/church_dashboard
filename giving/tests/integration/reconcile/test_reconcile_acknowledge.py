@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import replace
 from datetime import UTC, date, datetime
 from typing import cast
@@ -24,6 +25,7 @@ from giving.reconcile import repository
 from giving.reconcile.matching import LineMatch, LineProblem, PayoutVerdict
 from giving.reconcile.resealer import SEALED_COLUMNS, AckNoteResealer
 from giving.reconcile.service import Reconciler
+from giving.vault import open_sealed, seal
 from giving.vault.rotation import SEALED_COLUMNS as ALL_SEALED_COLUMNS
 from tests.integration.reconcile.conftest import Church, World, pl
 
@@ -70,7 +72,12 @@ def acknowledge(
 ) -> None:
     with tenant_tx(world.pool, church.tenant_id) as conn:
         world.reconciler.acknowledge_line(
-            conn, line, code=code, note_sealed=note, by=by, at=world.clock.now()
+            conn,
+            line,
+            code=code,
+            note_sealed=note,
+            by=world.acting(church, by),
+            at=world.clock.now(),
         )
 
 
@@ -89,6 +96,15 @@ def test_an_acknowledged_reserve_lets_the_payout_match_and_the_month_be_signed(
             (reserve_ref,),
         ).fetchone()
     assert row == (CODE.value, NOTE, officer)
+    # Reconcile writes the audit entry itself, in the same transaction (lead decision).
+    with tenant_tx(world.pool, church.tenant_id) as conn:
+        logged = conn.execute(
+            "select actor_id, data from audit_log where action = 'acknowledge_deposit_line'"
+        ).fetchall()
+    reserve = line_id(world, church, reserve_ref)
+    assert [
+        (str(a), d["line_id"], d["ack_code"]) for a, d in ((a, json.loads(d)) for a, d in logged)
+    ] == [(str(officer), str(reserve), CODE.value)]
     # The acknowledgement is not a pull: the month still needs one after it settled.
     world.settle(church)
     with tenant_tx(world.pool, church.tenant_id) as conn:
@@ -248,7 +264,7 @@ def test_a_status_change_is_acknowledged_once(world: World) -> None:
                 change,
                 code=LineAcknowledgement.PAYOUT_FAILED,
                 note_sealed=note,
-                by=by,
+                by=world.acting(church, by),
                 at=world.clock.now(),
             )
 
@@ -258,6 +274,14 @@ def test_a_status_change_is_acknowledged_once(world: World) -> None:
     with pytest.raises(Conflict):
         answer(stranger)
     assert answer(officer) == payout_id
+    with tenant_tx(world.pool, church.tenant_id) as conn:
+        logged = conn.execute(
+            "select actor_id, data from audit_log"
+            " where action = 'payout.status_change_acknowledged'"
+        ).fetchall()
+    assert [
+        (str(a), d["change_id"], d["payout_id"]) for a, d in ((a, json.loads(d)) for a, d in logged)
+    ] == [(str(officer), str(change), str(payout_id))]
     with pytest.raises(NotFound):
         answer(officer)
     assert world.reconciler.self_check(church.tenant_id) is True
@@ -296,26 +320,28 @@ def test_deposit_lines_name_the_fund_and_giver_of_each_line(world: World) -> Non
         world.reconciler.deposit_lines(conn, payout.id)
 
 
-def test_the_resealer_covers_both_note_columns_and_the_database_keeps_them_write_once(
+def test_the_resealer_covers_both_note_columns_and_skips_a_note_that_will_not_open(
     world: World,
 ) -> None:
-    # The FIX-PHASE marker in vault/rotation.py: P08 supplies the resealer for these
-    # columns. The database makes an acknowledgement write-once, so it re-seals nothing;
-    # this proves why (see the hand-back for the schema change it would need).
+    """The resealer names both of P08's sealed columns (``vault.rotation`` lists them). A
+    note that will not open (this world's notes are placeholder bytes) is counted once,
+    skipped, and left out of later batches; the database still refuses any other rewrite
+    of an acknowledged note (migration 0003 allows only a re-seal under the current key).
+    The re-seal itself runs on the real vault in ``test_reconcile_real_stack.py``."""
     assert set(SEALED_COLUMNS) <= set(ALL_SEALED_COLUMNS)
     church = world.church()
     officer = world.officer(church)
     _, _, reserve_ref = reserve_payout(world, church)
     acknowledge(world, church, line_id(world, church, reserve_ref), officer)
-    resealer = AckNoteResealer()
+    resealer = AckNoteResealer(seal=seal, open_sealed=open_sealed)
     assert resealer.name == "reconcile.ack_notes"
-    with tenant_tx(world.pool, church.tenant_id) as conn:
-        assert (
-            resealer.reseal_batch(
-                conn, church.tenant_id, vault=cast("KeyVault", None), version=2, limit=10
+    vault = cast("KeyVault", object())  # never reached: the note does not even decode
+    for dealt in (1, 0):
+        with tenant_tx(world.pool, church.tenant_id) as conn:
+            assert (
+                resealer.reseal_batch(conn, church.tenant_id, vault=vault, version=2, limit=10)
+                == dealt
             )
-            == 0
-        )
     with (
         pytest.raises(psycopg.errors.RaiseException),
         tenant_tx(world.pool, church.tenant_id) as conn,

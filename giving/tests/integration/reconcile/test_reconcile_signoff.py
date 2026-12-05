@@ -182,6 +182,35 @@ def test_every_payout_of_the_month_must_have_been_seen_since_it_settled(world: W
         _sign(world, church, officer)
 
 
+def test_a_month_with_no_payout_at_all_is_signed_after_a_pull(world: World) -> None:
+    """Review F5's limit is gone (migration 0003, ``payout_pulls``): a church whose
+    processor paid nothing out since the month ended can sign it once a complete pull ran
+    after the month settled; before that pull it cannot."""
+    church = world.church()
+    officer = world.officer(church)
+    world.clock.set(datetime(2026, 12, 2, 5, 1, tzinfo=UTC))  # settled in New York
+    with pytest.raises(Conflict, match="pulled"):
+        _sign(world, church, officer)
+    world.reconciler.pull_payouts(church.tenant_id, since=NOV)
+    assert _sign(world, church, officer) == 1
+
+
+def test_a_pull_that_could_not_read_a_payout_of_the_account_is_not_enough(world: World) -> None:
+    """Only a pull that read and recorded every payout of the account counts: one payout
+    whose lines could not be listed leaves that pull out of sign-off's proof."""
+    church = world.church()
+    officer = world.officer(church)
+    stuck = church.processor.add_payout([], arrival=date(2026, 11, 3))
+    church.processor.unlistable.add(stuck.payout_ref)
+    world.clock.set(datetime(2026, 12, 3, 12, 0, tzinfo=UTC))
+    world.reconciler.pull_payouts(church.tenant_id, since=NOV)
+    with pytest.raises(Conflict, match="pulled"):
+        _sign(world, church, officer)
+    church.processor.unlistable.clear()
+    world.reconciler.pull_payouts(church.tenant_id, since=NOV)
+    assert _sign(world, church, officer) == 1
+
+
 def test_the_payouts_lock_is_taken_before_the_totals_are_read(
     world: World, monkeypatch: pytest.MonkeyPatch
 ) -> None:

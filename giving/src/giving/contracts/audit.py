@@ -260,6 +260,7 @@ AUDIT_ACTIONS: Final[Mapping[str, AuditActionSpec]] = {
     "user.authenticator_reset": _spec("auth", "by_operator"),
     "schedule.changed": _spec("web", "schedule_id", "change"),
     "payout.reopened": _spec("reconcile", "payout_id", "month", "from_status", "to_status"),
+    "payout.status_change_acknowledged": _spec("reconcile", "payout_id", "change_id", "ack_code"),
     "audit.head_sent": _spec("notify", "head_seq"),
 }
 """Every action any package writes to the audit log, and the ``data`` keys each may carry
