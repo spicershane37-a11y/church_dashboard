@@ -1,20 +1,32 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Granting and removing church roles: ``contracts.authz.RolesApi`` (P10 is the only writer
-of ``user_roles``).
+"""Granting and removing church roles: ``contracts.authz.RolesApi``.
 
-The caller has already had ``decide`` allow ``MANAGE_USERS`` for ``by`` (``authz.guard``
-does both). On top of that, this refuses:
+The program's login cannot write ``user_roles``; every change goes through the database
+functions ``role_grant`` and ``role_remove`` (migration 0002, decision 16), which write the
+role row **and** its audit entry (``role.granted``, ``role.removed``,
+``role.grant_cancelled``) in the same statement. They also refuse, whatever this code does, a
+steward made by anyone but another active officer, a steward effective sooner than a day
+after the grant, and removing the church's last active officer.
+
+The caller has already had ``decide`` allow ``MANAGE_USERS`` for ``by``. On top of that,
+this refuses first, with plain errors:
 
 * the ``giver`` role (never stored in ``user_roles``);
-* ``steward`` granted by the person themselves, or by anyone who is not a church user
-  (decision D34: another officer must; the database refuses it too);
-* granting a role already held (``Conflict``), removing one not held (``NotFound``), a user
+* a role already held or granted (``Conflict``), removing one not held (``NotFound``), a user
   of another church or none (``NotFound``), or a disabled user (``Conflict``);
-* removing the church's last officer, which would leave nobody able to run its giving or
-  grant roles again (``Conflict``).
+* removing the church's last **active** officer (``Conflict``; review F16: a disabled
+  officer, or one whose grant is not yet effective, does not count);
+* a steward grant (decision D34, 16; review F5) unless ``by`` is a church user, not the
+  grantee, and an **effective, active officer** at ``at``; and unless the grantee appears
+  nowhere in the chain of who made ``by`` an officer (the sock-puppet check: an officer who
+  makes a second account an officer cannot have that account make them steward).
 
-Every grant and removal is written to the church's audit log in the same transaction
-(``role.granted`` / ``role.removed``, subject the user, data the role).
+**A steward grant takes effect ``STEWARD_GRANT_DELAY`` (24 hours) later**, and in the same
+transaction an ``officer_alert`` (``AlertCode.STEWARD_GRANTED``) is queued to **every**
+active officer. Any officer may cancel it before then with ``remove_role``
+(``role.grant_cancelled``); ``pending_grants`` lists what can still be cancelled. A
+``Roles`` built without ``enqueue_email`` refuses steward grants rather than make one
+silently.
 """
 
 from __future__ import annotations
@@ -22,47 +34,55 @@ from __future__ import annotations
 from datetime import datetime
 from typing import TYPE_CHECKING
 
-from giving.contracts.audit import AuditFunction
 from giving.contracts.authz import (
     CHURCH_ROLES,
     STEWARD_GRANT_DELAY,
+    PendingGrant,
     Principal,
     PrincipalKind,
     Role,
 )
-from giving.core.errors import Conflict, InvalidInput, NotFound, PermissionDenied
+from giving.contracts.email import AlertCode, Recipient, RecipientKind, TemplateKind
+from giving.contracts.scheduler import ADVISORY_XACT_LOCK, LockName, lock_text
+from giving.core.errors import ConfigError, Conflict, InvalidInput, NotFound, PermissionDenied
 from giving.core.ids import TenantId, UserId
 
 if TYPE_CHECKING:
+    from giving.contracts.audit import AuditFunction
+    from giving.contracts.email import EnqueueEmail
     from giving.contracts.vault import KeyVault
     from giving.db.pool import Conn
 
 _USER_STATUS = "select status from users where id = %s"
 _HOLDS = "select 1 from user_roles where user_id = %s and role = %s"
-_OFFICERS = "select count(*) from user_roles where role = 'officer'"
-# One role change per church at a time, until the transaction ends: two officers removing
-# each other at once cannot both pass the "not the last officer" check, and two grants of
-# the same role cannot race to a duplicate-key error. (giving_app has no UPDATE on
-# user_roles, so SELECT ... FOR UPDATE is not available.) The key's text is distinct from
-# every name in contracts.scheduler.LockName.
-_LOCK = "select pg_advisory_xact_lock(hashtextextended(%s, 0))"
-LOCK_NAME = "giving.user_roles"
+_EFFECTIVE_AT = "select effective_at from user_roles where user_id = %s and role = %s"
+_ACTIVE_OFFICER = (
+    "select 1 from user_roles r join users u on u.tenant_id = r.tenant_id and u.id = r.user_id"
+    " where r.user_id = %s and r.role = 'officer' and r.effective_at <= %s"
+    " and u.status = 'active'"
+)
+_OTHER_ACTIVE_OFFICERS = (
+    "select count(*) from user_roles r join users u"
+    " on u.tenant_id = r.tenant_id and u.id = r.user_id"
+    " where r.role = 'officer' and r.user_id <> %s and r.effective_at <= %s"
+    " and u.status = 'active'"
+)
+_OFFICER_MADE_BY = "select granted_by from user_roles where user_id = %s and role = 'officer'"
 # Migration 0002 (decision 16): user_roles is written only by these database functions,
 # which write the role.granted / role.removed / role.grant_cancelled entry themselves.
 _GRANT = "select role_grant(%s, %s, %s, %s, %s, %s, %s)"
 _REMOVE = "select role_remove(%s, %s, %s, %s, %s)"
-# FIX-PHASE(authz-audit): count only rows effective at the caller's time (decision 16).
-_ROLES_OF = "select role from user_roles where user_id = %s"
+_ROLES_OF = "select role from user_roles where user_id = %s and effective_at <= %s"
+_PENDING = (
+    "select user_id, role, granted_by, granted_at, effective_at from user_roles"
+    " where effective_at > %s order by effective_at, user_id, role"
+)
 
 
 def _church_of(by: Principal) -> TenantId:
     if by.kind not in {PrincipalKind.USER, PrincipalKind.OPERATOR} or by.tenant_id is None:
         raise PermissionDenied("only a church user or the operator changes roles")
     return by.tenant_id
-
-
-def _lock(conn: Conn, tenant_id: TenantId) -> None:
-    conn.execute(_LOCK, (f"{LOCK_NAME}:{tenant_id}",))
 
 
 def _check_user(conn: Conn, user_id: UserId) -> None:
@@ -78,50 +98,104 @@ def _check_role(role: Role) -> None:
         raise InvalidInput("the giver role is never granted")
 
 
-# FIX-PHASE(authz-audit): roles_of(conn, user_id, *, at) and pending_grants (RolesApi, decision
-#   16).
-class Roles:
-    """``RolesApi``. ``audit`` and ``vault`` are the audit writer and key vault the entries
-    are written with."""
+def _officer_chain_includes(conn: Conn, officer: UserId, grantee: UserId) -> bool:
+    """Whether ``grantee`` made ``officer`` an officer, directly or through others."""
+    seen: set[UserId] = set()
+    current: UserId | None = officer
+    while current is not None and current not in seen:
+        seen.add(current)
+        row = conn.execute(_OFFICER_MADE_BY, (current,)).fetchone()
+        current = None if row is None or row[0] is None else UserId(row[0])
+        if current == grantee:
+            return True
+    return False
 
-    def __init__(self, *, audit: AuditFunction, vault: KeyVault) -> None:
+
+class Roles:
+    """``RolesApi`` (module docstring). ``enqueue_email`` (P11's ``Outbox``) sends the
+    steward-grant alert; ``vault`` seals it. ``audit`` is kept for the wiring map: the
+    database functions write every role entry themselves."""
+
+    def __init__(
+        self,
+        *,
+        audit: AuditFunction,
+        vault: KeyVault,
+        enqueue_email: EnqueueEmail | None = None,
+    ) -> None:
         self._audit = audit
         self._vault = vault
+        self._enqueue = enqueue_email
 
-    def roles_of(self, conn: Conn, user_id: UserId) -> frozenset[Role]:
-        """The roles a user holds now (``AuthApi.principal_for`` reads them each request)."""
-        rows = conn.execute(_ROLES_OF, (user_id,)).fetchall()
+    def roles_of(self, conn: Conn, user_id: UserId, *, at: datetime) -> frozenset[Role]:
+        """The roles ``user_id`` holds effectively at ``at``."""
+        rows = conn.execute(_ROLES_OF, (user_id, at)).fetchall()
         return frozenset(Role(r[0]) for r in rows)
+
+    def pending_grants(self, conn: Conn, *, at: datetime) -> list[PendingGrant]:
+        """Grants made but not yet effective at ``at``, soonest first."""
+        return [
+            PendingGrant(
+                user_id=UserId(user),
+                role=Role(role),
+                granted_by=None if by is None else UserId(by),
+                granted_at=granted_at,
+                effective_at=effective_at,
+            )
+            for user, role, by, granted_at, effective_at in conn.execute(_PENDING, (at,))
+        ]
 
     def grant_role(
         self, conn: Conn, user_id: UserId, role: Role, *, by: Principal, at: datetime
     ) -> None:
         tenant_id = _church_of(by)
         _check_role(role)
-        if role is Role.STEWARD and (by.user_id is None or by.user_id == user_id):
-            raise PermissionDenied("another officer must make someone a steward")
-        _lock(conn, tenant_id)
+        steward = role is Role.STEWARD
+        granter = by.user_id
+        if steward:
+            if granter is None or granter == user_id:
+                raise PermissionDenied("another officer must make someone a steward")
+            if self._enqueue is None:
+                raise ConfigError("a steward grant must alert every officer: no email outbox")
+        conn.execute(ADVISORY_XACT_LOCK, (lock_text(LockName.USER_ROLES, tenant_id),))
         _check_user(conn, user_id)
         if conn.execute(_HOLDS, (user_id, role.value)).fetchone() is not None:
             raise Conflict("the user already holds that role")
-        # FIX-PHASE(authz-audit): alert every officer on a steward grant, list and cancel
-        # pending grants (decision 16).
-        effective = at + STEWARD_GRANT_DELAY if role is Role.STEWARD else at
+        if steward and granter is not None:
+            if conn.execute(_ACTIVE_OFFICER, (granter, at)).fetchone() is None:
+                raise PermissionDenied("only an active officer makes someone a steward")
+            if _officer_chain_includes(conn, granter, user_id):
+                raise PermissionDenied("nobody who made you an officer can be made steward by you")
+        effective = at + STEWARD_GRANT_DELAY if steward else at
         conn.execute(
             _GRANT,
-            (user_id, role.value, by.user_id, by.kind.value, by.actor_id, effective, at),
+            (user_id, role.value, granter, by.kind.value, by.actor_id, effective, at),
         )
+        if steward and self._enqueue is not None:
+            self._enqueue(
+                conn,
+                kind=TemplateKind.OFFICER_ALERT,
+                recipient=Recipient(kind=RecipientKind.OFFICERS),
+                params={
+                    "alert": AlertCode.STEWARD_GRANTED.value,
+                    "subject_id": str(user_id),
+                    "day": at.date().isoformat(),
+                },
+                vault=self._vault,
+                at=at,
+            )
 
     def remove_role(
         self, conn: Conn, user_id: UserId, role: Role, *, by: Principal, at: datetime
     ) -> None:
         tenant_id = _church_of(by)
         _check_role(role)
-        _lock(conn, tenant_id)
-        if conn.execute(_HOLDS, (user_id, role.value)).fetchone() is None:
+        conn.execute(ADVISORY_XACT_LOCK, (lock_text(LockName.USER_ROLES, tenant_id),))
+        row = conn.execute(_EFFECTIVE_AT, (user_id, role.value)).fetchone()
+        if row is None:
             raise NotFound("the user does not hold that role")
-        if role is Role.OFFICER:
-            [(officers,)] = conn.execute(_OFFICERS).fetchall()
-            if officers <= 1:
-                raise Conflict("a church always keeps at least one officer")
+        if role is Role.OFFICER and row[0] <= at:
+            [(others,)] = conn.execute(_OTHER_ACTIVE_OFFICERS, (user_id, at)).fetchall()
+            if others == 0:
+                raise Conflict("a church always keeps at least one active officer")
         conn.execute(_REMOVE, (user_id, role.value, by.kind.value, by.actor_id, at))
