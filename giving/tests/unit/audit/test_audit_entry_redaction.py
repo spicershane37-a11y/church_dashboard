@@ -45,7 +45,9 @@ def row(**change: object) -> AuditRow:
     return AuditRow(**values)  # type: ignore[arg-type]
 
 
-@pytest.mark.parametrize("kind", ["giver", "gift", "schedule", "statement", "payment_method"])
+@pytest.mark.parametrize(
+    "kind", ["giver", "giver_record", "gift", "schedule", "statement", "payment_method"]
+)
 def test_a_givers_things_are_hidden_from_someone_who_may_not_see_giver_ids(kind: str) -> None:
     entry = entry_for(row(subject_kind=kind), BLIND)
     assert entry.subject_id == HIDDEN
@@ -73,3 +75,20 @@ def test_no_entry_is_shown_under_a_denial() -> None:
     denied = Decision(effect=Effect.DENY, deny_reason=DenyReason.NOT_PERMITTED)
     with pytest.raises(InvalidInput):
         entry_for(row(), denied)
+
+
+@pytest.mark.parametrize(
+    ("subject_id", "blind"),
+    [
+        (f"reason_required:giver_record:{GIVER}", "reason_required:giver_record:hidden"),
+        (f"not_permitted:statement:{GIVER}", "not_permitted:statement:hidden"),
+        ("not_permitted:fund:f-1", "not_permitted:fund:f-1"),
+        ("not_permitted:totals:2026", "not_permitted:totals:2026"),
+    ],
+)
+def test_a_refusal_shows_why_but_not_whose_record_it_was(subject_id: str, blind: str) -> None:
+    """Review F14's refusal entries: the deny reason and the kind of thing stay visible; a
+    giver's id in them is withheld like any other."""
+    denied = row(subject_kind="denied", subject_id=subject_id)
+    assert entry_for(denied, BLIND).subject_id == blind
+    assert entry_for(denied, SEES_IDS).subject_id == subject_id
