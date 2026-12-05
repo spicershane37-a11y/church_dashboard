@@ -204,7 +204,7 @@ def test_the_money_is_recorded_when_the_real_givers_refuse_the_method(giving: Gi
     assert len(outbox(giving, "gift_receipt")) == 2
     assert schedule_status(giving, done.schedule_id) == "pending_setup"
     assert giving.rows("select count(*) from payment_methods") == [(0,)]
-    assert alerts(giving, "event_failed") != []
+    assert alerts(giving, "schedule_not_started") != []
     # The processor's event for the same page later changes nothing and never raises.
     assert complete(giving, monthly.checkout_ref).already is True
 

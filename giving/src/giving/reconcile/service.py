@@ -251,11 +251,12 @@ class Reconciler:
 
     def pull_payouts(self, tenant_id: TenantId, *, since: date) -> int:
         """Under ``LockName.PAYOUT_PULL`` (another worker holding it: return 0 at once).
-                See the module docstring for the transactions. Looks back to ``since``, and further
-                to the oldest payout still pending or mismatched in an unsigned month, but never
-                more than ``PULL_LOOKBACK_LIMIT``. Returns how many payouts were recorded or checked
-                again (a payout already matched and unchanged is left as it is). Each account read whole,
-        every payout of it recorded, gets a ``payout_pulls`` row: month sign-off's proof (F5)."""
+        See the module docstring for the transactions. Looks back to ``since``, and further
+        to the oldest payout still pending or mismatched in an unsigned month, but never
+        more than ``PULL_LOOKBACK_LIMIT``. Returns how many payouts were recorded or checked
+        again (a payout already matched and unchanged is left as it is). Each account read
+        whole, every payout of it recorded, gets a ``payout_pulls`` row: month sign-off's
+        proof (F5)."""
         key = lock_text(LockName.PAYOUT_PULL, tenant_id)
         with self._pool.connection() as lock_conn:
             got = lock_conn.execute(ADVISORY_TRY_LOCK, (key,)).fetchone()

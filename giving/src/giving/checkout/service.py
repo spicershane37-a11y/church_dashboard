@@ -803,7 +803,7 @@ class CheckoutService:
                 schedule_id,
                 _code(exc),
             )
-            self._alert(conn, AlertCode.EVENT_FAILED, str(schedule_id), at)
+            self._alert(conn, AlertCode.SCHEDULE_NOT_STARTED, str(schedule_id), at)
             return False, True
         return True, False
 

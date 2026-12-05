@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Strict shared stand-ins for audit and decide (DECISIONS-AFTER-REVIEW R6).
+"""Strict shared stand-ins for audit, email and decide (DECISIONS-AFTER-REVIEW R6).
 
 A stand-in that accepts anything (any audit action, any decision) is how the Phase 1 builds
 passed their own tests and then broke against each other (reviews tenancy T1, providers
@@ -9,6 +9,10 @@ P04-3, vault-givers F1). These refuse exactly what the real ones refuse:
   ``canonical_json``, the actor's church and an aware time, and records each entry so a test
   can assert on it. Use the real ``giving.audit.audit`` with a database wherever one is to hand;
   use this only where no database is.
+* ``StrictOutbox`` is ``EnqueueEmail`` without a database: exactly the kind's parameters
+  (``check_params``), a de-duplication key the database would accept (``dedupe_key_for``),
+  an officers' alert only to ``OFFICERS``, an aware time; a repeat of a key queues nothing.
+  Use the real ``notify.Outbox`` wherever a database is to hand.
 * ``allowed_decision`` makes an allowing ``Decision`` the only way one can be made: minted and
   bound to a church, a principal, an action and a resource (decision 14). Tests that need a
   decision should prefer the real, pure ``giving.authz.decide``.
@@ -31,9 +35,16 @@ from giving.contracts.authz import (
     ResourceKind,
     mint_decision,
 )
+from giving.contracts.email import (
+    Recipient,
+    RecipientKind,
+    TemplateKind,
+    check_params,
+    dedupe_key_for,
+)
 from giving.contracts.vault import KeyVault
 from giving.core.errors import InvalidInput
-from giving.core.ids import GiverId, TenantId, new_uuid
+from giving.core.ids import GiverId, OutboxEmailId, TenantId, new_uuid
 from giving.db.pool import Conn
 
 
@@ -80,6 +91,50 @@ class StrictAudit:
 
     def actions(self) -> list[str]:
         return [entry.action for entry in self.entries]
+
+
+@dataclass(frozen=True, slots=True)
+class QueuedEmail:
+    kind: TemplateKind
+    recipient: Recipient
+    params: Mapping[str, JsonValue]
+    key: str
+
+
+@dataclass
+class StrictOutbox:
+    """``contracts.email.EnqueueEmail`` as its docstring says (module docstring)."""
+
+    queued: list[QueuedEmail] = field(default_factory=list)
+
+    def __call__(
+        self,
+        conn: Conn,
+        *,
+        kind: TemplateKind,
+        recipient: Recipient,
+        params: Mapping[str, JsonValue],
+        vault: KeyVault,
+        at: datetime,
+        send_after: datetime | None = None,
+    ) -> OutboxEmailId | None:
+        check_params(kind, params)
+        key = dedupe_key_for(kind, params)
+        if kind is TemplateKind.OFFICER_ALERT and recipient.kind is not RecipientKind.OFFICERS:
+            raise InvalidInput("an officers' alert goes to the officers")
+        if at.tzinfo is None or (send_after is not None and send_after.tzinfo is None):
+            raise InvalidInput("times are aware")
+        if any(q.key == key for q in self.queued):
+            return None
+        self.queued.append(QueuedEmail(kind, recipient, dict(params), key))
+        return OutboxEmailId(new_uuid())
+
+    def alerts(self) -> list[tuple[str, str]]:
+        return [
+            (str(q.params["alert"]), str(q.params["subject_id"]))
+            for q in self.queued
+            if q.kind is TemplateKind.OFFICER_ALERT
+        ]
 
 
 def system_principal(tenant_id: TenantId, label: str = "tests") -> Principal:

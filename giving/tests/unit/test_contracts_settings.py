@@ -65,6 +65,7 @@ def test_every_settings_object_round_trips_through_plain_json() -> None:
             contact_email="giving@example.test",
             tax_id="00-0000001",
             website="https://example.test",
+            display_name="Test Church",
         ),
         Limits(Cents(100), Cents(200), Cents(300)),
     ]
@@ -97,6 +98,8 @@ def test_a_profile_is_complete_only_with_what_a_receipt_needs() -> None:
         {"contact_email": "Test Giver 001"},
         {"tax_id": "123456789"},
         {"website": "http://example.test"},
+        {"display_name": "  "},
+        {"display_name": "x" * 201},
     ],
 )
 def test_bad_profiles_are_refused(fields: dict[str, object]) -> None:

@@ -342,14 +342,18 @@ class WebhookService:
             with tenant_tx(self._pool, tenant_id) as conn:
                 now = self._clock.now()
                 state = self._stuck.record_failure(
-                    conn, kind=StuckKind.PROVIDER_EVENT, subject_id=subject, error_code=code, at=now
+                    conn,
+                    kind=StuckKind.EVENTS_CATCH_UP,
+                    subject_id=subject,
+                    error_code=code,
+                    at=now,
                 )
                 if state.newly_set_aside:
                     self._applier.alert(conn, AlertCode.ITEM_SET_ASIDE, subject, at=now)
             return 0
         with tenant_tx(self._pool, tenant_id) as conn:
             self._stuck.resolve(
-                conn, kind=StuckKind.PROVIDER_EVENT, subject_id=subject, at=self._clock.now()
+                conn, kind=StuckKind.EVENTS_CATCH_UP, subject_id=subject, at=self._clock.now()
             )
         return applied
 

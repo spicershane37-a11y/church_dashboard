@@ -575,11 +575,11 @@ def test_the_money_is_recorded_first_when_saving_the_method_is_refused(world: Wo
     assert len(world.outbox.of(TemplateKind.GIFT_RECEIPT)) == 1
     assert world.scheduler.rows[schedule_id].status is ScheduleStatus.PENDING_SETUP
     assert world.givers.methods == {}
-    assert alerts(world, AlertCode.EVENT_FAILED) == [str(schedule_id)]
+    assert alerts(world, AlertCode.SCHEDULE_NOT_STARTED) == [str(schedule_id)]
     assert world.conn.rolled_back == 1
     # A repeat changes nothing more and still never raises.
     assert complete(world).already is True
-    assert len(alerts(world, AlertCode.EVENT_FAILED)) == 1
+    assert len(alerts(world, AlertCode.SCHEDULE_NOT_STARTED)) == 1
 
 
 def test_a_giver_no_longer_active_still_has_their_first_gift_recorded(world: World) -> None:
@@ -591,7 +591,7 @@ def test_a_giver_no_longer_active_still_has_their_first_gift_recorded(world: Wor
     complete(world)
     assert world.ledger.gifts[gift_id].status is GiftStatus.SUCCEEDED
     assert world.scheduler.rows[schedule_id].status is ScheduleStatus.PENDING_SETUP
-    assert alerts(world, AlertCode.EVENT_FAILED) == [str(schedule_id)]
+    assert alerts(world, AlertCode.SCHEDULE_NOT_STARTED) == [str(schedule_id)]
     # The customer stored inside the refused steps went with them (the savepoint).
     assert world.givers.givers[giver_id].processor_customer_ref is None
 
@@ -604,7 +604,7 @@ def test_a_method_the_processor_will_not_return_is_alerted_after_the_money(world
     complete(world)
     assert world.ledger.gifts[gift_id].status is GiftStatus.SUCCEEDED
     assert world.scheduler.rows[schedule_id].status is ScheduleStatus.PENDING_SETUP
-    assert alerts(world, AlertCode.EVENT_FAILED) == [str(schedule_id)]
+    assert alerts(world, AlertCode.SCHEDULE_NOT_STARTED) == [str(schedule_id)]
 
 
 def test_another_method_returned_is_refused_after_the_money(world: World) -> None:
@@ -617,7 +617,7 @@ def test_another_method_returned_is_refused_after_the_money(world: World) -> Non
     )
     assert complete(world).already is True
     assert world.scheduler.rows[schedule_id].status is ScheduleStatus.PENDING_SETUP
-    assert alerts(world, AlertCode.EVENT_FAILED) == [str(schedule_id)]
+    assert alerts(world, AlertCode.SCHEDULE_NOT_STARTED) == [str(schedule_id)]
 
 
 def test_a_first_gift_without_a_saved_method_leaves_the_schedule_waiting(world: World) -> None:
@@ -631,7 +631,7 @@ def test_a_first_gift_without_a_saved_method_leaves_the_schedule_waiting(world: 
     complete(world)
     assert world.scheduler.rows[schedule_id].status is ScheduleStatus.PENDING_SETUP
     assert next(iter(world.ledger.gifts.values())).status is GiftStatus.SUCCEEDED
-    assert alerts(world, AlertCode.EVENT_FAILED) == [str(schedule_id)]
+    assert alerts(world, AlertCode.SCHEDULE_NOT_STARTED) == [str(schedule_id)]
 
 
 def test_a_failed_first_payment_never_starts_the_schedule(world: World) -> None:
@@ -780,7 +780,7 @@ def test_an_authorization_already_naming_another_method_is_not_changed(world: Wo
     complete(world)
     assert auth.payment_method_id == named
     assert world.scheduler.rows[schedule_id].status is ScheduleStatus.PENDING_SETUP
-    assert alerts(world, AlertCode.EVENT_FAILED) == [str(schedule_id)]
+    assert alerts(world, AlertCode.SCHEDULE_NOT_STARTED) == [str(schedule_id)]
 
 
 def test_a_schedule_without_its_authorization_is_never_activated(world: World) -> None:
@@ -790,7 +790,7 @@ def test_a_schedule_without_its_authorization_is_never_activated(world: World) -
         auth.revoked = RevocationReason.GIVER_STOPPED
     complete(world)
     assert world.scheduler.rows[schedule_id].status is ScheduleStatus.PENDING_SETUP
-    assert alerts(world, AlertCode.EVENT_FAILED) == [str(schedule_id)]
+    assert alerts(world, AlertCode.SCHEDULE_NOT_STARTED) == [str(schedule_id)]
 
 
 def test_an_expired_first_gift_cancels_its_schedule(world: World) -> None:

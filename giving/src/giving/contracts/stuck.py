@@ -39,6 +39,7 @@ class StuckKind(StrEnum):
     OUTBOX_EMAIL = "outbox_email"  # P11: an outbox row
     STATEMENT = "statement"  # P11: a statement
     SIGN_IN_REQUEST = "sign_in_request"  # P09: a queued request
+    EVENTS_CATCH_UP = "events_catch_up"  # P07 catch-up of one processor account (integration)
 
 
 @dataclass(frozen=True, slots=True)

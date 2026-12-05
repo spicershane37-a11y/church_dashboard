@@ -197,7 +197,17 @@ create policy tenant_isolation on payout_pulls
   using (tenant_id = app_tenant_id()) with check (tenant_id = app_tenant_id());
 
 -- =======================================================================================
--- 6. Grants
+-- 6. A stuck catch-up of one processor account is its own kind (webhooks shared problem 5)
+-- =======================================================================================
+
+alter table stuck_items drop constraint stuck_items_kind_check;
+alter table stuck_items add constraint stuck_items_kind_check
+  check (kind in ('checkout_expiry', 'scheduled_gift', 'unknown_attempt', 'provider_event',
+                  'payout', 'outbox_email', 'statement', 'sign_in_request',
+                  'events_catch_up'));
+
+-- =======================================================================================
+-- 7. Grants
 -- =======================================================================================
 
 revoke all on payout_pulls from public;

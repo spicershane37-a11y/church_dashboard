@@ -133,8 +133,9 @@ def build_real_stack(pool: Pool, clock: FakeClock) -> RealStack:
         vault=vault, seal=seal, factory=factory, tenancy=tenancy, enqueue_email=outbox
     )
     church_admin = ChurchAdmin(
-        tenancy=tenancy, decide=decide, audit=audit, vault=vault, accounts=accounts
-    )
+        tenancy=tenancy, decide=decide, audit=audit, vault=vault, accounts=accounts,
+        enqueue_email=outbox,
+    )  # fmt: skip
     limiter = DbRateLimiter(blind_index=blind_index)
     auth = AuthService(
         givers=givers, enqueue_email=outbox, seal=seal, open_sealed=open_sealed,

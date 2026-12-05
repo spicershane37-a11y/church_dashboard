@@ -158,6 +158,9 @@ class AlertCode(StrEnum):
     AUTHENTICATOR_RESET = "authenticator_reset"  # a user's authenticator was reset (23)
     PAYOUT_REOPENED = "payout_reopened"  # a signed month's payout changed status (8)
     STATEMENT_UNSENT = "statement_unsent"  # a statement email given up after its tries (11)
+    # Added at the integration.
+    SCHEDULE_NOT_STARTED = "schedule_not_started"  # first gift paid, schedule not set up (R4)
+    POLICY_CHANGED = "policy_changed"  # who may see what changed (review authz F11)
 
 
 TEMPLATE_PARAMS: Final[Mapping[TemplateKind, frozenset[str]]] = {

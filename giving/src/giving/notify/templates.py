@@ -204,9 +204,9 @@ def church_name(profile: ChurchProfile) -> str:
 
 
 def common_name(display_name: str | None, profile: ChurchProfile) -> str:
-    """The name people call the church (``tenants.display_name``), as PLAN 4.4 opens a
-    receipt; the legal name when there is none."""
-    name = clean(display_name or "")
+    """The name people call the church, as PLAN 4.4 opens a receipt: the profile's own
+    ``display_name``, else ``tenants.display_name`` (passed in), else the legal name."""
+    name = clean(profile.display_name or display_name or "")
     return name or church_name(profile)
 
 
@@ -426,6 +426,15 @@ ALERT_WORDS: Final[Mapping[AlertCode, tuple[str, str]]] = {
         "A statement was not sent",
         "A giving statement could not be made or sent. It will be tried again when"
         " statements are next run. A person must look at it.",
+    ),
+    AlertCode.SCHEDULE_NOT_STARTED: (
+        "A repeating gift was not set up",
+        "A giver's first gift was received, but their repeating gift could not be set up."
+        " Nothing more will be taken until a person looks at it.",
+    ),
+    AlertCode.POLICY_CHANGED: (
+        "Who may see what has changed",
+        "An officer changed the church's privacy settings. Check that you expected it.",
     ),
 }
 """What each officer alert says (a test checks that none is missing)."""

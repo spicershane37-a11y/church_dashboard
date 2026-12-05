@@ -116,7 +116,7 @@ def test_only_one_catch_up_runs_per_church(world: World, other_world: World) -> 
 
 def _stuck(world: World, subject: object) -> Any:
     return world.one(
-        "select status, tries, last_error_code from stuck_items where kind = 'provider_event'"
+        "select status, tries, last_error_code from stuck_items where kind = 'events_catch_up'"
         " and subject_id = %s",
         str(subject),
     )

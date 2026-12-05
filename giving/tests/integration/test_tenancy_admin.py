@@ -50,7 +50,7 @@ from tests.fixtures.factories import (
     restricted_key,
     webhook_secret,
 )
-from tests.fixtures.strict import StrictAudit
+from tests.fixtures.strict import StrictAudit, StrictOutbox
 
 # The JSON form, with the route set kept as a set for the constructor.
 SAFE_JSON = {**SAFE_CAPABILITIES.to_json(), "refused_routes": SAFE_CAPABILITIES.refused_routes}
@@ -211,13 +211,21 @@ def accounts() -> StrictAccounts:
 
 
 @pytest.fixture
-def admin(decisions: Decisions, audit: StrictAudit, accounts: StrictAccounts) -> ChurchAdmin:
+def outbox() -> StrictOutbox:
+    return StrictOutbox()
+
+
+@pytest.fixture
+def admin(
+    decisions: Decisions, audit: StrictAudit, accounts: StrictAccounts, outbox: StrictOutbox
+) -> ChurchAdmin:
     return ChurchAdmin(
         tenancy=Tenancy(),
         decide=decisions,
         audit=audit,
         vault=cast(KeyVault, object()),
         accounts=accounts,
+        enqueue_email=outbox,
     )
 
 
@@ -281,19 +289,41 @@ def test_an_officer_changes_settings_and_it_is_recorded(
 
 
 def test_a_policy_and_fee_rate_change_records_what_changed(
-    app_pool: Pool, clock: FakeClock, admin: ChurchAdmin, audit: StrictAudit
+    app_pool: Pool, clock: FakeClock, admin: ChurchAdmin, audit: StrictAudit, outbox: StrictOutbox
 ) -> None:
-    """Review T8: a widening, or a new fee rate, is visible in the log as codes."""
+    """Review T8: a widening, or a new fee rate, is visible in the log as codes. Widening who
+    may open names takes a second officer (review authz F11) and alerts the officers."""
     church = make_church(app_pool, clock)
     widened = ChurchPolicy(widen={Role.LEADER: frozenset({Action.LOOK_UP_GIVER})})
     rates = FeeRates(card=FeeRate(BasisPoints(220), Cents(30)))
     with tenant_tx(app_pool, church.tenant_id) as conn:
         admin.change_settings(
-            conn, officer(church.tenant_id), at=clock.now(), policy=widened, fee_rates=rates
-        )
+            conn, officer(church.tenant_id), at=clock.now(), policy=widened, fee_rates=rates,
+            second=officer(church.tenant_id),
+        )  # fmt: skip
     assert [data for _, _, data in entries(audit)] == [
         '{"changed":["policy.widen.leader+look_up_giver","fee_rates.card.pct_bp:290>220"]}'
     ]
+    assert outbox.alerts() == [("policy_changed", str(church.tenant_id))]
+
+
+def test_widening_who_sees_names_alone_is_refused_and_changes_nothing(
+    app_pool: Pool, clock: FakeClock, admin: ChurchAdmin, audit: StrictAudit, outbox: StrictOutbox
+) -> None:
+    """Review authz F11 wired at the integration: P01 calls P10's ``check_policy_change``
+    before storing a policy. One officer alone cannot let leaders open names; a change that
+    widens nothing sensitive needs no second officer but still alerts."""
+    church = make_church(app_pool, clock)
+    before = settings_of(app_pool, church.tenant_id)
+    widened = ChurchPolicy(widen={Role.LEADER: frozenset({Action.LOOK_UP_GIVER})})
+    with pytest.raises(PermissionDenied), tenant_tx(app_pool, church.tenant_id) as conn:
+        admin.change_settings(conn, officer(church.tenant_id), at=clock.now(), policy=widened)
+    assert settings_of(app_pool, church.tenant_id) == before
+    assert (audit.entries, outbox.queued) == ([], [])
+    stricter = ChurchPolicy(small_group_threshold=5)
+    with tenant_tx(app_pool, church.tenant_id) as conn:
+        admin.change_settings(conn, officer(church.tenant_id), at=clock.now(), policy=stricter)
+    assert outbox.alerts() == [("policy_changed", str(church.tenant_id))]
 
 
 def test_settings_given_unchanged_are_neither_written_nor_recorded(

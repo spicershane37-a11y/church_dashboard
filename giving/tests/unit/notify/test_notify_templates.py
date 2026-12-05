@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import re
+from dataclasses import replace
 from datetime import date
 from pathlib import Path
 
@@ -107,6 +108,16 @@ def test_every_failure_code_and_alert_has_words() -> None:
     for title, sentence in t.ALERT_WORDS.values():
         assert title
         assert sentence.endswith(".")
+
+
+def test_the_profiles_own_display_name_opens_the_receipt_first() -> None:
+    """``ChurchProfile.display_name`` (integration; notify shared problem 4) wins over the
+    church's ``tenants.display_name``, which wins over the legal name."""
+    named = replace(PROFILE, display_name="Grace Chapel")
+    assert (
+        "Thank you. Grace Chapel received"
+        in t.gift_receipt(named, GIFT, URL, display_name="Grace Test Chapel").text
+    )
 
 
 def test_the_receipt_follows_the_plan_draft() -> None:

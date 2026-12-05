@@ -34,6 +34,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Final
 
+from giving.authz import check_policy_change
 from giving.contracts.audit import AuditFunction, JsonValue, SubjectRef
 from giving.contracts.authz import (
     Action,
@@ -44,6 +45,7 @@ from giving.contracts.authz import (
     Resource,
     ResourceKind,
 )
+from giving.contracts.email import AlertCode, EnqueueEmail, Recipient, RecipientKind, TemplateKind
 from giving.contracts.provider import (
     Capabilities,
     KeyKind,
@@ -55,6 +57,7 @@ from giving.contracts.states import ProcessorName, ProviderMode, TenantStatus
 from giving.contracts.tenancy import ACTIVATION_ACTION, TenancyApi, TenantSettings
 from giving.contracts.vault import KeyVault
 from giving.contracts.webhooks import WEBHOOK_PATH
+from giving.core.clock import local_date
 from giving.core.errors import InvalidInput, NotFound, PermissionDenied
 from giving.core.ids import ProviderAccountId, TenantId
 from giving.db.pool import Conn, Pool
@@ -103,7 +106,9 @@ class ChurchAdmin:
         audit: AuditFunction,
         vault: KeyVault,
         accounts: ProviderAccountsApi,
+        enqueue_email: EnqueueEmail,
     ) -> None:
+        self._enqueue_email = enqueue_email
         self._tenancy = tenancy
         self._decide = decide
         self._audit = audit
@@ -122,8 +127,15 @@ class ChurchAdmin:
         features: Features | None = None,
         fee_rates: FeeRates | None = None,
         limits: Limits | None = None,
+        second: Principal | None = None,
     ) -> TenantSettings:
-        """Change the given settings (``None`` keeps one). The policy that decides is the
+        """Change the given settings (``None`` keeps one).
+
+        A policy change goes through P10's ``check_policy_change`` first (review authz F11):
+        one that widens who sees names or grants roles, or lowers the small-group threshold,
+        needs ``second``, a different stepped-up officer of the church (``PermissionDenied``
+        and nothing changed without one); every policy change that is stored alerts the
+        officers (``AlertCode.POLICY_CHANGED``). The policy that decides is the
         church's policy **before** the change. The audit entry's ``changed`` lists each
         setting that differs; for the policy and the fee rates, each change itself, as codes
         (``rules.policy_changes``, ``rules.fee_rate_changes``; review T8). A setting given
@@ -141,6 +153,7 @@ class ChurchAdmin:
         if profile is not None and profile != before.profile:
             changed.append("profile")
         if policy is not None:
+            check_policy_change(before.policy, policy, by=actor, second=second)
             changed += policy_changes(before.policy, policy)
         if features is not None and features != before.features:
             changed.append("features")
@@ -161,6 +174,19 @@ class ChurchAdmin:
             limits=limits,
         )
         self._record(conn, actor, "settings.update", "settings", tenant_id, at, changed=changed)
+        if policy is not None and policy != before.policy:
+            self._enqueue_email(
+                conn,
+                kind=TemplateKind.OFFICER_ALERT,
+                recipient=Recipient(RecipientKind.OFFICERS),
+                params={
+                    "alert": AlertCode.POLICY_CHANGED.value,
+                    "subject_id": str(tenant_id),
+                    "day": local_date(at, settings.time_zone).isoformat(),
+                },
+                vault=self._vault,
+                at=at,
+            )
         return settings
 
     def set_church_switches(

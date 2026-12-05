@@ -396,7 +396,7 @@ def test_a_first_gift_found_paid_whose_method_cannot_be_read_is_recorded_and_cou
     assert sweep(world) == 0
     assert world.ledger.gifts[gift_id].status is GiftStatus.SUCCEEDED
     assert world.scheduler.rows[schedule_id].status is ScheduleStatus.PENDING_SETUP
-    assert [a["alert"] for a in world.outbox.alerts()] == [AlertCode.EVENT_FAILED.value]
+    assert [a["alert"] for a in world.outbox.alerts()] == [AlertCode.SCHEDULE_NOT_STARTED.value]
     item = world.stuck.items[(StuckKind.CHECKOUT_EXPIRY, str(gift_id))]
     assert item["code"] == "after_money_refused"
 

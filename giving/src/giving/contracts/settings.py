@@ -292,10 +292,15 @@ class ChurchProfile:
     contact_email: str | None = None
     tax_id: str | None = None  # US EIN, "12-3456789"; printed on statements if present
     website: str | None = None
+    display_name: str | None = None
+    """The name people call the church, which opens a receipt (PLAN 4.4; review notify N15);
+    ``None``: the church's ``tenants.display_name``, else the legal name (integration)."""
 
     def __post_init__(self) -> None:
         if self.legal_name is not None and not 1 <= len(self.legal_name.strip()) <= 200:
             raise InvalidInput("profile.legal_name must be 1 to 200 characters")
+        if self.display_name is not None and not 1 <= len(self.display_name.strip()) <= 200:
+            raise InvalidInput("profile.display_name must be 1 to 200 characters")
         if len(self.address_lines) > 4 or any(
             not 1 <= len(line.strip()) <= 200 for line in self.address_lines
         ):
@@ -324,11 +329,12 @@ class ChurchProfile:
             "contact_email": self.contact_email,
             "tax_id": self.tax_id,
             "website": self.website,
+            "display_name": self.display_name,
         }
 
     @classmethod
     def from_json(cls, data: Mapping[str, object]) -> ChurchProfile:
-        texts = ("legal_name", "phone", "contact_email", "tax_id", "website")
+        texts = ("legal_name", "phone", "contact_email", "tax_id", "website", "display_name")
         _object(data, "profile", frozenset({*texts, "address_lines"}))
         lines = data["address_lines"]
         if not isinstance(lines, list) or not all(isinstance(x, str) for x in lines):
