@@ -1,0 +1,670 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""The payment processor interface (BUILD.md 4.4, decisions D11, D12, D15, D19, D20).
+
+Everything the program knows about a processor goes through ``PaymentProvider``. There are
+two implementations, both built by P04: ``FakeProvider`` (in memory, used by every test) and
+``StripeProvider`` (hosted Checkout by redirect and saved payment methods charged
+off-session; no Stripe Billing, no Connect).
+
+**The interface can start a gift and read what happened. It cannot move money.** There is
+deliberately no method to refund, pay out, transfer, or touch a bank account, and
+``tests/unit/test_contracts_provider.py`` fails if one is ever added (names containing
+``refund``, ``transfer``, ``bank`` or ``payout``, except ``list_payouts`` and
+``list_payout_lines``, which only read).
+
+Conventions for every type here:
+
+* Amounts are whole US cents (``Cents`` for amounts that are never negative,
+  ``SignedCents`` where the processor can report a negative). The currency is always
+  ``"usd"``; anything else is refused.
+* ``..._ref`` fields are the processor's own ids (for Stripe: ``cs_...``, ``pi_...``,
+  ``pm_...``, ``cus_...``, ``evt_...``, ``po_...``, ``txn_...``, ``re_...``, ``du_...``).
+  They are opaque strings: never parse them.
+* ``reference`` is **our** id, given to the processor when we create something (Stripe:
+  ``client_reference_id`` and ``metadata["giving_reference"]``) and read back. For a gift it
+  is the gift id; for a set-up-only checkout it is the schedule id.
+* Times are aware UTC ``datetime`` values.
+* Nothing here carries a giver's name, email or address. A ``StripeProvider`` must not copy
+  them out of processor objects.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
+from datetime import date, datetime
+from enum import StrEnum
+from typing import Literal, Protocol
+
+from giving.core.errors import GivingError, InvalidInput
+from giving.core.money import Cents, SignedCents
+
+Currency = Literal["usd"]
+
+
+def _require_aware(value: datetime, name: str) -> None:
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise InvalidInput(f"{name} must be timezone-aware")
+
+
+def _require_text(value: str, name: str) -> None:
+    if not value or value != value.strip():
+        raise InvalidInput(f"{name} must be a non-empty string without surrounding spaces")
+
+
+def _require_positive(value: int, name: str) -> None:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise InvalidInput(f"{name} must be a whole number of cents above zero")
+
+
+# --- Errors ------------------------------------------------------------------------------
+
+
+class ProviderError(GivingError):
+    """The processor call failed in a way whose outcome **is** known: nothing happened.
+
+    For example the request was refused before it was sent, or the processor answered with
+    an error saying it did nothing. Safe to try again later with the same idempotency key.
+    """
+
+
+class ProviderUnavailable(ProviderError):  # noqa: N818 - reads plainly when raised
+    """The processor could not be reached and the request certainly was not received
+    (for example the connection was refused before any byte was sent)."""
+
+
+class WebhookRejected(ProviderError):  # noqa: N818 - "raise WebhookRejected" reads plainly
+    """``verify_webhook`` refused a message: bad or missing signature, stale timestamp,
+    wrong secret, malformed body, or test/live mode not matching the account."""
+
+
+class OutcomeUnknown(ProviderError):  # noqa: N818
+    """The call may or may not have happened (decision D19, ENGINEERING-STANDARDS M5).
+
+    Raised when a request was sent but no trustworthy answer came back: a timeout after
+    sending, a dropped connection, a server error that does not promise nothing happened.
+    The caller marks the attempt and the gift ``unknown`` and **never retries blindly**: the
+    resolver job asks ``find_payment_by_idempotency_key`` until it learns the truth.
+    """
+
+    def __init__(self, idempotency_key: str, detail: str) -> None:
+        super().__init__(f"outcome unknown for request {idempotency_key}: {detail}")
+        self.idempotency_key = idempotency_key
+        self.detail = detail
+
+
+# --- Capabilities and keys ---------------------------------------------------------------
+
+
+class KeyKind(StrEnum):
+    """What kind of processor key the church supplied."""
+
+    RESTRICTED = "restricted"  # Stripe "rk_": the only kind accepted (decision D12)
+    UNRESTRICTED = "unrestricted"  # Stripe secret key "sk_": full power; always refused
+    PUBLISHABLE = "publishable"  # Stripe "pk_": cannot charge; refused
+    UNKNOWN = "unknown"
+
+
+def classify_key(key: str) -> KeyKind:
+    """The kind of a Stripe-style key, from its prefix alone. Never logs or returns the key."""
+    for prefix, kind in (
+        ("rk_", KeyKind.RESTRICTED),
+        ("sk_", KeyKind.UNRESTRICTED),
+        ("pk_", KeyKind.PUBLISHABLE),
+    ):
+        if key.startswith(prefix):
+            return kind
+    return KeyKind.UNKNOWN
+
+
+def key_is_live(key: str) -> bool:
+    """True for a live-mode key (``rk_live_``, ``sk_live_``, ``pk_live_``)."""
+    return key[3:8] == "live_"
+
+
+@dataclass(frozen=True, slots=True)
+class Capabilities:
+    """What a key can do, as proved by ``probe_capabilities`` (decision D12).
+
+    Stored as JSON in ``provider_accounts.capabilities`` using ``to_json``. The database
+    refuses to mark an account ``active`` unless all four ``can_*`` money-moving flags are
+    false and ``key_kind`` is ``restricted`` (a ``CHECK`` in migration 0001).
+    """
+
+    can_refund: bool
+    can_payout: bool
+    can_transfer: bool
+    can_edit_bank: bool
+    can_create_payments: bool
+    key_kind: KeyKind
+    livemode: bool
+
+    def is_safe(self) -> bool:
+        """A restricted key that cannot refund, pay out, transfer or edit a bank account."""
+        return self.key_kind is KeyKind.RESTRICTED and not (
+            self.can_refund or self.can_payout or self.can_transfer or self.can_edit_bank
+        )
+
+    def is_usable(self) -> bool:
+        """Safe, and able to take gifts. Only such an account may become active."""
+        return self.is_safe() and self.can_create_payments
+
+    def to_json(self) -> dict[str, bool | str]:
+        """The exact JSON object stored in ``provider_accounts.capabilities``."""
+        return {
+            "can_refund": self.can_refund,
+            "can_payout": self.can_payout,
+            "can_transfer": self.can_transfer,
+            "can_edit_bank": self.can_edit_bank,
+            "can_create_payments": self.can_create_payments,
+            "key_kind": self.key_kind.value,
+            "livemode": self.livemode,
+        }
+
+    @classmethod
+    def from_json(cls, data: Mapping[str, object]) -> Capabilities:
+        """Read back ``to_json`` output. Refuses missing keys and wrong types."""
+        flags = ("can_refund", "can_payout", "can_transfer", "can_edit_bank")
+        values: dict[str, bool] = {}
+        for name in (*flags, "can_create_payments", "livemode"):
+            value = data.get(name)
+            if not isinstance(value, bool):
+                raise InvalidInput(f"capabilities.{name} must be true or false")
+            values[name] = value
+        kind = data.get("key_kind")
+        if not isinstance(kind, str) or kind not in {k.value for k in KeyKind}:
+            raise InvalidInput("capabilities.key_kind is not a known key kind")
+        return cls(key_kind=KeyKind(kind), **values)
+
+
+# --- Checkout ----------------------------------------------------------------------------
+
+
+class CheckoutMode(StrEnum):
+    PAYMENT = "payment"  # take a gift now (optionally also saving the method)
+    SETUP = "setup"  # save a payment method only (a recurring gift starting later)
+
+
+class MethodKind(StrEnum):
+    CARD = "card"
+    BANK = "bank"  # US bank account debit (ACH)
+
+
+class Funding(StrEnum):
+    """Card funding type. Stripe's ``prepaid`` and anything else are recorded as ``unknown``.
+    Bank accounts are always ``unknown``."""
+
+    DEBIT = "debit"
+    CREDIT = "credit"
+    UNKNOWN = "unknown"
+
+
+@dataclass(frozen=True, slots=True)
+class CheckoutRequest:
+    """Ask the processor for a hosted checkout page and send the giver there.
+
+    ``amount_cents`` is the total to charge (gift plus any covered fee) and is required in
+    ``payment`` mode and must be ``None`` in ``setup`` mode. ``save_method`` asks the processor
+    to keep the payment method for later off-session charges (payment mode only; set-up mode
+    always saves). ``method_kinds`` lists what the giver may use, in display order (bank
+    first, PLAN 4.1). ``description`` is the line shown on the hosted page, for example
+    ``"Gift to General Fund"``; never a person's name. ``customer_ref`` is the processor
+    customer to attach to, or ``None`` to let the processor create one. ``expires_at``: when
+    an unpaid page stops working (``None``: the processor's default).
+    """
+
+    mode: CheckoutMode
+    amount_cents: Cents | None
+    method_kinds: tuple[MethodKind, ...]
+    reference: str
+    customer_ref: str | None
+    success_url: str
+    cancel_url: str
+    description: str
+    save_method: bool
+    expires_at: datetime | None = None
+    currency: Currency = "usd"
+
+    def __post_init__(self) -> None:
+        if self.mode is CheckoutMode.PAYMENT:
+            if self.amount_cents is None:
+                raise InvalidInput("a payment checkout needs an amount")
+            _require_positive(self.amount_cents, "amount_cents")
+        elif self.amount_cents is not None:
+            raise InvalidInput("a set-up checkout takes no amount")
+        if not self.method_kinds or len(set(self.method_kinds)) != len(self.method_kinds):
+            raise InvalidInput("method_kinds must list at least one kind, each once")
+        _require_text(self.reference, "reference")
+        _require_text(self.description, "description")
+        for name, url in (("success_url", self.success_url), ("cancel_url", self.cancel_url)):
+            if not url.startswith("https://"):
+                raise InvalidInput(f"{name} must be an https:// address")
+        if self.expires_at is not None:
+            _require_aware(self.expires_at, "expires_at")
+        if self.currency != "usd":
+            raise InvalidInput("only US dollars are supported")
+
+
+@dataclass(frozen=True, slots=True)
+class CheckoutRedirect:
+    """Where to send the giver. ``url`` is on the processor's own site."""
+
+    checkout_ref: str
+    url: str
+    expires_at: datetime
+
+
+class CheckoutStatus(StrEnum):
+    OPEN = "open"  # the giver has not finished
+    COMPLETE = "complete"  # finished: a payment exists (payment mode) or a method was saved
+    EXPIRED = "expired"  # abandoned; nothing will happen
+
+
+@dataclass(frozen=True, slots=True)
+class CheckoutResult:
+    """The state of a hosted checkout, read from the processor (never from the return URL).
+
+    When ``status`` is ``complete``: in payment mode ``payment_ref`` is set (the payment may
+    still be ``processing``, as bank debits are for days); in set-up mode
+    ``payment_method_ref`` is set and ``payment_ref`` is ``None``. ``method_kind`` is what the
+    giver actually chose. ``mandate_ref`` is the bank debit mandate, when one was made.
+    """
+
+    checkout_ref: str
+    reference: str
+    mode: CheckoutMode
+    status: CheckoutStatus
+    amount_cents: Cents | None
+    payment_ref: str | None
+    payment_method_ref: str | None
+    customer_ref: str | None
+    method_kind: MethodKind | None
+    mandate_ref: str | None
+
+
+# --- Charging a saved method -------------------------------------------------------------
+
+
+class FailureCode(StrEnum):
+    """Why a charge failed, in our own words. ``StripeProvider`` maps Stripe's decline codes
+    and bank return codes onto these; the retry rules (``contracts.scheduler``) use them."""
+
+    INSUFFICIENT_FUNDS = "insufficient_funds"  # card: insufficient_funds; bank: R01, R09
+    GENERIC_DECLINE = "generic_decline"
+    DO_NOT_HONOR = "do_not_honor"
+    TRY_AGAIN_LATER = "try_again_later"
+    PROCESSING_ERROR = "processing_error"
+    EXPIRED_CARD = "expired_card"
+    INCORRECT_DETAILS = "incorrect_details"  # wrong number, CVC, postcode
+    LOST_OR_STOLEN = "lost_or_stolen"
+    FRAUD_SUSPECTED = "fraud_suspected"
+    AUTHENTICATION_REQUIRED = "authentication_required"  # off-session charge needs the giver
+    CARD_NOT_SUPPORTED = "card_not_supported"
+    ACCOUNT_CLOSED = "account_closed"  # bank R02
+    NO_ACCOUNT = "no_account"  # bank R03
+    INVALID_ACCOUNT = "invalid_account"  # bank R04
+    DEBIT_NOT_AUTHORIZED = "debit_not_authorized"  # bank R05, R10, R29
+    AUTHORIZATION_REVOKED = "authorization_revoked"  # bank R07
+    PAYMENT_STOPPED = "payment_stopped"  # bank R08
+    ACCOUNT_FROZEN = "account_frozen"  # bank R16
+    OTHER = "other"
+
+
+class ChargeStatus(StrEnum):
+    SUCCEEDED = "succeeded"
+    PROCESSING = "processing"  # accepted; the money is not confirmed yet (bank debits)
+    FAILED = "failed"
+    REQUIRES_ACTION = "requires_action"  # the giver must act; treated as a failure off-session
+
+
+@dataclass(frozen=True, slots=True)
+class SavedChargeRequest:
+    """Charge a saved payment method without the giver present (a recurring gift).
+
+    ``reference`` is the gift id and ``attempt_reference`` the attempt id; both are stored
+    with the payment (Stripe metadata). The idempotency key is passed separately to
+    ``charge_saved`` and is always ``contracts.ledger.idempotency_key_for(gift, attempt_no)``.
+    ``mandate_ref`` is required for bank debits.
+    """
+
+    customer_ref: str
+    payment_method_ref: str
+    method_kind: MethodKind
+    amount_cents: Cents
+    reference: str
+    attempt_reference: str
+    description: str
+    mandate_ref: str | None = None
+    currency: Currency = "usd"
+
+    def __post_init__(self) -> None:
+        _require_positive(self.amount_cents, "amount_cents")
+        for name in ("customer_ref", "payment_method_ref", "reference", "attempt_reference"):
+            _require_text(getattr(self, name), name)
+        _require_text(self.description, "description")
+        if self.method_kind is MethodKind.BANK and not self.mandate_ref:
+            raise InvalidInput("a bank debit needs the giver's mandate")
+        if self.currency != "usd":
+            raise InvalidInput("only US dollars are supported")
+
+
+@dataclass(frozen=True, slots=True)
+class ChargeResult:
+    """The processor's answer to ``charge_saved``.
+
+    ``payment_ref`` is ``None`` only when the processor refused before creating a payment.
+    ``failure_code`` is set if and only if ``status`` is ``failed`` (``requires_action``
+    carries ``AUTHENTICATION_REQUIRED``). ``processor_code`` is the processor's raw code
+    (for example ``"card_declined/insufficient_funds"`` or ``"R01"``), for the record only.
+    """
+
+    status: ChargeStatus
+    payment_ref: str | None
+    failure_code: FailureCode | None = None
+    processor_code: str | None = None
+
+    def __post_init__(self) -> None:
+        failed = self.status in {ChargeStatus.FAILED, ChargeStatus.REQUIRES_ACTION}
+        if failed != (self.failure_code is not None):
+            raise InvalidInput("failure_code is set exactly when the charge failed")
+        if self.payment_ref is None and not failed:
+            raise InvalidInput("a charge that did not fail has a payment")
+
+
+# --- Reading payments --------------------------------------------------------------------
+
+
+class PaymentStatus(StrEnum):
+    PROCESSING = "processing"
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
+    REQUIRES_ACTION = "requires_action"
+    CANCELED = "canceled"
+
+
+@dataclass(frozen=True, slots=True)
+class PaymentState:
+    """A payment as the processor sees it now.
+
+    ``reference`` and ``idempotency_key`` are what we gave when creating it (``None`` for a
+    payment we did not create). ``returned_after_success``: a bank debit that succeeded and
+    later came back; the ledger records an adjustment and never changes the gift.
+
+    Fee fields, for the deposit check and the nonprofit rate check (PLAN part 3):
+    ``fee_cents`` is ``None`` until the processor has set the fee (it can arrive late);
+    ``fee_billed_separately`` means the processor shows zero here and bills fees in a lump
+    (never read that zero as "free"). ``card_brand`` (``visa``, ``mastercard``, ``amex``,
+    ``discover`` ...), ``card_country`` (ISO 3166 two letters) and ``funding`` are ``None``
+    for bank payments.
+    """
+
+    payment_ref: str
+    status: PaymentStatus
+    amount_cents: Cents
+    reference: str | None
+    idempotency_key: str | None
+    customer_ref: str | None
+    payment_method_ref: str | None
+    method_kind: MethodKind | None
+    created_at: datetime
+    failure_code: FailureCode | None = None
+    processor_code: str | None = None
+    returned_after_success: bool = False
+    fee_cents: Cents | None = None
+    fee_billed_separately: bool = False
+    card_brand: str | None = None
+    card_country: str | None = None
+    funding: Funding | None = None
+    currency: Currency = "usd"
+
+    def __post_init__(self) -> None:
+        _require_aware(self.created_at, "created_at")
+        if self.currency != "usd":
+            raise InvalidInput("only US dollars are supported")
+
+
+class ProviderObjectKind(StrEnum):
+    CHECKOUT = "checkout"
+    PAYMENT = "payment"
+    PAYMENT_METHOD = "payment_method"
+    REFUND = "refund"
+    DISPUTE = "dispute"
+    PAYOUT = "payout"
+    OTHER = "other"  # an event type we do not act on; recorded and ignored
+
+
+@dataclass(frozen=True, slots=True)
+class ProviderEvent:
+    """One verified processor event (decision D15: we keep only these fields, never the body).
+
+    ``type`` is the processor's own event type, for example ``"checkout.session.completed"``
+    or ``"payment_intent.succeeded"``. ``object_ref`` is the id of the object the event is
+    about; its current state is fetched with ``fetch_event_object`` rather than trusted from
+    the message. ``account_ref`` is the processor account the event came from, if stated.
+    """
+
+    event_id: str
+    type: str
+    object_kind: ProviderObjectKind
+    object_ref: str
+    livemode: bool
+    created_at: datetime
+    account_ref: str | None = None
+
+    def __post_init__(self) -> None:
+        _require_text(self.event_id, "event_id")
+        _require_text(self.object_ref, "object_ref")
+        _require_aware(self.created_at, "created_at")
+
+
+class RefundStatus(StrEnum):
+    PENDING = "pending"
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
+    CANCELED = "canceled"
+
+
+@dataclass(frozen=True, slots=True)
+class RefundState:
+    """A refund a church officer made in the processor's dashboard (decision D20)."""
+
+    refund_ref: str
+    payment_ref: str
+    amount_cents: Cents
+    status: RefundStatus
+    created_at: datetime
+
+
+class DisputeStatus(StrEnum):
+    OPEN = "open"  # includes "needs response" and "under review"
+    WON = "won"
+    LOST = "lost"
+
+
+@dataclass(frozen=True, slots=True)
+class DisputeState:
+    """A dispute (card chargeback, or a bank debit disputed by the giver)."""
+
+    dispute_ref: str
+    payment_ref: str
+    amount_cents: Cents
+    status: DisputeStatus
+    created_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class PaymentMethodState:
+    """A saved payment method: never the number, only what PLAN 5.2 allows us to keep."""
+
+    payment_method_ref: str
+    customer_ref: str | None
+    kind: MethodKind
+    brand: str | None  # card brand, or the bank's name for a bank account
+    last4: str | None
+    funding: Funding
+    mandate_ref: str | None
+    usable: bool  # false once detached, expired or blocked
+
+
+class PayoutStatus(StrEnum):
+    PENDING = "pending"
+    IN_TRANSIT = "in_transit"
+    PAID = "paid"
+    FAILED = "failed"
+    CANCELED = "canceled"
+
+
+@dataclass(frozen=True, slots=True)
+class PayoutSummary:
+    """A payout from the processor to the church's bank. ``amount_cents`` is negative when
+    the processor takes money back from the bank."""
+
+    payout_ref: str
+    amount_cents: SignedCents
+    arrival_date: date
+    status: PayoutStatus
+    created_at: datetime
+    automatic: bool
+    currency: Currency = "usd"
+
+
+class PayoutLineCategory(StrEnum):
+    CHARGE = "charge"  # a gift
+    REFUND = "refund"
+    DISPUTE = "dispute"  # money taken for a dispute
+    DISPUTE_REVERSAL = "dispute_reversal"  # money returned when a dispute is won
+    RETURN = "return"  # a bank debit that came back after it had succeeded
+    FEE = "fee"  # a fee charged on its own line (dispute fee, failed-debit fee, billed fees)
+    ADJUSTMENT = "adjustment"  # anything else the processor adds or removes
+    PAYOUT = "payout"  # the payout itself (its own balance line)
+    OTHER = "other"
+
+
+@dataclass(frozen=True, slots=True)
+class PayoutLine:
+    """One line of a payout (for Stripe, one balance transaction).
+
+    ``net_cents == gross_cents - fee_cents`` always. ``payment_ref`` is the payment the line
+    belongs to, if any (a gift, a refund of it, a dispute on it). ``source_ref`` is the
+    processor object behind the line (charge, refund, dispute ...). ``fee_billed_separately``
+    marks a line whose fee is zero here because the processor bills fees in a lump.
+    """
+
+    line_ref: str
+    payout_ref: str
+    category: PayoutLineCategory
+    gross_cents: SignedCents
+    fee_cents: SignedCents
+    net_cents: SignedCents
+    payment_ref: str | None
+    source_ref: str | None
+    fee_billed_separately: bool
+    created_at: datetime
+
+    def __post_init__(self) -> None:
+        if self.net_cents != self.gross_cents - self.fee_cents:
+            raise InvalidInput("a payout line's net must equal gross minus fee")
+
+
+@dataclass(frozen=True, slots=True)
+class ProviderObject:
+    """The current state of the object an event is about, fetched from the processor.
+
+    Exactly one of the payload fields is set, the one matching ``kind``; for
+    ``ProviderObjectKind.OTHER`` none is set.
+    """
+
+    kind: ProviderObjectKind
+    ref: str
+    checkout: CheckoutResult | None = None
+    payment: PaymentState | None = None
+    payment_method: PaymentMethodState | None = None
+    refund: RefundState | None = None
+    dispute: DisputeState | None = None
+    payout: PayoutSummary | None = None
+
+    def __post_init__(self) -> None:
+        payloads = {
+            ProviderObjectKind.CHECKOUT: self.checkout,
+            ProviderObjectKind.PAYMENT: self.payment,
+            ProviderObjectKind.PAYMENT_METHOD: self.payment_method,
+            ProviderObjectKind.REFUND: self.refund,
+            ProviderObjectKind.DISPUTE: self.dispute,
+            ProviderObjectKind.PAYOUT: self.payout,
+        }
+        present = {kind for kind, value in payloads.items() if value is not None}
+        expected = set() if self.kind is ProviderObjectKind.OTHER else {self.kind}
+        if present != expected:
+            raise InvalidInput("exactly the payload matching kind must be set")
+
+
+# --- The interface -----------------------------------------------------------------------
+
+
+class PaymentProvider(Protocol):
+    """One church's processor account, reached with that church's restricted key.
+
+    An instance is bound to one church and one key; it never sees another church's key.
+    Every method may raise ``ProviderUnavailable`` or ``ProviderError`` (nothing happened);
+    only ``charge_saved`` raises ``OutcomeUnknown``. Implementations take a ``Clock`` and
+    never read the system time.
+    """
+
+    def probe_capabilities(self) -> Capabilities:
+        """Prove what the key can do (decision D12) by trying each forbidden call in a way
+        that cannot succeed harmfully (for example a refund of a payment that does not
+        exist: "permission denied" proves the key cannot refund; "no such payment" proves it
+        can). Also reports the key kind and mode."""
+        ...
+
+    def create_checkout(self, req: CheckoutRequest) -> CheckoutRedirect:
+        """Create a hosted checkout page. Safe to repeat: the processor keys it on
+        ``req.reference``, so a retry returns the same page while it is open."""
+        ...
+
+    def fetch_checkout(self, ref: str) -> CheckoutResult:
+        """The current state of a checkout, by ``checkout_ref``."""
+        ...
+
+    def charge_saved(self, req: SavedChargeRequest, *, idempotency_key: str) -> ChargeResult:
+        """Charge a saved method off-session, sending ``idempotency_key`` so that asking twice
+        charges once (decision D18). Raises ``OutcomeUnknown`` when it cannot tell whether
+        the charge happened (decision D19)."""
+        ...
+
+    def fetch_payment(self, ref: str) -> PaymentState:
+        """The current state of a payment, by ``payment_ref``."""
+        ...
+
+    def find_payment_by_idempotency_key(self, key: str) -> PaymentState | None:
+        """The payment created with this idempotency key, or ``None`` if the processor has
+        none. Used by the resolver for ``unknown`` attempts."""
+        ...
+
+    def verify_webhook(self, raw_body: bytes, headers: Mapping[str, str]) -> ProviderEvent:
+        """Check the signature on the exact raw body with the church's webhook secret and
+        return the event, or raise ``WebhookRejected``. There is no way to skip this
+        (ENGINEERING-STANDARDS S19). Header names are matched case-insensitively."""
+        ...
+
+    def fetch_event_object(self, event: ProviderEvent) -> ProviderObject:
+        """Fetch the current state of ``event.object_ref`` from the processor."""
+        ...
+
+    def list_events_since(self, cursor: str | None) -> Iterable[ProviderEvent]:
+        """Events after the event id ``cursor`` (all retained events if ``None``), oldest
+        first. Used by the catch-up job to fill in missed webhooks."""
+        ...
+
+    def list_payouts(self, since: date) -> Iterable[PayoutSummary]:
+        """Payouts arriving on or after ``since``, oldest first. Reads only."""
+        ...
+
+    def list_payout_lines(self, payout_ref: str) -> Iterable[PayoutLine]:
+        """Every line of one payout. Reads only."""
+        ...
+
+    def detach_payment_method(self, ref: str) -> None:
+        """Remove a saved payment method from the customer (the giver removed it). Moves no
+        money. Repeating it for an already detached method is not an error."""
+        ...

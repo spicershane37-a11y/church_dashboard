@@ -1,0 +1,108 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""The remaining status vocabularies stored in the database (migration 0001).
+
+Each value list equals the matching ``CHECK`` constraint; ``tests/integration`` compares.
+"""
+
+from __future__ import annotations
+
+from enum import StrEnum
+from typing import Final
+
+
+class TenantStatus(StrEnum):
+    """A church. Starts ``pending``; becomes ``active`` only with a verified processor
+    account whose capabilities are safe (P01)."""
+
+    PENDING = "pending"
+    ACTIVE = "active"
+    SUSPENDED = "suspended"
+    CLOSED = "closed"
+
+
+class ProcessorName(StrEnum):
+    FAKE = "fake"  # FakeProvider: tests and development only
+    STRIPE = "stripe"
+
+
+class ProviderMode(StrEnum):
+    TEST = "test"
+    LIVE = "live"
+
+
+class ProviderAccountStatus(StrEnum):
+    PENDING = "pending"  # key pasted, not yet probed or not safe
+    ACTIVE = "active"  # probed and safe (enforced by a CHECK)
+    DISABLED = "disabled"
+
+
+class GlobalSwitch(StrEnum):
+    """The service-wide off switches (``service_switches``; ENGINEERING-STANDARDS S21).
+
+    ``all_giving``: no new gift of any kind, at any church. ``recurring_runs``: the scheduler
+    charges nothing at any church. Both rows exist from migration 0001, set to "on".
+    """
+
+    ALL_GIVING = "all_giving"
+    RECURRING_RUNS = "recurring_runs"
+
+
+class RateState(StrEnum):
+    """The nonprofit rate check (PLAN part 3.2)."""
+
+    NOT_APPLIED = "not_applied"
+    APPLIED = "applied"
+    CHURCH_SAYS_APPROVED = "church_says_approved"
+    VERIFIED = "verified"
+    MISMATCH = "mismatch"  # the alarm: "Rate no longer matches"
+
+
+RATE_CHECK_CLEAN_MATCHES_TO_VERIFY: Final = 2
+"""PLAN 3.2: "After two clean gifts in a row match, the state becomes Verified"."""
+
+
+class ReconcileStatus(StrEnum):
+    PENDING = "pending"  # not yet checked; a month with one cannot be signed off
+    MATCHED = "matched"  # every line matched to the cent
+    MISMATCH = "mismatch"  # a month with one cannot be signed off (trigger)
+
+
+class ProviderEventOutcome(StrEnum):
+    RECEIVED = "received"
+    APPLIED = "applied"
+    IGNORED = "ignored"
+    RETRY_LATER = "retry_later"  # our own record was not ready yet
+    FAILED = "failed"
+
+
+class SchedulerRunOutcome(StrEnum):
+    RUNNING = "running"
+    COMPLETED = "completed"
+    STOPPED_CEILING = "stopped_ceiling"  # the church's daily ceiling would have been passed
+    STOPPED_SWITCH = "stopped_switch"  # an off switch or the recurring pause
+    FAILED = "failed"
+
+
+class UserStatus(StrEnum):
+    INVITED = "invited"  # has not yet signed in and enrolled an authenticator
+    ACTIVE = "active"
+    DISABLED = "disabled"
+
+
+class LoginPurpose(StrEnum):
+    GIVER_SIGN_IN = "giver_sign_in"
+    USER_SIGN_IN = "user_sign_in"  # the emailed link; a TOTP code is also always needed (D16)
+
+
+class SubjectKind(StrEnum):
+    """Who a sign-in token or session belongs to."""
+
+    GIVER = "giver"
+    USER = "user"
+
+
+class DataKeyKind(StrEnum):
+    """A church's data keys (``tenant_keys.kind``). One family each, versioned."""
+
+    SEAL = "seal"  # AES-256-GCM key for sealed values
+    INDEX = "index"  # HMAC-SHA256 key for blind indexes
