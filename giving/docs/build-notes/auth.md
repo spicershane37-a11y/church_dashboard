@@ -10,7 +10,7 @@ ENGINEERING-STANDARDS S11 to S13.
 foundations commit `77ed73f` before any work began. Nothing was rebased or merged, and
 nothing outside the worktree was touched.
 
-**Corrections (fix phase, review auth L9; details in `fix-auth.md`).** Three statements
+**Corrections (fix phase, review auth L9; details in `fix-auth.md`).** These statements
 below were wrong when written and are superseded:
 
 - Section 4, "Timing": the outbox delays the *sending*, not the work done in the request,
