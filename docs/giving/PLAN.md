@@ -16,6 +16,22 @@ Shane's direction, 2026-12-05:
 - Heavily tested before anything is live.
 - Giving data may need to stay blind. Blind by default; the church has the final say.
 
+## Decisions so far
+
+| Date | Decision | Who |
+|---|---|---|
+| 2026-12-05 | The church opens its own Stripe account and applies for the nonprofit rate. Church matters are left to the church. | Shane |
+| 2026-12-05 | Recurring gifts run on our own schedule, not Stripe's subscription tool. | Shane |
+| 2026-12-05 | Each church gets its own copy of the service. No shared service. | Shane |
+| 2026-12-05 | Shane pays for hosting. | Shane |
+| 2026-12-05 | The aim is to build it, prove it works, and hand it to the church. Once the church does not need Shane, he steps back. | Shane |
+| 2026-12-05 | Stripe is not assumed. Other processors are being compared on price and on whether they can keep the same safety rules: `docs/giving/PROCESSORS.md` (in progress). | Shane |
+
+What "Shane pays for hosting" and "hand it to them" mean for the design: the hosting account is set up so it
+can be handed over without rebuilding anything. Either it is opened in the church's name from the start with
+Shane's card on it, or it is opened by Shane and transferred at handover. The first is simpler and means the
+live keys and giving records never sit in an account that is Shane's. Part 1.2 and 1.4 assume the first.
+
 ## Read this first: four things that change the earlier plan
 
 1. **Do not use Stripe's subscription tool (Stripe Billing) for recurring gifts.** It charges 0.7% of recurring
