@@ -37,6 +37,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Final
 
+from giving.contracts.checkout import CheckoutReadAhead
 from giving.contracts.email import AlertCode, Recipient, RecipientKind, TemplateKind
 from giving.contracts.ledger import (
     ADJUSTMENT_SIGN,
@@ -93,11 +94,23 @@ own retries (Stripe: about three days)."""
 
 FetchKey = tuple[str, str]
 """What the service fetches for the applier: ``("event", object_ref)`` (the event's own
-object), ``("checkout", ref)`` or ``("payment", ref)``."""
+object), ``("checkout", ref)``, ``("payment", ref)`` or ``("method", ref)`` (a completed
+page's saved method, read ahead for P05 so it asks the processor nothing in our transaction:
+R5)."""
 
 EVENT_OBJECT: Final = "event"
 CHECKOUT: Final = "checkout"
 PAYMENT: Final = "payment"
+METHOD: Final = "method"
+
+
+@dataclass(frozen=True, slots=True)
+class MethodUnreadable:
+    """A saved method the processor would not return (its error code). Completion records
+    the money all the same and alerts (P05, R4)."""
+
+    code: str
+
 
 _O = ProviderEventOutcome
 _SUCCEEDED = GiftStatus.SUCCEEDED
@@ -240,11 +253,36 @@ class EventApplier:
         return _O.APPLIED
 
     def _complete_checkout(self, ctx: _Ctx, result: CheckoutResult) -> None:
+        read_ahead = self._read_ahead(ctx, result)
         try:
-            self._checkout.complete_checkout(ctx.conn, result, at=ctx.now)
+            self._checkout.complete_checkout(ctx.conn, result, at=ctx.now, read_ahead=read_ahead)
         except NotFound:
             self._not_ready(ctx)
             raise
+
+    def _read_ahead(self, ctx: _Ctx, result: CheckoutResult) -> CheckoutReadAhead:
+        """The completed page's payment and saved method, fetched by the service with no
+        transaction open (``NeedsFetch``), so P05 asks the processor nothing here (R5)."""
+        if result.status is not CheckoutStatus.COMPLETE:
+            return CheckoutReadAhead()
+        payment = (
+            None
+            if result.payment_ref is None
+            else self._fetched(ctx, PAYMENT, result.payment_ref, PaymentState)
+        )
+        method_ref = result.payment_method_ref or (
+            None if payment is None else payment.payment_method_ref
+        )
+        if method_ref is None:
+            return CheckoutReadAhead(payment=payment)
+        found = ctx.fetched.get((METHOD, method_ref))
+        if found is None:
+            raise NeedsFetch((METHOD, method_ref))
+        if isinstance(found, MethodUnreadable):
+            return CheckoutReadAhead(payment=payment, method_error=found.code)
+        if not isinstance(found, PaymentMethodState):
+            raise Conflict("the processor returned another kind of object than asked for")
+        return CheckoutReadAhead(payment=payment, method=found)
 
     # --- Payments ---------------------------------------------------------------------------
 

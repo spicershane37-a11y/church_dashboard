@@ -65,7 +65,7 @@ from giving.checkout.wording import (
     AuthorizationTerms,
     render_authorization,
 )
-from giving.contracts.checkout import Completed, ReturnOutcome
+from giving.contracts.checkout import CheckoutReadAhead, Completed, ReturnOutcome
 from giving.contracts.email import AlertCode, Recipient, RecipientKind, TemplateKind
 from giving.contracts.ledger import (
     ATTEMPT_TRANSITIONS,
@@ -589,14 +589,25 @@ class CheckoutService:
 
     # --- CheckoutApi: complete ------------------------------------------------------------
 
-    def complete_checkout(self, conn: Conn, result: CheckoutResult, *, at: datetime) -> Completed:
+    def complete_checkout(
+        self,
+        conn: Conn,
+        result: CheckoutResult,
+        *,
+        at: datetime,
+        read_ahead: CheckoutReadAhead | None = None,
+    ) -> Completed:
         """Apply a ``CheckoutResult`` fetched from the processor. Safe to repeat, and safe
-        when the return and the webhook arrive at once (they wait on one lock). The
-        payment and method are read from the processor here, inside the caller's
-        transaction, because the caller holds it (P07); ``expire_abandoned`` reads them
-        first (R5)."""
+        when the return and the webhook arrive at once (they wait on one lock). With
+        ``read_ahead`` (P07 reads the payment and method with no transaction open, R5)
+        nothing is asked of the processor here; without it they are read inside ``conn``."""
         tenant_id = self._tenancy.get_tenant(conn).id
-        return self._complete(conn, tenant_id, result, at, None).completed
+        fetched = (
+            None
+            if read_ahead is None
+            else _Fetched(read_ahead.payment, read_ahead.method, read_ahead.method_error)
+        )
+        return self._complete(conn, tenant_id, result, at, fetched).completed
 
     def _complete(
         self,
@@ -950,7 +961,10 @@ class CheckoutService:
         if result.reference != str(gift.id):
             log.error("checkout: the page of gift %s names another reference", gift.id)
             return ReturnOutcome.NOT_FINISHED
-        self._complete(conn, tenant_id, result, at, None)
+        # Everything the processor is asked, before any row lock is taken (R5 as far as the
+        # contract's request transaction allows; see integration-seams.md).
+        fetched = _gather(bound, result, wants_method=gift.schedule_id is not None)
+        self._complete(conn, tenant_id, result, at, fetched)
         return _gift_outcome(self._ledger.get_gift(conn, gift.id).status)
 
     def _return_to_schedule(
@@ -966,7 +980,8 @@ class CheckoutService:
         if result.reference != str(schedule.id) or result.mode is not CheckoutMode.SETUP:
             log.error("checkout: the set-up page of schedule %s names another", schedule.id)
             return ReturnOutcome.NOT_FINISHED
-        self._complete(conn, tenant_id, result, at, None)
+        fetched = _gather(bound, result, wants_method=True)  # before any row lock (R5)
+        self._complete(conn, tenant_id, result, at, fetched)
         return _schedule_outcome(self._schedule(conn, schedule.id).status)
 
     # --- CheckoutApi: the sweep -------------------------------------------------------------

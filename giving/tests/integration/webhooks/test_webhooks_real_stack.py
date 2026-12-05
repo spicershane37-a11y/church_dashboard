@@ -9,6 +9,8 @@ says (the fix-phase marks waiting for neighbours are gone since the integration)
 
 from __future__ import annotations
 
+import hashlib
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -17,10 +19,13 @@ import pytest
 
 from giving.contracts.checkout import GiftRequest
 from giving.contracts.fake_provider import ChargeScript, EventOrder, Fault, Scenario
+from giving.contracts.ledger import Cadence
 from giving.contracts.provider import FailureCode, MethodKind
+from giving.core.clock import local_date
 from giving.core.ids import GiftId
 from giving.core.money import Cents
 from giving.db import tenant_tx
+from giving.providers.fake import FakeProvider
 from giving.webhooks import WebhookService
 from tests.fixtures.factories import (
     START_DATE,
@@ -171,3 +176,50 @@ def test_an_expired_cursor_is_reset_and_alerted(real_stack: RealStack) -> None:
     assert service.catch_up(church.tenant_id) == 0
     alerts = _all(real_stack, church, "select kind from outbox_emails")
     assert alerts.count("officer_alert") >= 1
+
+
+def test_completing_a_page_asks_the_processor_nothing_inside_a_transaction(
+    real_stack: RealStack, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R5 at the seam of P07 and P05 (fix-webhooks shared problem 4): P07 reads the page's
+    payment and saved method ahead, with no transaction open, and hands them to P05's
+    ``complete_checkout``, which then asks the processor nothing. A monthly page, so the
+    method is read too."""
+    stack, church = real_stack, ready_church(real_stack)
+    with tenant_tx(stack.pool, church.tenant_id) as conn:
+        fund = insert_fund(conn, church.tenant_id, stack.clock)
+    request = GiftRequest(fund_id=fund, amount_cents=Cents(5000), email=giver_email(2),
+                          name=giver_name(2), method_kind=MethodKind.CARD,
+                          cadence=Cadence.MONTHLY,
+                          start_date=local_date(stack.clock.now(), "America/New_York"))  # fmt: skip
+    with tenant_tx(stack.pool, church.tenant_id) as conn:
+        text = stack.checkout.authorization_text(conn, request, at=stack.clock.now())
+    assert text is not None
+    request = replace(request, shown_text_sha256=hashlib.sha256(text.encode()).digest())
+    redirect = stack.checkout.start(church.tenant_id, request, at=stack.clock.now())
+    fake = stack.fakes.get(church.tenant_id, church.account_id)
+    fake.complete_checkout(redirect.checkout_ref, method_kind=MethodKind.CARD)
+    seen: list[tuple[str, int]] = []
+    for name in ("fetch_payment", "fetch_payment_method"):
+        real = getattr(FakeProvider, name)
+
+        def spy(self: FakeProvider, ref: str, _real: Any = real, _name: str = name) -> Any:
+            seen.append((_name, _open_transactions(stack)))
+            return _real(self, ref)
+
+        monkeypatch.setattr(FakeProvider, name, spy)
+    replies = _deliver(stack, church, stack.webhooks)
+    assert {r.status_code for r in replies} == {200}
+    assert {name for name, _ in seen} == {"fetch_payment", "fetch_payment_method"}
+    assert {open_ for _, open_ in seen} == {0}
+    assert _one(stack, church, "select status from schedules") == "active"
+
+
+def _open_transactions(stack: RealStack) -> int:
+    with stack.pool.connection() as conn:
+        row = conn.execute(
+            "select count(*) from pg_stat_activity where datname = current_database()"
+            " and usename = 'giving_app' and state like 'idle in transaction%'"
+        ).fetchone()
+    assert row is not None
+    return int(row[0])

@@ -483,8 +483,14 @@ def test_a_failed_try_on_an_open_page_is_ignored(world: World) -> None:
 
 def test_a_checkout_for_a_gift_not_yet_visible_is_tried_again_then_failed(world: World) -> None:
     missing = new_gift_id()
+    paid = ref("pi")
+    # The page's payment exists at the processor, as it does for every completed page: since
+    # the integration P07 reads it ahead with no transaction open (R5).
+    world.processor.put(payment_obj(paid, status=PaymentStatus.SUCCEEDED, amount=5000,
+                                    gift_id=missing, attempt_id=None,
+                                    created_at=world.clock.now()))  # fmt: skip
     obj = checkout_obj(ref("cs"), gift_id=missing, status=CheckoutStatus.COMPLETE, amount=5000,
-                       payment_ref=ref("pi"))  # fmt: skip
+                       payment_ref=paid)  # fmt: skip
     delivery = world.processor.emit("checkout.session.completed", obj)
     assert world.receive(delivery).status_code == 503
     world.clock.advance(timedelta(hours=2))

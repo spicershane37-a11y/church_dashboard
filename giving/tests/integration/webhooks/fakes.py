@@ -34,7 +34,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from giving.contracts.checkout import Completed
+from giving.contracts.checkout import CheckoutReadAhead, Completed
 from giving.contracts.email import check_params, dedupe_key_for
 from giving.contracts.ledger import (
     AdjustmentKind,
@@ -52,6 +52,7 @@ from giving.contracts.provider import (
     CursorExpired,
     MethodKind,
     ObjectGone,
+    PaymentMethodState,
     PaymentState,
     PaymentStatus,
     ProviderEvent,
@@ -63,7 +64,7 @@ from giving.contracts.provider import (
 from giving.contracts.reasons import GiftEventReason, UnmatchedReason
 from giving.contracts.states import ProcessorName, ProviderMode
 from giving.core.clock import FakeClock
-from giving.core.errors import ConfigError, InvalidInput, NotFound
+from giving.core.errors import ConfigError, Conflict, InvalidInput, NotFound
 from giving.core.ids import (
     AdjustmentId,
     AttemptId,
@@ -219,6 +220,15 @@ class FakeProcessor:
         if payment is None:
             raise ObjectGone("not a payment")
         return payment
+
+    def fetch_payment_method(self, ref_: str) -> PaymentMethodState:
+        self.fetches.append(ref_)
+        if self.down:
+            raise ProviderUnavailable("down")
+        method = self._object(ref_).payment_method
+        if method is None:
+            raise ObjectGone("not a payment method")
+        return method
 
     def fetch_checkout(self, ref_: str) -> CheckoutResult:
         self.fetches.append(ref_)
@@ -428,8 +438,20 @@ class FakeCheckout:
         self.processors = processors
         self.calls: list[str] = []
 
-    def complete_checkout(self, conn: Conn, result: CheckoutResult, *, at: datetime) -> Completed:
+    def complete_checkout(
+        self,
+        conn: Conn,
+        result: CheckoutResult,
+        *,
+        at: datetime,
+        read_ahead: CheckoutReadAhead | None = None,
+    ) -> Completed:
         self.calls.append(f"{result.checkout_ref}:{result.status.value}")
+        if result.status is CheckoutStatus.COMPLETE and (
+            read_ahead is None or read_ahead.payment is None
+        ):
+            # R5: P07 reads the payment ahead, with no transaction open.
+            raise Conflict("a completed page arrived without its payment read ahead")
         gift = self.ledger.get_gift(conn, GiftId(uuid.UUID(result.reference)))
         if gift.status is not GiftStatus.PENDING:
             return Completed(gift_id=gift.id, schedule_id=None, already=True)
@@ -446,9 +468,9 @@ class FakeCheckout:
                                   reason=GiftEventReason.CHECKOUT_EXPIRED, at=at, zone=ZONE,
                                   attempt_id=attempt_id)  # fmt: skip
             return Completed(gift_id=gift.id, schedule_id=None, already=False)
-        assert result.payment_ref is not None
-        processor = self.processors.processors[gift.provider_account_id]
-        payment = processor.fetch_payment(result.payment_ref)
+        assert read_ahead is not None
+        assert read_ahead.payment is not None
+        payment = read_ahead.payment
         if payment.status is PaymentStatus.SUCCEEDED:
             to, status = GiftStatus.SUCCEEDED, AttemptStatus.SUCCEEDED
             reason = GiftEventReason.PAYMENT_SUCCEEDED

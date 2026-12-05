@@ -910,3 +910,30 @@ def test_the_return_page_never_applies_a_set_up_page_of_another_schedule(world: 
     )
     assert from_return(world, schedule_id) is ReturnOutcome.NOT_FINISHED
     assert world.scheduler.rows[schedule_id].status is ScheduleStatus.PENDING_SETUP
+
+
+def test_the_return_page_asks_the_processor_everything_before_it_locks_a_row(
+    world: World,
+) -> None:
+    """R5 as far as the request's transaction allows: the payment and the saved method are
+    read before the completion lock is taken, so no lock is held while the processor is
+    asked (integration-seams.md)."""
+    schedule_id = start_monthly(world)
+    (gift_id,) = world.ledger.gifts
+    world.provider.pay(page(world))
+    order: list[str] = []
+    lock, fetch_payment, fetch_method = (
+        world.reads.lock_reference,
+        world.provider.fetch_payment,
+        world.provider.fetch_payment_method,
+    )
+    world.reads.lock_reference = lambda *a: (order.append("lock"), lock(*a))[1]  # type: ignore[method-assign]
+    world.provider.fetch_payment = lambda ref: (order.append("payment"), fetch_payment(ref))[1]  # type: ignore[method-assign]
+    world.provider.fetch_payment_method = lambda ref: (  # type: ignore[method-assign]
+        order.append("method"),
+        fetch_method(ref),
+    )[1]
+    assert from_return(world, gift_id) is ReturnOutcome.COMPLETED
+    assert order[:2] == ["payment", "method"]
+    assert "lock" in order
+    assert world.scheduler.rows[schedule_id].status is ScheduleStatus.ACTIVE

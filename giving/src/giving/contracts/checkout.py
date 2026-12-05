@@ -29,7 +29,12 @@ from giving.core.errors import InvalidInput
 from giving.core.money import Cents
 
 if TYPE_CHECKING:
-    from giving.contracts.provider import CheckoutRedirect, CheckoutResult
+    from giving.contracts.provider import (
+        CheckoutRedirect,
+        CheckoutResult,
+        PaymentMethodState,
+        PaymentState,
+    )
     from giving.contracts.scheduler import ScheduleChange
     from giving.core.ids import AuthorizationId, FundId, GiftId, ScheduleId, TenantId
     from giving.db.pool import Conn
@@ -71,6 +76,17 @@ class GiftRequest:
 
 
 @dataclass(frozen=True, slots=True)
+class CheckoutReadAhead:
+    """What the caller of ``complete_checkout`` already read from the processor with no
+    transaction open (R5): the completed page's payment and its saved method (or why the
+    method could not be read: the money is recorded whatever the method does)."""
+
+    payment: PaymentState | None = None
+    method: PaymentMethodState | None = None
+    method_error: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class Completed:
     """What ``complete_checkout`` found or did. ``already`` is true exactly when this call
     changed nothing because an earlier one had done it all (review checkout F14)."""
@@ -108,8 +124,19 @@ class CheckoutApi(Protocol):
         after ``start`` returns."""
         ...
 
-    def complete_checkout(self, conn: Conn, result: CheckoutResult, *, at: datetime) -> Completed:
+    def complete_checkout(
+        self,
+        conn: Conn,
+        result: CheckoutResult,
+        *,
+        at: datetime,
+        read_ahead: CheckoutReadAhead | None = None,
+    ) -> Completed:
         """Apply a fetched ``CheckoutResult``: complete, expired, or still open (nothing).
+
+        **R5:** pass ``read_ahead`` (the page's payment and saved method, read with no
+        transaction open) and nothing is asked of the processor inside ``conn``; P07 does.
+        Without it the payment and method are read here, inside the caller's transaction.
 
         **Records the money first (decision 5, R4):** finish the attempt, move the gift,
         queue the receipt; only then, in a savepoint, store the customer, save the method

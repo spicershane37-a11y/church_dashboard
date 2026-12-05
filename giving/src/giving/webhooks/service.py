@@ -64,9 +64,11 @@ from giving.webhooks import repository
 from giving.webhooks.apply import (
     CHECKOUT,
     EVENT_OBJECT,
+    METHOD,
     NOT_READY_GRACE,
     EventApplier,
     FetchKey,
+    MethodUnreadable,
     NeedsFetch,
     RetryLater,
 )
@@ -278,6 +280,12 @@ class WebhookService:
                 fetched[key] = provider.fetch_event_object(event)
             elif kind == CHECKOUT:
                 fetched[key] = provider.fetch_checkout(ref)
+            elif kind == METHOD:
+                try:
+                    fetched[key] = provider.fetch_payment_method(ref)
+                except ProviderError as exc:
+                    # The money is recorded whatever the method does (P05, R4).
+                    fetched[key] = MethodUnreadable(type(exc).__name__.lower())
             else:
                 fetched[key] = provider.fetch_payment(ref)
         except ProviderError as exc:
