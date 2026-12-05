@@ -57,6 +57,12 @@ fresh database owned by `giving_owner`, apply the migrations as `giving_owner`, 
 the database. If no PostgreSQL can be found the database tests **fail**; they are never
 skipped.
 
+Every database, in tests and anywhere else, is made in three steps, in this order:
+`bootstrap.create_database` (as a superuser), `bootstrap.harden_database` (as a superuser
+**connected to the new database**: it revokes large-object creation from PUBLIC), then the
+migrations as `giving_owner`. The program then logs in as `giving_app`, and the pool refuses
+the login if it could get round row security (decision D33).
+
 ### scripts/dev-postgres.sh
 
 Starts a cluster in a temporary directory, listening only on `127.0.0.1` on a free port,
