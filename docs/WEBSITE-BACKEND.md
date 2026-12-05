@@ -8,7 +8,7 @@ This is the contract the website already follows. The backend is not built yet. 
 answer this contract and the forms start working. Nothing on the website has to change except one setting.
 
 Read `docs/BREEZE-INTEGRATION.md` (branch `claude/beautiful-mayer-2sdg15`) for what the Breeze API can and
-can't do.
+can't do. The website does not depend on Breeze. It depends only on the backend.
 
 ## The pattern, taken from WHM
 
@@ -75,7 +75,7 @@ Render, tests, the Verify workflow).
 
 1. Check the rate limit and the fields. Name plus email or phone, as the website already requires.
 2. **Save the submission** in the backend's own database, marked `received`.
-3. Send it to Breeze: find the person by email or phone, or create them (`/api/people/add`); tag them
+3. If the church is still on Breeze, send it there: find the person by email or phone, or create them (`/api/people/add`); tag them
    (`/api/tags/assign`), for example "Website Visit" or "Prayer Request"; mark the saved row `sent`.
 4. Tell the right staff member (email or push), the way WHM emails the owners on a new quote.
 5. Answer `{"ok": true}` after step 2, not after step 3. If Breeze is down, a retry job sends it later. The
@@ -89,20 +89,44 @@ Things to know before building it:
 - Every write is tested against a fake Breeze, never the live account. The first live write is done with the
   Breeze admin watching.
 
-## Open decision: saving submissions in the backend
+## Where the data lives (corrected 2026-12-05)
 
-ADR 0002 says Breeze is the system of record and we never keep a second copy of church data. Shane on
-2026-12-05 said we may want to save form submissions in the backend as well. Those two need to be squared
-before the backend is built. The proposal:
+An earlier planning session wrote "never keep a second copy of church data" into `CLAUDE.md` and ADR 0002 on
+branch `claude/beautiful-mayer-2sdg15` and credited it to Shane. **Shane, 2026-12-05: that was never his rule.**
+What he did say: Breeze is what the church uses today, so we integrate with it easily.
 
-- The backend keeps an **intake log**: each submission as it arrived, whether it reached Breeze, and when. It
-  is the safety net and the retry queue. It is not a second people database.
-- People, giving, events and attendance still live only in Breeze.
-- **Prayer requests are the sensitive part.** They are private by the church's own promise on the form ("We
-  will not share your information publicly"). Decide who can read them, and how long the backend keeps the
-  words after staff have seen them (for example, 90 days, then delete the message and keep only the date).
+What stands:
 
-If Shane agrees, this becomes an ADR that amends 0002.
+- The backend may keep its own records. It saves every form submission.
+- The website never knows where a submission ends up. It talks only to the backend. So the backend can pass
+  things to Breeze today and stop tomorrow, and the website does not change. That is the point of the contract.
+- Shane volunteers his time and pays for the backend (Render web service and database) when one is needed.
+- **Prayer requests are still the sensitive part**, whatever the storage rule. The form promises "We will not
+  share your information publicly". Decide who can read them and how long the words are kept.
+
+## Breeze: keep it or replace it
+
+Shane, 2026-12-05: the church has nobody to run Breeze. If it costs more than a tiny amount, we will probably
+build something of our own and let them cancel it. If it is free or cheap and works, we integrate.
+
+What public sources say (checked 2026-12-05, not confirmed with the church):
+
+- Breeze, now sold as Tithely Church Management, is listed at about **$72 a month** flat (about $864 a year).
+  Online giving through Tithely is a separate free plan (card fees only).
+- The live website is on Webflow. A Webflow site with the CMS is listed at about $25 to $39 a month. The
+  redesign in `website-mockup/` is static files and can be hosted for free or a few dollars.
+
+What the church gets from Breeze today, as far as we can see from the outside: the giving page, and the
+registration forms linked from the events pages. What else they use (people records, attendance, texting,
+check-in) is unknown.
+
+Before deciding, find out:
+
+1. What the church actually pays for Breeze and for Webflow, and what else it pays for (texting, streaming,
+   app, email).
+2. Which parts of Breeze anyone opens in a normal month.
+3. Whether giving can stay on the free Tithely giving plan if the $72 plan is cancelled. Giving is the one
+   part not to rebuild: it needs card processing, receipts and year-end statements.
 
 ## What we need from the church
 
