@@ -66,7 +66,7 @@ def test_a_signature_header_sent_twice_is_refused(site: Site) -> None:
     assert ref is not None
     site.fake().complete_checkout(ref.group(1), method_kind=MethodKind.CARD)
     (event, *_) = site.fake().take_events()
-    good = event.headers["stripe-signature"]
+    good = next(v for k, v in event.headers.items() if k.lower() == "stripe-signature")
     others = [(k, v) for k, v in event.headers.items() if k.lower() != "stripe-signature"]
     for pair in (["t=1,v1=00", good], [good, "t=1,v1=00"], [good, good]):
         lines = others + [("Stripe-Signature", value) for value in pair]

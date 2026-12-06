@@ -11,6 +11,7 @@ from uuid import UUID
 
 import pytest
 
+from giving.contracts.auth import SIGN_IN_CODE_STEP_UP
 from giving.contracts.authz import Role
 from giving.core.ids import ProviderAccountId
 from giving.tenancy import SWITCH_OFF_WORDING
@@ -321,7 +322,11 @@ def test_the_losing_side_of_the_archive_race_gets_the_same_words(
 
 
 def test_a_change_without_a_fresh_code_asks_for_one(site: Site) -> None:
-    site.sign_in_officer()  # signed in, but no fresh code
+    site.sign_in_officer()
+    # The sign-in code counts as a fresh code for one minute (hardening fix A item 9: the
+    # same code cannot be given again, so asking at once was a trap).
+    assert site.client.get(f"{site.base}/church/people").status_code == 200
+    site.later(SIGN_IN_CODE_STEP_UP)  # signed in, but no fresh code any more
     answer = site.post(f"{site.base}/church/settings/profile", {"legal_name": "Test Church X"})
     assert answer.status_code == 303
     assert answer.headers["location"] == f"{site.base}/church/step-up?next={site.base}/church"

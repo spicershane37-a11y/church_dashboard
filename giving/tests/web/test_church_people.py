@@ -10,6 +10,7 @@ from datetime import timedelta
 
 import pytest
 
+from giving.contracts.auth import SIGN_IN_CODE_STEP_UP
 from giving.contracts.authz import Role
 from giving.web import wording
 from tests.fixtures.factories import agreed_policy, giver_email, giver_name
@@ -147,6 +148,7 @@ def test_the_steward_opens_one_givers_record_and_the_look_is_written_first(site:
     site.paid_gift(1)
     ((giver_id,),) = site.rows("select id::text from givers")
     steward = site.person(810, Role.STEWARD)
+    steward.later(SIGN_IN_CODE_STEP_UP)  # past the minute the sign-in code counts (fix A)
     assert "Giver number" in steward.client.get(f"{site.base}/church/look-up").text
     form = {"giver": giver_id, "reason": "giver_asked", "note": ""}
     asked = steward.post(f"{site.base}/church/look-up", form)

@@ -139,6 +139,9 @@ def test_a_different_account_waits_for_a_second_officer_and_72_hours(site: Site)
     site.later(WAIT_72 - timedelta(minutes=5))
     _run_job(site)
     assert _active(site) == [old]  # not yet
+    # Nor can the program's login apply it early, past the job's own check (R7: each layer).
+    with pytest.raises(psycopg.Error, match="time has come"), site.tx() as conn:
+        conn.execute("select church_change_apply(%s, %s)", (change, site.now()))
     site.later(timedelta(minutes=10))
     _run_job(site)
     assert _active(site) == [new]
@@ -204,6 +207,12 @@ def test_an_officer_brought_in_by_the_proposer_cannot_approve(site: Site) -> Non
     fresh.fresh_code()
     refused = fresh.post(f"{site.base}/church/changes/{_change_id(site)}/approve")
     assert wording.NOT_ELIGIBLE in refused.text.replace("&#39;", "'")
+    # The database refuses it too, without the page's own check (R7: each layer).
+    with pytest.raises(psycopg.errors.InsufficientPrivilege), site.tx() as conn:
+        conn.execute(
+            "select church_change_decide(%s, 'approved', %s, 'user', %s, %s)",
+            (_change_id(site), fresh.user_id, str(fresh.user_id), site.now()),
+        )
     assert site.rows("select status from church_changes where status <> 'applied'") == [
         ("pending",)
     ]
@@ -287,4 +296,18 @@ def test_the_database_refuses_every_other_way_to_make_an_account_active(site: Si
     for sql, args in attempts:
         with pytest.raises(psycopg.Error), site.tx() as conn:
             conn.execute(sql, args)
+    # The old account stepped down first, so only the guard stands in the way (the one
+    # active account per church rule would refuse the bare update above on its own).
+    with pytest.raises(psycopg.errors.InsufficientPrivilege), site.tx() as conn:
+        conn.execute(
+            "update provider_accounts set status = 'disabled' where id = %s",
+            (site.church.account_id,),
+        )
+        conn.execute("update provider_accounts set status = 'active' where id = %s", (new,))
     assert _active(site) == [str(site.church.account_id)]
+    # Nor can it change the contact address (told of every change) past the change rules.
+    with pytest.raises(psycopg.errors.InsufficientPrivilege), site.tx() as conn:
+        conn.execute(
+            "update tenant_settings set profile = jsonb_set(profile, '{contact_email}',"
+            " '\"elsewhere@example.test\"')"
+        )

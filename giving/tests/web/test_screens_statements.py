@@ -10,6 +10,7 @@ from datetime import datetime, timedelta
 
 import pytest
 
+from giving.contracts.auth import SIGN_IN_CODE_STEP_UP
 from giving.contracts.authz import Role
 from giving.contracts.ratelimit import RATE_LIMITS, LimitPurpose
 from giving.core.clock import UTC
@@ -113,6 +114,7 @@ def _look_up(steward: Site, giver_id: str) -> str:
 def test_the_steward_resends_from_the_logged_look_up(site: Site) -> None:
     ids = _statements(site)
     steward = site.person(60, Role.STEWARD)
+    steward.later(SIGN_IN_CODE_STEP_UP)  # past the minute the sign-in code counts (fix A)
     steward.fresh_code()
     giver = _giver_of(site, ids[1])
     shown = _look_up(steward, giver)
@@ -130,6 +132,7 @@ def test_the_steward_resends_from_the_logged_look_up(site: Site) -> None:
 def test_the_steward_needs_a_reason_and_a_fresh_code(site: Site) -> None:
     ids = _statements(site)
     steward = site.person(60, Role.STEWARD)
+    steward.later(SIGN_IN_CODE_STEP_UP)  # past the minute the sign-in code counts (fix A)
     giver = _giver_of(site, ids[1])
     action = f"{site.base}/church/look-up/{giver}/statements/{ids[1]}/resend"
     answer = steward.post(action, {"reason": "resend_statement"})
@@ -156,6 +159,7 @@ def test_only_the_steward_may_resend_for_someone_else(site: Site) -> None:
 def test_a_statement_of_another_giver_or_a_bad_id_is_not_found(site: Site) -> None:
     ids = _statements(site)
     steward = site.person(60, Role.STEWARD)
+    steward.later(SIGN_IN_CODE_STEP_UP)  # past the minute the sign-in code counts (fix A)
     steward.fresh_code()
     other = _giver_of(site, ids[2])
     base = f"{site.base}/church/look-up"
@@ -168,6 +172,7 @@ def test_a_statement_of_another_giver_or_a_bad_id_is_not_found(site: Site) -> No
 def test_a_giver_with_no_statement_shows_none(site: Site) -> None:
     site.paid_gift(1)
     steward = site.person(60, Role.STEWARD)
+    steward.later(SIGN_IN_CODE_STEP_UP)  # past the minute the sign-in code counts (fix A)
     steward.fresh_code()
     ((giver,),) = site.rows("select giver_id::text from gifts")
     assert "This giver has no statements yet." in _look_up(steward, str(giver))
@@ -176,6 +181,7 @@ def test_a_giver_with_no_statement_shows_none(site: Site) -> None:
 def test_the_steward_is_limited_per_giver_too(site: Site) -> None:
     ids = _statements(site)
     steward = site.person(60, Role.STEWARD)
+    steward.later(SIGN_IN_CODE_STEP_UP)  # past the minute the sign-in code counts (fix A)
     steward.fresh_code()
     giver = _giver_of(site, ids[1])
     action = f"{site.base}/church/look-up/{giver}/statements/{ids[1]}/resend"
@@ -194,6 +200,7 @@ def test_the_steward_is_limited_per_steward(site: Site) -> None:
     with site.tx() as conn:
         site.stack.statements.issue_year(conn, 2026, vault=site.stack.vault, at=site.now())
     steward = site.person(60, Role.STEWARD)
+    steward.later(SIGN_IN_CODE_STEP_UP)  # past the minute the sign-in code counts (fix A)
     steward.fresh_code()
     pairs = site.rows("select giver_id::text, id::text from statements")
     limit = RATE_LIMITS[LimitPurpose.STATEMENT_RESEND_PER_USER].max_hits

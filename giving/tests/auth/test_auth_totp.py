@@ -90,7 +90,8 @@ def test_confirming_a_code_replaces_the_session_token(kit: Kit) -> None:
     assert old == (kit.now(), None)
     assert new is not None
     assert bytes(new[0]) == token_hash(confirmed.token)
-    assert new[1:] == (kit.now(), None, kit.now())
+    # The sign-in code counts as a fresh code for one minute only (fix A item 9).
+    assert new[1:] == (kit.now(), kit.now() - STEP_UP_MAX_AGE + SIGN_IN_CODE_STEP_UP, kit.now())
 
 
 def test_the_database_update_accepts_only_a_greater_step(kit: Kit) -> None:
@@ -137,7 +138,11 @@ def test_the_first_code_enrols_the_user_and_makes_the_session_usable(kit: Kit) -
     assert principal.kind is PrincipalKind.USER
     assert principal.user_id == user_id
     assert principal.roles == frozenset()
-    assert not principal.stepped_up  # the sign-in code is not a step-up (review M6)
+    assert principal.stepped_up  # the sign-in code counts for one minute (fix A item 9)
+    kit.clock.advance(SIGN_IN_CODE_STEP_UP)
+    later = kit.principal(church, confirmed.token)
+    assert later is not None
+    assert not later.stepped_up  # and no longer: it is not a step-up (review M6)
     with tenant_tx(kit.pool, church.tenant_id) as conn:
         row = conn.execute(
             "select status, totp_last_step, totp_secret_sealed from users where id = %s",
@@ -147,7 +152,7 @@ def test_the_first_code_enrols_the_user_and_makes_the_session_usable(kit: Kit) -
         assert kit.auth.pending_user_for(conn, confirmed.token, at=kit.now()) is None
     assert row is not None
     assert row[0] == "active"
-    assert row[1] == totp.step_at(kit.now())
+    assert row[1] == totp.step_at(kit.now() - SIGN_IN_CODE_STEP_UP)  # the step given above
     assert secret.encode() not in bytes(row[2])
     assert ("sign_in.code_confirmed", str(user_id), {}) in kit.audit_actions(church)
 
@@ -325,15 +330,17 @@ def test_wrong_codes_are_rate_limited_per_user_across_sessions_and_right_ones_ar
     for n in range(limit.max_hits - 1):
         wrong = _wrong(kit, user.secret, offset=1)
         assert kit.confirm(church, tries[n % 2].token, wrong) is None
-    # Right codes (each step once) go through and are not counted; nor do they lock.
+    # Right codes (each step once: three step-ups in a row) go through and are not counted.
+    token = user.session.token
     for _ in range(3):
         kit.clock.advance(STEP)
-        third = kit.user_link_session(church, user.email)
-        assert kit.confirm(church, third.token, kit.code(user.secret)) is not None
+        stepped = kit.confirm(church, token, kit.code(user.secret), step_up=True)
+        assert stepped is not None
+        token = stepped.token
     # One more wrong code fills the limit: then even the right code is refused.
     assert kit.confirm(church, second.token, _wrong(kit, user.secret, offset=1)) is None
     kit.clock.advance(STEP)
-    assert kit.confirm(church, second.token, kit.code(user.secret)) is None
+    assert kit.confirm(church, token, kit.code(user.secret), step_up=True) is None
     with tenant_tx(kit.pool, church.tenant_id) as conn:
         row = conn.execute(
             "select totp_locked_until from users where id = %s", (user.user_id,)
