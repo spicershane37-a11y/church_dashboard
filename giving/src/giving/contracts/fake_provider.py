@@ -111,6 +111,10 @@ class ChargeScript:
     card_country: str = "US"
     fee_billed_separately: bool = False
     fee_late: bool = False
+    fingerprint: str | None = None
+    """The fingerprint of the card or bank account used (the same for every payment with it,
+    as Stripe's). ``None``: each method the page saves gets one of its own; give the same
+    value to pay several gifts with one card (R3 F5)."""
 
     def __post_init__(self) -> None:
         if (self.scenario in NEEDS_FAILURE_CODE) != (self.failure_code is not None):

@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
+from functools import partial
 from typing import TYPE_CHECKING, TextIO
 
 from giving.audit import AuditWriter, seal_entry
@@ -47,7 +48,7 @@ from giving.reconcile.resealer import AckNoteResealer
 from giving.scheduler import Scheduler
 from giving.scheduler.charging import SchedulerDeps
 from giving.tenancy import ChurchAdmin, Tenancy
-from giving.vault import blind_index, first_church_keys, open_sealed, seal
+from giving.vault import blind_index, first_church_keys, open_sealed, payer_key_for, seal
 from giving.vault.keycheck import check_master_keys
 from giving.webhooks import WebhookService
 
@@ -147,7 +148,9 @@ def build_services(
     audit = AuditWriter(seal=seal, mac=seal_entry)
     tenancy = Tenancy(first_keys=first_church_keys(vault))
     givers = Givers()
-    ledger = Ledger(seal=seal, open_sealed=open_sealed)
+    ledger = Ledger(
+        seal=seal, open_sealed=open_sealed, payer_key=partial(payer_key_for, vault=vault)
+    )
     registry = PracticeRegistry(clock, base_url=public_base_url) if practice else None
     if registry is not None:
         factory = DefaultProviderFactory(

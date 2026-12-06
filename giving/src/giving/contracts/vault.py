@@ -58,6 +58,7 @@ class IndexPurpose(StrEnum):
     GIVER_EMAIL = "giver.email"
     USER_EMAIL = "user.email"
     RATE_LIMIT = "ratelimit"  # a church's rate-limit bucket keys (contracts.ratelimit)
+    PAYER_FINGERPRINT = "payer.fingerprint"  # gifts.payer_key (R3 F5, migration 0011)
 
 
 @dataclass(frozen=True, slots=True)

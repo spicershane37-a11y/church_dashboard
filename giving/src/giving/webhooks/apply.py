@@ -992,4 +992,5 @@ def _facts(payment: PaymentState, gift: GiftRecord) -> PaymentFacts | None:
         payment_method_id=gift.payment_method_id,
         funding=payment.funding,
         card_brand=payment.card_brand,
+        fingerprint=payment.fingerprint,
     )

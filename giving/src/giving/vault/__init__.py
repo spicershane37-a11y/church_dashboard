@@ -31,7 +31,13 @@ from giving.vault.rotation import (
     rotate_seal_key,
     rotation_status,
 )
-from giving.vault.sealing import blind_index, blind_index_versioned, open_sealed, seal
+from giving.vault.sealing import (
+    blind_index,
+    blind_index_versioned,
+    open_sealed,
+    payer_key_for,
+    seal,
+)
 
 __all__ = [
     "LocalKeyVault",
@@ -46,6 +52,7 @@ __all__ = [
     "ensure_church_keys",
     "first_church_keys",
     "open_sealed",
+    "payer_key_for",
     "reseal_all",
     "reseal_step",
     "rewrap_church_keys",

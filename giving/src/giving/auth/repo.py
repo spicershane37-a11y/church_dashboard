@@ -588,11 +588,13 @@ def replace_sealed(
 def users_indexed_not_under(
     conn: Conn, tenant_id: TenantId, version: int
 ) -> list[tuple[UserId, bytes, bytes]]:
-    """``(id, email index, sealed identity)`` of users indexed under another key version."""
+    """``(id, email index, sealed identity)`` of users indexed under another key version, or
+    whose address as a giver's (``giver_email_bidx``, migration 0011) is."""
     rows = conn.execute(
         "select id, email_bidx, identity_sealed from users"
-        " where tenant_id = %s and email_bidx_key_version <> %s order by id",
-        (tenant_id, version),
+        " where tenant_id = %s and (email_bidx_key_version <> %s"
+        " or giver_email_bidx_key_version is distinct from %s) order by id",
+        (tenant_id, version, version),
     ).fetchall()
     return [(UserId(r[0]), bytes(r[1]), bytes(r[2])) for r in rows]
 
@@ -612,6 +614,28 @@ def replace_email_index(
         (new, version, tenant_id, user_id, old),
     ).fetchone()
     return row is not None
+
+
+def set_giver_index(
+    conn: Conn, tenant_id: TenantId, user_id: UserId, *, bidx: bytes, version: int
+) -> None:
+    """The user's address as a giver's would be indexed (R3 F5, migration 0011), so the
+    small-group rule can leave the church's own people out of its count."""
+    conn.execute(
+        "update users set giver_email_bidx = %s, giver_email_bidx_key_version = %s"
+        " where tenant_id = %s and id = %s",
+        (bidx, version, tenant_id, user_id),
+    )
+
+
+def users_without_giver_index(conn: Conn, tenant_id: TenantId) -> list[tuple[UserId, bytes]]:
+    """``(id, sealed identity)`` of users made before migration 0011's giver index."""
+    rows = conn.execute(
+        "select id, identity_sealed from users where tenant_id = %s"
+        " and giver_email_bidx is null order by id",
+        (tenant_id,),
+    ).fetchall()
+    return [(UserId(r[0]), bytes(r[1])) for r in rows]
 
 
 # --- Rate-limit buckets -------------------------------------------------------------------

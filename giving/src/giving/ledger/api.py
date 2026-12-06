@@ -18,6 +18,7 @@ import hmac
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from datetime import date, datetime, timedelta
+from typing import Protocol
 
 from giving.contracts.authz import BreakdownCell
 from giving.contracts.common import Page, PageRequest, decode_cursor, encode_cursor
@@ -66,6 +67,7 @@ from giving.core.ids import (
     PayoutId,
     ProviderAccountId,
     ScheduleId,
+    TenantId,
     UnmatchedPaymentId,
     UserId,
 )
@@ -109,13 +111,27 @@ def _same_correction(existing: Sequence[object], gift_id: GiftId, amount: int) -
         raise Conflict("this correction is already recorded differently")
 
 
+class PayerKey(Protocol):
+    """``vault.payer_key_for`` with the vault bound (R3 F5): a fingerprint's keyed hash and
+    its key version, or ``(None, None)``."""
+
+    def __call__(
+        self, fingerprint: str | None, *, tenant_id: TenantId, conn: Conn
+    ) -> tuple[bytes, int] | tuple[None, None]: ...
+
+
 class Ledger:
     """``LedgerApi``. Built once with P02's ``seal`` and ``open_sealed`` (the ledger seals
-    only authorization text and never opens anything else)."""
+    only authorization text and never opens anything else), and the payer's keyed hash
+    (``payer_key``: ``vault.payer_key_for`` with the vault bound; R3 F5). Without it no
+    payer is recorded and the small-group rule counts givers only (stand-alone tests)."""
 
-    def __init__(self, *, seal: SealFunction, open_sealed: OpenFunction) -> None:
+    def __init__(
+        self, *, seal: SealFunction, open_sealed: OpenFunction, payer_key: PayerKey | None = None
+    ) -> None:
         self._seal = seal
         self._open = open_sealed
+        self._payer_key = payer_key
 
     # --- Funds ------------------------------------------------------------------------------
 
@@ -999,6 +1015,12 @@ class Ledger:
                     gift_id,
                 ),
             )
+            if succeeded and payment is not None and self._payer_key is not None:
+                # R3 F5: who paid, as a keyed hash, for counting people (authz.people). Set
+                # once, with the success (migration 0011's trigger refuses a change).
+                key, version = self._payer_key(payment.fingerprint, tenant_id=church, conn=conn)
+                if key is not None:
+                    conn.execute(sql.SET_PAYER_KEY, (key, version, gift_id))
         return self.get_gift(conn, gift_id)
 
     def _other_live_payment(self, conn: Conn, gift: GiftRecord, payment: PaymentFacts) -> bool:

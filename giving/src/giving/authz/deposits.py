@@ -72,6 +72,7 @@ from typing import TYPE_CHECKING, Final
 
 from giving.authz.decide import decide
 from giving.authz.guard import raise_for
+from giving.authz.people import church_tokens, people, small, token_of
 from giving.authz.readlog import CommittedLog, church_of
 from giving.contracts.audit import AuditFunction, JsonValue, SubjectRef
 from giving.contracts.authz import (
@@ -166,14 +167,14 @@ def merged_funds(givers: Mapping[FundId, set[GiverId]], k: int) -> Rows:
     """A fund given to by fewer than ``k`` givers is merged into "other funds"; while
     "other" itself comes from fewer than ``k``, the smallest fund shown alone (fewest givers,
     then its id) joins it, until it does not or it is the only row left."""
-    alone = {fund for fund, who in givers.items() if len(who) >= k}
+    alone = {fund for fund, who in givers.items() if people(who) >= k}
     other = set(givers) - alone
 
     def other_givers() -> int:
-        return len(set().union(*(givers[fund] for fund in other)))
+        return people(set().union(*(givers[fund] for fund in other)))
 
     while other and other_givers() < k and alone:
-        smallest = min(alone, key=lambda fund: (len(givers[fund]), str(fund)))
+        smallest = min(alone, key=lambda fund: (people(givers[fund]), str(fund)))
         alone.remove(smallest)
         other.add(smallest)
     return Rows(alone=tuple(sorted(alone, key=str)), other=frozenset(other))
@@ -233,7 +234,7 @@ def _parts_ok(groups: Iterable[Iterable[Entry]], k: int) -> bool:
         by_cell: dict[Cell | None, set[GiverId]] = defaultdict(set)
         for entry in group:
             by_cell[entry.cell].add(entry.giver)
-        if any(len(who) < k for who in by_cell.values()):
+        if any(people(who) < k for who in by_cell.values()):
             return False
     return True
 
@@ -266,7 +267,7 @@ def split_for(payout: Payout, k: int) -> Split:
 
 
 def _small(who: set[GiverId], k: int) -> bool:
-    return 0 < len(who) < k
+    return small(who, k)
 
 
 def plan_splits(
@@ -344,7 +345,7 @@ def plan_splits(
     plan: dict[PayoutId, Split] = {}
     candidates = sorted(
         (p for p in payouts if ready(p)),
-        key=lambda p: (-len(_givers(p.entries)), str(p.payout_id)),
+        key=lambda p: (-people(_givers(p.entries)), str(p.payout_id)),
     )
     for payout in candidates:
         split = split_for(payout, k)
@@ -414,12 +415,16 @@ def read_entries(conn: Conn, zone: str) -> tuple[list[Entry], dict[str, str]]:
     del zone  # a deposit's date is a calendar date
     entries: list[Entry] = []
     owners: dict[str, str] = {}
+    # R3 F5: each giver as their person's token (authz.people), so every count below is of
+    # people: one card is one person; the church's own people count as nobody.
+    tokens = church_tokens(conn)
     for key, giver, fund, _, correction, owner in conn.execute(_ENTRIES):
         mine = ("a:" if correction else "g:") + str(owner)
         found = paid_in.get(mine)
         seq = None if found is None else counted.get((found[0], found[1].year))
         cell = None if seq is None or found is None else (found[1].year, seq, found[1].month)
-        entries.append(Entry(str(key), GiverId(giver), FundId(fund), cell, bool(correction)))
+        person = token_of(tokens, GiverId(giver))
+        entries.append(Entry(str(key), person, FundId(fund), cell, bool(correction)))
         # A gift succeeds once (contracts.ledger.GIFT_TRANSITIONS: nothing leaves succeeded).
         owners[mine] = str(key)
     return entries, owners

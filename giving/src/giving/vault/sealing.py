@@ -27,7 +27,7 @@ from giving.vault.crypto import (
     open_with_key,
     seal_with_key,
 )
-from giving.vault.keys import NoDataKey, current_key, load_key
+from giving.vault.keys import NoDataKey, current_key, load_key, share_church_keys
 
 
 def seal(
@@ -80,6 +80,22 @@ def blind_index(
     return blind_index_versioned(
         value, tenant_id=tenant_id, purpose=purpose, vault=vault, conn=conn
     )[0]
+
+
+def payer_key_for(
+    fingerprint: str | None, *, tenant_id: TenantId, vault: KeyVault, conn: Conn
+) -> tuple[bytes, int] | tuple[None, None]:
+    """The payer's processor fingerprint as ``gifts.payer_key`` holds it (R3 F5): the blind
+    index under the church's current index key (purpose ``payer.fingerprint``) and that key's
+    version; ``(None, None)`` when the processor reported no fingerprint. The fingerprint
+    itself is never stored. Takes the shared key lock for ``conn``'s transaction."""
+    if not fingerprint:
+        return None, None
+    share_church_keys(conn, tenant_id)
+    return blind_index_versioned(
+        fingerprint, tenant_id=tenant_id, purpose=IndexPurpose.PAYER_FINGERPRINT, vault=vault,
+        conn=conn,
+    )  # fmt: skip
 
 
 # mypy checks that each function is the contract's (contract-gaps 39).

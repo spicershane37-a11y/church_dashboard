@@ -282,6 +282,16 @@ def payment_state(intent: j.Json) -> PaymentState:
         brand = card_brand(j.opt_text(card, "brand"))
         country = j.opt_text(card, "country")
         card_funding = funding(j.opt_text(card, "funding"))
+    # R3 F5: the card's or bank account's fingerprint, for counting people; kept only as a
+    # keyed hash (vault.payer_key_for).
+    # VERIFY-WITH-STRIPE: 28 - payment_method_details.card.fingerprint and
+    # payment_method_details.us_bank_account.fingerprint are set on the charge.
+    used = (
+        card
+        if kind is MethodKind.CARD
+        else (None if details is None else j.opt_obj(details, "us_bank_account"))
+    )
+    fingerprint = None if used is None else j.opt_text(used, "fingerprint")
     metadata = j.metadata(intent)
     created = j.instant(intent, "created")
     succeeded_at = None
@@ -309,6 +319,7 @@ def payment_state(intent: j.Json) -> PaymentState:
         card_brand=brand,
         card_country=country,
         funding=card_funding,
+        fingerprint=fingerprint,
     )
 
 

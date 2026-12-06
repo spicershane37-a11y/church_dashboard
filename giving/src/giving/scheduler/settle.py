@@ -408,6 +408,7 @@ def _facts(
         card_brand=(payment.card_brand or (None if method is None else method.card_brand))
         if card
         else None,
+        fingerprint=payment.fingerprint,
     )
 
 

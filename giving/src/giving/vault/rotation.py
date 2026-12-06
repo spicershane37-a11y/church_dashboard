@@ -84,6 +84,10 @@ SEALED_COLUMNS: Final[tuple[tuple[str, str], ...]] = (
 INDEXED_COLUMNS: Final[tuple[tuple[str, str], ...]] = (
     ("givers", "email_bidx_key_version"),
     ("users", "email_bidx_key_version"),
+    # Migration 0011 (R3 F5): a church user's address indexed as a giver's, re-indexed by
+    # P09's Reindexer with ``users.email_bidx``. ``gifts.payer_key_version`` is not here: a
+    # fingerprint is not kept, so it cannot be indexed again (threat-model.md T23).
+    ("users", "giver_email_bidx_key_version"),
     # Migration 0002 (decision 22). P09's Reindexer cannot recompute an index without the
     # address, so it deletes the requests made under the old version (the person asks
     # again): giving_app may update only their status and time, not the index.

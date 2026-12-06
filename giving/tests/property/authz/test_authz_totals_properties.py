@@ -29,13 +29,14 @@ from __future__ import annotations
 
 import itertools
 import uuid
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
 
 from hypothesis import HealthCheck, example, given, settings
 from hypothesis import strategies as st
 
+from giving.authz.people import STAFF, person_tokens, token_of
 from giving.authz.totals import plan_snapshot
 from giving.contracts.authz import BreakdownCell
 from giving.core.ids import FundId, GiverId
@@ -315,3 +316,159 @@ def test_the_oracle_agrees_with_enumerating_every_sum_and_difference(
         return  # 3**9 combinations is enough for one example
     if enumerate_isolated(entries, shown, k) is not None:
         assert isolated_group(entries, shown, k) is not None
+
+
+# --- People, not addresses (R3 F5) ----------------------------------------------------------
+#
+# A person may give under several addresses with one card, and the church's own officer,
+# steward or bookkeeper may give too. The publisher sees each address as its person's token
+# (``authz.people.person_tokens``: addresses joined by a shared card; the church's own as
+# ``STAFF``, counted as nobody), exactly as ``Totals.publish_snapshot`` reads them from the
+# books. The oracle knows the truth: each card is one person, and an attacker from the church
+# knows their own giving, so their atoms are known (dropped from the unknowns). The property:
+# no combination isolates fewer than ``k`` of the other people.
+
+
+def tokens_of(
+    entries: Sequence[Entry], cards: Sequence[int], staff: frozenset[int]
+) -> dict[GiverId, GiverId]:
+    """What the books give ``church_tokens``: each address and its card, and the addresses
+    that are a church user's own (each staff person's first address)."""
+    paid = [(GIVERS[e.giver], bytes([cards[e.giver]])) for e in entries]
+    own = [GIVERS[a] for a in range(len(cards)) if cards[a] in staff and cards.index(cards[a]) == a]
+    return person_tokens(paid, own)
+
+
+def people_breakdown(
+    entries: Iterable[Entry], tokens: Mapping[GiverId, GiverId]
+) -> list[BreakdownCell]:
+    return [
+        BreakdownCell(
+            cell.fund_id,
+            cell.month,
+            cell.net_cents,
+            frozenset(token_of(tokens, g) for g in cell.giver_ids),
+        )
+        for cell in breakdown(entries)
+    ]
+
+
+def publish_people(
+    entries: Sequence[Entry], runs: int, k: int, tokens: Mapping[GiverId, GiverId]
+) -> list[Shown]:
+    """``publish_all`` with the publisher shown people (tokens), as built."""
+    shown: list[Shown] = []
+    previous: dict[tuple[FundId | None, int | None, int | None], bool] | None = None
+    since = -1
+    for run in range(runs):
+        window = [e for e in entries if since < e.run <= run]
+        cumulative = [e for e in entries if e.run <= run]
+        planned = plan_snapshot(
+            previous=previous,
+            cumulative=people_breakdown(cumulative, tokens),
+            window=people_breakdown(window, tokens),
+            k=k,
+        )
+        if planned is None:
+            continue
+        for (fund, quarter, month), cents in planned.items():
+            if cents is not None:
+                index = None if fund is None else FUNDS.index(fund)
+                shown.append(Shown(run, index, months_of(quarter, month), cents))
+        previous = {key: cents is None for key, cents in planned.items()}
+        since = run
+    return shown
+
+
+def isolated_people(
+    entries: Sequence[Entry],
+    shown: Sequence[Shown],
+    k: int,
+    cards: Sequence[int],
+    staff: frozenset[int],
+) -> frozenset[int] | None:
+    """The oracle by person: a group of fewer than ``k`` people (not the church's own) that
+    some combination of ``shown`` isolates, once the church's own giving is known."""
+    as_people = [Entry(cards[e.giver], e.fund, e.month, e.run, e.cents) for e in entries]
+    atoms = [a for a in atoms_of(as_people) if a[0] not in staff]  # staff atoms are known
+    matrix = [vector(fig, atoms) for fig in shown]
+    full = rank(matrix)
+    people = sorted({a[0] for a in atoms})
+    for group in itertools.combinations(people, min(k - 1, len(people))):
+        keep = [i for i, a in enumerate(atoms) if a[0] not in group]
+        if rank([[row[i] for i in keep] for row in matrix]) < full:
+            return frozenset(group)
+    return None
+
+
+@st.composite
+def people_worlds(
+    draw: st.DrawFn,
+) -> tuple[list[Entry], int, int, tuple[int, ...], frozenset[int]]:
+    """A world as above, each of its 6 addresses paying with one of a few cards (so one
+    person often gives under two or three addresses), and now and then one person who is the
+    church's own (giving under their own address and perhaps invented ones, with their card)."""
+    entries, runs, k = draw(worlds())
+    people = draw(st.integers(1, len(GIVERS)))
+    cards = tuple(draw(st.integers(0, people - 1)) for _ in GIVERS)
+    # The church's own person is known to the program only by a gift under their own
+    # address (address 0 here) with their card; one who never gives under it is the residual
+    # below (test_the_residual_...), not a case the rule can meet.
+    own_gift = any(e.giver == 0 for e in entries)
+    staff = draw(st.sampled_from([frozenset(), frozenset(), frozenset({cards[0]})]))
+    return entries, runs, k, cards, staff if own_gift else frozenset()
+
+
+# R3 F5, the reviewer's case: an officer gives three small gifts under three invented
+# addresses with their own card (addresses 0, 1, 2) and one real giver (address 3) gives in
+# the same fund and month. Counted by address the cell came from four givers.
+SOCKS = ([E(0, 0, 1, cents=500), E(1, 0, 1, cents=500), E(2, 0, 1, cents=500), E(3, 0, 1)],
+         1, 3, (0, 0, 0, 3, 4, 5), frozenset())  # fmt: skip
+# The same officer also gives under their own address, which is a church user's.
+SOCKS_STAFF = ([*SOCKS[0], E(0, 0, 1, cents=900), E(4, 0, 1), E(5, 0, 1)], 1, 3,
+               (0, 0, 0, 3, 4, 5), frozenset({0}))  # fmt: skip
+
+
+@settings(
+    max_examples=EXAMPLES,
+    derandomize=True,
+    deadline=None,
+    suppress_health_check=[HealthCheck.too_slow, HealthCheck.data_too_large],
+)
+@given(people_worlds())
+@example(SOCKS)
+@example(SOCKS_STAFF)
+def test_no_combination_isolates_a_small_group_of_people(
+    world: tuple[list[Entry], int, int, tuple[int, ...], frozenset[int]],
+) -> None:
+    entries, runs, k, cards, staff = world
+    shown = publish_people(entries, runs, k, tokens_of(entries, cards, staff))
+    assert isolated_people(entries, shown, k, cards, staff) is None
+
+
+def test_counting_addresses_lets_the_sock_givers_through() -> None:
+    """The oracle bites: counted by address (the old count) the reviewer's case shows the
+    cell, and the officer's subtraction isolates the real giver; counted by people, it is
+    hidden. With the officer's own address a church user's, their giving is not counted
+    either: three others and the officer are shown only as three people."""
+    entries, runs, k, cards, staff = SOCKS
+    by_address = publish_all(entries, runs, k)
+    assert by_address  # four "givers"
+    assert isolated_people(entries, by_address, k, cards, frozenset({0})) == {3}
+    assert publish_people(entries, runs, k, tokens_of(entries, cards, staff)) == []
+    entries, runs, k, cards, staff = SOCKS_STAFF
+    shown = publish_people(entries, runs, k, tokens_of(entries, cards, staff))
+    assert isolated_people(entries, shown, k, cards, staff) is None
+    assert tokens_of(entries, cards, staff)[GIVERS[1]] == STAFF  # joined by the card
+
+
+def test_the_residual_an_officer_who_never_gives_under_their_own_address() -> None:
+    """``threat-model.md`` T23, stated plainly: an officer who gives only under invented
+    addresses (with their own card) is counted as one person, because nothing links that card
+    to the officer. With two real givers in the cell, the three "people" reach k = 3 and the
+    officer, knowing their own gift, has the other two's sum. Counting the card once (not
+    three times, as before) is what the program can do; this test records what it cannot."""
+    entries = [E(1, 0, 1, cents=500), E(4, 0, 1), E(5, 0, 1, cents=2_500)]
+    cards, staff = (0, 0, 0, 0, 1, 2), frozenset({0})  # address 0 (theirs) never gave
+    shown = publish_people(entries, 1, 3, tokens_of(entries, cards, staff))
+    assert isolated_people(entries, shown, 3, cards, staff) == {1, 2}

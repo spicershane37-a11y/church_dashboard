@@ -212,6 +212,7 @@ def decide_deposit_splits(s: Services, tenant_id: TenantId, now: datetime) -> No
     note item 1): after the payouts are pulled and after a totals snapshot is published,
     either of which can make a deposit ready."""
     with tenant_tx(s.pool, tenant_id) as conn:
+        s.auth.fill_giver_indexes(conn, vault=s.vault)  # R3 F5, as in publish_totals
         settings = s.tenancy.get_settings(conn)
         s.deposits.decide_splits(conn, policy=settings.policy, zone=settings.time_zone, at=now)
 
@@ -272,6 +273,9 @@ def publish_totals(s: Services, tenant_id: TenantId, now: datetime) -> None:
     last deposits of December arrive in January); each published only when the church's
     cadence allows and enough new givers are in the new deposits (P10's own rule)."""
     with tenant_tx(s.pool, tenant_id) as conn:
+        # R3 F5: every church user's address indexed as a giver's, so the count of people
+        # leaves the church's own out (users made before migration 0011).
+        s.auth.fill_giver_indexes(conn, vault=s.vault)
         settings = s.tenancy.get_settings(conn)
         year = local_date(now, settings.time_zone).year
         for which in (year - 1, year):

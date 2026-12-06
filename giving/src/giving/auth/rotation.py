@@ -127,6 +127,11 @@ class UserEmailReindexer:
             )
             if made_under != version:
                 raise Conflict("the current index key is not the one being rotated to")
+            as_giver, _ = self._index(
+                email, tenant_id=tenant_id, purpose=IndexPurpose.GIVER_EMAIL, vault=vault,
+                conn=conn,
+            )  # fmt: skip
+            repo.set_giver_index(conn, tenant_id, user_id, bidx=as_giver, version=version)
             if repo.replace_email_index(
                 conn, tenant_id, user_id, old=old, new=new, version=version
             ):

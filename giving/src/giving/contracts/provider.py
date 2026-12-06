@@ -556,6 +556,10 @@ class PaymentState:
     card_country: str | None = None
     funding: Funding | None = None
     currency: Currency = "usd"
+    fingerprint: str | None = field(default=None, repr=False)
+    """The processor's fingerprint of the card or bank account used (the same card gives the
+    same fingerprint for every payment), or ``None`` when it reports none. Never stored as
+    it is: only as a keyed hash (``vault.payer_key_for``; R3 F5)."""
 
     def __post_init__(self) -> None:
         _require_aware(self.created_at, "created_at")

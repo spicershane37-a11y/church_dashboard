@@ -740,7 +740,34 @@ class AuthService:
         )
         if user_id is None:
             raise Conflict("the church already has a user with this email")
+        as_giver, _ = self._index_versioned(
+            address, tenant_id=tenant_id, purpose=IndexPurpose.GIVER_EMAIL, vault=vault, conn=conn
+        )
+        repo.set_giver_index(conn, tenant_id, user_id, bidx=as_giver, version=version)
         return user_id
+
+    def fill_giver_indexes(self, conn: Conn, *, vault: KeyVault) -> int:
+        """Index, as a giver's address would be, the address of every church user made before
+        migration 0011 (R3 F5: the small-group rule leaves the church's own people out of its
+        count). Run by the totals job before it counts; returns how many were filled."""
+        tenant_id = _church(conn)
+        missing = repo.users_without_giver_index(conn, tenant_id)
+        if not missing:
+            return 0
+        self._share_keys(conn, tenant_id)
+        for user_id, sealed in missing:
+            identity = json.loads(
+                self._open(
+                    Sealed.decode(sealed), tenant_id=tenant_id,
+                    purpose=SealPurpose.USER_IDENTITY, vault=vault, conn=conn,
+                )
+            )  # fmt: skip
+            bidx, version = self._index_versioned(
+                str(identity["email"]), tenant_id=tenant_id, purpose=IndexPurpose.GIVER_EMAIL,
+                vault=vault, conn=conn,
+            )  # fmt: skip
+            repo.set_giver_index(conn, tenant_id, user_id, bidx=bidx, version=version)
+        return len(missing)
 
     def user_names(self, conn: Conn, *, decision: Decision, vault: KeyVault) -> dict[UserId, str]:
         tenant_id = _church(conn)

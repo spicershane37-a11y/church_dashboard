@@ -367,6 +367,7 @@ def record_answer(
                 payment_method_id=method.id,
                 funding=(payment.funding or method.funding) if card else None,
                 card_brand=(payment.card_brand or method.card_brand) if card else None,
+                fingerprint=payment.fingerprint,
             ),
         )
         email(

@@ -198,6 +198,7 @@ class _Method:
     mandate_ref: str | None
     attached: bool
     verified: bool = True
+    fingerprint: str = ""
 
     def state(self) -> PaymentMethodState:
         """As Stripe's PaymentMethod: no mandate (it lives on the checkout's payment or
@@ -258,6 +259,7 @@ class _Payment:
             card_brand=self.script.card_brand if card else None,
             card_country=self.script.card_country if card else None,
             funding=self.script.funding if card else None,
+            fingerprint=self.method.fingerprint or None,
         )
 
     def result(self) -> ChargeResult:
@@ -915,6 +917,7 @@ class FakeProvider:
             mandate_ref=_new_ref("mandate") if bank else None,
             attached=True,
             verified=not (bank and self._take(Fault.BANK_UNVERIFIED)),
+            fingerprint=script.fingerprint or _new_ref("fp"),
         )
         self._methods[method.ref] = method
         return method
@@ -930,6 +933,7 @@ class FakeProvider:
                 funding=script.funding,
                 mandate_ref=req.mandate_ref,
                 attached=True,
+                fingerprint=script.fingerprint or _new_ref("fp"),
             )
             self._methods[method.ref] = method
         if not method.attached or method.customer_ref != req.customer_ref:

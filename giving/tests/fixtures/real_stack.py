@@ -25,6 +25,7 @@ from __future__ import annotations
 import io
 from dataclasses import dataclass
 from datetime import timedelta
+from functools import partial
 from typing import TYPE_CHECKING
 
 from giving.audit import AuditWriter, seal_entry
@@ -46,7 +47,14 @@ from giving.reconcile import Reconciler
 from giving.scheduler import Scheduler
 from giving.scheduler.charging import SchedulerDeps
 from giving.tenancy import ChurchAdmin, Tenancy
-from giving.vault import LocalKeyVault, blind_index, first_church_keys, open_sealed, seal
+from giving.vault import (
+    LocalKeyVault,
+    blind_index,
+    first_church_keys,
+    open_sealed,
+    payer_key_for,
+    seal,
+)
 from giving.webhooks import WebhookService
 from tests.fixtures.factories import (
     church_name,
@@ -117,7 +125,9 @@ def build_real_stack(pool: Pool, clock: FakeClock) -> RealStack:
     vault = LocalKeyVault.from_spec(LocalKeyVault.generate_spec())
     audit = AuditWriter(seal=seal, mac=seal_entry)
     tenancy, givers = Tenancy(first_keys=first_church_keys(vault)), Givers()
-    ledger = Ledger(seal=seal, open_sealed=open_sealed)
+    ledger = Ledger(
+        seal=seal, open_sealed=open_sealed, payer_key=partial(payer_key_for, vault=vault)
+    )
     fakes = FakeProviderRegistry(clock)
     factory = DefaultProviderFactory(
         vault=vault, open_sealed=open_sealed, audit=audit, clock=clock, fakes=fakes

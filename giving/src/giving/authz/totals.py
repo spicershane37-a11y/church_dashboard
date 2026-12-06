@@ -36,9 +36,11 @@ is published only when
 * the church's cadence allows it (``policy.totals_cadence``): ``monthly`` (the default), only
   in a later calendar month of the church's zone than the year's last snapshot;
   ``per_deposit``, whenever the job runs (moving to it needs a second officer); and
-* at least ``k`` (``policy.small_group_threshold``) distinct givers have money in the new
-  payouts (exact count), so the all-funds year figure moves only by the giving of at least
-  ``k`` people. Otherwise nothing is published and those payouts roll into the next window.
+* at least ``k`` (``policy.small_group_threshold``) distinct people have money in the new
+  payouts (exact count of givers counted as people, ``authz.people``: one card is one
+  person, the church's own officers, stewards and bookkeepers count as nobody; R3 F5), so
+  the all-funds year figure moves only by the giving of at least ``k`` people. Otherwise
+  nothing is published and those payouts roll into the next window.
 
 **Which cells are shown.** A cell is shown in snapshot ``n`` only if
 
@@ -82,12 +84,13 @@ from __future__ import annotations
 
 import itertools
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime
 from typing import TYPE_CHECKING, Final
 
 from giving.authz.decide import decide
 from giving.authz.guard import raise_for
+from giving.authz.people import church_tokens, people, small, token_of
 from giving.authz.readlog import CommittedLog, church_of
 from giving.contracts.audit import AuditFunction, SubjectRef
 from giving.contracts.authz import (
@@ -194,20 +197,20 @@ def _protect(
     """Hide, in place, every node a small group is behind in any of ``trees``, and then
     complementary nodes until every shown node's region is safe in every tree."""
     for tree in trees:
-        hidden.update(node for node in nodes if 0 < len(tree.givers(node)) < k)
+        hidden.update(node for node in nodes if small(tree.givers(node), k))
     changed = True
     while changed:
         changed = False
         for tree in trees:
             for node in nodes:
-                if node in hidden or not 0 < len(tree.region(node, hidden)) < k:
+                if node in hidden or not small(tree.region(node, hidden), k):
                     continue
                 # The node's givers are its region's and its nearest shown parts'; the region
                 # is too small and the node is not, so some part has givers. Hiding a part
                 # nobody gave to would change nothing.
                 parts = sorted(
                     (p for p in tree.nearest_shown(node, hidden) if tree.givers(p)),
-                    key=lambda part: (len(tree.givers(part)), _order(part)),
+                    key=lambda part: (people(tree.givers(part)), _order(part)),
                 )
                 hidden.add(parts[0])
                 changed = True
@@ -224,7 +227,7 @@ def plan_snapshot(
     window does not hold ``k`` distinct givers. ``previous`` maps the last snapshot's cells to
     whether each was hidden (``None``: this is the year's first). Pure; the module docstring
     gives the rules. Used by ``Totals.publish_snapshot`` and by the property tests."""
-    if len(frozenset().union(*(cell.giver_ids for cell in window))) < k:
+    if people(frozenset().union(*(cell.giver_ids for cell in window))) < k:
         return None
     funds = {cell.fund_id for cell in cumulative} | {
         key[0] for key in (previous or {}) if key[0] is not None
@@ -378,8 +381,13 @@ class Totals:
         paid = self._ledger.paid_breakdown(
             conn, year=year, zone=zone, payout_ids=[*counted, *candidates]
         )
-        window = [cell for p in candidates for cell in paid.get(p, ())]
-        cumulative = [cell for p in [*counted, *candidates] for cell in paid.get(p, ())]
+        # R3 F5: givers counted as people (authz.people): one card is one person, and the
+        # church's own officers, stewards and bookkeepers count as nobody.
+        tokens = church_tokens(conn)
+        window = [_as_people(cell, tokens) for p in candidates for cell in paid.get(p, ())]
+        cumulative = [
+            _as_people(cell, tokens) for p in [*counted, *candidates] for cell in paid.get(p, ())
+        ]
         planned = plan_snapshot(
             previous=previous,
             cumulative=_merged(cumulative),
@@ -402,6 +410,11 @@ class Totals:
                 _COUNT_PAYOUT, [(tenant_id, snapshot_id, payout, year) for payout in candidates]
             )
         return seq
+
+
+def _as_people(cell: BreakdownCell, tokens: Mapping[GiverId, GiverId]) -> BreakdownCell:
+    """The cell with each giver replaced by their person's token (``authz.people``)."""
+    return replace(cell, giver_ids=frozenset(token_of(tokens, g) for g in cell.giver_ids))
 
 
 def _merged(cells: Iterable[BreakdownCell]) -> list[BreakdownCell]:

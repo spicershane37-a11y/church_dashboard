@@ -66,6 +66,7 @@ from hypothesis import HealthCheck, example, given, settings
 from hypothesis import strategies as st
 
 from giving.authz.deposits import Entry, Payout, Split, plan_splits, split_view
+from giving.authz.people import person_tokens, token_of
 from giving.authz.totals import plan_snapshot
 from giving.contracts.authz import BreakdownCell, DepositView
 from giving.contracts.provider import PayoutLineCategory
@@ -105,6 +106,20 @@ class World:
     k: int = 3
     funds: int = 3
     every: int = 1  # the totals cadence: a snapshot at most once every so many runs
+    cards: tuple[int, ...] = ()
+    """R3 F5: the card each giver (an address) pays with; ``()``: each its own. Addresses
+    sharing a card are one person: the oracle counts people, and the planners see each giver
+    as their person's token (``authz.people``) exactly as the jobs do."""
+
+    def person_of(self, giver: int) -> int:
+        """The real person behind address ``giver``: the owner of the card it pays with."""
+        return self.cards[giver] if self.cards else giver
+
+    def token(self, giver: int) -> GiverId:
+        """What the planners see for ``giver`` (``authz.people.person_tokens`` over every
+        gift's giver and card, as ``church_tokens`` reads them from the books)."""
+        paid = [(GIVERS[g.giver], bytes([self.person_of(g.giver)])) for g in self.gifts]
+        return token_of(person_tokens(paid, ()), GIVERS[giver])
 
     def month_of(self, payout: int) -> int:
         """The month payout ``payout`` is dated (arrives): the latest month of the money it
@@ -135,7 +150,7 @@ def breakdown(world: World, gifts: Iterable[Gift]) -> list[BreakdownCell]:
     for g in gifts:
         month = world.month_of(present(g.payout))
         net, who = cells.get((g.fund, month), (0, set()))
-        cells[(g.fund, month)] = (net + g.cents, who | {GIVERS[g.giver]})
+        cells[(g.fund, month)] = (net + g.cents, who | {world.token(g.giver)})
     return [
         BreakdownCell(FUNDS[f], m, SignedCents(net), frozenset(who))
         for (f, m), (net, who) in sorted(cells.items())
@@ -234,7 +249,7 @@ def run_jobs(world: World, planner: Planner = plan_splits) -> Seen:
         entries = [
             Entry(
                 key=str(i),
-                giver=GIVERS[g.giver],
+                giver=world.token(g.giver),
                 fund=FUNDS[g.fund],
                 cell=None
                 if i not in window_of
@@ -370,9 +385,13 @@ def leak(
     """A group of fewer than ``k`` givers isolated by ``shown`` beyond ``allowed``, or None."""
     full = [model.vector(c, f, world) for c, f, _ in [*allowed, *shown]]
     base = [model.vector(c, f, world) for c, f, _ in allowed]
-    givers = sorted({g.giver for g in world.gifts})
+    givers = sorted({world.person_of(g.giver) for g in world.gifts})  # people (R3 F5)
     for group in itertools.combinations(givers, min(world.k - 1, len(givers))):
-        keep = [n for n, (i, _) in enumerate(model.columns) if world.gifts[i].giver not in group]
+        keep = [
+            n
+            for n, (i, _) in enumerate(model.columns)
+            if world.person_of(world.gifts[i].giver) not in group
+        ]
         if _isolated(full, keep) > _isolated(base, keep):
             return frozenset(group)
     return None
@@ -435,9 +454,13 @@ def combined_leak(
     full = [model.vector(c, f, world) for c, f, _ in [*totals, *banks, *rows]]
     alone_t = [model.vector(c, f, world) for c, f, _ in totals]
     alone_b = [model.vector(c, f, world) for c, f, _ in banks]
-    givers = sorted({g.giver for g in world.gifts})
+    givers = sorted({world.person_of(g.giver) for g in world.gifts})  # people (R3 F5)
     for group in itertools.combinations(givers, min(world.k - 1, len(givers))):
-        inside = [n for n, (i, _) in enumerate(model.columns) if world.gifts[i].giver in group]
+        inside = [
+            n
+            for n, (i, _) in enumerate(model.columns)
+            if world.person_of(world.gifts[i].giver) in group
+        ]
         keep = [n for n in range(len(model.columns)) if n not in inside]
         either = [*carried_only_by(alone_t, inside), *carried_only_by(alone_b, inside)]
         if _isolated(full, keep) > frank(either):
@@ -665,13 +688,42 @@ def busy_worlds(draw: st.DrawFn) -> World:
     return World(tuple(gifts), arrivals, runs, 3, funds, draw(st.sampled_from([1, 2])))
 
 
+# R3 F5, the reviewer's case: one person gives under three invented addresses with one card
+# (addresses 0, 1, 2; card 0), and one real giver (address 3) gives in the same deposit and
+# month. Counting addresses, the deposit and the totals came from four "givers" and were
+# shown; the person subtracts their own three gifts and has the real giver's.
+SOCKS = World(
+    (G(0, 0, 0), G(1, 0, 0), G(2, 0, 0), G(3, 0, 0, cents=7_777)),
+    arrivals=(0,), runs=1, funds=1, cards=(0, 0, 0, 3),
+)  # fmt: skip
+# The same with two real givers besides the three addresses: two people, still too few.
+SOCKS_TWO = World(
+    (G(0, 0, 0), G(1, 0, 0), G(2, 0, 0), G(3, 0, 0), G(4, 0, 0, cents=2_500)),
+    arrivals=(0,), runs=1, funds=1, cards=(0, 0, 0, 3, 4),
+)  # fmt: skip
+
+
+@st.composite
+def card_worlds(draw: st.DrawFn) -> World:
+    """Any world of the two families above with cards drawn for its addresses, so that
+    several addresses are often one person (R3 F5): one person under up to three addresses
+    with one card, and people with addresses of their own."""
+    world = draw(st.one_of(worlds(), busy_worlds()))
+    addresses = max((g.giver for g in world.gifts), default=0) + 1
+    people = draw(st.integers(1, addresses))
+    cards = tuple(draw(st.integers(0, people - 1)) for _ in range(addresses))
+    return replace(world, cards=cards)
+
+
 @settings(
     max_examples=EXAMPLES,
     derandomize=True,
     deadline=None,
     suppress_health_check=[HealthCheck.too_slow, HealthCheck.data_too_large],
 )
-@given(st.one_of(worlds(), busy_worlds()))
+@given(st.one_of(worlds(), busy_worlds(), card_worlds()))
+@example(SOCKS)
+@example(SOCKS_TWO)
 @example(LONE)
 @example(REFUND)
 @example(STRADDLE)
@@ -905,3 +957,17 @@ def test_what_remains_a_one_gift_deposit_of_a_known_fund() -> None:
     found = combined_leak(KNOWN, known(KNOWN), seen.totals, banks_of(seen), seen.rows)
     assert found == {0, 4}
     assert combined_leak(KNOWN, blind(KNOWN), seen.totals, banks_of(seen), seen.rows) is None
+
+
+def test_sock_givers_count_as_one_person() -> None:
+    """R3 F5: counted by address (each address its own card, the old count), the reviewer's
+    case published a snapshot and showed the deposit by fund, both "from four givers"; counted
+    by people (three addresses, one card), neither is shown. (The bank amount is shown
+    either way: it is on the bank statement.)"""
+    as_addresses = run_jobs(replace(SOCKS, cards=()))
+    assert as_addresses.decided == {0: Split.SHOWN}
+    assert as_addresses.totals
+    as_people = run_jobs(SOCKS)
+    assert as_people.decided == {}  # never ready: its window was never published
+    assert as_people.totals == []
+    assert checks(SOCKS) == checks(SOCKS_TWO) == []
