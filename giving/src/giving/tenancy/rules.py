@@ -146,7 +146,8 @@ def policy_changes(before: ChurchPolicy, after: ChurchPolicy) -> list[str]:
             new = new_table.get(role, frozenset())
             changes += [f"policy.{table}.{role.value}+{a.value}" for a in sorted(new - old)]
             changes += [f"policy.{table}.{role.value}-{a.value}" for a in sorted(old - new)]
-    for name in ("reviewer_enabled", "small_group_threshold", "signoffs_required"):
+    for name in ("reviewer_enabled", "small_group_threshold", "signoffs_required",
+                 "totals_cadence"):  # fmt: skip
         was, now = getattr(before, name), getattr(after, name)
         if was != now:
             changes.append(f"policy.{name}:{_code(was)}>{_code(now)}")

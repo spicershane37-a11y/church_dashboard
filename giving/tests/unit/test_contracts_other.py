@@ -34,6 +34,7 @@ from giving.contracts.authz import (
     Principal,
     PrincipalKind,
     Role,
+    TotalsCadence,
 )
 from giving.contracts.email import OutgoingEmail, TemplateKind
 from giving.contracts.ledger import (
@@ -215,6 +216,24 @@ def test_a_policy_widens_and_narrows_role_by_role() -> None:
     assert json.dumps(policy.to_json())  # plain JSON
 
 
+def test_the_totals_cadence_is_stored_only_when_not_the_default() -> None:
+    """Fix-round-2 C1: monthly by default, written only when per deposit, so a policy with
+    the default is exactly what the program before migration 0007 wrote and reads."""
+    default = ChurchPolicy()
+    assert default.totals_cadence is TotalsCadence.MONTHLY
+    assert "totals_cadence" not in default.to_json()
+    often = ChurchPolicy(totals_cadence=TotalsCadence.PER_DEPOSIT)
+    assert often.to_json()["totals_cadence"] == "per_deposit"
+    assert often.to_json()["version"] == 1
+    assert ChurchPolicy.from_json(often.to_json()) == often
+    assert ChurchPolicy.from_json(default.to_json()) == default
+    spelled = {**default.to_json(), "totals_cadence": "monthly"}
+    assert ChurchPolicy.from_json(spelled) == default
+    for wrong in ("daily", 1, True, None):
+        with pytest.raises(InvalidInput):
+            ChurchPolicy.from_json({**default.to_json(), "totals_cadence": wrong})
+
+
 @pytest.mark.parametrize(
     "fields",
     [
@@ -245,6 +264,8 @@ def test_impossible_policies_are_refused(fields: dict[str, object]) -> None:
         {"reviewer_enabled": "yes"},
         {"small_group_threshold": "3"},
         {"signoffs_required": True},
+        {**ChurchPolicy().to_json(), "version": 2},
+        {**ChurchPolicy().to_json(), "version": True},
     ],
 )
 def test_bad_policy_json_is_refused(data: dict[str, object]) -> None:

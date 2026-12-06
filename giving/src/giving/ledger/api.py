@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from datetime import date, datetime, timedelta
 
@@ -63,6 +63,7 @@ from giving.core.ids import (
     GiftId,
     GiverId,
     PaymentMethodId,
+    PayoutId,
     ProviderAccountId,
     ScheduleId,
     UnmatchedPaymentId,
@@ -452,6 +453,9 @@ class Ledger:
             raise Conflict("an attempt's payment never changes")
         if attempt.status is AttemptStatus.REQUIRES_ACTION and attempt.payment_ref is None:
             raise Conflict("an attempt that needed the giver and carries no payment is final")
+        if attempt.status is AttemptStatus.NOT_SENT and expect is not AttemptStatus.NOT_SENT:
+            # Only the ledger's late-success rule moves it, with its gift (``_move``).
+            raise Conflict("an attempt never confirmed moves only with the money it took")
         if attempt.status is new:
             if outcome.failure_code is not attempt.failure_code:
                 raise Conflict("the attempt already finished differently")
@@ -516,6 +520,18 @@ class Ledger:
         return [
             sql.attempt_record(row)
             for row in conn.execute(sql.UNKNOWN_ATTEMPTS, (limit,)).fetchall()
+        ]
+
+    def never_confirmed_attempts(
+        self, conn: Conn, *, started_after: datetime, limit: int = 100
+    ) -> list[AttemptRecord]:
+        """``contracts.ledger.LedgerApi.never_confirmed_attempts`` (fix-round-2 C2)."""
+        require_aware(started_after, "started_after")
+        return [
+            sql.attempt_record(row)
+            for row in conn.execute(
+                sql.NEVER_CONFIRMED_ATTEMPTS, (started_after, limit)
+            ).fetchall()
         ]
 
     # --- Adjustments and unmatched payments -------------------------------------------------
@@ -815,6 +831,41 @@ class Ledger:
             for (fund, month), (net, givers) in cells.items()
         ]
 
+    def paid_breakdown(
+        self, conn: Conn, *, year: int, zone: str, payout_ids: Sequence[PayoutId]
+    ) -> Mapping[PayoutId, Sequence[BreakdownCell]]:
+        """``contracts.ledger.LedgerApi.paid_breakdown`` (fix-round-2 C1): the breakdown of
+        the money each payout holds, from its charge and correction lines."""
+        _require_year(year)
+        local = clock_zone(zone)
+        rows = conn.execute(
+            sql.PAID_BREAKDOWN,
+            {
+                "payouts": [str(p) for p in payout_ids],
+                "year_start": datetime(year, 1, 1, tzinfo=local),
+                "year_end": datetime(year + 1, 1, 1, tzinfo=local),
+                "zone": zone,
+            },
+        ).fetchall()
+        cells: dict[PayoutId, dict[tuple[FundId, int], tuple[int, set[GiverId]]]] = {}
+        for payout, fund, month, giver, amount in rows:
+            mine = cells.setdefault(PayoutId(payout), {})
+            net, givers = mine.setdefault((FundId(fund), int(month)), (0, set()))
+            givers.add(GiverId(giver))
+            mine[(FundId(fund), int(month))] = (net + int(amount), givers)
+        return {
+            payout: [
+                BreakdownCell(
+                    fund_id=fund,
+                    month=month,
+                    net_cents=SignedCents(net),
+                    giver_ids=frozenset(givers),
+                )
+                for (fund, month), (net, givers) in mine.items()
+            ]
+            for payout, mine in cells.items()
+        }
+
     def unsettled_gifts_in_year(self, conn: Conn, *, year: int, zone: str) -> int:
         """How many ``pending``, ``processing`` or ``unknown`` gifts, or gifts with an open
         attempt (being charged now), could still be dated in ``year`` (decision 11: no
@@ -898,20 +949,21 @@ class Ledger:
             )
         elif payment is not None and to in _NO_PAYMENT_FOR:
             raise InvalidInput(f"a move to {to.value} carries no payment")
-        late = self._check_attempts(conn, gift_id, to, attempt_id, payment)
+        late = self._check_attempts(conn, gift, to, attempt_id, payment)
         values = self._paid_by(conn, gift, payment)
         church = church_of(conn)
         with savepoint(conn, "the gift's move"):
-            if late and attempt_id is not None and payment is not None:
-                # The attempt that needed the giver took the money after all: it moves to
-                # succeeded with its gift (integration-seams 6.2; migration 0004), so the
-                # gift and the attempt never disagree.
+            if late is not None and attempt_id is not None and payment is not None:
+                # The attempt that needed the giver (integration-seams 6.2; migration 0004),
+                # or one closed "outcome never confirmed" (fix-round-2 C2; migration 0007),
+                # took the money after all: it moves to succeeded with its gift, so the gift
+                # and the attempt never disagree.
                 self.finish_attempt(
                     conn,
                     attempt_id,
                     AttemptOutcome(AttemptStatus.SUCCEEDED, payment_ref=payment.payment_ref),
                     at=at,
-                    expect=AttemptStatus.REQUIRES_ACTION,
+                    expect=late,
                 )
             conn.execute(
                 sql.INSERT_EVENT,
@@ -953,33 +1005,45 @@ class Ledger:
     def _check_attempts(
         self,
         conn: Conn,
-        gift_id: GiftId,
+        gift: GiftRecord,
         to: GiftStatus,
         attempt_id: AttemptId | None,
         payment: PaymentFacts | None,
-    ) -> bool:
+    ) -> AttemptStatus | None:
         """A move agrees with the gift's attempts (review ledger M3, webhooks F9): money
         taken only through an attempt that took it, with no other attempt still open; an
         attempt that took money moves its gift nowhere but ``succeeded``; and a gift does
         not fail or stop while an attempt of it may still take money.
 
-        An attempt that ended ``requires_action`` carrying a payment may still take money
-        (the giver authenticates late; this is why it blocks a new attempt, M2): when that
-        very payment succeeds, the money is recorded through it (R4), never refused, and the
-        attempt is moved to ``succeeded`` with the gift. Returns whether this is such a late
-        success."""
-        late = False
+        Two finished attempts may still turn out to have taken money; when that very payment
+        succeeds the money is recorded through it (R4), never refused, and the attempt is
+        moved to ``succeeded`` with the gift:
+
+        * one that ended ``requires_action`` carrying the payment (the giver authenticated
+          late; this is why it blocks a new attempt, M2);
+        * one closed ``not_sent`` (outcome never confirmed, decision 2) while its gift is
+          ``failed``, by a payment carrying no other payment's reference (fix-round-2 C2):
+          the payment names this attempt (the caller checked), and the amount is the gift's
+          total (checked below). Never a new charge: this only records money already taken.
+
+        Returns the status such a late success moves the attempt from, else ``None``."""
+        gift_id = gift.id
+        late: AttemptStatus | None = None
         if attempt_id is not None:
             row = conn.execute(sql.ATTEMPT_STATUS_OF_GIFT, (attempt_id, gift_id)).fetchone()
             if row is None:
                 raise NotFound("no such attempt of this gift")
             status = AttemptStatus(row[0])
-            late = (
-                status is AttemptStatus.REQUIRES_ACTION
-                and payment is not None
-                and row[1] == payment.payment_ref
-            )
-            if to is GiftStatus.SUCCEEDED and status not in _TOOK_MONEY and not late:
+            if payment is not None and to is GiftStatus.SUCCEEDED:
+                if status is AttemptStatus.REQUIRES_ACTION and row[1] == payment.payment_ref:
+                    late = status
+                elif (
+                    status is AttemptStatus.NOT_SENT
+                    and gift.status is GiftStatus.FAILED
+                    and row[1] in {None, payment.payment_ref}
+                ):
+                    late = status
+            if to is GiftStatus.SUCCEEDED and status not in _TOOK_MONEY and late is None:
                 raise Conflict(f"a {status.value} attempt did not take the money")
             if to is not GiftStatus.SUCCEEDED and status is AttemptStatus.SUCCEEDED:
                 raise Conflict("the attempt took the money; the gift succeeded")
@@ -991,7 +1055,7 @@ class Ledger:
             raise Conflict("another attempt of the gift is still open")
         if to in _SETTLED and open_ids:
             raise Conflict("an attempt of the gift is still open")
-        return late and to is GiftStatus.SUCCEEDED
+        return late
 
     def _paid_by(
         self, conn: Conn, gift: GiftRecord, payment: PaymentFacts | None

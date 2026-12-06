@@ -76,13 +76,18 @@
 </form>
 </section>
 {% endif %}
-<p>Changes that let more people see who gave, give roles or download data, turn on reviewers, or hide fewer totals need a second officer to approve them.</p>
+<p>Changes that let more people see who gave, give roles or download data, turn on reviewers, hide fewer totals, or bring the totals up to date more often need a second officer to approve them.</p>
 <form method="post" action="{{ base }}/church/settings/policy">
 <input type="hidden" name="csrf" value="{{ csrf }}">
 <label for="threshold">Hide any total from fewer than this many givers (at least 3)</label>
 <input id="threshold" name="threshold" inputmode="numeric" value="{{ settings.policy.small_group_threshold }}">
 <label for="signoffs">How many people sign off each month</label>
 <input id="signoffs" name="signoffs" inputmode="numeric" value="{{ settings.policy.signoffs_required }}">
+<label for="cadence">Bring the totals up to date (each update counts only money already paid into the bank)</label>
+<select id="cadence" name="cadence">
+<option value="monthly"{% if settings.policy.totals_cadence.value == "monthly" %} selected{% endif %}>Once a month</option>
+<option value="per_deposit"{% if settings.policy.totals_cadence.value == "per_deposit" %} selected{% endif %}>After each deposit (needs a second officer)</option>
+</select>
 <label class="choice"><input type="checkbox" name="reviewer" value="yes"{% if settings.policy.reviewer_enabled %} checked{% endif %}> Reviewers may see totals and the record of who did what</label>
 <label class="choice"><input type="checkbox" name="export_officer" value="yes"{% if export_officer %} checked{% endif %}> Officers may download the church's data (totals only, never who gave)</label>
 <label class="choice"><input type="checkbox" name="export_steward" value="yes"{% if export_steward %} checked{% endif %}> The giving steward may download the church's data with each giver's gifts and name, giving a reason each time</label>

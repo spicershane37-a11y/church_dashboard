@@ -10,7 +10,7 @@ allowed moves is generated from ``GIFT_TRANSITIONS`` and compared by a test.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
 from enum import StrEnum
@@ -34,6 +34,7 @@ from giving.core.ids import (
     GiftId,
     GiverId,
     PaymentMethodId,
+    PayoutId,
     ProviderAccountId,
     ScheduleId,
     UnmatchedPaymentId,
@@ -176,11 +177,16 @@ ATTEMPT_TRANSITIONS: Final[frozenset[tuple[AttemptStatus, AttemptStatus]]] = fro
         # or the processor canceled it (only then is it failed).
         (_A.REQUIRES_ACTION, _A.SUCCEEDED),
         (_A.REQUIRES_ACTION, _A.FAILED),
+        # Migration 0007 (fix-round-2 C2): a charge closed "outcome never confirmed" whose
+        # money the processor later shows taken is recorded through its own attempt (R4),
+        # once, while its gift is failed: the ledger's late-success rule, never a new charge.
+        (_A.NOT_SENT, _A.SUCCEEDED),
     }
 )
 """Every allowed attempt move; the database trigger is generated from it (a test compares).
 Every status outside ``OPEN_ATTEMPT_STATUSES`` is final, except ``requires_action`` with a
-payment, which may move once more through that payment (the two moves above)."""
+payment, which may move once more through that payment, and ``not_sent``, whose money may
+still turn out taken (the moves above; only the ledger's ``move_gift`` makes them)."""
 
 
 def idempotency_key_for(gift_id: GiftId, attempt_no: int) -> str:
@@ -660,6 +666,14 @@ class LedgerApi(Protocol):
         """Every ``unknown`` attempt, oldest first (the officers' list to settle from)."""
         ...
 
+    def never_confirmed_attempts(
+        self, conn: Conn, *, started_after: datetime, limit: int = 100
+    ) -> list[AttemptRecord]:
+        """Attempts closed "outcome never confirmed" (``not_sent`` by the resolver,
+        decision 2) whose gift is still ``failed``, started after ``started_after``, oldest
+        first: the officers may ask the processor about them once more (fix-round-2 C2)."""
+        ...
+
     # Corrections learned from the processor (decision D20).
     def record_adjustment(
         self,
@@ -782,6 +796,19 @@ class LedgerApi(Protocol):
         beginning. A cell for **every** fund-month with anything recorded in the window, even
         when it nets to zero (a gift and its full refund in one month), with its givers: P10's
         small-group rule must count that group too (fix-authz-audit section 4)."""
+        ...
+
+    def paid_breakdown(
+        self, conn: Conn, *, year: int, zone: str, payout_ids: Sequence[PayoutId]
+    ) -> Mapping[PayoutId, Sequence[BreakdownCell]]:
+        """The standard breakdown's fund-month cells of ``year`` for the money **paid out**
+        in each of ``payout_ids`` (fix-round-2 C1: totals count only what a pulled deposit
+        holds): each gift whose ``charge`` line is on the payout, by the local date
+        (``zone``) its move to ``succeeded`` was recorded, and each correction whose line is
+        on the payout, by the local date it was recorded; only those dated in ``year``. As
+        ``breakdown``: exact giver sets, a cell for every fund-month with anything in it
+        (even one netting to zero). A payout holding nothing of ``year`` maps to no cells
+        (it is left out of the mapping)."""
         ...
 
     def unsettled_gifts_in_year(self, conn: Conn, *, year: int, zone: str) -> int:

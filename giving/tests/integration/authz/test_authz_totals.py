@@ -1,117 +1,63 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""``Totals`` (``contracts.authz.TotalsApi``, decision 12): published snapshots in the
-database, the viewing logged and committed first, and no way to ask for anything but a year.
+"""``Totals`` (``contracts.authz.TotalsApi``, decision 12; fix-round-2 C1): published
+snapshots in the database, the viewing logged and committed first, no way to ask for
+anything but a year, and **each snapshot's window is whole pulled deposits**: only money paid
+out in a deposit that is paid and whose books agree is counted, a deposit is counted once per
+year, too few new givers roll the deposits into the next window, and by default a year gets at
+most one snapshot per calendar month.
 
-The ledger here is a narrow stand-in that obeys ``LedgerApi.breakdown``'s docstring exactly
-(the window ``(recorded_after, recorded_until]``, the local date in the church's zone, exact
-giver sets, only cells with something recorded), so a test can set each cell exactly. The
-same flow against the real ledger is the test at the end."""
+Everything runs on the real ledger (``LedgerApi.paid_breakdown``) with payouts written as
+reconcile writes them (``tests/integration/authz/books.py``)."""
 
 from __future__ import annotations
 
 import inspect
 import threading
-import uuid
-from collections.abc import Sequence
-from dataclasses import dataclass, field
-from datetime import datetime, timedelta
-from zoneinfo import ZoneInfo
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from psycopg import errors
 
-from giving.audit import AuditWriter, read_rows
+from giving.audit import read_rows
 from giving.authz import Totals
-from giving.contracts.authz import BreakdownCell, ChurchPolicy, Period, Role, TotalsApi
+from giving.contracts.authz import ChurchPolicy, Period, Role, TotalsApi, TotalsCadence
 from giving.contracts.reasons import AccessReason
-from giving.core.clock import FakeClock
 from giving.core.errors import InvalidInput, PermissionDenied
-from giving.core.ids import FundId, GiverId, TenantId
-from giving.core.money import SignedCents
 from giving.db import tenant_tx
-from giving.db.pool import Conn, Pool
-from tests.fixtures.factories import insert_fund, make_church
-from tests.fixtures.real_stack import RealStack, ready_church
-from tests.integration.audit.fakes import FakeSeal, FakeVault, church_user
+from tests.integration.audit.fakes import church_user
+from tests.integration.authz.books import ZONE, Books
 
-ZONE = "America/New_York"
+pytestmark = pytest.mark.db
+
 POLICY = ChurchPolicy()
 YEAR = 2026
 
 
-@dataclass
-class BreakdownLedger:
-    """``LedgerApi.breakdown`` and nothing else, exactly as its docstring says."""
-
-    recorded: list[tuple[GiverId, FundId, datetime, int]] = field(default_factory=list)
-
-    def record(self, giver: GiverId, fund: FundId, at: datetime, cents: int = 1_000) -> None:
-        self.recorded.append((giver, fund, at, cents))
-
-    def breakdown(
-        self,
-        conn: Conn,
-        *,
-        year: int,
-        zone: str,
-        recorded_after: datetime | None,
-        recorded_until: datetime,
-    ) -> Sequence[BreakdownCell]:
-        assert recorded_until.tzinfo is not None
-        local = ZoneInfo(zone)
-        cells: dict[tuple[FundId, int], tuple[int, set[GiverId]]] = {}
-        for giver, fund, at, cents in self.recorded:
-            if (recorded_after is not None and at <= recorded_after) or at > recorded_until:
-                continue
-            day = at.astimezone(local).date()
-            if day.year != year:
-                continue
-            net, who = cells.get((fund, day.month), (0, set()))
-            cells[(fund, day.month)] = (net + cents, who | {giver})
-        return [
-            BreakdownCell(fund_id=f, month=m, net_cents=SignedCents(n), giver_ids=frozenset(w))
-            for (f, m), (n, w) in sorted(cells.items(), key=str)
-        ]
-
-
-def totals(app_pool: Pool, ledger: BreakdownLedger) -> Totals:
-    return Totals(
-        pool=app_pool, ledger=ledger, audit=AuditWriter(seal=FakeSeal()), vault=FakeVault()
-    )
-
-
-def givers(n: int) -> list[GiverId]:
-    return [GiverId(uuid.uuid4()) for _ in range(n)]
-
-
-def church_with_funds(
-    app_pool: Pool, clock: FakeClock, n: int = 2
-) -> tuple[TenantId, list[FundId]]:
-    tid = make_church(app_pool, clock).tenant_id
-    with tenant_tx(app_pool, tid) as conn:
-        return tid, [insert_fund(conn, tid, clock) for _ in range(n)]
-
-
-def publish(app_pool: Pool, tid: TenantId, t: Totals, at: datetime, k: int = 3) -> int | None:
-    with tenant_tx(app_pool, tid) as conn:
-        return t.publish_snapshot(
-            conn, year=YEAR, policy=ChurchPolicy(small_group_threshold=k), zone=ZONE, at=at
-        )
-
-
 def figures(
-    app_pool: Pool, tid: TenantId, t: Totals, at: datetime
+    books: Books, year: int = YEAR
 ) -> dict[tuple[str | None, int | None, int | None], int | None]:
-    with tenant_tx(app_pool, tid) as conn:
-        view = t.view_totals(conn, church_user(tid, Role.LEADER), year=YEAR, policy=POLICY, at=at)
+    with tenant_tx(books.pool, books.tenant_id) as conn:
+        view = books.stack.totals.view_totals(
+            conn, church_user(books.tenant_id, Role.LEADER), year=year, policy=POLICY,
+            at=books.clock.now(),
+        )  # fmt: skip
     return {
-        (
-            None if c.fund_id is None else str(c.fund_id),
-            c.period.quarter,
-            c.period.month,
-        ): c.net_cents
+        (None if c.fund_id is None else str(c.fund_id), c.period.quarter, c.period.month):
+        c.net_cents
         for c in view.cells
-    }
+    }  # fmt: skip
+
+
+def counted(books: Books) -> list[tuple[str, int, int]]:
+    """Each payout counted, the year, and the seq of the snapshot that counted it."""
+    with tenant_tx(books.pool, books.tenant_id) as conn:
+        return [
+            (str(p), int(y), int(s))
+            for p, y, s in conn.execute(
+                "select t.payout_id, t.year, s.seq from totals_payouts t"
+                " join totals_snapshots s on s.id = t.snapshot_id order by s.seq, t.payout_id"
+            )
+        ]
 
 
 def test_a_screen_can_ask_for_a_year_and_nothing_else() -> None:
@@ -124,62 +70,67 @@ def test_a_screen_can_ask_for_a_year_and_nothing_else() -> None:
     assert not hasattr(giving.authz, "protect_totals")
 
 
-def test_totals_come_only_from_a_published_snapshot_and_the_viewing_is_logged_first(
-    app_pool: Pool, clock: FakeClock
+def test_totals_count_only_money_in_deposits_paid_and_agreed_and_the_viewing_is_logged_first(
+    books: Books,
 ) -> None:
-    tid, (building, missions) = church_with_funds(app_pool, clock)
-    ledger = BreakdownLedger()
-    t = totals(app_pool, ledger)
-    start = clock.now()  # 2026-12-01 12:00 UTC
-    leader = church_user(tid, Role.LEADER)
-    # Nothing published yet: an empty view, and the viewing is still logged.
-    with tenant_tx(app_pool, tid) as conn:
-        empty = t.view_totals(conn, leader, year=YEAR, policy=POLICY, at=start)
+    leader = church_user(books.tenant_id, Role.LEADER)
+    with tenant_tx(books.pool, books.tenant_id) as conn:
+        empty = books.stack.totals.view_totals(
+            conn, leader, year=YEAR, policy=POLICY, at=books.clock.now()
+        )
     assert (empty.snapshot_seq, empty.published_at, empty.cells) == (None, None, ())
-    for g in givers(3):
-        ledger.record(g, building, start + timedelta(minutes=1))
-    ledger.record(givers(1)[0], missions, start + timedelta(minutes=2))
-    at = start + timedelta(hours=1)
-    assert publish(app_pool, tid, t, at) == 1
-    # A gift recorded after the snapshot is not shown until the next one.
-    ledger.record(givers(1)[0], building, at + timedelta(minutes=1))
+    building = [books.gift(n) for n in range(3)]
+    missions = books.gift(3, fund=1)
+    unpaid = books.gift(4)  # never paid out: in no total
+    assert books.publish() is None  # nothing paid out yet
+    waiting = books.payout([*building, missions], status="in_transit")
+    assert books.publish() is None  # not yet in the bank
+    with tenant_tx(books.pool, books.tenant_id) as conn:
+        conn.execute("update payouts set processor_status = 'paid', reconcile_status ="
+                     " 'mismatch', mismatch_cents = 1 where id = %s", (waiting,))  # fmt: skip
+    assert books.publish() is None  # in the bank, but the books do not agree yet
+    with tenant_tx(books.pool, books.tenant_id) as conn:
+        conn.execute("update payouts set reconcile_status = 'matched', mismatch_cents = 0"
+                     " where id = %s", (waiting,))  # fmt: skip
+    at = books.clock.now()
+    assert books.publish(at=at) == 1
+    assert counted(books) == [(str(waiting), YEAR, 1)]
+    del unpaid
 
     class RenderError(Exception):
         pass
 
-    with pytest.raises(RenderError), tenant_tx(app_pool, tid) as conn:
-        view = t.view_totals(conn, leader, year=YEAR, policy=POLICY, at=at + timedelta(hours=1))
+    with pytest.raises(RenderError), tenant_tx(books.pool, books.tenant_id) as conn:
+        view = books.stack.totals.view_totals(
+            conn, leader, year=YEAR, policy=POLICY, at=books.clock.now()
+        )
         raise RenderError
     assert view.snapshot_seq == 1
     assert view.published_at == at
     shown = {(c.fund_id, c.period): c.net_cents for c in view.cells}
-    assert shown[(None, Period(YEAR))] == 4_000
-    assert shown[(missions, Period(YEAR))] is None  # one giver
-    # Any building figure of 3,000 would give missions away from the church's year.
-    assert shown[(building, Period(YEAR))] is None
-    assert shown[(building, Period(YEAR, 4, 12))] is None
-    assert shown[(building, Period(YEAR, 1, 1))] == 0  # nobody gave in January
+    assert shown[(None, Period(YEAR))] == 4_000  # the unpaid gift is in no total
+    assert shown[(books.funds[1], Period(YEAR))] is None  # one giver
+    assert shown[(books.funds[0], Period(YEAR))] is None  # else missions by difference
+    assert shown[(books.funds[0], Period(YEAR, 1, 1))] == 0  # nobody gave in January
     assert view.cells[0].fund_id is None  # the church's year first
-    with tenant_tx(app_pool, tid) as conn:
+    with tenant_tx(books.pool, books.tenant_id) as conn:
         logged = [(r.action, r.subject_kind, r.subject_id, r.data) for r in read_rows(conn)]
-    assert logged == [
-        ("view_totals", "totals", "2026", '{"snapshot_id":null,"year":2026}'),
-        ("view_totals", "totals", "2026", logged[1][3]),
-    ]
-    assert '"snapshot_id":"' in logged[1][3]
+    views = [entry for entry in logged if entry[0] == "view_totals"]
+    assert views[0] == ("view_totals", "totals", "2026", '{"snapshot_id":null,"year":2026}')
+    assert '"snapshot_id":"' in views[1][3]  # logged although the page then failed
 
 
 def test_only_those_the_church_allows_see_totals_and_each_refusal_is_logged(
-    app_pool: Pool, clock: FakeClock
+    books: Books,
 ) -> None:
-    tid, _ = church_with_funds(app_pool, clock, 1)
-    t = totals(app_pool, BreakdownLedger())
-    steward = church_user(tid, Role.STEWARD, code=AccessReason.GIVER_ASKED)
-    with pytest.raises(PermissionDenied), tenant_tx(app_pool, tid) as conn:
-        t.view_totals(conn, steward, year=YEAR, policy=POLICY, at=clock.now())
-    with pytest.raises(InvalidInput), tenant_tx(app_pool, tid) as conn:
-        t.view_totals(conn, church_user(tid, Role.LEADER), year=1999, policy=POLICY, at=clock.now())
-    with tenant_tx(app_pool, tid) as conn:
+    steward = church_user(books.tenant_id, Role.STEWARD, code=AccessReason.GIVER_ASKED)
+    totals = books.stack.totals
+    with pytest.raises(PermissionDenied), tenant_tx(books.pool, books.tenant_id) as conn:
+        totals.view_totals(conn, steward, year=YEAR, policy=POLICY, at=books.clock.now())
+    with pytest.raises(InvalidInput), tenant_tx(books.pool, books.tenant_id) as conn:
+        totals.view_totals(conn, church_user(books.tenant_id, Role.LEADER), year=1999,
+                           policy=POLICY, at=books.clock.now())  # fmt: skip
+    with tenant_tx(books.pool, books.tenant_id) as conn:
         assert [(r.action, r.subject_kind, r.subject_id, r.data) for r in read_rows(conn)] == [
             (
                 "access.denied",
@@ -190,72 +141,100 @@ def test_only_those_the_church_allows_see_totals_and_each_refusal_is_logged(
         ]
 
 
-def test_a_snapshot_waits_for_enough_new_givers_and_one_more_gift_is_never_shown_alone(
-    app_pool: Pool, clock: FakeClock
+def test_a_window_is_whole_deposits_and_too_few_new_givers_roll_into_the_next(
+    books: Books,
 ) -> None:
-    """Review F1 (E2): month to date read on day 10 and on day 11 gave one gift by
-    subtraction. Now one more gift publishes nothing; three more publish a new snapshot, and
-    a cell changed by fewer than three is hidden from then on."""
-    tid, (building, missions) = church_with_funds(app_pool, clock)
-    ledger = BreakdownLedger()
-    t = totals(app_pool, ledger)
-    at = clock.now()
-    for g in givers(3):
-        ledger.record(g, building, at + timedelta(minutes=1))
-        ledger.record(g, missions, at + timedelta(minutes=1))
-    assert publish(app_pool, tid, t, at + timedelta(hours=1)) == 1
-    first = figures(app_pool, tid, t, at + timedelta(hours=1))
-    lone = givers(1)[0]
-    ledger.record(lone, building, at + timedelta(hours=2), cents=777)
-    assert publish(app_pool, tid, t, at + timedelta(hours=3)) is None
-    assert publish(app_pool, tid, t, at + timedelta(hours=1)) is None  # not after the last
-    assert figures(app_pool, tid, t, at + timedelta(hours=3)) == first
-    for g in givers(2):
-        ledger.record(g, missions, at + timedelta(hours=4))
-    assert publish(app_pool, tid, t, at + timedelta(hours=5)) == 2
-    second = figures(app_pool, tid, t, at + timedelta(hours=5))
-    assert second[(None, None, None)] == first[(None, None, None)] + 777 + 2_000
-    # building changed by one giver in the window: hidden, so 777 is never on its own
-    assert second[(str(building), 4, 12)] is None
-    assert first[(str(building), 4, 12)] == 3_000
+    """Review F1 (E2): one more gift never moves a figure alone. A deposit from one new giver
+    publishes nothing; it rolls into the next window, which then counts it with the next
+    deposits (each deposit counted once); a cell changed by fewer than three is hidden."""
+    first = books.payout([books.gift(n) for n in range(3)] + [books.gift(n, 1) for n in range(3)])
+    assert books.publish() == 1
+    before = figures(books)
+    lone = books.payout([books.gift(9, cents=1_000)])
+    assert books.publish() is None
+    assert figures(books) == before
+    two = books.payout([books.gift(n, 1) for n in (10, 11)])
+    assert books.publish() == 2
+    after = figures(books)
+    assert after[(None, None, None)] == before[(None, None, None)] + 3_000
+    assert after[(str(books.funds[0]), 4, 12)] is None  # one giver changed it in the window
+    assert before[(str(books.funds[0]), 4, 12)] == 3_000
+    assert counted(books) == sorted(
+        [(str(first), YEAR, 1)] + [(str(p), YEAR, 2) for p in (lone, two)],
+        key=lambda row: (row[2], row[0]),
+    )
+    assert books.publish() is None  # nothing new: no empty window
 
 
-def test_the_churchs_threshold_is_the_one_used(app_pool: Pool, clock: FakeClock) -> None:
+def test_by_default_a_year_gets_at_most_one_snapshot_a_month(books: Books) -> None:
+    books.clock.set(datetime(2026, 12, 3, 17, tzinfo=UTC))
+    books.payout([books.gift(n) for n in range(3)])
+    assert books.publish(cadence=TotalsCadence.MONTHLY) == 1
+    books.payout([books.gift(n) for n in range(3, 6)])
+    late = [books.gift(n) for n in range(6, 9)]  # paid out in January
+    assert books.publish(cadence=TotalsCadence.MONTHLY) is None  # same month
+    # The last minute of December in the church's zone (January in UTC): still waits.
+    assert books.publish(cadence=TotalsCadence.MONTHLY, year=2026,
+                         at=datetime(2027, 1, 1, 4, 59, tzinfo=UTC)) is None  # fmt: skip
+    assert books.publish(cadence=TotalsCadence.MONTHLY, year=2026,
+                         at=datetime(2027, 1, 1, 5, 0, tzinfo=UTC)) == 2  # fmt: skip
+    # Per deposit, the church may publish again at once (a change needing two officers).
+    books.clock.set(datetime(2027, 1, 2, 17, tzinfo=UTC))
+    books.payout(late)
+    assert books.publish(cadence=TotalsCadence.MONTHLY, year=2026) is None
+    assert books.publish(cadence=TotalsCadence.PER_DEPOSIT, year=2026) == 3
+
+
+def test_a_deposit_holding_two_years_is_counted_in_each(books: Books) -> None:
+    books.clock.set(datetime(2026, 12, 31, 16, tzinfo=UTC))
+    december = [books.gift(n) for n in range(3)]
+    books.clock.set(datetime(2027, 1, 1, 16, tzinfo=UTC))
+    january = [books.gift(n) for n in range(3, 6)]
+    both = books.payout([*december, *january])
+    assert books.publish(year=2026) == 1
+    assert books.publish(year=2027) == 1
+    assert sorted(counted(books)) == [(str(both), 2026, 1), (str(both), 2027, 1)]
+    assert figures(books, 2026)[(None, None, None)] == 3_000
+    assert figures(books, 2027)[(None, None, None)] == 3_000
+
+
+def test_refunds_on_a_deposit_are_counted_with_it(books: Books) -> None:
+    gifts = [books.gift(n) for n in range(3)]
+    refunds = tuple(books.refund(g) for g in gifts)
+    books.payout(gifts, refunds)
+    assert books.publish() == 1
+    assert figures(books)[(None, None, None)] == 3 * (1_000 - 300)
+
+
+def test_the_churchs_threshold_is_the_one_used(books: Books) -> None:
     """Review F15 (M12): four givers are hidden when the church asks for five."""
-    tid, (building, missions) = church_with_funds(app_pool, clock)
-    ledger = BreakdownLedger()
-    t = totals(app_pool, ledger)
-    at = clock.now()
-    for g in givers(4):
-        ledger.record(g, building, at)
-    for g in givers(4):
-        ledger.record(g, missions, at)
-    assert publish(app_pool, tid, t, at + timedelta(hours=1), k=5) == 1
-    shown = figures(app_pool, tid, t, at + timedelta(hours=1))
-    assert shown[(str(building), None, None)] is None
-    assert shown[(str(missions), None, None)] is None
+    books.payout([books.gift(n) for n in range(4)] + [books.gift(n, 1) for n in range(4, 8)])
+    assert books.publish(k=5) == 1
+    shown = figures(books)
+    assert shown[(str(books.funds[0]), None, None)] is None
+    assert shown[(str(books.funds[1]), None, None)] is None
     assert shown[(None, None, None)] == 8_000
 
 
-def test_two_publishers_at_once_publish_one_snapshot(app_pool: Pool, clock: FakeClock) -> None:
-    """``LockName.TOTALS_SNAPSHOT``: the second waits, then sees the first's watermark."""
-    tid, (building, _) = church_with_funds(app_pool, clock)
-    ledger = BreakdownLedger()
-    t = totals(app_pool, ledger)
-    at = clock.now()
-    for g in givers(3):
-        ledger.record(g, building, at)
+def test_two_publishers_at_once_publish_one_snapshot(books: Books) -> None:
+    """``LockName.TOTALS_SNAPSHOT``: the second waits, then sees the deposits counted."""
+    books.payout([books.gift(n) for n in range(3)])
     both_inside = threading.Barrier(2, timeout=10)
     results: list[int | Exception | None] = []
+    policy = ChurchPolicy(totals_cadence=TotalsCadence.PER_DEPOSIT)
 
     def run() -> None:
         try:
-            with tenant_tx(app_pool, tid) as conn:
+            with tenant_tx(books.pool, books.tenant_id) as conn:
                 conn.execute("select 1")
                 both_inside.wait()
                 results.append(
-                    t.publish_snapshot(
-                        conn, year=YEAR, policy=POLICY, zone=ZONE, at=at + timedelta(hours=1)
+                    books.stack.totals.publish_snapshot(
+                        conn,
+                        year=YEAR,
+                        policy=policy,
+                        zone=ZONE,
+                        at=books.clock.now() + timedelta(hours=1),
                     )
                 )
         except errors.UniqueViolation as exc:
@@ -269,25 +248,16 @@ def test_two_publishers_at_once_publish_one_snapshot(app_pool: Pool, clock: Fake
     assert sorted(results, key=str) == [1, None]
 
 
-def test_snapshots_cannot_be_changed_by_the_program(app_pool: Pool, clock: FakeClock) -> None:
-    tid, (building, _) = church_with_funds(app_pool, clock)
-    ledger = BreakdownLedger()
-    for g in givers(3):
-        ledger.record(g, building, clock.now())
-    assert publish(app_pool, tid, totals(app_pool, ledger), clock.now() + timedelta(hours=1)) == 1
-    with pytest.raises(errors.InsufficientPrivilege), tenant_tx(app_pool, tid) as conn:
-        conn.execute("update totals_snapshot_cells set net_cents = 1 where hidden = false")
-
-
-def test_published_totals_from_the_real_ledger(real_stack: RealStack) -> None:
-    church = ready_church(real_stack)
-    t = Totals(
-        pool=real_stack.pool,
-        ledger=real_stack.ledger,
-        audit=real_stack.audit,
-        vault=real_stack.vault,
-    )
-    at = real_stack.clock.now()
-    with tenant_tx(real_stack.pool, church.tenant_id) as conn:
-        seq = t.publish_snapshot(conn, year=YEAR, policy=POLICY, zone=ZONE, at=at)
-    assert seq is None  # no gifts yet: nothing to publish
+def test_snapshots_and_what_they_counted_cannot_be_changed_by_the_program(books: Books) -> None:
+    books.payout([books.gift(n) for n in range(3)])
+    assert books.publish() == 1
+    for sql in (
+        "update totals_snapshot_cells set net_cents = 1 where hidden = false",
+        "update totals_payouts set year = 2027",
+        "delete from totals_payouts",
+    ):
+        with (
+            pytest.raises(errors.InsufficientPrivilege),
+            tenant_tx(books.pool, books.tenant_id) as conn,
+        ):
+            conn.execute(sql)

@@ -27,6 +27,7 @@ from giving.contracts.vault import Sealed, SealPurpose
 from giving.core.ids import FundId, TenantId, UserId
 from giving.db import tenant_tx
 from giving.ops.compose import Services, rotation_lists
+from giving.ops.jobs import publish_totals
 from giving.ops.settings import Settings, load_settings
 from giving.vault import LocalKeyVault, open_sealed
 from giving.web.app import create_app
@@ -192,17 +193,7 @@ class Site:
     def publish_totals(self) -> None:
         """What the daily totals job does (``ops.jobs.publish_totals``): publish a snapshot
         of the year, then decide how each deposit now ready is shown (follow-ups item 1)."""
-        with self.tx() as conn:
-            settings = self.stack.tenancy.get_settings(conn)
-            self.stack.totals.publish_snapshot(
-                conn, year=self.now().year, policy=settings.policy,
-                zone=settings.time_zone, at=self.now(),
-            )  # fmt: skip
-        with self.tx() as conn:
-            settings = self.stack.tenancy.get_settings(conn)
-            self.stack.deposits.decide_splits(
-                conn, policy=settings.policy, zone=settings.time_zone, at=self.now()
-            )
+        publish_totals(services_of(self.stack), self.church.tenant_id, self.now())
 
     # --- Signing in --------------------------------------------------------------------
 

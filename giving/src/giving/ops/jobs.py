@@ -219,14 +219,17 @@ def purge_global_buckets(s: Services, now: datetime) -> None:
 
 
 def publish_totals(s: Services, tenant_id: TenantId, now: datetime) -> None:
-    """A totals snapshot of the church's year in progress (decision 12); published only when
-    enough new givers have given since the last (P10's own rule)."""
+    """A totals snapshot of the church's year in progress and of the year before (decision
+    12; fix-round-2 C1: a snapshot counts only money paid out in pulled deposits, so the
+    last deposits of December arrive in January); each published only when the church's
+    cadence allows and enough new givers are in the new deposits (P10's own rule)."""
     with tenant_tx(s.pool, tenant_id) as conn:
         settings = s.tenancy.get_settings(conn)
         year = local_date(now, settings.time_zone).year
-        s.totals.publish_snapshot(
-            conn, year=year, policy=settings.policy, zone=settings.time_zone, at=now
-        )
+        for which in (year - 1, year):
+            s.totals.publish_snapshot(
+                conn, year=which, policy=settings.policy, zone=settings.time_zone, at=now
+            )
     decide_deposit_splits(s, tenant_id, now)
 
 
@@ -301,7 +304,7 @@ JOBS: Final[tuple[Job, ...]] = (
         "delete expired links, sessions and rate counters",
         service_step=purge_global_buckets),
     Job("totals", _DAY, Churches.EVER_ACTIVE, publish_totals,
-        "publish the totals snapshot of the year in progress"),
+        "publish the totals snapshots (deposits already pulled; this year and last)"),
     Job("audit_chain", _DAY, Churches.ALL, verify_audit_chain,
         "re-check each church's audit chain"),
     Job("audit_digests", _DAY, Churches.EVER_ACTIVE, audit_digests,

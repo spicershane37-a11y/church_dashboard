@@ -248,6 +248,20 @@ UNKNOWN_ATTEMPTS: Final = (
     " status = 'unknown' order by started_at, id limit %s"
 )
 
+# Fix-round-2 C2: not_sent attempts the resolver closed (their gift's move to failed says
+# outcome_never_confirmed through them) whose gift is still failed.
+NEVER_CONFIRMED_ATTEMPTS: Final = (
+    "select a.id, a.gift_id, a.attempt_no, a.kind, a.provider_account_id, a.amount_cents,"
+    " a.idempotency_key, a.status, a.checkout_ref, a.payment_ref, a.failure_code,"
+    " a.started_at, a.finished_at, a.next_check_at, a.check_count, a.needs_person"
+    " from gift_attempts a join gifts g on g.tenant_id = a.tenant_id and g.id = a.gift_id"
+    " where a.status = 'not_sent' and g.status = 'failed' and a.started_at > %s"
+    " and exists (select 1 from gift_events e where e.tenant_id = a.tenant_id"
+    " and e.gift_id = a.gift_id and e.attempt_id = a.id"
+    " and e.reason_code = 'outcome_never_confirmed')"
+    " order by a.started_at, a.id limit %s"
+)
+
 UNKNOWN_ATTEMPTS_DUE: Final = (
     "select id, gift_id, attempt_no, kind, provider_account_id, amount_cents,"
     " idempotency_key, status, checkout_ref, payment_ref, failure_code, started_at,"
@@ -413,6 +427,33 @@ select fund_id, extract(month from at at time zone %(zone)s)::integer as month, 
 from recorded
 group by fund_id, month, giver_id
 order by fund_id, month, giver_id
+"""
+
+# The standard breakdown of the money paid out in given payouts (fix-round-2 C1;
+# contracts.ledger.paid_breakdown): a gift by its charge line on the payout (dated by its
+# move to succeeded), a correction by its line (dated when recorded). One row per payout,
+# fund, month and giver.
+PAID_BREAKDOWN: Final = """
+with paid as (
+  select l.payout_id, g.fund_id, g.giver_id, e.occurred_at as at, g.total_cents as amount
+  from payout_lines l
+  join gifts g on g.tenant_id = l.tenant_id and g.id = l.gift_id
+  join gift_events e on e.tenant_id = g.tenant_id and e.gift_id = g.id
+                    and e.to_status = 'succeeded'
+  where l.payout_id = any(%(payouts)s) and l.category = 'charge'
+  union all
+  select l.payout_id, g.fund_id, g.giver_id, a.recorded_at as at, a.amount_cents as amount
+  from payout_lines l
+  join adjustments a on a.tenant_id = l.tenant_id and a.id = l.adjustment_id
+  join gifts g on g.tenant_id = a.tenant_id and g.id = a.gift_id
+  where l.payout_id = any(%(payouts)s)
+)
+select payout_id, fund_id, extract(month from at at time zone %(zone)s)::integer as month,
+       giver_id, sum(amount)::bigint
+from paid
+where at >= %(year_start)s and at < %(year_end)s
+group by payout_id, fund_id, month, giver_id
+order by payout_id, fund_id, month, giver_id
 """
 
 # Gifts not yet settled that could still be dated in a year (decision 11). The money of an

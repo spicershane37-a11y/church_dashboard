@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 {% block content %}
-<p>These totals come from the latest published figures for {{ view.year }}. A figure from fewer than {{ threshold }} givers is hidden, so nobody can be picked out.</p>
+<p>These totals come from the latest published figures for {{ view.year }}. They count only money already paid into the church's bank, and are brought up to date once a month unless the church chose after each deposit. A figure from fewer than {{ threshold }} givers is hidden, so nobody can be picked out.</p>
 {% if view.snapshot_seq is none %}
 <p>No figures have been published for {{ view.year }} yet.</p>
 {% else %}

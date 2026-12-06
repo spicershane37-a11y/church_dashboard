@@ -11,10 +11,10 @@ from giving.contracts.ledger import AdjustmentKind, AttemptKind, FundStatus, Gif
 from giving.contracts.reasons import GiftEventReason
 from giving.core.clock import FakeClock
 from giving.core.errors import Conflict, InvalidInput, NotFound
-from giving.core.ids import FundId, GiftId, GiverId, new_uuid
+from giving.core.ids import FundId, GiftId, GiverId, PayoutId, new_uuid
 from giving.core.money import Cents, SignedCents
 from giving.db.pool import Conn, Pool
-from tests.fixtures.factories import insert_giver, insert_schedule
+from tests.fixtures.factories import fake_ref, insert_giver, insert_payout, insert_schedule
 from tests.integration.ledger.support import ZONE, World, card_payment, make_world
 
 
@@ -350,6 +350,62 @@ def test_a_breakdown_needs_a_year_a_zone_and_a_window(world: World) -> None:
             conn, year=2026, zone=ZONE, recorded_after=now - timedelta(days=1), recorded_until=now
         )
     assert list(empty) == []
+
+
+def _payout(world: World, conn: Conn, lines: list[tuple[str, GiftId | None, object]]) -> PayoutId:
+    """A pulled payout whose lines name gifts (``charge``) or corrections, as reconcile
+    writes them."""
+    payout = PayoutId(insert_payout(conn, world.tenant_id, world.clock,  # type: ignore[arg-type]
+                                    arrival=date(2026, 12, 20)))  # fmt: skip
+    for category, gift, adjustment in lines:
+        conn.execute(
+            "insert into payout_lines (tenant_id, payout_id, processor_ref, category,"
+            " gross_cents, fee_cents, net_cents, gift_id, adjustment_id, created_at)"
+            " values (%s, %s, %s, %s, 0, 0, 0, %s, %s, %s)",
+            (world.tenant_id, payout, fake_ref("txn"), category, gift, adjustment,
+             world.clock.now()),
+        )  # fmt: skip
+    return payout
+
+
+def test_the_paid_breakdown_counts_only_what_each_payout_holds(world: World) -> None:
+    """Fix-round-2 C1 (``LedgerApi.paid_breakdown``): a gift by its charge line, a
+    correction by its own line, each dated as the breakdown dates it, payout by payout; a
+    gift on no payout, a payout of another year and a line that only names a gift without
+    being its charge count nothing."""
+    with world.tx() as conn:
+        someone = insert_giver(conn, world.tenant_id, world.clock)
+        me = world.giver_id
+        first = give(world, conn, 1000, utc(2))
+        second = give(world, conn, 2000, utc(3), giver=someone)
+        late = give(world, conn, 50, utc(1, hour=4), giver=someone)  # 30 November locally
+        give(world, conn, 700, utc(4))  # never paid out
+        next_year = give(world, conn, 6000, datetime(2027, 1, 1, 6, tzinfo=UTC))
+        refund(world, conn, first, 100, utc(5), "re_FAKE_p1")
+        ((adjustment,),) = conn.execute("select id from adjustments").fetchall()
+        one = _payout(world, conn, [("charge", first, None), ("charge", late, None),
+                                     ("refund", None, adjustment)])  # fmt: skip
+        two = _payout(world, conn, [("charge", second, None), ("other", first, None)])
+        three = _payout(world, conn, [("charge", next_year, None)])
+        found = world.ledger.paid_breakdown(conn, year=2026, zone=ZONE,
+                                            payout_ids=[one, two, three])  # fmt: skip
+        only_two = world.ledger.paid_breakdown(conn, year=2026, zone=ZONE, payout_ids=[two])
+        in_2027 = world.ledger.paid_breakdown(conn, year=2027, zone=ZONE, payout_ids=[one, three])
+        with pytest.raises(InvalidInput):
+            world.ledger.paid_breakdown(conn, year=0, zone=ZONE, payout_ids=[one])
+
+    def shown(cells: object) -> dict[tuple[FundId, int], tuple[int, frozenset[GiverId]]]:
+        return {(c.fund_id, c.month): (c.net_cents, c.giver_ids) for c in cells}  # type: ignore[attr-defined]
+
+    assert set(found) == {one, two}
+    assert shown(found[one]) == {
+        (world.fund_id, 12): (1000 - 100, frozenset({me})),
+        (world.fund_id, 11): (50, frozenset({someone})),
+    }
+    assert shown(found[two]) == {(world.fund_id, 12): (2000, frozenset({someone}))}
+    assert set(only_two) == {two}
+    assert set(in_2027) == {three}
+    assert shown(in_2027[three]) == {(world.fund_id, 1): (6000, frozenset({me}))}
 
 
 # --- Unsettled gifts hold a statement back (decision 11) ---------------------------------------

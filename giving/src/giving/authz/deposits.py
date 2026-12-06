@@ -21,8 +21,10 @@ and 2; the follow-ups note gives worked examples).
 
 **The rule as built** (``plan_splits``; *k* is ``policy.small_group_threshold``). The
 gifts and corrections the ledger has recorded are *entries*; each lies in one *cell*: the
-published window it was recorded in (between two snapshots' watermarks) and its month in the
-church's zone. A window is *settled* once every entry recorded in it is on a pulled payout.
+published window that counted the payout holding it (a totals snapshot's window is a set of
+whole pulled payouts, fix-round-2 C1, so no deposit straddles two windows) and its month in
+the church's zone. A window is *settled* once every entry in it is on a pulled payout, which
+it now always is (kept as a check).
 Each deposit's split is decided **once** and stored (``deposit_splits``, migration 0006;
 sticky both ways), and only when it is *ready*: the payout is ``paid``, every charge and
 correction line on it is one of the ledger's entries, and every such entry lies in a
@@ -372,7 +374,14 @@ _LINES = (
     " where not exists (select 1 from deposit_splits s where s.payout_id = l.payout_id)"
     " order by l.payout_id, l.id"
 )
-_WATERMARKS = "select year, seq, watermark_at from totals_snapshots order by year, seq"
+_COUNTED = (
+    "select t.payout_id, t.year, s.seq from totals_payouts t"
+    " join totals_snapshots s on s.id = t.snapshot_id"
+)
+_PAID_IN = (
+    "select payout_id, category, gift_id::text, adjustment_id::text from payout_lines"
+    " where gift_id is not null or adjustment_id is not null"
+)
 _DECIDED = "select payout_id, split from deposit_splits"
 _DECIDE = (
     "insert into deposit_splits (tenant_id, payout_id, split, threshold, decided_at)"
@@ -384,20 +393,29 @@ _PAYOUT = "select arrival_date, amount_cents, reconcile_status from payouts wher
 
 def read_entries(conn: Conn, zone: str) -> tuple[list[Entry], dict[str, str]]:
     """Every ledger entry with its cell; and, for each, the gift or adjustment it is (so a
-    payout line can find it: ``g:<gift>`` for a gift's success, ``a:<adjustment>``)."""
-    marks: dict[int, list[tuple[int, datetime]]] = defaultdict(list)
-    for year, seq, watermark in conn.execute(_WATERMARKS):
-        marks[int(year)].append((int(seq), watermark))
+    payout line can find it: ``g:<gift>`` for a gift's success, ``a:<adjustment>``). An
+    entry's cell is the totals snapshot that counted the payout holding it, for the year it
+    was recorded in (``totals_payouts``, fix-round-2 C1), and its month; ``None`` while no
+    published snapshot counted it (not paid out, or not yet published)."""
+    counted = {(PayoutId(p), int(year)): int(seq) for p, year, seq in conn.execute(_COUNTED)}
+    paid_in: dict[str, PayoutId] = {}
+    for payout_id, category, gift_id, adjustment_id in conn.execute(_PAID_IN):
+        if _C(category) is _C.CHARGE and gift_id is not None:
+            paid_in[f"g:{gift_id}"] = PayoutId(payout_id)
+        elif adjustment_id is not None:
+            paid_in[f"a:{adjustment_id}"] = PayoutId(payout_id)
     local = clock_zone(zone)
     entries: list[Entry] = []
     owners: dict[str, str] = {}
     for key, giver, fund, at, correction, owner in conn.execute(_ENTRIES):
         when = at.astimezone(local)
-        seq = next((s for s, mark in marks[when.year] if at <= mark), None)
+        mine = ("a:" if correction else "g:") + str(owner)
+        payout = paid_in.get(mine)
+        seq = None if payout is None else counted.get((payout, when.year))
         cell = None if seq is None else (when.year, seq, when.month)
         entries.append(Entry(str(key), GiverId(giver), FundId(fund), cell, bool(correction)))
         # A gift succeeds once (contracts.ledger.GIFT_TRANSITIONS: nothing leaves succeeded).
-        owners[("a:" if correction else "g:") + str(owner)] = str(key)
+        owners[mine] = str(key)
     return entries, owners
 
 

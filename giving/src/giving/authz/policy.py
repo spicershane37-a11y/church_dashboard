@@ -10,7 +10,9 @@ grants roles. ``check_policy_change(old, new, by=, second=)`` is the check P01's
 * a change that gives any role an action in ``SENSITIVE_ACTIONS`` it did not effectively hold
   (opening a giver's record, re-sending a statement, deposit lines, the church export, the
   audit export with its giver ids, or granting roles), counting the reviewer role as holding
-  nothing while it is off; or that lowers the small-group threshold, needs a **second
+  nothing while it is off; or that lowers the small-group threshold; or that makes totals
+  snapshots more frequent (``totals_cadence`` from monthly to per deposit, fix-round-2 C1),
+  needs a **second
   officer**: a different church user of the same church holding ``officer`` who has just
   confirmed a fresh code (``second``). Without one it is refused (``PermissionDenied``);
 * every change is reported (``PolicyChange.changed``) so the caller can record it and tell
@@ -23,7 +25,14 @@ from dataclasses import dataclass
 from typing import Final
 
 from giving.authz.decide import IDENTITY_ACTIONS
-from giving.contracts.authz import Action, ChurchPolicy, Principal, PrincipalKind, Role
+from giving.contracts.authz import (
+    Action,
+    ChurchPolicy,
+    Principal,
+    PrincipalKind,
+    Role,
+    TotalsCadence,
+)
 from giving.core.errors import PermissionDenied
 
 SENSITIVE_ACTIONS: Final[frozenset[Action]] = IDENTITY_ACTIONS | {
@@ -33,18 +42,27 @@ SENSITIVE_ACTIONS: Final[frozenset[Action]] = IDENTITY_ACTIONS | {
 """Actions that show who gave, or let someone grant roles."""
 
 
+_CADENCE_ORDER: Final[dict[TotalsCadence, int]] = {
+    TotalsCadence.MONTHLY: 0,
+    TotalsCadence.PER_DEPOSIT: 1,
+}
+"""How often each cadence publishes, least first."""
+
+
 @dataclass(frozen=True, slots=True)
 class PolicyChange:
     """What a policy change does. ``widened``: each (role, action) newly held among
-    ``SENSITIVE_ACTIONS``; ``threshold_lowered``: the small-group threshold went down."""
+    ``SENSITIVE_ACTIONS``; ``threshold_lowered``: the small-group threshold went down;
+    ``cadence_quickened``: totals snapshots may now be published more often."""
 
     changed: bool
     widened: frozenset[tuple[Role, Action]]
     threshold_lowered: bool
+    cadence_quickened: bool = False
 
     @property
     def needs_second_officer(self) -> bool:
-        return bool(self.widened) or self.threshold_lowered
+        return bool(self.widened) or self.threshold_lowered or self.cadence_quickened
 
 
 def _holds(policy: ChurchPolicy, role: Role) -> frozenset[Action]:
@@ -77,6 +95,7 @@ def describe_policy_change(old: ChurchPolicy, new: ChurchPolicy) -> PolicyChange
         changed=old.to_json() != new.to_json(),
         widened=widened,
         threshold_lowered=new.small_group_threshold < old.small_group_threshold,
+        cadence_quickened=_CADENCE_ORDER[new.totals_cadence] > _CADENCE_ORDER[old.totals_cadence],
     )
 
 

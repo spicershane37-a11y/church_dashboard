@@ -29,7 +29,7 @@ from fastapi.responses import Response
 
 from giving.authz import describe_policy_change
 from giving.contracts.audit import SubjectRef
-from giving.contracts.authz import Action, ChurchPolicy, ResourceKind, Role
+from giving.contracts.authz import Action, ChurchPolicy, ResourceKind, Role, TotalsCadence
 from giving.contracts.settings import ChurchProfile, Limits
 from giving.contracts.states import ProcessorName, ProviderMode, TenantStatus
 from giving.core.errors import Conflict, InvalidInput, NotFound, PermissionDenied
@@ -147,12 +147,18 @@ def _policy(current: ChurchPolicy, form: Form) -> ChurchPolicy:
         else:
             held.discard(Action.EXPORT_CHURCH_DATA)
         widen[role] = frozenset(held)
+    asked = form.get("cadence")
+    try:
+        cadence = TotalsCadence(asked) if asked else current.totals_cadence
+    except ValueError as exc:
+        raise InvalidInput("no such cadence") from exc
     return replace(
         current,
         widen={role: actions for role, actions in widen.items() if actions},
         small_group_threshold=threshold,
         signoffs_required=signoffs,
         reviewer_enabled=form.get("reviewer") == "yes",
+        totals_cadence=cadence,
     )
 
 
@@ -173,6 +179,8 @@ def _describe(before: ChurchPolicy, after: ChurchPolicy) -> list[str]:
 def _value(value: object) -> str:
     if isinstance(value, bool):
         return "yes" if value else "no"
+    if isinstance(value, TotalsCadence):
+        return wording.CADENCE_WORDS[value.value]
     return str(value)
 
 

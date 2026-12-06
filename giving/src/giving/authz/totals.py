@@ -2,12 +2,12 @@
 """Totals by fund and period, small groups hidden: ``contracts.authz.TotalsApi``
 (decision 12, ADR 0035; review authz F1, F3, F13, F15).
 
-**What is shown.** One standard breakdown per church and year, read from the ledger
-(``LedgerApi.breakdown``): net cents by fund and calendar month in the church's zone, counted
-by the date each gift or correction was **recorded**. Screens never see live figures: they
-see the latest **published snapshot** (``totals_snapshots``, ``totals_snapshot_cells``). There
-is no parameter for a date range, a tree, a root or a figure series: ``view_totals`` takes a
-year.
+**What is shown.** One standard breakdown per church and year: net cents by fund and
+calendar month in the church's zone, counted by the date each gift or correction was
+**recorded**, but only for money **paid out in a deposit already pulled** (fix-round-2 C1;
+``LedgerApi.paid_breakdown``). Screens never see live figures: they see the latest
+**published snapshot** (``totals_snapshots``, ``totals_snapshot_cells``). There is no
+parameter for a date range, a tree, a root or a figure series: ``view_totals`` takes a year.
 
 **The shape is one tree**, the same in every snapshot::
 
@@ -21,16 +21,26 @@ funds together is shown for the year only: all funds by month as well would add 
 hierarchy over the same gifts, and figures from two hierarchies together are no longer a
 tree (the region argument below would not hold).
 
-**When a snapshot is published** (``publish_snapshot``, a daily job): only when at least
-``k`` (``policy.small_group_threshold``) distinct givers have something recorded since the
-previous snapshot's watermark (exact count), so the all-funds year figure moves only by the
-giving of at least ``k`` people.
+**When a snapshot is published** (``publish_snapshot``, the daily totals job, for the year
+in progress and the one before). Its **window is a set of whole payouts**: every pulled
+payout that is ``paid`` and ``matched`` (every line on it explained by the books) and not
+yet counted for this year (``totals_payouts``, migration 0007). So the boundaries of the
+windows always fall between deposits, no deposit straddles two windows, and money not yet
+paid out (or paid out in a deposit the books cannot yet explain) is in no total. A snapshot
+is published only when
+
+* the church's cadence allows it (``policy.totals_cadence``): ``monthly`` (the default), only
+  in a later calendar month of the church's zone than the year's last snapshot;
+  ``per_deposit``, whenever the job runs (moving to it needs a second officer); and
+* at least ``k`` (``policy.small_group_threshold``) distinct givers have money in the new
+  payouts (exact count), so the all-funds year figure moves only by the giving of at least
+  ``k`` people. Otherwise nothing is published and those payouts roll into the next window.
 
 **Which cells are shown.** A cell is shown in snapshot ``n`` only if
 
 1. the snapshot's own tree (cumulative to its watermark) passes the region rule below;
-2. the change tree (what was recorded in the window since snapshot ``n-1``, with the exact
-   set of givers who changed each cell) passes the same rule; an unchanged cell has no
+2. the change tree (the money of the window's payouts, with the exact set of givers who
+   changed each cell) passes the same rule; an unchanged cell has no
    givers in the window and counts as safe;
 3. it was shown in snapshot ``n-1`` of the same year (once hidden, hidden until the year
    ends). A fund that had nothing recorded before had no cells then: its cells count as
@@ -60,7 +70,8 @@ independent oracle over every combination and every group.
 What this does **not** cover: figures shown anywhere else (deposits by fund, statements,
 the processor's own dashboard), knowledge from outside the program (a giver telling others
 what they gave), and the timing of publication itself. See
-``docs/build-notes/fix-authz-audit.md``.
+``docs/build-notes/fix-authz-audit.md``; for the totals and the deposits together (the
+deposits oracle), ``docs/build-notes/fix-round-2.md``.
 """
 
 from __future__ import annotations
@@ -85,12 +96,15 @@ from giving.contracts.authz import (
     Principal,
     Resource,
     ResourceKind,
+    TotalsCadence,
     TotalsCell,
     TotalsView,
     require_decision_for,
 )
 from giving.contracts.scheduler import ADVISORY_XACT_LOCK, LockName, lock_text
-from giving.core.ids import FundId, GiverId
+from giving.core.clock import local_date
+from giving.core.ids import FundId, GiverId, PayoutId
+from giving.core.money import SignedCents
 
 if TYPE_CHECKING:
     from giving.contracts.ledger import LedgerApi
@@ -241,6 +255,16 @@ _NEW_SNAPSHOT = (
     "insert into totals_snapshots (tenant_id, year, seq, watermark_at, published_at)"
     " values (%s, %s, %s, %s, %s) returning id"
 )
+_COUNTED = "select payout_id from totals_payouts where year = %s order by payout_id"
+_CANDIDATES = (
+    "select p.id from payouts p where p.processor_status = 'paid'"
+    " and p.reconcile_status = 'matched'"
+    " and not exists (select 1 from totals_payouts t where t.payout_id = p.id and t.year = %s)"
+    " order by p.id"
+)
+_COUNT_PAYOUT = (
+    "insert into totals_payouts (tenant_id, snapshot_id, payout_id, year) values (%s, %s, %s, %s)"
+)
 _NEW_CELL = (
     "insert into totals_snapshot_cells"
     " (tenant_id, snapshot_id, fund_id, quarter, month, hidden, net_cents)"
@@ -333,29 +357,30 @@ class Totals:
         conn.execute(ADVISORY_XACT_LOCK, (lock_text(LockName.TOTALS_SNAPSHOT, tenant_id),))
         latest = conn.execute(_LATEST, (year,)).fetchone()
         previous: dict[CellKey, bool] | None = None
-        since: datetime | None = None
         if latest is not None:
-            # A watermark at or before the last is no new snapshot: its window is empty, so
-            # the publication rule below refuses it (removal proof T8 in the hand-back).
-            since = latest[2]
+            if not _cadence_allows(policy.totals_cadence, latest[3], at, zone):
+                return None
             previous = {
                 (None if fund is None else FundId(fund), quarter, month): bool(hidden)
                 for fund, quarter, month, hidden, _ in conn.execute(_CELLS, (latest[0],))
             }
-        window = self._ledger.breakdown(
-            conn, year=year, zone=zone, recorded_after=since, recorded_until=at
+        counted = [PayoutId(p) for (p,) in conn.execute(_COUNTED, (year,))]
+        candidates = [PayoutId(p) for (p,) in conn.execute(_CANDIDATES, (year,))]
+        if not candidates:
+            return None
+        paid = self._ledger.paid_breakdown(
+            conn, year=year, zone=zone, payout_ids=[*counted, *candidates]
         )
-        cumulative = self._ledger.breakdown(
-            conn, year=year, zone=zone, recorded_after=None, recorded_until=at
-        )
+        window = [cell for p in candidates for cell in paid.get(p, ())]
+        cumulative = [cell for p in [*counted, *candidates] for cell in paid.get(p, ())]
         planned = plan_snapshot(
             previous=previous,
-            cumulative=cumulative,
-            window=window,
+            cumulative=_merged(cumulative),
+            window=_merged(window),
             k=policy.small_group_threshold,
         )
         if planned is None:
-            return None
+            return None  # too few new givers: these deposits roll into the next window
         seq = 1 if latest is None else int(latest[1]) + 1
         [(snapshot_id,)] = conn.execute(_NEW_SNAPSHOT, (tenant_id, year, seq, at, at)).fetchall()
         with conn.cursor() as cursor:
@@ -366,4 +391,29 @@ class Totals:
                     for (fund, quarter, month), net in planned.items()
                 ],
             )
+            cursor.executemany(
+                _COUNT_PAYOUT, [(tenant_id, snapshot_id, payout, year) for payout in candidates]
+            )
         return seq
+
+
+def _merged(cells: Iterable[BreakdownCell]) -> list[BreakdownCell]:
+    """Cells of several payouts added together, fund-month by fund-month (net and the exact
+    union of givers)."""
+    found: dict[tuple[FundId, int], tuple[int, frozenset[GiverId]]] = {}
+    for cell in cells:
+        net, who = found.get((cell.fund_id, cell.month), (0, _NOBODY))
+        found[(cell.fund_id, cell.month)] = (net + cell.net_cents, who | cell.giver_ids)
+    return [
+        BreakdownCell(fund_id=fund, month=month, net_cents=SignedCents(net), giver_ids=who)
+        for (fund, month), (net, who) in sorted(found.items(), key=str)
+    ]
+
+
+def _cadence_allows(cadence: TotalsCadence, last: datetime, at: datetime, zone: str) -> bool:
+    """Whether a new snapshot of a year may follow one published at ``last``: ``monthly``,
+    only in a later calendar month of the church's zone; ``per_deposit``, at any time."""
+    if cadence is TotalsCadence.PER_DEPOSIT:
+        return True
+    then, now = local_date(last, zone), local_date(at, zone)
+    return (now.year, now.month) > (then.year, then.month)

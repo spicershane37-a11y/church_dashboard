@@ -83,8 +83,13 @@ POLICY_WORDS: Final[dict[str, str]] = {
     "small_group_threshold": "Hide any total from fewer than this many givers",
     "signoffs_required": "How many people sign off each month",
     "reviewer_enabled": "Reviewers may see totals and the record of who did what",
+    "totals_cadence": "How often the totals are brought up to date",
 }
 """The privacy choices in plain words, for describing a proposed change."""
+CADENCE_WORDS: Final[dict[str, str]] = {
+    "monthly": "once a month",
+    "per_deposit": "after each deposit",
+}
 ROLE_WORDS: Final[dict[str, str]] = {
     "officer": "Officers",
     "steward": "The giving steward",
@@ -124,6 +129,9 @@ ALERT_STATE: Final[dict[str, str]] = {
 SETTLE_KIND: Final[dict[str, str]] = {
     "unknown": "We did not hear back whether this gift was taken.",
     "held": "This gift failed, but the processor did not confirm it was stopped.",
+    "never_confirmed": "We could not confirm whether this gift was taken, so it was closed"
+    " and the giver told. If the processor now shows it was taken, asking records it."
+    " Nothing is ever charged from here.",
 }
 """What each kind of item waiting on a person is (``scheduler.settle.ItemKind``)."""
 

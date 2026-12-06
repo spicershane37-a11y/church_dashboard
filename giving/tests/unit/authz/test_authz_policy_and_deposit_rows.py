@@ -17,6 +17,7 @@ from giving.contracts.authz import (
     Principal,
     PrincipalKind,
     Role,
+    TotalsCadence,
 )
 from giving.contracts.provider import PayoutLineCategory
 from giving.contracts.reconcile import DepositLine
@@ -62,8 +63,17 @@ FIVE = 5
         # the reviewer's audit export shows giver ids
         ChurchPolicy(reviewer_enabled=True, small_group_threshold=FIVE),
         ChurchPolicy(small_group_threshold=3),
+        # fix-round-2 C1: snapshots after each deposit instead of once a month
+        ChurchPolicy(small_group_threshold=FIVE, totals_cadence=TotalsCadence.PER_DEPOSIT),
     ],
-    ids=["leader-look-up", "bookkeeper-roles", "steward-export", "reviewer-on", "threshold-down"],
+    ids=[
+        "leader-look-up",
+        "bookkeeper-roles",
+        "steward-export",
+        "reviewer-on",
+        "threshold-down",
+        "cadence-quickened",
+    ],
 )
 def test_one_officer_alone_cannot_widen_who_sees_names_or_grants_roles(new: ChurchPolicy) -> None:
     old = ChurchPolicy(small_group_threshold=FIVE)
@@ -96,6 +106,17 @@ def test_a_change_that_widens_nothing_sensitive_needs_one_officer_and_is_reporte
     assert change.widened == frozenset()
     assert not change.threshold_lowered
     assert not check_policy_change(old, old, by=officer(1)).changed
+
+
+def test_publishing_totals_less_often_needs_one_officer() -> None:
+    often = ChurchPolicy(totals_cadence=TotalsCadence.PER_DEPOSIT)
+    change = check_policy_change(often, ChurchPolicy(), by=officer(1))
+    assert change.changed
+    assert not change.cadence_quickened
+    assert not change.needs_second_officer
+    assert check_policy_change(
+        ChurchPolicy(), often, by=officer(1), second=officer(2)
+    ).cadence_quickened
 
 
 def test_widening_a_role_that_already_holds_the_action_is_not_a_widening() -> None:

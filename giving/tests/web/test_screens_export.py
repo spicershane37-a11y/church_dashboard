@@ -68,11 +68,8 @@ def test_officers_get_totals_level_files_with_no_giver(site: Site) -> None:
     site.paid_gift(1)
     site.paid_gift(2)
     site.paid_gift(3)
-    with site.tx() as conn:
-        site.stack.totals.publish_snapshot(
-            conn, year=2026, policy=site.stack.tenancy.get_policy(conn),
-            zone="America/New_York", at=site.now(),
-        )  # fmt: skip
+    site.payout()
+    site.publish_totals()
     _allow(site, Role.OFFICER)
     site.sign_in_officer()
     site.step_up()

@@ -620,6 +620,15 @@ Givers sign in with a link emailed to them. No passwords.
 
 The log of who looked at what cannot be edited, and the church's officers get a monthly summary of it.
 
+> **Note, 2026-12-06 (build, fix round 2).** "Totals by fund and by period" now means: totals of money **already
+> paid into the bank**, brought up to date **once a month** by default (a church may choose "after each
+> deposit", which a second officer must approve). Each update adds whole deposits, never part of one, and
+> waits until at least three new givers are in it. This keeps the totals screen and the deposits screen from
+> being subtracted from each other to find one person's gift. Money not yet in the bank appears on the
+> totals screen later. What can still be worked out is listed in
+> `giving/docs/build-notes/fix-round-2.md` (for example, a deposit that holds the end of one month and the
+> start of the next).
+
 **A hole to know about:** the Stripe dashboard shows names and amounts to nearly every kind of user, including
 "View only". The blind design holds only if very few people have a Stripe login. Refunds and disputes need
 one. Everyone else uses the platform's totals screens.

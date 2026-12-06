@@ -1,13 +1,18 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """No sum or difference of everything an officer sees isolates a small group through the
-deposits screen (decisions 12 and 13; follow-ups note items 1 and 2).
+deposits screen, nor through the totals and the bank amounts together (decisions 12 and 13;
+follow-ups note items 1 and 2; fix-round-2 note C1).
 
 **The world.** A few givers give to a few funds in one or two months. Each gift is recorded
 before one of several runs of the daily jobs; some are refunded later. The processor pays the
-gifts and refunds out in payouts, which may straddle the runs or arrive after a later one,
-and some are never paid out. Each run, the totals job publishes a snapshot if the rule allows
-(``authz.totals.plan_snapshot``) and then decides the deposits now ready
-(``authz.deposits.plan_splits``), exactly as ``ops.jobs`` does.
+gifts and refunds out in payouts, which arrive (paid) after some run; some are never paid
+out, and a payout holding a second payment for a gift (no gift's money) never has books that
+agree. Each run, the totals job publishes a snapshot if the rule allows and then decides the
+deposits now ready (``authz.deposits.plan_splits``), exactly as ``ops.jobs`` does. The
+totals publisher is modelled as built (``authz.totals``, fix-round-2 C1): **a snapshot's
+window is the payouts arrived, agreed and not yet counted**, published when the cadence
+allows (``World.every``: per deposit, or at most once every so many runs, standing for
+monthly) and the window holds ``k`` givers (``plan_snapshot``), else rolled into the next.
 
 **What an officer sees** (every figure, from every run): every shown cell of every
 published snapshot; every deposit's bank amount (shown always, and on the bank statement);
@@ -34,12 +39,15 @@ does (exact integer rank; a group of ``k-1`` stands for its subsets). The proper
 
 1. for every world: nothing is isolated beyond **the published totals and the bank amounts
    together** (the deposits screen adds nothing), in both models;
-2. for every world where every gift and refund is paid out and each deposit lies in one cell
-   (one published window and one month): nothing is isolated that **the totals alone or the
-   bank amounts alone** do not isolate, fund-blind (the totals' own guarantee is the totals
-   oracle's; a bank amount's is inherent).
+2. for every world in which **no deposit holds money of two months**: nothing is isolated
+   that **the totals alone or the bank amounts alone** do not isolate, fund-blind
+   (fix-round-2 C1: before, this held only where also every gift was paid out and each
+   deposit lay in one window; windows of whole deposits made those hold always). Left:
+   a deposit across a month end (``MONTHS``), and, with known structure, a fund's total
+   less the bank amount of a deposit the viewer knows holds only that fund (``KNOWN``).
+   The totals' own guarantee is the totals oracle's; a bank amount's is inherent.
 
-What it does not prove is in the follow-ups note (what remains inferable).
+What it does not prove, and what remains inferable, is in the fix-round-2 note.
 """
 
 from __future__ import annotations
@@ -95,6 +103,7 @@ class World:
     runs: int
     k: int = 3
     funds: int = 3
+    every: int = 1  # the totals cadence: a snapshot at most once every so many runs
 
 
 @dataclass
@@ -154,33 +163,59 @@ Planner = Callable[
 ]
 
 
+def matched(world: World, p: int) -> bool:
+    """Whether payout ``p``'s books agree: every line on it one of the ledger's entries (a
+    second payment for a gift is no entry, so its payout is ``mismatch``)."""
+    return not any(g.duplicate and g.payout == p for g in world.gifts)
+
+
 def run_jobs(world: World, planner: Planner = plan_splits) -> Seen:
-    """The totals job and the deposit decisions, run after run, as ``ops.jobs`` runs them."""
+    """The totals job and the deposit decisions, run after run, as ``ops.jobs`` runs them.
+
+    The totals publisher as built (fix-round-2 C1, ``authz.totals``): a snapshot's window is
+    the deposits arrived (paid), whose books agree, and not counted before; it is published
+    when the cadence allows (``world.every``: at most once every so many runs; 1 is per
+    deposit, more stands for monthly) and the window holds ``k`` givers, else the deposits
+    roll into the next window. Each entry's cell is the snapshot that counted its deposit."""
     seen = Seen()
     previous: dict[tuple[FundId | None, int | None, int | None], bool] | None = None
-    since, seq = -1, 0
-    window_of: dict[int, int] = {}  # entry index: snapshot seq that first covered it
+    seq, last = 0, None
+    window_of: dict[int, int] = {}  # entry index: snapshot seq that counted its payout
+    counted: dict[int, int] = {}  # payout: snapshot seq that counted it
     for run in range(world.runs):
         recorded = [(i, g) for i, g in enumerate(world.gifts) if g.run <= run and not g.duplicate]
-        planned = plan_snapshot(
-            previous=previous,
-            cumulative=breakdown(g for _, g in recorded),
-            window=breakdown(g for _, g in recorded if g.run > since),
-            k=world.k,
-        )
-        if planned is not None:
-            seq += 1
-            for i, _g in recorded:
-                window_of.setdefault(i, seq)
-            for (fund, quarter, month), cents in planned.items():
-                if cents is not None:
-                    covered = frozenset(
-                        i for i, g in recorded if g.month in months_of(quarter, month)
-                    )
-                    funds = None if fund is None else frozenset({FUNDS.index(fund)})
-                    seen.totals.append((covered, funds, cents))
-            previous = {key: cents is None for key, cents in planned.items()}
-            since = run
+        candidates = {
+            p
+            for p, arrival in enumerate(world.arrivals)
+            if arrival <= run and p not in counted and matched(world, p)
+        }
+        due = last is None or run - last >= world.every
+        if due and candidates:
+            window = [g for _, g in recorded if g.payout in candidates]
+            paid = [g for _, g in recorded if g.payout in candidates or g.payout in counted]
+            planned = plan_snapshot(
+                previous=previous,
+                cumulative=breakdown(paid),
+                window=breakdown(window),
+                k=world.k,
+            )
+            if planned is not None:
+                seq, last = seq + 1, run
+                for p in candidates:
+                    counted[p] = seq
+                for i, g in recorded:
+                    if g.payout in candidates:
+                        window_of[i] = seq
+                for (fund, quarter, month), cents in planned.items():
+                    if cents is not None:
+                        covered = frozenset(
+                            i
+                            for i, g in recorded
+                            if g.payout in counted and g.month in months_of(quarter, month)
+                        )
+                        funds = None if fund is None else frozenset({FUNDS.index(fund)})
+                        seen.totals.append((covered, funds, cents))
+                previous = {key: cents is None for key, cents in planned.items()}
         entries = [
             Entry(
                 key=str(i),
@@ -197,7 +232,7 @@ def run_jobs(world: World, planner: Planner = plan_splits) -> Seen:
                 PAYOUTS[p],
                 tuple(by_key[str(i)] for i, g in recorded if g.payout == p),
                 # P08's lines: a payout holding money the ledger has as no gift is not ready.
-                ready=not any(g.duplicate and g.payout == p for g in world.gifts),
+                ready=matched(world, p),
             )
             for p, arrival in enumerate(world.arrivals)
             if arrival <= run
@@ -405,22 +440,33 @@ def checks(world: World, planner: Planner = plan_splits) -> list[str]:
         found = leak(world, model, seen.rows, [*seen.totals, *banks_of(seen)])
         if found is not None:
             problems.append(f"{name}: deposits isolate {sorted(found)} beyond totals and banks")
-    if aligned(world, seen):
+    if one_month_each(world):
         found = combined_leak(world, blind(world), seen.totals, banks_of(seen), seen.rows)
         if found is not None:
             problems.append(f"aligned: {sorted(found)} isolated beyond totals or banks alone")
     return problems
 
 
-def aligned(world: World, seen: Seen) -> bool:
-    """Every entry is paid out, and every payout's entries lie in one published window and
-    one month. (An entry published but not paid out is the remainder of its window's total
-    less the bank amounts: given by the totals and the banks alone.)"""
-    if any(g.payout is None for g in world.gifts):
-        return False
+def one_month_each(world: World) -> bool:
+    """Whether every payout holds money of one month only. (A deposit holding the end of one
+    month and the start of the next lies in two totals cells of one window: a month's change
+    less its bank amount can leave one giver's part: the one thing the totals and the bank
+    amounts still give together, ``MONTHS`` and the fix-round-2 note.)"""
+    return all(
+        len({g.month for g in world.gifts if g.payout == p}) <= 1
+        for p, _ in enumerate(world.arrivals)
+    )
+
+
+def windows_are_whole_deposits(world: World, seen: Seen) -> bool:
+    """Every payout's entries lie in one published window, or in none (not yet counted)."""
     for p, _ in enumerate(world.arrivals):
-        cells = {seen.cells[i] for i, g in enumerate(world.gifts) if g.payout == p}
-        if None in cells or len(cells) > 1:
+        windows = {
+            None if seen.cells[i] is None else seen.cells[i][0]  # type: ignore[index]
+            for i, g in enumerate(world.gifts)
+            if g.payout == p and not g.duplicate
+        }
+        if len(windows) > 1:
             return False
     return True
 
@@ -453,8 +499,9 @@ REFUND = World(
      G(3, payout=1, run=1), G(4, payout=1, run=1), G(5, payout=1, run=1)),
     arrivals=(0, 1), runs=2, funds=1,
 )  # fmt: skip
-# A deposit straddling two windows: its part in the second is one gift (which the bank
-# amount less the first window's total gives anyway: inherent, follow-ups note).
+# Paid out across two runs: under the follow-ups' totals (windows by recorded time) the
+# deposit straddled two windows and its part in the second was one gift; now its gifts wait
+# and are counted together in the window that counts the deposit (fix-round-2 C1).
 STRADDLE = World(
     (G(0), G(1), G(2), G(3, run=1), G(4, payout=1, run=1), G(5, payout=1, run=1)),
     arrivals=(1, 1), runs=2, funds=1,
@@ -475,6 +522,28 @@ TESTER = World(
     (G(0), G(1), G(2), G(3, payout=1), G(4, payout=2), G(5, payout=2), G(6, payout=2),
      G(7, fund=1, payout=3), G(8, fund=1, payout=3), G(9, fund=1, payout=3)),
     arrivals=(0, 0, 0, 0), runs=1, funds=2,
+)  # fmt: skip
+# Fix-round-2 C1: one gift never paid out, three paid. Under windows by recorded time the
+# year's total less the bank amount was that gift; now it is in no total.
+UNPAID = World((G(0), G(1), G(2), G(3, payout=None)), arrivals=(0,), runs=1, funds=1)
+# Fix-round-2 C1: a deposit from two givers alone rolls into the next window.
+ROLLED = World(
+    (G(0), G(1), G(2, payout=1, run=1), G(3, payout=1, run=1)),
+    arrivals=(0, 1), runs=2, funds=1,
+)  # fmt: skip
+# What remains (fix-round-2 note): one window, two deposits each holding money of both
+# months. Month 1's total less the first deposit's bank amount is giver 3's month-1 gift
+# less giver 2's month-2 gift: two givers, by totals and bank amounts together.
+MONTHS = World(
+    (G(0), G(1), G(2, month=2), G(3, payout=1), G(4, payout=1, month=2),
+     G(5, payout=1, month=2)),
+    arrivals=(0, 0), runs=1, funds=1,
+)  # fmt: skip
+# What remains, known structure (fix-round-2 note): a one-gift deposit the viewer knows
+# went to fund 0; fund 0's total (three givers) less that bank amount is the other two.
+KNOWN = World(
+    (G(5), G(0, 0, 1), G(4, 0, 1), G(1, 1, 1), G(2, 1, 1), G(3, 1, 1)),
+    arrivals=(0, 0), runs=1, funds=2,
 )  # fmt: skip
 # Paid twice in two tabs: the second payment is no gift's, and the deposit's "not yet
 # explained" figure would be exactly that one giver's amount.
@@ -548,7 +617,8 @@ def worlds(draw: st.DrawFn) -> World:
                     )
                 )
     k = draw(st.sampled_from([3, 3, 3, 4]))
-    return World(tuple(gifts), arrivals, runs, k, funds)
+    every = draw(st.sampled_from([1, 1, 2]))
+    return World(tuple(gifts), arrivals, runs, k, funds, every)
 
 
 @st.composite
@@ -578,7 +648,7 @@ def busy_worlds(draw: st.DrawFn) -> World:
                 gifts.append(
                     replace(gift, cents=-300, refund=True, payout=draw(st.sampled_from(payouts)))
                 )
-    return World(tuple(gifts), arrivals, runs, 3, funds)
+    return World(tuple(gifts), arrivals, runs, 3, funds, draw(st.sampled_from([1, 2])))
 
 
 @settings(
@@ -596,6 +666,10 @@ def busy_worlds(draw: st.DrawFn) -> World:
 @example(WINDOW)
 @example(TESTER)
 @example(DUPLICATE)
+@example(UNPAID)
+@example(ROLLED)
+@example(MONTHS)
+@example(KNOWN)
 def test_nothing_an_officer_sees_isolates_a_small_group_through_the_deposits(
     world: World,
 ) -> None:
@@ -738,3 +812,72 @@ def test_money_no_gift_explains_keeps_a_deposit_total_only() -> None:
     assert 0 in found  # the giver who paid twice (with any other: groups of k-1)
     assert run_jobs(DUPLICATE).decided == {}
     assert checks(DUPLICATE) == []
+
+
+# --- Totals aligned with deposits (fix-round-2 C1) -------------------------------------------
+
+
+@settings(max_examples=300, derandomize=True, deadline=None,
+          suppress_health_check=[HealthCheck.too_slow, HealthCheck.data_too_large])  # fmt: skip
+@given(st.one_of(worlds(), busy_worlds()))
+def test_every_deposit_lies_in_one_window_and_nothing_unpaid_is_in_a_total(world: World) -> None:
+    seen = run_jobs(world)
+    assert windows_are_whole_deposits(world, seen)
+    counted = {i for covered, _, _ in seen.totals for i in covered}
+    assert all(world.gifts[i].payout is not None for i in counted)
+    assert not any(world.gifts[i].duplicate for i in counted)
+    for p, _ in enumerate(world.arrivals):  # a deposit with money no gift explains: none
+        if not matched(world, p):
+            assert not any(world.gifts[i].payout == p for i in counted)
+
+
+def test_unpaid_money_and_small_deposits_wait() -> None:
+    """The money never paid out is in no total (the old leak: the year less the bank amount
+    was that gift, shown here by hand with the old figure); a deposit from two givers waits
+    and is counted with the next."""
+    seen = run_jobs(UNPAID)
+    assert all(3 not in covered for covered, _, _ in seen.totals)
+    assert checks(UNPAID) == []
+    old_year = [(frozenset({0, 1, 2, 3}), None, 4_000)]  # what windows by time counted
+    found = combined_leak(UNPAID, known(UNPAID), old_year, banks_of(seen), [])
+    assert found is not None
+    assert 3 in found  # with any other: groups of k-1
+    rolled = run_jobs(ROLLED)
+    assert rolled.cells == {0: (1, 1), 1: (1, 1), 2: (1, 1), 3: (1, 1)}  # one window, run 1
+    assert checks(ROLLED) == []
+
+
+def test_what_remains_a_deposit_across_a_month_end() -> None:
+    """The one thing the totals and the bank amounts still give together (stated in the
+    fix-round-2 note): a deposit holding money of two months. Checked to be caught, so the
+    note's statement is the oracle's, not a guess."""
+    assert not one_month_each(MONTHS)
+    assert checks(MONTHS) == []  # the deposits screen adds nothing (property 1)
+    seen = run_jobs(MONTHS)
+    assert seen.totals  # published: three givers in each month
+    found = combined_leak(MONTHS, known(MONTHS), seen.totals, banks_of(seen), seen.rows)
+    assert found == {2, 3}
+
+
+def test_what_remains_a_second_payment_once_its_deposit_agrees() -> None:
+    """Also stated in the note: a deposit holding a second payment is counted in no total
+    while its books disagree. Once an officer explains the line and the books agree, its
+    gifts are counted, and the bank amount less them is the second payment (in real money
+    less the fee, which the model takes as known)."""
+    seen = run_jobs(DUPLICATE)
+    assert seen.totals == []  # never counted while the books disagree
+    agreed = [(frozenset({0, 1, 2}), None, 3_000)]  # the window once counted
+    found = combined_leak(DUPLICATE, known(DUPLICATE), agreed, banks_of(seen), [])
+    assert found is not None
+    assert 0 in found  # the giver who paid twice (with any other: groups of k-1)
+
+
+def test_what_remains_a_one_gift_deposit_of_a_known_fund() -> None:
+    """Also stated in the note: a viewer who knows a one-gift deposit went to fund 0 takes
+    its bank amount (on the bank statement anyway) from fund 0's total: the rest of that
+    fund's givers. Fund-blind it gives nothing (property 2)."""
+    assert checks(KNOWN) == []
+    seen = run_jobs(KNOWN)
+    found = combined_leak(KNOWN, known(KNOWN), seen.totals, banks_of(seen), seen.rows)
+    assert found == {0, 4}
+    assert combined_leak(KNOWN, blind(KNOWN), seen.totals, banks_of(seen), seen.rows) is None

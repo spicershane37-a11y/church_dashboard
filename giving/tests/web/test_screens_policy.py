@@ -101,6 +101,41 @@ def test_lowering_the_threshold_is_proposed_then_approved_by_another_officer(fir
     assert wording.PROPOSAL_REFUSED in _text(again)
 
 
+def _cadence(site: Site) -> str | None:
+    ((value,),) = site.rows("select policy->>'totals_cadence' from tenant_settings")
+    return None if value is None else str(value)
+
+
+def test_totals_after_each_deposit_needs_a_second_officer_and_once_a_month_does_not(
+    first: Site,
+) -> None:
+    """Fix-round-2 C1: publishing totals more often shows changes over shorter windows, so
+    one officer alone only proposes it; going back to monthly is made at once."""
+    page = _text(first.client.get(f"{first.base}/church/settings"))
+    assert '<option value="monthly" selected>' in page
+    keep = {"threshold": "5", "signoffs": "1", "reviewer": ""}
+    proposed = first.post(
+        f"{first.base}/church/settings/policy", {**keep, "cadence": "per_deposit"}
+    )
+    assert wording.PROPOSED in _text(proposed)
+    assert _cadence(first) is None  # still monthly (the default is not written)
+    page = _text(first.client.get(f"{first.base}/church/settings"))
+    assert (
+        "How often the totals are brought up to date: from once a month to after each deposit"
+        in page
+    )
+    second = _second(first)
+    approved = second.post(f"{first.base}/church/settings/proposals/{_seq(first)}/approve")
+    assert wording.PROPOSAL_APPROVED in _text(approved)
+    assert _cadence(first) == "per_deposit"
+    back = second.post(f"{first.base}/church/settings/policy", {**keep, "cadence": "monthly"})
+    assert back.status_code == 303
+    assert _cadence(first) is None
+    wrong = second.post(f"{first.base}/church/settings/policy", {**keep, "cadence": "hourly"})
+    assert wrong.status_code == 400  # refused plainly, like a threshold that is no number
+    assert _cadence(first) is None
+
+
 def test_a_proposal_lapses(first: Site) -> None:
     first.post(f"{first.base}/church/settings/policy", LOWER)
     seq = _seq(first)

@@ -45,11 +45,20 @@ def test_totals_show_only_the_published_snapshot_with_small_groups_hidden(office
         officer.paid_gift(n)
     with officer.tx() as conn:
         policy = officer.stack.tenancy.get_policy(conn)
+        assert (
+            officer.stack.totals.publish_snapshot(
+                conn, year=2026, policy=policy, zone="America/New_York", at=officer.now()
+            )
+            is None
+        )  # nothing paid out into the bank yet (fix-round-2 C1)
+    officer.payout()
+    officer.paid_gift(4)  # not paid out: not counted
+    with officer.tx() as conn:
         seq = officer.stack.totals.publish_snapshot(
             conn, year=2026, policy=policy, zone="America/New_York", at=officer.now()
         )
     assert seq is not None
-    officer.paid_gift(4)  # after the snapshot: not shown until the next one
+    officer.sign_in_officer()  # the payout took three days: a new session
     page = officer.client.get(f"{officer.base}/church/totals?year=2026")
     assert page.status_code == 200
     assert "$150.00" in page.text

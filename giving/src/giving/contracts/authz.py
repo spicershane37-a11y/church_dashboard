@@ -459,6 +459,18 @@ def require_decision_for(
         raise PermissionDenied("not allowed")
 
 
+class TotalsCadence(StrEnum):
+    """How often the totals screen may get a new snapshot (fix-round-2 C1). Each snapshot
+    counts only money paid out in deposits already pulled, so its window ends at a deposit;
+    ``monthly`` (the default) publishes each year's snapshot at most once per calendar month
+    in the church's zone, ``per_deposit`` whenever new deposits hold enough new givers.
+    Moving to ``per_deposit`` shows changes more often, so it needs a second officer
+    (``authz.policy``)."""
+
+    MONTHLY = "monthly"
+    PER_DEPOSIT = "per_deposit"
+
+
 @dataclass(frozen=True, slots=True)
 class ChurchPolicy:
     """The church's choices about privacy (PLAN 1.7 and 5.5). Stored as JSON in
@@ -470,6 +482,7 @@ class ChurchPolicy:
     fewer givers than this is hidden (default 3, the floor: a church may raise it but never
     lower it below ``MIN_SMALL_GROUP_THRESHOLD``; decision D26, the database checks it too).
     ``signoffs_required``: how many different people sign each month.
+    ``totals_cadence``: how often a totals snapshot may be published (``TotalsCadence``).
     """
 
     widen: Mapping[Role, frozenset[Action]] = field(default_factory=dict)
@@ -477,6 +490,7 @@ class ChurchPolicy:
     reviewer_enabled: bool = False
     small_group_threshold: int = 3
     signoffs_required: int = 1
+    totals_cadence: TotalsCadence = TotalsCadence.MONTHLY
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "widen", MappingProxyType(dict(self.widen)))
@@ -500,7 +514,7 @@ class ChurchPolicy:
 
     def to_json(self) -> dict[str, object]:
         """The exact JSON object stored in ``tenant_settings.policy``. Lists are sorted."""
-        return {
+        written: dict[str, object] = {
             "version": 1,
             "widen": {r.value: sorted(a.value for a in acts) for r, acts in self.widen.items()},
             "narrow": {r.value: sorted(a.value for a in acts) for r, acts in self.narrow.items()},
@@ -508,15 +522,25 @@ class ChurchPolicy:
             "small_group_threshold": self.small_group_threshold,
             "signoffs_required": self.signoffs_required,
         }
+        # Written only when not the default (fix-round-2 C1): a policy with the default
+        # cadence is exactly what the program before 0007 wrote and reads.
+        if self.totals_cadence is not TotalsCadence.MONTHLY:
+            written["totals_cadence"] = self.totals_cadence.value
+        return written
 
     @classmethod
     def from_json(cls, data: Mapping[str, object]) -> ChurchPolicy:
         """Read back ``to_json`` output exactly: every key ``to_json`` writes must be there,
-        and no other (contract-gaps item 56), like the other settings types."""
-        if set(data) != _POLICY_KEYS:
+        and no other (contract-gaps item 56), like the other settings types.
+        ``totals_cadence`` is there only when it is not the default (fix-round-2 C1)."""
+        if set(data) not in _POLICY_KEYS:
             raise InvalidInput("a policy has exactly the keys to_json writes")
-        if data["version"] != 1:
+        if isinstance(data["version"], bool) or data["version"] != 1:
             raise InvalidInput("unknown policy version")
+        try:
+            cadence = TotalsCadence(str(data.get("totals_cadence", TotalsCadence.MONTHLY.value)))
+        except ValueError as exc:
+            raise InvalidInput("policy.totals_cadence is not a known cadence") from exc
 
         def table(name: str) -> dict[Role, frozenset[Action]]:
             raw = data.get(name, {})
@@ -541,12 +565,14 @@ class ChurchPolicy:
                 data.get("small_group_threshold", 3), "small_group_threshold"
             ),
             signoffs_required=_whole(data.get("signoffs_required", 1), "signoffs_required"),
+            totals_cadence=cadence,
         )
 
 
-_POLICY_KEYS: Final = frozenset(
+_POLICY_V1_KEYS: Final = frozenset(
     {"version", "widen", "narrow", "reviewer_enabled", "small_group_threshold", "signoffs_required"}
 )
+_POLICY_KEYS: Final = (_POLICY_V1_KEYS, _POLICY_V1_KEYS | {"totals_cadence"})
 
 
 def _whole(value: object, name: str) -> int:
@@ -722,10 +748,14 @@ class TotalsApi(Protocol):
 
     **Everything shown comes from a published snapshot** (tables ``totals_snapshots`` and
     ``totals_snapshot_cells``, migration 0002; ADR 0035). ``publish_snapshot`` (a job, run
-    for each church at least daily) computes the breakdown at a watermark and publishes it
-    only when at least ``policy.small_group_threshold`` (k) **distinct givers** have a gift or
-    a correction recorded since the previous snapshot's watermark (exact count). A cell is
-    shown in snapshot n only if all three hold:
+    for each church at least daily) counts **only money paid out in pulled deposits** that
+    are paid and whose books agree (fix-round-2 C1; ``LedgerApi.paid_breakdown``): each
+    snapshot's window is the whole deposits not counted before (``totals_payouts``, migration
+    0007), so no deposit straddles two windows. It publishes only when the church's
+    ``policy.totals_cadence`` allows (monthly by default: at most one snapshot of a year per
+    calendar month) and at least ``policy.small_group_threshold`` (k) **distinct givers**
+    have money in those deposits (exact count); otherwise they roll into the next window. A
+    cell is shown in snapshot n only if all three hold:
 
     1. the snapshot's own tree passes the small-group rule with exact giver sets (no cell
        from fewer than k givers is shown or can be worked out from shown cells by
@@ -756,8 +786,8 @@ class TotalsApi(Protocol):
     def publish_snapshot(
         self, conn: Conn, *, year: int, policy: ChurchPolicy, zone: str, at: datetime
     ) -> int | None:
-        """Publish a new snapshot of ``year`` at watermark ``at`` if the rule above allows;
-        returns its ``seq`` or ``None``. Runs in the church's ``tenant_tx`` under the
+        """Publish a new snapshot of ``year`` at ``at`` if the rule above allows, counting
+        the deposits of its window; returns its ``seq`` or ``None``. Runs in the church's ``tenant_tx`` under the
         ``LockName.TOTALS_SNAPSHOT`` lock."""
         ...
 
