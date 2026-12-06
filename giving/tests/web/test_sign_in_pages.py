@@ -18,6 +18,7 @@ from giving.contracts.auth import (
 from giving.contracts.ratelimit import RATE_LIMITS, LimitPurpose
 from giving.web import wording
 from tests.fixtures.factories import giver_email, user_email
+from tests.fixtures.real_stack import ready_church
 from tests.web.support import Site, csrf_of
 
 pytestmark = pytest.mark.db
@@ -218,12 +219,22 @@ def test_the_church_sign_in_page_asks_for_an_address(site: Site) -> None:
 
 
 def test_links_for_one_address_are_limited_across_churches(site: Site) -> None:
-    limit = RATE_LIMITS[LimitPurpose.SIGN_IN_LINK_PER_EMAIL_ALL_CHURCHES].max_hits
-    for _ in range(limit + 2):
-        page = site.post(f"{site.base}/sign-in", {"email": giver_email(9)})
-        assert wording.LINK_SENT in page.text  # the same words whatever happened
-    queued = site.rows("select count(*) from sign_in_requests")
-    assert queued[0][0] <= limit
+    """Five a church (P09's own limit) at two churches is ten: the eleventh, at a third church,
+    is counted by the limit across churches and queues nothing, with the same reply."""
+    per_church = RATE_LIMITS[LimitPurpose.SIGN_IN_LINK_PER_EMAIL].max_hits
+    across = RATE_LIMITS[LimitPurpose.SIGN_IN_LINK_PER_EMAIL_ALL_CHURCHES].max_hits
+    churches = [site.church, ready_church(site.stack), ready_church(site.stack)]
+    assert per_church * 2 == across
+    for church in churches[:2]:
+        for _ in range(per_church):
+            page = site.post(f"/c/{church.slug}/sign-in", {"email": giver_email(9)})
+            assert wording.LINK_SENT in page.text
+    last = churches[2]
+    page = site.post(f"/c/{last.slug}/sign-in", {"email": giver_email(9)})
+    assert wording.LINK_SENT in page.text  # the same words whatever happened
+    assert site.rows("select count(*) from sign_in_requests") == [(per_church,)]
+    with site.tx(last.tenant_id) as conn:
+        assert conn.execute("select count(*) from sign_in_requests").fetchone() == (0,)
 
 
 def test_a_givers_session_opens_no_church_screen(site: Site) -> None:

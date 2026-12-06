@@ -220,6 +220,21 @@ def test_a_body_larger_than_declared_is_refused_as_it_arrives() -> None:
     assert sent[0]["status"] == 413
 
 
+def test_a_declared_body_too_large_is_refused_before_the_app_runs() -> None:
+    called: list[bool] = []
+
+    async def app(scope: Any, receive: Any, send: Any) -> None:
+        called.append(True)
+        await send({"type": "http.response.start", "status": 200})
+        await send({"type": "http.response.body", "body": b""})
+
+    sent = run(app, scope(headers=[(b"content-length", b"100000")]), body=b"small")
+    assert sent[0]["status"] == 413
+    assert called == []
+    hook = run(app, scope(path="/hooks/a/b", headers=[(b"content-length", b"100000")]))
+    assert hook[0]["status"] == 200  # the webhook address takes up to 256 KiB
+
+
 def test_a_non_body_message_is_passed_on() -> None:
     async def app(scope: Any, receive: Any, send: Any) -> None:
         await receive()

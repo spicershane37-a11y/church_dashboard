@@ -1017,19 +1017,18 @@ class CheckoutService:
         fetched: _Fetched,
         at: datetime,
     ) -> ReturnOutcome:
-        """The last transaction of the return page: under the completion lock, look again
-        (the webhook may have finished it meanwhile, and nothing more is asked of the
-        processor then), else complete with what was fetched."""
-        self._reads.lock_reference(conn, tenant_id, looked.reference)
+        """The last transaction of the return page: complete with what was fetched (safe to
+        repeat: a gift the webhook finished meanwhile is left as it is). A set-up is looked at
+        again under the completion lock first: one cancelled meanwhile is left alone, so its
+        saved method is never detached (a processor call) inside this transaction (R5)."""
         if looked.schedule:
             schedule_id = ScheduleId(parse_id(looked.reference))
+            self._reads.lock_reference(conn, tenant_id, looked.reference)
             if self._schedule(conn, schedule_id).status is ScheduleStatus.PENDING_SETUP:
                 self._complete(conn, tenant_id, result, at, fetched)
             return _schedule_outcome(self._schedule(conn, schedule_id).status)
-        gift_id = GiftId(parse_id(looked.reference))
-        if _gift_outcome(self._ledger.get_gift(conn, gift_id).status) is ReturnOutcome.NOT_FINISHED:
-            self._complete(conn, tenant_id, result, at, fetched)
-        return _gift_outcome(self._ledger.get_gift(conn, gift_id).status)
+        self._complete(conn, tenant_id, result, at, fetched)
+        return _gift_outcome(self._ledger.get_gift(conn, GiftId(parse_id(looked.reference))).status)
 
     # --- CheckoutApi: the sweep -------------------------------------------------------------
 

@@ -18,6 +18,7 @@ from pathlib import Path
 import pytest
 
 from giving.contracts.authz import Role
+from giving.contracts.provider import MethodKind
 from giving.web import wording
 from giving.web.app import route_table
 from giving.web.context import TEMPLATES
@@ -60,6 +61,28 @@ def test_no_church_screen_shows_what_one_person_gave(site: Site, role: Role) -> 
             assert secret not in page.text, (role, path, secret)
             assert secret not in page.headers.get("location", ""), (role, path, secret)
     assert shown >= 3
+
+
+@pytest.mark.db
+def test_a_payment_that_is_no_gift_is_not_shown_to_officers(site: Site) -> None:
+    """A second payment for one gift (two tabs) is one giver's money but no gift's: its line
+    keeps the deposit open, and the explain screen still never shows it (decision 13)."""
+    answer = site.give(1, amount="64.37")
+    found = re.search(r"(cs_[A-Za-z0-9_]+)", answer.headers["location"])
+    assert found is not None
+    site.fake().complete_checkout(found.group(1), method_kind=MethodKind.CARD, pay_twice=True)
+    site.payout()
+    unexplained = site.rows(
+        "select count(*) from payout_lines l join payouts p on p.id = l.payout_id"
+        " where l.category = 'charge' and l.gift_id is null and p.reconcile_status = 'mismatch'"
+    )
+    assert unexplained[0][0] >= 1
+    site.sign_in_officer()
+    site.step_up()
+    page = site.client.get(f"{site.base}/church/explain")
+    assert page.status_code == 200
+    assert "64.37" not in page.text
+    assert "A charge line" not in page.text
 
 
 def template_texts() -> dict[str, str]:

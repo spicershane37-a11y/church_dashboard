@@ -22,6 +22,7 @@ import pytest
 
 from giving.web import wording
 from giving.web.app import plain_page, route_table
+from giving.web.forms import csrf_for
 from giving.web.middleware import CONTENT_SECURITY_POLICY, SECURITY_HEADERS
 from tests.fixtures.factories import giver_email, giver_name
 from tests.fixtures.real_stack import ready_church
@@ -114,6 +115,15 @@ def test_a_token_from_another_browser_does_not_fit(site: Site) -> None:
     assert answer.status_code == 403
 
 
+def test_a_form_with_no_cookie_is_refused_whatever_its_field(site: Site) -> None:
+    """Without the browser's cookie there is nothing for the field to match, even the MAC of
+    an empty cookie (which the server never hands out)."""
+    stranger = browser(site.app, ("198.51.100.32", 1))
+    field = csrf_for(site.stack.vault, "")
+    answer = stranger.post(f"{site.base}/sign-in", data={"csrf": field, "email": "x"})
+    assert answer.status_code == 403
+
+
 def test_a_form_with_files_or_too_many_fields_is_refused(site: Site) -> None:
     good = site.csrf()
     answer = site.client.post(
@@ -135,8 +145,25 @@ def test_the_anti_forgery_cookie_is_strict_and_hidden_from_script(site: Site) ->
 # --- Headers -----------------------------------------------------------------------------------
 
 
+EXPECTED_HEADERS = {
+    "content-security-policy": (
+        "default-src 'none'; style-src 'self'; img-src 'self'; form-action 'self';"
+        " frame-ancestors 'none'; base-uri 'none'"
+    ),
+    "strict-transport-security": "max-age=63072000; includeSubDomains",
+    "x-frame-options": "DENY",
+    "x-content-type-options": "nosniff",
+    "referrer-policy": "no-referrer",
+    "cross-origin-opener-policy": "same-origin",
+    "cross-origin-resource-policy": "same-origin",
+    "permissions-policy": "camera=(), microphone=(), geolocation=(), payment=()",
+}
+"""Written out here, not read from the module, so removing one there fails here (R7)."""
+
+
 def assert_headers(answer: Any, *, cache: str = "no-store") -> None:
-    for name, value in SECURITY_HEADERS:
+    assert dict(SECURITY_HEADERS) == EXPECTED_HEADERS
+    for name, value in EXPECTED_HEADERS.items():
         assert answer.headers[name] == value, name
     assert answer.headers["cache-control"] == cache
     assert re.fullmatch(r"[0-9a-f]{16}", answer.headers["x-request-id"])

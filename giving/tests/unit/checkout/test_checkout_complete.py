@@ -1032,3 +1032,24 @@ def test_a_set_up_finished_by_the_webhook_meanwhile_is_not_completed_again(
     assert from_return(world, schedule_id) is ReturnOutcome.COMPLETED
     assert world.scheduler.rows[schedule_id].status is ScheduleStatus.ACTIVE
     assert "detach_payment_method" not in world.provider.calls[detached:]
+
+
+def test_a_set_up_cancelled_meanwhile_is_left_alone_with_no_processor_call_inside(
+    world: World,
+) -> None:
+    """R5: between the fetch and the last transaction the set-up was stopped (the giver, or
+    the sweep). The return page sees that under the lock and leaves it: it does not detach
+    the saved method, which would be a processor call inside its transaction."""
+    schedule_id = start_monthly(world, start=TODAY + timedelta(days=9))
+    world.provider.pay(page(world))
+    original = world.provider.fetch_payment_method
+
+    def stopped_meanwhile(ref: str) -> object:
+        method = original(ref)
+        world.scheduler.cancel_schedule(world.conn, schedule_id, at=LATER)
+        return method
+
+    world.provider.fetch_payment_method = stopped_meanwhile  # type: ignore[method-assign]
+    calls = len(world.provider.calls)
+    assert from_return(world, schedule_id) is ReturnOutcome.NOTHING_TO_DO
+    assert "detach_payment_method" not in world.provider.calls[calls:]
