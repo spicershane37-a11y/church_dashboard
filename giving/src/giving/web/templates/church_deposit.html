@@ -1,6 +1,9 @@
 {% extends "base.html" %}
 {% block content %}
 <p>Deposit arriving {{ view.arrival_date | day }}: {{ view.amount_cents | money }}.</p>
+{% if view.total_only %}
+<p>This deposit holds gifts from fewer than {{ threshold }} givers, so only its total is shown, as the bank shows it.</p>
+{% else %}
 <table>
 <caption>This deposit by fund</caption>
 <thead><tr><th scope="col">Fund</th><th scope="col">Gifts</th></tr></thead>
@@ -13,6 +16,7 @@
 <tr><td>Not yet explained</td><td>{{ view.unexplained_cents | money }}</td></tr>
 </tbody>
 </table>
+{% endif %}
 <h2>For the giving steward only</h2>
 <p>The steward may see this deposit gift by gift, to fix a problem. Every look is written down with its reason.</p>
 <form method="post" action="{{ base }}/church/deposits/{{ view.payout_id }}/lines">

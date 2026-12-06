@@ -135,6 +135,56 @@ def test_a_deposit_is_shown_by_fund_never_gift_by_gift(app_pool: Pool, clock: Fa
     assert entries(app_pool, tid) == [("view_deposits", "payout", str(pid))] * 2
 
 
+@pytest.mark.parametrize(
+    "givers",
+    [
+        [0],  # one gift
+        [0, 1],  # two givers, two gifts
+        [0, 0, 0],  # three gifts from one giver
+        [0, 1, 1, 0],  # four gifts from two givers, in two funds
+    ],
+)
+def test_a_deposit_from_fewer_givers_than_the_threshold_shows_its_total_only(
+    app_pool: Pool, clock: FakeClock, givers: list[int]
+) -> None:
+    """Join note item 5: merging small funds into "other funds" leaves one row, the one gift's
+    gross; and the fees or corrections, with the amount, give it too. Only the date and the
+    amount the bank shows are given."""
+    tid = make_church(app_pool, clock).tenant_id
+    with tenant_tx(app_pool, tid) as conn:
+        pid = PayoutId(insert_payout(conn, tid, clock, arrival=date(2026, 11, 30), amount_cents=1))  # type: ignore[arg-type]
+    people = [GiverId(uuid.uuid4()) for _ in range(2)]
+    lines = [
+        line(C.CHARGE, 7_113 + n, 186, fund=n % 2, giver=people[g]) for n, g in enumerate(givers)
+    ]
+    lines += [line(C.REFUND, -500), line(C.RESERVE, -100)]
+    reconcile = LinesReconcile({pid: lines})
+    for who in (church_user(tid, Role.OFFICER), church_user(tid, Role.BOOKKEEPER)):
+        with tenant_tx(app_pool, tid) as conn:
+            view = deposits(app_pool, reconcile).view_deposit(
+                conn, who, str(pid), policy=POLICY, at=clock.now()
+            )
+        assert view.total_only
+        assert (view.arrival_date, view.amount_cents, view.funds) == (date(2026, 11, 30), 1, ())
+        assert (view.fees_cents, view.corrections_cents, view.unexplained_cents) == (None,) * 3
+    # Three givers make a deposit that is shown by fund again.
+    lines.append(line(C.CHARGE, 1_000, 30, fund=0, giver=GiverId(uuid.uuid4())))
+    if len(set(givers)) == 2:
+        with tenant_tx(app_pool, tid) as conn:
+            view = deposits(app_pool, reconcile).view_deposit(
+                conn, church_user(tid, Role.OFFICER), str(pid), policy=POLICY, at=clock.now()
+            )
+        assert not view.total_only
+        assert view.funds  # all merged into "other funds", from three givers
+    # A church with a higher threshold sees more deposits as total only.
+    with tenant_tx(app_pool, tid) as conn:
+        view = deposits(app_pool, reconcile).view_deposit(
+            conn, church_user(tid, Role.OFFICER), str(pid),
+            policy=ChurchPolicy(small_group_threshold=5), at=clock.now(),
+        )  # fmt: skip
+    assert view.total_only
+
+
 def test_the_viewing_is_logged_first_and_others_are_refused_with_a_trace(
     app_pool: Pool, clock: FakeClock
 ) -> None:
@@ -218,3 +268,4 @@ def test_a_deposit_from_the_real_reconciler(real_stack: RealStack) -> None:
             conn, church.officer_principal(), str(pid), policy=POLICY, at=clock.now()
         )
     assert view.funds == ()
+    assert view.total_only  # no gift at all: fewer givers than the threshold

@@ -136,6 +136,7 @@ def deposit(request: Request, slug: str, payout: str) -> Response:
         return _page(
             request, church, "church_deposit.html", "One deposit", view=view,
             funds=_fund_names(request, church), reasons=REASONS,
+            threshold=policy.small_group_threshold,
         )  # fmt: skip
 
 

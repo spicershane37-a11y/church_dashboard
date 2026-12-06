@@ -2,9 +2,11 @@
 """Blind giving across every church screen, and plain, accessible pages.
 
 * Walk every GET route of the church screens (read from the app's route table) as each role
-  that is not the steward, with three givers who gave three different amounts: no page shows
-  any one gift's amount, a giver's name, email or number. Only the steward's logged look-up
-  may (``test_church_people``).
+  that is not the steward, with one, two or three givers who gave different amounts: no page
+  shows any one gift's amount, a giver's name, email or number. Only the steward's logged
+  look-up may (``test_church_people``). A deposit from fewer givers than the church's
+  threshold (one gift, two gifts) shows its bank total only: no fund row (which would be the
+  one gift), no fees and no corrections (join note item 5).
 * Every template and every word module: no em dash, no script, no inline style; every form
   field has a label; headings go in order; every page says its wording is a DRAFT.
 """
@@ -30,9 +32,12 @@ PARTIALS = frozenset({"base.html", "reason.html", "ack_code.html"})
 
 
 @pytest.mark.db
+@pytest.mark.parametrize("givers_in_deposit", [1, 2, 3])
 @pytest.mark.parametrize("role", [Role.OFFICER, Role.BOOKKEEPER, Role.LEADER])
-def test_no_church_screen_shows_what_one_person_gave(site: Site, role: Role) -> None:
-    for n, amount in enumerate(AMOUNTS, start=1):
+def test_no_church_screen_shows_what_one_person_gave(
+    site: Site, role: Role, givers_in_deposit: int
+) -> None:
+    for n, amount in enumerate(AMOUNTS[:givers_in_deposit], start=1):
         site.paid_gift(n, amount=amount)
     payout = site.payout()
     with site.tx() as conn:
@@ -60,6 +65,11 @@ def test_no_church_screen_shows_what_one_person_gave(site: Site, role: Role) -> 
                        *(giver_email(n) for n in (1, 2, 3))):  # fmt: skip
             assert secret not in page.text, (role, path, secret)
             assert secret not in page.headers.get("location", ""), (role, path, secret)
+        if path.endswith(f"/deposits/{payout}") and page.status_code == 200:
+            small = givers_in_deposit < 3  # the default threshold
+            assert ("only its total is shown" in page.text) is small
+            assert ("Processing fees" in page.text) is not small
+            assert ("General Fund" in page.text) is not small
     assert shown >= 3
 
 

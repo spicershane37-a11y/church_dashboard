@@ -759,15 +759,22 @@ class DepositView:
     and corrections, never gift by gift, never a name or a giver id. Funds from fewer than
     ``small_group_threshold`` givers in this payout are merged into the "other funds" row; if
     that row would itself come from fewer, the smallest shown fund is merged into it until it
-    does not (or only it is left). ``unexplained_cents`` is what the books cannot explain."""
+    does not (or only it is left). ``unexplained_cents`` is what the books cannot explain.
+
+    ``total_only`` (join note item 5): the whole payout holds gifts from fewer than
+    ``small_group_threshold`` givers (none at all included). Then only what the bank statement
+    shows anyway is given, the arrival date and ``amount_cents``: ``funds`` is empty and the
+    fees, corrections and unexplained amounts are ``None`` (any of them, with the amount,
+    would give the one gift's gross or a single refund)."""
 
     payout_id: str
     arrival_date: date
     amount_cents: SignedCents
     funds: tuple[DepositFundRow, ...]
-    fees_cents: SignedCents
-    corrections_cents: SignedCents
-    unexplained_cents: SignedCents
+    fees_cents: SignedCents | None
+    corrections_cents: SignedCents | None
+    unexplained_cents: SignedCents | None
+    total_only: bool = False
 
 
 class DepositsApi(Protocol):

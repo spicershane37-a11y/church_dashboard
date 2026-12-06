@@ -24,10 +24,22 @@ How the lines add up (``DepositLine``; the payout's own ``payout`` line is left 
 * anything else not acknowledged (reserves, the processor's adjustments, re-sent payouts,
   charges the books do not know): ``unexplained_cents``.
 
-What this does **not** cover: a payout whose gifts all come from fewer than ``k`` givers
-shows their total (its amount is what reaches the bank, which the bookkeeper sees anyway),
-and comparing deposit rows with the totals screen is not part of the totals proof (deposits
-count gross by payout; totals count net by the date recorded).
+**A payout whose gifts come from fewer than ``k`` givers in all** (one gift, two givers
+with ``k`` = 3, or no gift at all) is shown **total only** (``DepositView.total_only``): its
+arrival date and its amount, which the church's bank statement shows the bookkeeper anyway,
+and nothing else. Its fund rows are not shown (merging leaves a single row, the one gift's
+gross), nor its fees, corrections or unexplained amount (with the amount, any of them gives
+the gross of the gift or of one correction). ``deposit_givers`` counts the givers of the
+payout's charge lines that have a fund; lines with no giver count as one between them, never
+as several, so the count is never higher than the truth. Join note item 5 records what an
+officer can still infer from such a deposit.
+
+Sums and differences: the fund rows of one payout split its gifts with no overlap, each from
+at least ``k`` givers; a gift is in exactly one payout, so rows of different payouts never
+overlap either, and a total-only payout adds only its bank amount. What this does **not**
+cover: comparing deposit rows with the totals screen is not part of the totals proof
+(deposits count gross by payout; totals count net by the date recorded); see the join note
+for the inference that remains (the fund of a lone gift, by difference with a month's total).
 """
 
 from __future__ import annotations
@@ -110,6 +122,18 @@ def fund_rows(lines: Sequence[DepositLine], k: int) -> tuple[DepositFundRow, ...
     return tuple(rows)
 
 
+def deposit_givers(lines: Sequence[DepositLine]) -> int:
+    """How many distinct givers the payout's charge lines with a fund come from; lines with
+    no giver count as one between them (``fund_rows``' rule)."""
+    return len(
+        {
+            line.giver_id or _UNKNOWN_GIVER
+            for line in lines
+            if line.category is _C.CHARGE and line.fund_id is not None
+        }
+    )
+
+
 class Deposits:
     """``contracts.authz.DepositsApi`` (module docstring). ``reconcile`` supplies
     ``ReconcileApi.deposit_lines``."""
@@ -164,6 +188,17 @@ class Deposits:
             for line in self._reconcile.deposit_lines(conn, payout)
             if line.category is not _C.PAYOUT
         ]
+        if deposit_givers(lines) < policy.small_group_threshold:
+            return DepositView(
+                payout_id=str(payout),
+                arrival_date=row[0],
+                amount_cents=row[1],
+                funds=(),
+                fees_cents=None,
+                corrections_cents=None,
+                unexplained_cents=None,
+                total_only=True,
+            )
         fees = corrections = unexplained = 0
         for line in lines:
             fees += line.fee_cents

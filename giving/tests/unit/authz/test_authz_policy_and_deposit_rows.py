@@ -9,7 +9,7 @@ import uuid
 import pytest
 
 from giving.authz import SENSITIVE_ACTIONS, check_policy_change
-from giving.authz.deposits import fund_rows
+from giving.authz.deposits import deposit_givers, fund_rows
 from giving.contracts.authz import (
     Action,
     ChurchPolicy,
@@ -156,3 +156,15 @@ def test_lines_with_no_giver_count_as_one_giver_between_them() -> None:
     lines = [charge(0, None), charge(0, None), charge(0, 1)]
     assert fund_rows(lines, 3) == (DepositFundRow(None, SignedCents(3_000)),)
     assert fund_rows([], 3) == ()
+
+
+def test_a_deposits_givers_are_counted_once_each_and_unknown_ones_as_one() -> None:
+    other = DepositLine(
+        line_id=PayoutLineId(uuid.uuid4()), category=PayoutLineCategory.REFUND,
+        gross_cents=SignedCents(-500), fee_cents=SignedCents(0), net_cents=SignedCents(-500),
+        fund_id=None, giver_id=GIVERS[9], acknowledged=False,
+    )  # fmt: skip
+    assert deposit_givers([]) == 0
+    assert deposit_givers([charge(0, 1), charge(1, 1), charge(2, 1)]) == 1
+    assert deposit_givers([charge(0, None), charge(1, None), charge(0, 2)]) == 2
+    assert deposit_givers([charge(0, 1), charge(0, 2), other]) == 2  # a refund is no giver
