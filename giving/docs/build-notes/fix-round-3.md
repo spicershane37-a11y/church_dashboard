@@ -287,7 +287,23 @@ inside the test.
 
 ## 8. Checks
 
-CHECKS
+`bash scripts/check.sh` at `beadeb5` (code identical to this note's commit), on a fresh
+throwaway cluster (no `GIVING_TEST_DATABASE_URL`): ruff, ruff format (503 files),
+`mypy --strict src` (156 files), bandit and pip-audit (no known vulnerabilities) clean;
+**5,441 passed** (5,350 at the start of the round), line and branch coverage **100.00%**
+(16,199 statements, 3,726 branches); `core/` and `db/` 100% on their own; "All checks
+passed.", exit 0, 23 min 14 s. No xfail or skip added; no test deleted. The first fresh run
+before the last commits found one failure (a paid gift's attempt refused with the new
+words instead of the old: fixed by ordering the trigger's checks, section 7) and three
+uncovered branches (a gift already held, and a weekly change without a weekday: tests
+added).
+
+Tests whose expectations changed by decision, and why: item 1, the webhooks test of money
+through a never-sent attempt of an open gift (now also held, refused a new attempt, alerted)
+and the after-review test of an old attempt's late success (one more alert), and checkout's
+`assert_unmatched` (checks the hold); item 2, `test_new_dates_start_from_the_new_start_date`;
+item 3, the ledger's paid-breakdown test, the two-years deposit test (replaced), the export
+header and the totals screen's words.
 
 ## 9. For the lead
 
