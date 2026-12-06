@@ -23,6 +23,7 @@ import os
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack
+from pathlib import Path
 from typing import TYPE_CHECKING, Final, TextIO
 
 import uvicorn
@@ -34,11 +35,11 @@ from giving.core.errors import ConfigError, GivingError
 from giving.core.ids import UserId, parse_id
 from giving.db import service_tx, tenant_tx
 from giving.db.stuck import stuck_items
-from giving.ops import commands, switches
+from giving.ops import backup, commands, switches
 from giving.ops.compose import Services, open_services
 from giving.ops.health import check_health
 from giving.ops.jobs import JOBS, JobReport, JobRunner
-from giving.ops.settings import Settings, load_settings
+from giving.ops.settings import MAIL_FILE, Settings, load_settings
 from giving.vault.keys import current_version
 from giving.web.serve import run_server, serve_config
 
@@ -54,11 +55,26 @@ ADMIN_URL: Final = "GIVING_ADMIN_DATABASE_URL"
 type Connect = Callable[[Settings, "Clock", ExitStack], Services]
 
 
+def open_mail_file(path: str | None) -> TextIO:
+    """``GIVING_MAIL_FILE`` for appending, created readable and writable by this account only
+    (``0600``): it holds sign-in links and receipts (R4 finding 11). A file that others can
+    read or write is refused (``ConfigError``) rather than written to. No file: nowhere."""
+    if path is None:
+        return open(os.devnull, "a", encoding="utf-8")
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    if os.fstat(fd).st_mode & 0o077:
+        os.close(fd)
+        raise ConfigError(
+            f"{MAIL_FILE} can be read by other accounts: make it readable by this account only"
+            " (chmod 600)"
+        )
+    return open(fd, "a", encoding="utf-8")
+
+
 def connect(settings: Settings, clock: Clock, stack: ExitStack) -> Services:
     """The program's services (``open_services``), closed when ``stack`` closes. Emails go
     to ``GIVING_MAIL_FILE`` or nowhere, never to the terminal (module docstring)."""
-    path = settings.mail_file or os.devnull
-    mail = stack.enter_context(open(path, "a", encoding="utf-8"))  # noqa: SIM115
+    mail = stack.enter_context(open_mail_file(settings.mail_file))
     services = open_services(settings, clock=clock, mail_stream=mail)
     stack.callback(services.pool.close)
     return services
@@ -79,6 +95,14 @@ def _parser() -> argparse.ArgumentParser:
     )
     sub.add_parser("setup-database", help="once: roles, database, hardening, migrations")
     sub.add_parser("migrate", help="apply pending database migrations (owner login)")
+    p = sub.add_parser("backup", help="a complete, checked backup (the backup login)")
+    p.add_argument("--file", required=True, help="the new backup file (refused if it exists)")
+    p = sub.add_parser("restore", help="restore a backup into a NEW database (superuser)")
+    p.add_argument("--file", required=True, help="the backup file")
+    p.add_argument("--database", required=True, help="the new database's name")
+    p = sub.add_parser("restore-check", help="restore into scratch, check it, drop it")
+    p.add_argument("--file", required=True, help="the backup file")
+    p.add_argument("--keep", action="store_true", help="keep the scratch copy afterwards")
     p = sub.add_parser("create-church", help="a new pending church with its first keys")
     p.add_argument("slug")
     p.add_argument("--name", required=True, help="the church's display name")
@@ -150,12 +174,15 @@ def main(
         return EXIT_OK
     try:
         if args.command == "setup-database":
-            admin_url = (os.environ if env is None else env).get(ADMIN_URL)
-            if not admin_url:
-                raise ConfigError(f"{ADMIN_URL} is required to set up the database")
-            applied = commands.setup_database(settings, admin_url, clock)
+            applied = commands.setup_database(settings, _admin_url(env), clock)
             _say(f"applied: {', '.join(f'{v:04d}' for v in applied) or 'none'}", file=out)
+            if settings.backup_database_url is None:
+                _say("backup login: not made (GIVING_BACKUP_DATABASE_URL not set)", file=out)
+            else:
+                _say("backup login: giving_backup (read only)", file=out)
             return EXIT_OK
+        if args.command in _NO_SERVICES:
+            return _NO_SERVICES[args.command](settings, env, args, out, clock)
         if args.command == "migrate":
             applied = commands.run_migrations(settings, clock)
             _say(f"applied: {', '.join(f'{v:04d}' for v in applied) or 'none'}", file=out)
@@ -169,6 +196,72 @@ def main(
     except GivingError as exc:
         _say(f"refused: {exc}", file=out)
         return EXIT_REFUSED
+
+
+def _admin_url(env: Mapping[str, str] | None) -> str:
+    admin_url = (os.environ if env is None else env).get(ADMIN_URL)
+    if not admin_url:
+        raise ConfigError(f"{ADMIN_URL} is required for this command (a superuser login)")
+    return admin_url
+
+
+def _backup(
+    settings: Settings, env: Mapping[str, str] | None, args: argparse.Namespace, out: TextIO,
+    clock: Clock,
+) -> int:  # fmt: skip
+    url = settings.backup_database_url
+    if url is None:
+        raise ConfigError("GIVING_BACKUP_DATABASE_URL is required to back up")
+    tools = backup.PgTools.find(settings.pg_bin)
+    try:
+        counts = backup.backup(url, Path(args.file), tools)
+    except backup.BackupFailed as exc:
+        _say(f"FAILED: {exc}", "no backup was kept", file=out)
+        return EXIT_PROBLEMS
+    _say(f"backup: {args.file}", f"tables: {len(counts)}, rows: {sum(counts.values())}",
+         "checked: every table's rows are in the file", file=out)  # fmt: skip
+    return EXIT_OK
+
+
+def _restore(
+    settings: Settings, env: Mapping[str, str] | None, args: argparse.Namespace, out: TextIO,
+    clock: Clock,
+) -> int:  # fmt: skip
+    tools = backup.PgTools.find(settings.pg_bin)
+    try:
+        counts = backup.restore(_admin_url(env), Path(args.file), args.database, tools)
+    except backup.BackupFailed as exc:
+        _say(f"FAILED: {exc}", "the new database was removed", file=out)
+        return EXIT_PROBLEMS
+    _say(f"restored into: {args.database}", f"tables: {len(counts)}, rows: {sum(counts.values())}",
+         "next: restore-check, then see docs/self-host/backup-restore.md", file=out)  # fmt: skip
+    return EXIT_OK
+
+
+def _restore_check(
+    settings: Settings, env: Mapping[str, str] | None, args: argparse.Namespace, out: TextIO,
+    clock: Clock,
+) -> int:  # fmt: skip
+    tools = backup.PgTools.find(settings.pg_bin)
+    try:
+        admin_url, dump = _admin_url(env), Path(args.file)
+        report = backup.restore_check(
+            admin_url, dump, tools, vault=settings.vault(), clock=clock, keep=args.keep
+        )
+    except backup.BackupFailed as exc:
+        _say(f"FAILED: {exc}", file=out)
+        return EXIT_PROBLEMS
+    _say(
+        f"restored: {report.tables} tables, {report.rows} rows",
+        f"churches: {report.churches}, audit entries checked: {report.audit_entries}",
+        f"sealed values opened: {report.sealed_opened}",
+        f"scratch copy: {report.database} ({'kept' if args.keep else 'removed'})",
+        file=out,
+    )
+    for problem in report.problems:
+        _say(f"PROBLEM: {problem}", file=out)
+    _say(f"result: {'FAILED' if report.problems else 'ok'}", file=out)
+    return EXIT_PROBLEMS if report.problems else EXIT_OK
 
 
 def _say(*lines: str, file: TextIO) -> None:
@@ -374,6 +467,13 @@ def _switch(s: Services, args: argparse.Namespace, out: TextIO) -> int:
     _say(f"{args.slug}: {name.value} {'OFF' if off else 'on'}; officers told", file=out)
     return EXIT_OK
 
+
+_NO_SERVICES: Final[
+    Mapping[
+        str,
+        Callable[[Settings, Mapping[str, str] | None, argparse.Namespace, TextIO, Clock], int],
+    ]
+] = {"backup": _backup, "restore": _restore, "restore-check": _restore_check}
 
 _COMMANDS: Final[Mapping[str, Callable[[Services, argparse.Namespace, TextIO], int]]] = {
     "create-church": _create_church,

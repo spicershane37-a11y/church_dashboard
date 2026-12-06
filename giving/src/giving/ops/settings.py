@@ -17,8 +17,13 @@ the pool) and adds what the running program needs on top:
 * ``GIVING_MAIL_FILE``: the file the console mail sender appends each email to (decision
   D21: in this build no email leaves the machine). Optional; without it emails are recorded
   as sent and their text is discarded. Never the program's log and never standard output:
-  an email's text can hold a giver's name or a sign-in link. Protect the file like the
-  database.
+  an email's text can hold a giver's name or a sign-in link. The program creates it
+  readable and writable by its own account only (``0600``) and refuses to write to one that
+  others can read.
+* ``GIVING_BACKUP_DATABASE_URL``: the read-only backup login (``giving_backup``), read by
+  ``setup-database`` (which makes the role) and ``backup``. Optional; never set it in the
+  running program's environment. ``GIVING_PG_BIN``: the folder holding ``pg_dump`` and
+  ``pg_restore`` when they are not on the ``PATH``.
 
 Nothing secret is ever printed: ``Settings`` hides the master keys and the database passwords
 from ``repr``, and every error names the setting, never its value. Unknown ``GIVING_*``
@@ -30,7 +35,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from giving.core.config import Config, load_config
 from giving.core.errors import ConfigError, InvalidInput
@@ -41,6 +46,9 @@ PUBLIC_BASE_URL: str = "GIVING_PUBLIC_BASE_URL"
 MAIL_FILE: str = "GIVING_MAIL_FILE"
 WEB_THREADS: str = "GIVING_WEB_THREADS"
 JOB_WORKERS: str = "GIVING_JOB_WORKERS"
+BACKUP_DATABASE_URL: str = "GIVING_BACKUP_DATABASE_URL"
+PG_BIN: str = "GIVING_PG_BIN"
+BACKUP_ROLE: str = "giving_backup"
 
 DEFAULT_WEB_THREADS: int = 40
 """The thread pool that runs FastAPI's plain (``def``) handlers holds 40 threads by default."""
@@ -56,6 +64,8 @@ class Settings:
     mail_file: str | None = None
     web_threads: int = DEFAULT_WEB_THREADS
     job_workers: int = 0
+    backup_database_url: str | None = field(default=None, repr=False)
+    pg_bin: str | None = None
 
     @property
     def origin(self) -> str:
@@ -87,6 +97,17 @@ def _base_url(value: str | None) -> str:
     return value
 
 
+def _backup_url(value: str | None) -> str | None:
+    if not value:
+        return None
+    parts = urlsplit(value)
+    if parts.scheme not in {"postgresql", "postgres"} or not parts.path.strip("/"):
+        raise ConfigError(f"{BACKUP_DATABASE_URL} must be a postgresql:// URL naming a database")
+    if unquote(parts.username or "") != BACKUP_ROLE:
+        raise ConfigError(f"{BACKUP_DATABASE_URL} must log in as {BACKUP_ROLE}")
+    return value
+
+
 def _count(env: Mapping[str, str], name: str, default: int, least: int) -> int:
     raw = env.get(name)
     if raw is None:
@@ -110,6 +131,9 @@ def load_settings(env: Mapping[str, str]) -> Settings:
     mail_file = env.get(MAIL_FILE) or None
     if mail_file is not None and not mail_file.startswith("/"):
         raise ConfigError(f"{MAIL_FILE} must be an absolute path")
+    pg_bin = env.get(PG_BIN) or None
+    if pg_bin is not None and not pg_bin.startswith("/"):
+        raise ConfigError(f"{PG_BIN} must be an absolute path")
     return Settings(
         config=config,
         master_keys=keys,
@@ -117,4 +141,6 @@ def load_settings(env: Mapping[str, str]) -> Settings:
         mail_file=mail_file,
         web_threads=_count(env, WEB_THREADS, DEFAULT_WEB_THREADS, 1),
         job_workers=_count(env, JOB_WORKERS, 0, 0),
+        backup_database_url=_backup_url(env.get(BACKUP_DATABASE_URL)),
+        pg_bin=pg_bin,
     )

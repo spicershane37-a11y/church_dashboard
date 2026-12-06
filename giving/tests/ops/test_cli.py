@@ -7,12 +7,15 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import secrets
+import stat
 from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
+import psycopg
 import pytest
 from psycopg.conninfo import conninfo_to_dict
 
@@ -28,6 +31,7 @@ from giving.ops.cli import EXIT_OK, EXIT_PROBLEMS, EXIT_REFUSED, EXIT_USAGE, mai
 from giving.ops.compose import Services
 from giving.ops.health import Health
 from giving.ops.settings import Settings
+from giving.vault import LocalKeyVault
 from tests.conftest import admin_connect
 from tests.fixtures.factories import church_name, next_church_number, user_email, user_name
 from tests.fixtures.real_stack import ReadyChurch, ready_church
@@ -288,9 +292,68 @@ def test_the_program_connects_by_itself_and_mail_never_reaches_the_terminal(
     assert code == EXIT_OK
     assert "outbox email" in mail.read_text(encoding="utf-8")
     assert "outbox email" not in out.getvalue()
+    assert stat.S_IMODE(mail.stat().st_mode) == 0o600  # R4 finding 11
     assert main(["status"], env=ops.env(), out=io.StringIO(), clock=ops.clock) == EXIT_OK
     with service_tx(ops.services.pool) as conn:
         assert conn.execute("select count(*) from tenants").fetchone() == (1,)
+
+
+def test_a_mail_file_others_can_read_is_refused_and_a_new_one_is_owner_only(
+    ops: Ops, tmp_path: Path
+) -> None:
+    """R4 finding 11: the mail file holds sign-in links and receipts. Removal proof
+    (fix-B.md): with ``open(path, "a")`` again, the new file is ``0644`` under umask 022."""
+    old_umask = os.umask(0o022)
+    try:
+        fresh = tmp_path / "new-mail.txt"
+        with cli.open_mail_file(str(fresh)) as stream:
+            stream.write("x")
+        assert stat.S_IMODE(fresh.stat().st_mode) == 0o600
+        shared = tmp_path / "shared-mail.txt"
+        shared.write_text("")
+        shared.chmod(0o644)
+        with pytest.raises(cli.ConfigError, match="can be read by other accounts"):
+            cli.open_mail_file(str(shared))
+        out = io.StringIO()
+        code = main(["status"], env=ops.env(GIVING_MAIL_FILE=str(shared)), out=out,
+                    clock=ops.clock)  # fmt: skip
+        assert code == EXIT_USAGE
+        assert out.getvalue().startswith("error: GIVING_MAIL_FILE can be read by other")
+    finally:
+        os.umask(old_umask)
+
+
+def test_a_wrong_master_key_is_refused_before_any_command_changes_anything(ops: Ops) -> None:
+    """R4 finding 6 and fix B item 4: ``rotate-key`` with a mistyped master key used to make
+    a new seal key wrapped by it. Now the start of every command refuses it, and nothing
+    changes. Removal proof (fix-B.md): without ``check_master_keys`` in ``open_services``
+    this ``rotate-key`` exits 0 and the church can no longer seal."""
+    church = _church(ops)
+
+    def keys() -> list[tuple[Any, ...]]:
+        with tenant_tx(ops.services.pool, church.tenant_id) as conn:
+            return conn.execute(
+                "select kind, version, kek_id, wrapped_key from tenant_keys order by 1, 2"
+            ).fetchall()
+
+    before = keys()
+    wrong = LocalKeyVault.generate_spec()
+    out = io.StringIO()
+    code = main(["rotate-key", church.slug], env=ops.env(GIVING_MASTER_KEYS=wrong), out=out,
+                clock=ops.clock)  # fmt: skip
+    assert code == EXIT_USAGE
+    assert out.getvalue() == (
+        "error: master key version 1 does not open this database's keys; nothing was done"
+        " (check GIVING_MASTER_KEYS)\n"
+    )
+    assert keys() == before
+    assert main(["status"], env=ops.env(), out=io.StringIO(), clock=ops.clock) == EXIT_OK
+    out = io.StringIO()
+    code = main(["rotate-key", church.slug], env=ops.env(GIVING_MASTER_KEYS=wrong), out=out,
+                clock=ops.clock)  # fmt: skip
+    assert code == EXIT_USAGE
+    assert "version 1 is not the key this database was set up with" in out.getvalue()
+    assert keys() == before
 
 
 def test_a_config_error_after_connecting_is_a_usage_error(ops: Ops) -> None:
@@ -328,11 +391,44 @@ def test_setup_database_makes_a_ready_database_once(
         assert main(["setup-database"], env=env, out=out, clock=ops.clock) == EXIT_OK
         files = sorted(path.name[:4] for path in MIGRATIONS_DIR.glob("*.sql"))
         assert files[:6] == ["0001", "0002", "0003", "0004", "0005", "0006"]
-        assert out.getvalue() == f"applied: {', '.join(files)}\n"
+        assert out.getvalue() == (
+            f"applied: {', '.join(files)}\n"
+            "backup login: not made (GIVING_BACKUP_DATABASE_URL not set)\n"
+        )
         out = io.StringIO()
         assert main(["setup-database"], env=env, out=out, clock=ops.clock) == EXIT_OK
-        assert out.getvalue() == "applied: none\n"
+        assert out.getvalue().startswith("applied: none\n")
         assert main(["health"], env=env, out=io.StringIO(), clock=ops.clock) == EXIT_OK
+    finally:
+        with admin_connect(admin_url) as admin:
+            drop_database(admin, name)
+
+
+def test_setup_database_makes_the_read_only_backup_login(
+    ops: Ops, admin_url: str, role_passwords: tuple[str, str]
+) -> None:
+    """Fix B item 1: ``giving_backup`` can log in, bypasses row security, reads every table
+    (later migrations' too: default privileges) and writes nothing."""
+    name = f"giving_test_{secrets.token_hex(6)}"
+    env = _setup_env(ops, admin_url, role_passwords, name)
+    host = env["GIVING_DATABASE_URL"].split("@", 1)[1]
+    backup_url = f"postgresql://giving_backup:{secrets.token_hex(8)}@{host}"
+    env["GIVING_BACKUP_DATABASE_URL"] = backup_url
+    try:
+        out = io.StringIO()
+        assert main(["setup-database"], env=env, out=out, clock=ops.clock) == EXIT_OK
+        assert out.getvalue().endswith("backup login: giving_backup (read only)\n")
+        with psycopg.Connection.connect(backup_url) as conn:
+            row = conn.execute(
+                "select rolsuper, rolbypassrls, rolcreaterole, rolcreatedb from pg_roles"
+                " where rolname = current_user"
+            ).fetchone()
+            assert row == (False, True, False, False)
+            assert conn.execute("select count(*) from schema_migrations").fetchone() != (0,)
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                conn.execute("delete from schema_migrations")
+            conn.rollback()
+            conn.execute("select count(*) from master_key_checks")  # 0010's table: readable
     finally:
         with admin_connect(admin_url) as admin:
             drop_database(admin, name)
@@ -341,6 +437,15 @@ def test_setup_database_makes_a_ready_database_once(
 @pytest.mark.parametrize(
     ("change", "message"),
     [
+        ({"GIVING_BACKUP_DATABASE_URL": "postgresql://giving_backup:x@127.0.0.1/other"},
+         "the backup login must name the same database"),
+        ({"GIVING_BACKUP_DATABASE_URL": "postgresql://giving_backup@127.0.0.1/giving_x"},
+         "the backup login needs its password"),
+        ({"GIVING_BACKUP_DATABASE_URL": "postgresql://giving_app:x@127.0.0.1/giving_x"},
+         "must log in as giving_backup"),
+        ({"GIVING_BACKUP_DATABASE_URL": "mysql://giving_backup:x@127.0.0.1/giving_x"},
+         "must be a postgresql:// URL"),
+        ({"GIVING_PG_BIN": "usr/bin"}, "GIVING_PG_BIN must be an absolute path"),
         ({"GIVING_ADMIN_DATABASE_URL": ""}, "GIVING_ADMIN_DATABASE_URL is required"),
         ({"GIVING_OWNER_DATABASE_URL": None}, "GIVING_OWNER_DATABASE_URL is required"),
         ({"GIVING_OWNER_DATABASE_URL": "postgresql://giving_owner:x@127.0.0.1/other"},

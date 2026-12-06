@@ -45,11 +45,16 @@ KNOWN_VARIABLES: frozenset[str] = frozenset(
         "GIVING_MAIL_FILE",
         "GIVING_WEB_THREADS",
         "GIVING_JOB_WORKERS",
-        # Read only by the operator's one-off ``setup-database`` command: a superuser login.
+        # Read only by the operator's one-off ``setup-database`` command and by ``restore``
+        # and ``restore-check``: a superuser login.
         "GIVING_ADMIN_DATABASE_URL",
+        # Read only by ``setup-database`` (to make the role) and ``backup``: the read-only
+        # backup login (giving_backup), never the running program's.
+        "GIVING_BACKUP_DATABASE_URL",
         # Read only by the test suite (tests/conftest.py), never by the program.
         "GIVING_TEST_DATABASE_URL",
-        # Read only by scripts/dev-postgres.sh and the test harness.
+        # Read by scripts/dev-postgres.sh, the test harness, and ``backup``/``restore`` (where
+        # pg_dump and pg_restore are, when they are not on the PATH).
         "GIVING_PG_BIN",
         "GIVING_PG_USER",
         "GIVING_PG_STATE_FILE",

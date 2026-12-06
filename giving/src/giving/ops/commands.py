@@ -41,7 +41,9 @@ from giving.db.bootstrap import (
     APP_ROLE,
     OWNER_ROLE,
     create_database,
+    ensure_backup_role,
     ensure_roles,
+    grant_backup_reads,
     harden_database,
 )
 from giving.db.migrate import MIGRATIONS_DIR, migrate
@@ -89,8 +91,14 @@ def setup_database(
     settings: Settings, admin_url: str, clock: Clock, directory: Path = MIGRATIONS_DIR
 ) -> list[int]:
     """Make (or reset) the two roles with the passwords in the program's two logins, create
-    the database they name if it is missing, harden it, and migrate. Run again, it changes
-    nothing but the passwords. Returns the migrations applied."""
+    the database they name if it is missing, harden it, and migrate. With
+    ``GIVING_BACKUP_DATABASE_URL`` set, also make (or reset) the read-only backup login
+    ``giving_backup`` and let it read every table (``db.bootstrap``; fix B item 1). Run
+    again, it changes nothing but the passwords. Returns the migrations applied.
+
+    It **resets** the passwords of roles that exist: run it only on the server it is meant
+    for, never on a live server with a scratch copy's passwords (``restore`` makes no
+    password at all)."""
     owner_url = settings.config.owner_database_url
     if owner_url is None:
         raise ConfigError("GIVING_OWNER_DATABASE_URL is required to set up the database")
@@ -102,6 +110,14 @@ def setup_database(
         raise ConfigError(f"the logins must be {APP_ROLE} and {OWNER_ROLE}")
     if not app.password or not owner.password:
         raise ConfigError("both logins need their passwords")
+    backup_password: str | None = None
+    if settings.backup_database_url is not None:
+        backup = urlsplit(settings.backup_database_url)
+        if backup.path.strip("/") != name:
+            raise ConfigError("the backup login must name the same database")
+        if not backup.password:
+            raise ConfigError("the backup login needs its password")
+        backup_password = unquote(backup.password)
     with Connection.connect(admin_url, autocommit=True) as admin:
         ensure_roles(
             admin, owner_password=unquote(owner.password), app_password=unquote(app.password)
@@ -111,7 +127,13 @@ def setup_database(
             create_database(admin, name)
     with Connection.connect(make_conninfo(admin_url, dbname=name), autocommit=True) as admin:
         harden_database(admin)
-    return migrate(owner_url, clock, directory)
+    applied = migrate(owner_url, clock, directory)
+    if backup_password is not None:
+        with Connection.connect(admin_url, autocommit=True) as admin:
+            ensure_backup_role(admin, password=backup_password)
+        with Connection.connect(make_conninfo(admin_url, dbname=name), autocommit=True) as admin:
+            grant_backup_reads(admin)
+    return applied
 
 
 def church_by_slug(s: Services, slug: str) -> TenantRecord:
