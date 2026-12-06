@@ -173,6 +173,3 @@ class MacChecker:
     def count_through(self, seq: int) -> int:
         """How many entries up to ``seq`` carry a MAC."""
         return sum(1 for n in self._macs if n <= seq)
-
-    def has(self, seq: int) -> bool:
-        return seq in self._macs

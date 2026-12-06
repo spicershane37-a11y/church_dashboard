@@ -104,6 +104,21 @@ def test_the_command_says_who_was_told(ops: Ops) -> None:
     )  # fmt: skip
     assert code == 3
     assert "officer account" in out.getvalue()
+    # Recovery: the church's only officer account is disabled. The operator's officer then
+    # waits 72 hours and the contact address is told, and the command says so.
+    church = commands.church_by_slug(ops.services, "cli-church").id
+    with psycopg.connect(ops.db.owner_url) as owner, owner.transaction():  # past 0012's guard
+        owner.execute("select set_config('app.tenant_id', %s, true)", (str(church),))
+        owner.execute("update users set status = 'disabled'")
+    out = io.StringIO()
+    code = cli.main(
+        ["invite-officer", "cli-church", "--name", user_name(85), "--email", user_email(85)],
+        env=env, out=out, clock=ops.clock, connector=lambda *a: ops.services,
+    )  # fmt: skip
+    assert code == 0, out.getvalue()
+    said = out.getvalue()
+    assert "(72 hours)" in said
+    assert "told (an email with a link that cancels it): the church's contact address" in said
 
 
 def _accesses(ops: Ops, church: object) -> list[str]:

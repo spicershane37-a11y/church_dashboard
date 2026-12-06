@@ -14,8 +14,10 @@ this refuses first, with plain errors:
 * the ``giver`` role (never stored in ``user_roles``);
 * a role already held or granted (``Conflict``), removing one not held (``NotFound``), a user
   of another church or none (``NotFound``), or a disabled user (``Conflict``);
-* removing the church's last **active** officer (``Conflict``; review F16: a disabled
-  officer, or one whose grant is not yet effective, does not count);
+* removing an officer role already in effect (``PermissionDenied``; CONFIRM N2, migration
+  0012): that is a change everyone is told of (``ChurchAdmin.remove_officer``, ``leave``),
+  which also keeps the church's last active officer; a grant not yet in effect is cancelled
+  here;
 * a steward grant (decision D34, 16; review F5) unless ``by`` is a church user, not the
   grantee, and an **effective, active officer** at ``at``; and unless the grantee appears
   nowhere in the chain of who made ``by`` an officer (the sock-puppet check: an officer who
@@ -65,17 +67,6 @@ _ACTIVE_OFFICER = (
     "select 1 from user_roles r join users u on u.tenant_id = r.tenant_id and u.id = r.user_id"
     " where r.user_id = %s and r.role = 'officer' and r.effective_at <= %s"
     " and u.status = 'active'"
-)
-_OTHER_ACTIVE_OFFICERS = (
-    "select count(*) from user_roles r join users u"
-    " on u.tenant_id = r.tenant_id and u.id = r.user_id"
-    " where r.role = 'officer' and r.user_id <> %s and r.effective_at <= %s"
-    " and u.status = 'active'"
-)
-_ACTIVE_OFFICERS = (
-    "select count(*) from user_roles r join users u"
-    " on u.tenant_id = r.tenant_id and u.id = r.user_id"
-    " where r.role = 'officer' and r.effective_at <= %s and u.status = 'active'"
 )
 _OFFICER_MADE_BY = "select granted_by from user_roles where user_id = %s and role = 'officer'"
 # Migration 0002 (decision 16): user_roles is written only by these database functions,
@@ -157,11 +148,6 @@ class Roles:
         """The roles ``user_id`` holds effectively at ``at``."""
         rows = conn.execute(_ROLES_OF, (user_id, at)).fetchall()
         return frozenset(Role(r[0]) for r in rows)
-
-    def active_officer_count(self, conn: Conn, *, at: datetime) -> int:
-        """How many active users hold an officer role in effect at ``at``."""
-        [(count,)] = conn.execute(_ACTIVE_OFFICERS, (at,)).fetchall()
-        return int(count)
 
     def pending_grants(self, conn: Conn, *, at: datetime) -> list[PendingGrant]:
         """Grants made but not yet effective at ``at``, soonest first."""
@@ -268,7 +254,8 @@ class Roles:
             # operator's officer, from the link in its notice; fix A item 3).
             raise PermissionDenied("the contact address cancels only a grant not yet in effect")
         if role is Role.OFFICER and row[0] <= at:
-            [(others,)] = conn.execute(_OTHER_ACTIVE_OFFICERS, (user_id, at)).fetchall()
-            if others == 0:
-                raise Conflict("a church always keeps at least one active officer")
+            # CONFIRM N2 (migration 0012): an officer in effect leaves only through a change
+            # everyone is told of (``ChurchAdmin.remove_officer``, ``leave``); the database
+            # refuses this too.
+            raise PermissionDenied("an officer leaves only through a change everyone is told of")
         conn.execute(_REMOVE, (user_id, role.value, by.kind.value, by.actor_id, at))

@@ -178,9 +178,8 @@ class ChangeApplier:
     def _announce(self, conn: Conn, change: ChurchChange, at: datetime) -> None:
         """Queue any alert a waiting change has not had (a change made by calling the
         database's functions directly never queued one): its wait starts only once it is
-        delivered. Changes that take effect at once announce themselves."""
-        if change.mode not in {"two_officer", "wait"}:
-            return
+        delivered. (The program never leaves a change of an at-once mode open; one left open
+        by calling the functions directly is announced too, which only tells more people.)"""
         for code in self._codes(conn, change):
             prefix = _prefix(code, change)
             if not conn.execute(_QUEUED, (prefix, prefix)).fetchall():

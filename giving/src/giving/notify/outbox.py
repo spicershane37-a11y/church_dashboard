@@ -386,18 +386,8 @@ class Outbox:
             if repo.outbox_key_exists(conn, row_key):
                 readable += 1  # queued for this officer already
                 continue
-            try:
-                address = self._user_address(conn, tenant_id, officer, vault)
-            except PermissionDenied:
-                raise
-            except (GivingError, ValueError):
-                stuck_items.record_failure(
-                    conn,
-                    kind=StuckKind.OUTBOX_EMAIL,
-                    subject_id=row_key,
-                    error_code="address_unreadable",
-                    at=at,
-                )
+            address = self._readable_address(conn, tenant_id, officer, vault, row_key, at)
+            if address is None:
                 continue
             readable += 1
             targets.append((row_key, address))
@@ -454,19 +444,36 @@ class Outbox:
             row_key = f"{key}:{former.id}"
             if row_key in taken or repo.outbox_key_exists(conn, row_key):
                 continue
-            try:
-                targets.append((row_key, self._user_address(conn, tenant_id, former, vault)))
-            except PermissionDenied:
-                raise
-            except (GivingError, ValueError):
-                stuck_items.record_failure(
-                    conn,
-                    kind=StuckKind.OUTBOX_EMAIL,
-                    subject_id=row_key,
-                    error_code="address_unreadable",
-                    at=at,
-                )
+            address = self._readable_address(conn, tenant_id, former, vault, row_key, at)
+            if address is not None:
+                targets.append((row_key, address))
         return targets
+
+    def _readable_address(
+        self,
+        conn: Conn,
+        tenant_id: TenantId,
+        user: repo.UserRow,
+        vault: KeyVault,
+        row_key: str,
+        at: datetime,
+    ) -> str | None:
+        """A church user's address, or ``None`` with the failure recorded
+        (``address_unreadable``) when it will not open. A ``PermissionDenied`` from ``decide``
+        is not passed over: that is a policy, not damage."""
+        try:
+            return self._user_address(conn, tenant_id, user, vault)
+        except PermissionDenied:
+            raise
+        except (GivingError, ValueError):
+            stuck_items.record_failure(
+                conn,
+                kind=StuckKind.OUTBOX_EMAIL,
+                subject_id=row_key,
+                error_code="address_unreadable",
+                at=at,
+            )
+            return None
 
     def giver_address(
         self, conn: Conn, tenant_id: TenantId, giver_id: GiverId, vault: KeyVault

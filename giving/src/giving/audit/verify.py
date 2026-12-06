@@ -181,10 +181,12 @@ def verify_rows(
                 sealed = row.seq
             elif rules is not None and row.seq >= rules.from_seq and row.action not in DB_ACTIONS:
                 return fail(Problem.MAC_MISSING, row.seq)
-            if rules is not None and rules.anchor is not None and row.seq == rules.anchor.seq:
-                if row.hash != rules.anchor.entry_hash:
-                    return fail(Problem.ANCHOR_CUT, row.seq)
-                anchored = True
+            if (
+                rules is not None
+                and rules.anchor is not None
+                and (row.seq, row.hash) == (rules.anchor.seq, rules.anchor.entry_hash)
+            ):
+                anchored = True  # otherwise ANCHOR_CUT below
         if row.recorded_at is not None and abs(row.recorded_at - row.occurred_at) > (
             TIME_ALLOWANCE
         ):
