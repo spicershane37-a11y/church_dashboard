@@ -273,6 +273,22 @@ def test_a_fund_with_repeating_gifts_cannot_be_closed(officer: Site) -> None:
     assert "still has repeating gifts" in page.text
 
 
+def test_the_losing_side_of_the_archive_race_gets_the_same_words(
+    officer: Site, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fix-round-2 C7: the page's own check saw no repeating gift, then one was set up
+    before the archive took the fund's lock: the ledger refuses (``Conflict``) and the
+    officer is told in words, not with an error page; the fund stays open."""
+    from tests.web.test_manage_pages import monthly_gift
+
+    monthly_gift(officer)
+    monkeypatch.setattr(officer.stack.ledger, "fund_has_live_schedules", lambda *a, **k: False)
+    page = officer.post(f"{officer.base}/church/funds/{officer.fund_id}/archive")
+    assert page.status_code == 400
+    assert "still has repeating gifts" in page.text
+    assert officer.rows("select status from funds where id = %s", officer.fund_id) == [("active",)]
+
+
 def test_a_change_without_a_fresh_code_asks_for_one(site: Site) -> None:
     site.sign_in_officer()  # signed in, but no fresh code
     answer = site.post(f"{site.base}/church/settings/profile", {"legal_name": "Test Church X"})

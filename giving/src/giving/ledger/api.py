@@ -148,7 +148,10 @@ class Ledger:
         # key-share lock on it until it commits, so it is waited for and then seen here.
         if self.fund_has_live_schedules(conn, fund_id):
             raise Conflict("a fund with live repeating gifts cannot be archived")
-        conn.execute(sql.ARCHIVE_FUND, (at, fund_id))
+        # The database's own refusal (migration 0006's funds_archive_guard), if a schedule
+        # became live after the check above: the same words, never its error (C7).
+        with savepoint(conn, "archiving a fund with live repeating gifts"):
+            conn.execute(sql.ARCHIVE_FUND, (at, fund_id))
 
     def fund_has_live_schedules(self, conn: Conn, fund_id: FundId) -> bool:
         row = conn.execute(

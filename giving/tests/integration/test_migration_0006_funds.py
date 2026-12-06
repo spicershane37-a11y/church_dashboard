@@ -141,3 +141,28 @@ def test_a_schedule_and_an_archive_at_the_same_moment_never_both_commit(
     holder.join(20)
     waiter.join(20)
     assert outcome == {first: "committed", second: "refused"}
+
+
+def test_the_losing_side_of_the_race_gets_plain_words_not_the_database_error(
+    app_pool: Pool, clock: FakeClock
+) -> None:
+    """Fix-round-2 C7 (follow-ups item 5): a schedule write that the database refuses
+    because its fund was archived meanwhile is a ``Conflict`` with plain words, in a
+    savepoint, so the caller's transaction goes on; any other refusal is not hidden."""
+    from giving.contracts.ledger import ScheduleStatus
+    from giving.core.errors import Conflict
+    from giving.scheduler import repository
+
+    tid, giver, fund = _church(app_pool, clock)
+    with tenant_tx(app_pool, tid) as conn:
+        blocked = insert_active_schedule(conn, tid, giver, fund, clock).schedule_id
+        conn.execute("update schedules set status = 'blocked' where id = %s", (blocked,))
+        conn.execute(ARCHIVE, (clock.now(), fund))
+    with tenant_tx(app_pool, tid) as conn:
+        with pytest.raises(Conflict, match="that fund was closed"):
+            repository.set_status(conn, blocked, ScheduleStatus.ACTIVE, at=clock.now())
+        assert conn.execute(
+            "select status from schedules where id = %s", (blocked,)
+        ).fetchone() == ("blocked",)  # the transaction is still usable
+        with pytest.raises(psycopg.errors.RaiseException), repository.fund_still_open(conn):
+            conn.execute("do $$ begin raise exception 'something else'; end $$")

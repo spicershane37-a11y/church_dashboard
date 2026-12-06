@@ -79,6 +79,7 @@ PROPOSAL_REFUSED: Final = (
 OWN_PROPOSAL: Final = (
     "You proposed this change, so a different officer must approve it. Nothing changed."
 )
+FUND_STILL_GIVEN_TO: Final = "This fund still has repeating gifts, so it cannot be closed yet."
 POLICY_WORDS: Final[dict[str, str]] = {
     "small_group_threshold": "Hide any total from fewer than this many givers",
     "signoffs_required": "How many people sign off each month",

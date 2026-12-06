@@ -10,14 +10,18 @@ the database clock; every time is passed in from the ``Clock``.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime
 from typing import TYPE_CHECKING, Any, Final
 
+from psycopg import errors as pg_errors
+
 from giving.contracts.ledger import Cadence, ScheduleStatus
 from giving.contracts.provider import MethodKind
 from giving.contracts.settings import FeeRate
-from giving.core.errors import NotFound
+from giving.core.errors import Conflict, NotFound
 from giving.core.ids import (
     AttemptId,
     AuthorizationId,
@@ -98,11 +102,30 @@ def _rate(rate: FeeRate | None) -> tuple[int | None, int | None, int | None]:
 # --- schedules -----------------------------------------------------------------------------
 
 
+ARCHIVED_FUND_REFUSAL: Final = "a repeating gift cannot be live on an archived fund"
+"""The words of migration 0006's ``schedules_fund_guard``."""
+
+
+@contextmanager
+def fund_still_open(conn: Conn) -> Iterator[None]:
+    """A write that may make a schedule live, in its own savepoint: if the database refuses
+    it because its fund was archived meanwhile (the losing side of the race, migration
+    0006), the caller gets ``Conflict`` with plain words, never the database's error
+    (fix-round-2 C7; follow-ups item 5)."""
+    try:
+        with conn.transaction():
+            yield
+    except pg_errors.RaiseException as exc:
+        if ARCHIVED_FUND_REFUSAL not in (exc.diag.message_primary or ""):
+            raise
+        raise Conflict("that fund was closed, so it takes no repeating gift") from None
+
+
 def insert_schedule(
     conn: Conn, tenant_id: TenantId, new: NewSchedule, *, at: datetime
 ) -> ScheduleId:
-    row = _only_row(
-        conn.execute(
+    with fund_still_open(conn):
+        cursor = conn.execute(
             "insert into schedules (tenant_id, giver_id, fund_id, amount_cents, cover_fee,"
             " fee_cover_cents, fee_rate_pct_bp, fee_rate_fixed_cents, fee_rate_cap_cents,"
             " method_kind, cadence, anchor_weekday, anchor_day_1, anchor_day_2, start_date,"
@@ -127,7 +150,7 @@ def insert_schedule(
                 at,
             ),
         )
-    )
+        row = _only_row(cursor)
     return ScheduleId(row[0])
 
 
@@ -150,12 +173,13 @@ def set_status(
     conn: Conn, schedule_id: ScheduleId, status: ScheduleStatus, *, at: datetime
 ) -> None:
     """Move a schedule's status (the database checks ``SCHEDULE_TRANSITIONS``)."""
-    conn.execute(
-        "update schedules set status = %s, updated_at = %s,"
-        " cancelled_at = case when %s then %s::timestamptz else cancelled_at end"
-        " where id = %s",
-        (status.value, at, status is ScheduleStatus.CANCELLED, at, schedule_id),
-    )
+    with fund_still_open(conn):
+        conn.execute(
+            "update schedules set status = %s, updated_at = %s,"
+            " cancelled_at = case when %s then %s::timestamptz else cancelled_at end"
+            " where id = %s",
+            (status.value, at, status is ScheduleStatus.CANCELLED, at, schedule_id),
+        )
 
 
 def activate(
@@ -167,11 +191,12 @@ def activate(
     next_due_date: date,
     at: datetime,
 ) -> None:
-    conn.execute(
-        "update schedules set status = 'active', payment_method_id = %s,"
-        " authorization_id = %s, next_due_date = %s, updated_at = %s where id = %s",
-        (payment_method_id, authorization_id, next_due_date, at, schedule_id),
-    )
+    with fund_still_open(conn):
+        conn.execute(
+            "update schedules set status = 'active', payment_method_id = %s,"
+            " authorization_id = %s, next_due_date = %s, updated_at = %s where id = %s",
+            (payment_method_id, authorization_id, next_due_date, at, schedule_id),
+        )
 
 
 def set_next_due(conn: Conn, schedule_id: ScheduleId, next_due: date, *, at: datetime) -> None:
@@ -201,31 +226,33 @@ class ScheduleTerms:
 
 
 def write_terms(conn: Conn, schedule_id: ScheduleId, terms: ScheduleTerms, *, at: datetime) -> None:
-    conn.execute(
-        "update schedules set payment_method_id = %s, authorization_id = %s, amount_cents = %s,"
-        " cover_fee = %s, fee_cover_cents = %s, fee_rate_pct_bp = %s, fee_rate_fixed_cents = %s,"
-        " fee_rate_cap_cents = %s, method_kind = %s, cadence = %s, anchor_weekday = %s,"
-        " anchor_day_1 = %s, anchor_day_2 = %s, start_date = %s, next_due_date = %s,"
-        " status = %s, updated_at = %s where id = %s",
-        (
-            terms.payment_method_id,
-            terms.authorization_id,
-            terms.amount_cents,
-            terms.fee_cover_cents > 0,
-            terms.fee_cover_cents,
-            *_rate(terms.fee_rate),
-            None if terms.method_kind is None else terms.method_kind.value,
-            terms.cadence.value,
-            terms.anchor_weekday,
-            terms.anchor_day_1,
-            terms.anchor_day_2,
-            terms.start_date,
-            terms.next_due_date,
-            terms.status.value,
-            at,
-            schedule_id,
-        ),
-    )
+    with fund_still_open(conn):
+        conn.execute(
+            "update schedules set payment_method_id = %s, authorization_id = %s,"
+            " amount_cents = %s, cover_fee = %s, fee_cover_cents = %s, fee_rate_pct_bp = %s,"
+            " fee_rate_fixed_cents = %s, fee_rate_cap_cents = %s, method_kind = %s, cadence = %s,"
+            " anchor_weekday = %s,"
+            " anchor_day_1 = %s, anchor_day_2 = %s, start_date = %s, next_due_date = %s,"
+            " status = %s, updated_at = %s where id = %s",
+            (
+                terms.payment_method_id,
+                terms.authorization_id,
+                terms.amount_cents,
+                terms.fee_cover_cents > 0,
+                terms.fee_cover_cents,
+                *_rate(terms.fee_rate),
+                None if terms.method_kind is None else terms.method_kind.value,
+                terms.cadence.value,
+                terms.anchor_weekday,
+                terms.anchor_day_1,
+                terms.anchor_day_2,
+                terms.start_date,
+                terms.next_due_date,
+                terms.status.value,
+                at,
+                schedule_id,
+            ),
+        )
 
 
 def due_schedules(conn: Conn, run_date: date) -> list[ScheduleId]:

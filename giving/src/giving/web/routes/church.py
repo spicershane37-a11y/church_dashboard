@@ -409,9 +409,12 @@ def archive_fund(request: Request, slug: str, fund: str, form: CheckedForm) -> R
             return _settings_page(
                 request,
                 church,
-                problem="This fund still has repeating gifts, so it cannot be closed yet.",
+                problem=wording.FUND_STILL_GIVEN_TO,
             )
-        services.ledger.archive_fund(church.conn, fund_id, at=church.at)
+        try:
+            services.ledger.archive_fund(church.conn, fund_id, at=church.at)
+        except Conflict:  # a repeating gift was set up on it meanwhile (fix-round-2 C7)
+            return _settings_page(request, church, problem=wording.FUND_STILL_GIVEN_TO)
         _fund_audit(request, church, fund_id, "archived")
         return _saved(church)
 

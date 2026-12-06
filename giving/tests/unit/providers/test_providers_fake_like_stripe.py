@@ -684,3 +684,20 @@ def test_a_cancel_the_processor_does_not_answer_cancels_nothing(fake: FakeProvid
     assert fake.fetch_payment(ref).status is PaymentStatus.FAILED
     with pytest.raises(ObjectGone):
         fake.cancel_payment("pi_FAKE_none")
+
+
+def test_readiness_is_the_payments_or_the_set_ups_own_status_as_stripe_maps_it(
+    fake: FakeProvider,
+) -> None:
+    """Fix-round-2 C7 (follow-ups shared problem 3): the Fake's ``method_ready`` follows the
+    same rule as ``stripe_shapes.checkout_result``: a payment page by its payment (succeeded
+    or processing), a set-up page by its set-up's status, never by the method's own flag."""
+    redirect = fake.create_checkout(setup_page(), idempotency_key="r1")
+    done = fake.complete_checkout(redirect.checkout_ref, method_kind=MethodKind.BANK)
+    assert done.method_ready
+    session = fake._checkouts[redirect.checkout_ref]
+    assert session.method is not None
+    session.method.verified = False  # the method's flag alone changes nothing
+    assert fake.fetch_checkout(redirect.checkout_ref).method_ready
+    session.setup_succeeded = False  # the set-up's own status does
+    assert not fake.fetch_checkout(redirect.checkout_ref).method_ready

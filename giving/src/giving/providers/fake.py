@@ -284,17 +284,24 @@ class _Checkout:
     status: CheckoutStatus = CheckoutStatus.OPEN
     payment: _Payment | None = None
     method: _Method | None = None
+    setup_succeeded: bool = False  # set-up mode: the SetupIntent's own status, at completion
 
     def result(self) -> CheckoutResult:
+        """Readiness as ``providers.stripe_shapes.checkout_result`` maps a session (fix-round-2
+        C7): a complete payment-mode session whose payment succeeded or is processing, or a
+        complete set-up session whose set-up succeeded (a bank account awaiting
+        micro-deposits leaves it needing action). Never the method's own flag."""
         complete = self.status is CheckoutStatus.COMPLETE
         method = self.method if complete else None
         payment_mode = self.request.mode is CheckoutMode.PAYMENT
-        ready = method is not None and method.verified
         if payment_mode:
-            ready = ready and (
-                self.payment is not None
-                and self.payment.status in {PaymentStatus.SUCCEEDED, PaymentStatus.PROCESSING}
-            )
+            ready = self.payment is not None and self.payment.status in {
+                PaymentStatus.SUCCEEDED,
+                PaymentStatus.PROCESSING,
+            }
+        else:
+            ready = self.setup_succeeded
+        ready = complete and ready
         return CheckoutResult(
             checkout_ref=self.ref,
             reference=self.request.reference,
@@ -1172,6 +1179,7 @@ class FakeProvider:
     def _complete(self, session: _Checkout, method: _Method) -> None:
         session.status = CheckoutStatus.COMPLETE
         session.method = method
+        session.setup_succeeded = method.verified  # micro-deposits leave it requires_action
         self._emit("checkout.session.completed", "checkout.session", session.ref)
         self._emit("payment_method.attached", "payment_method", method.ref)
 
