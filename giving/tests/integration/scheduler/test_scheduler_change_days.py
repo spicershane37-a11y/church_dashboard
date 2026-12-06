@@ -315,6 +315,31 @@ def test_twice_a_month_on_the_16th_and_31st_starts_on_februarys_last_day(world: 
     assert gift.charged() == [date(2027, 2, 28), date(2027, 3, 16), date(2027, 3, 31)]
 
 
+def test_a_date_that_already_has_a_gift_is_never_the_new_first_date(world: World) -> None:
+    """The 1st's charge was declined (nothing charged), and the giver keeps the 1st on the
+    same day: the 1st of December already has its gift (cancelled by the change), so the
+    first date is January's (one gift per schedule and date)."""
+    gift = Gift(world, Cadence.MONTHLY, D)
+    world.script(gift.id, Scripted(Step.DECLINE, FailureCode.TRY_AGAIN_LATER))
+    world.run()
+    assert gift.move(1) == date(2027, 1, 1)
+    days(world, date(2027, 1, 2))
+    assert world.gifts(gift.id) == [(D, "cancelled"), (date(2027, 1, 1), "succeeded")]
+
+
+def test_a_new_cadence_waits_for_the_old_cadences_period_too(world: World) -> None:
+    """Through the scheduler's own interface a change may also change the cadence: monthly
+    charged on 1 December, then weekly from Tuesdays: the first weekly date is in January
+    (the old period, the month, has had its charge), not 8 December."""
+    gift = Gift(world, Cadence.MONTHLY, D)
+    world.run()
+    with world.tx() as conn:
+        first = world.scheduler.next_date_for_change(
+            conn, gift.id, cadence=Cadence.WEEKLY, anchor_weekday=2
+        )
+    assert first == date(2027, 1, 5)
+
+
 # --- what the giver was shown ------------------------------------------------------------------
 
 

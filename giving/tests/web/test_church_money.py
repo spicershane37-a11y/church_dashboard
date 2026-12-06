@@ -65,7 +65,10 @@ def test_totals_show_only_the_published_snapshot_with_small_groups_hidden(office
     assert page.status_code == 200
     assert "$150.00" in page.text
     assert "$200.00" not in page.text
-    assert "December 2026" in page.text
+    assert "Deposited in December 2026" in page.text  # by the deposits' month (fix round 3)
+    assert "Deposited in quarter 4 of 2026" in page.text
+    assert "Deposited in 2026" in page.text
+    assert "in the deposits dated in that month" in page.text
     assert "All funds" in page.text
 
 

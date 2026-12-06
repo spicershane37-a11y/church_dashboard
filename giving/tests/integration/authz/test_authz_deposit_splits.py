@@ -42,6 +42,25 @@ def test_a_deposit_is_decided_once_its_window_is_published_and_then_never_again(
         conn.execute("update deposit_splits set split = 'hidden'")
 
 
+def test_each_entry_is_placed_in_its_deposits_month(books: Books) -> None:
+    """Fix-round-3 item 3: the planner places each entry in the cell the totals counted it
+    in: the snapshot that counted its deposit, in the year and month the deposit is dated,
+    whatever the gift's own date."""
+    from datetime import date
+
+    from giving.authz.deposits import read_entries
+
+    gifts = [books.gift(n) for n in range(3)]  # recorded in December
+    books.payout(gifts, arrival=date(2026, 11, 30))
+    with tenant_tx(books.pool, books.tenant_id) as conn:
+        before, _ = read_entries(conn, ZONE)
+    assert {e.cell for e in before} == {None}  # not counted yet
+    assert books.publish() == 1
+    with tenant_tx(books.pool, books.tenant_id) as conn:
+        entries, _ = read_entries(conn, ZONE)
+    assert {e.cell for e in entries} == {(2026, 1, 11)}
+
+
 def test_money_not_paid_out_is_in_no_window_and_a_lone_deposit_rolls_into_the_next(
     books: Books,
 ) -> None:
