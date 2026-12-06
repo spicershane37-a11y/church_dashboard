@@ -4,7 +4,7 @@
 ``render_authorization(terms)`` is **the only code that makes the wording**. Our page shows
 its output (``CheckoutService.authorization_text``) in the authorization box, and
 ``CheckoutService.start`` records the same output, byte for byte, with
-``LedgerApi.record_authorization`` when the giver presses Start My Gift. Both call it with
+``LedgerApi.record_authorization`` when the giver presses ``AGREE_BUTTON``. Both call it with
 the same ``AuthorizationTerms`` built from the same request, settings and date, so what is
 stored is what was shown (BUILD P05).
 
@@ -144,13 +144,24 @@ def describe_cadence(
     return f"twice a month, on {_day_of_month(anchor_day_1)} and {_day_of_month(anchor_day_2)}"
 
 
+AGREE_BUTTON: Final = "I agree. Continue to the payment page"
+"""The label of the one button the giver presses to agree (``give_review.html``). The
+permission text names it exactly, and names no box: the page has none (fix B item 6; R4
+finding 23). A test renders the page and compares the two."""
+
+
+def _fund_words(name: str) -> str:
+    """ "the General Fund", "the Building fund": never "the General Fund fund"."""
+    return f"the {name}" if name.lower().endswith("fund") else f"the {name} fund"
+
+
 def _what_is_given(terms: AuthorizationTerms) -> str:
-    fund = f"the {terms.fund_name} fund"
+    fund = _fund_words(terms.fund_name)
     if terms.fee_cover_cents:
         return (
             f"Each time, {format_cents(terms.amount_cents)} is my gift to {fund} and"
-            f" {format_cents(terms.fee_cover_cents)} is the amount I chose to add to help with"
-            " processing costs. All of it goes to the church."
+            f" {format_cents(terms.fee_cover_cents)} is the amount I chose to add to pay the"
+            " payment processor's fee, so the church receives about my full gift."
         )
     return f"Each gift goes to {fund}."
 
@@ -195,7 +206,7 @@ def render_authorization(terms: AuthorizationTerms) -> str:
             f" church, or call {terms.church_phone}. Please do this at least 3 business days"
             " before the next gift. I can also ask my bank to stop a payment.",
             "I own this account or am allowed to use it.",
-            f"Today is {today}. By ticking the box and pressing Start My Gift, I am signing"
+            f'Today is {today}. By pressing the button "{AGREE_BUTTON}", I am signing'
             " this. A copy will be emailed to me. I can ask for a paper copy.",
         ]
     elif terms.kind is AuthorizationKind.RECURRING_CARD:
@@ -210,7 +221,7 @@ def render_authorization(terms: AuthorizationTerms) -> str:
             "If a charge does not go through, the church will email me. For some reasons, such"
             " as a temporary decline, it may try the charge up to three more times, within 10"
             " days of the date it was due. Then it will stop trying.",
-            f"Today is {today}. By ticking the box and pressing Start My Gift, I agree. I will"
+            f'Today is {today}. By pressing the button "{AGREE_BUTTON}", I agree. I will'
             " get a receipt after each gift.",
         ]
     else:

@@ -32,7 +32,9 @@ CONFLICT: Final = (
     " reload the page and try again."
 )
 TOO_MANY_TITLE: Final = "Please wait a little"
-TOO_MANY: Final = "There have been too many tries. Please wait an hour and try again."
+TOO_MANY: Final = (
+    "There have been too many tries. Please try again later (for a statement copy, tomorrow)."
+)
 BROKEN_TITLE: Final = "Something went wrong"
 BROKEN: Final = (
     "Something went wrong on our side. Nothing was charged because of this page."
