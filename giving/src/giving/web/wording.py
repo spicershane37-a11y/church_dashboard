@@ -58,10 +58,51 @@ CODE_REFUSED: Final = (
 SIGN_IN_ENDED: Final = "Your sign-in has ended. Please ask for a new link."
 STEP_UP_NEEDED: Final = "To do this, please type the six numbers your authenticator app shows now."
 SAVED: Final = "Saved."
-DONE: Final = "Done."
-NEEDS_SECOND_OFFICER: Final = (
-    "This change needs a second officer to agree. Please ask another officer to make it with you."
+STATEMENT_RESENT: Final = (
+    "A copy of the statement will be emailed shortly to the address the church has for the giver."
 )
+DONE: Final = "Done."
+PROPOSED: Final = (
+    "This change needs a second officer. It has been proposed, and every officer has been"
+    " emailed. A different officer must approve it on this page within 3 days, or it lapses."
+    " Nothing has changed yet."
+)
+PROPOSAL_WAITING: Final = (
+    "Another change is already waiting for a second officer. Approve or withdraw it first."
+)
+PROPOSAL_APPROVED: Final = "Approved. The change is now in force, and every officer was emailed."
+PROPOSAL_WITHDRAWN: Final = "The proposed change was withdrawn. Nothing changed."
+PROPOSAL_REFUSED: Final = (
+    "That proposal can no longer be approved: it lapsed, was already settled, or the privacy"
+    " choices changed since it was made. Nothing changed."
+)
+OWN_PROPOSAL: Final = (
+    "You proposed this change, so a different officer must approve it. Nothing changed."
+)
+POLICY_WORDS: Final[dict[str, str]] = {
+    "small_group_threshold": "Hide any total from fewer than this many givers",
+    "signoffs_required": "How many people sign off each month",
+    "reviewer_enabled": "Reviewers may see totals and the record of who did what",
+}
+"""The privacy choices in plain words, for describing a proposed change."""
+ROLE_WORDS: Final[dict[str, str]] = {
+    "officer": "Officers",
+    "steward": "The giving steward",
+    "bookkeeper": "The bookkeeper",
+    "leader": "Leaders",
+    "reviewer": "Reviewers",
+    "giver": "Givers",
+}
+ACTION_WORDS: Final[dict[str, str]] = {
+    "export_church_data": "download the church's data",
+    "look_up_giver": "open one giver's record",
+    "resend_statement": "email a giver a copy of a statement",
+    "view_deposit_lines": "see a deposit gift by gift",
+    "export_audit_log": "download the record of who did what",
+    "manage_users": "invite people and give roles",
+}
+"""How a proposal describes a role being allowed something new (the sensitive actions)."""
+
 REFUSED_CHANGE: Final = "That change was not accepted. Please check what you typed."
 REASON_NEEDED: Final = (
     "Please choose a reason. If you choose Other, please write at least ten letters saying why."
@@ -71,6 +112,37 @@ MONTH_NOT_READY: Final = (
     " deposits must have been checked after the month ended."
 )
 WRONG_PERSON: Final = "That person was not found in this church."
+
+ALERT_STATE: Final[dict[str, str]] = {
+    "sent": "Sent",
+    "waiting": "Waiting to be sent",
+    "not_sent": "Could not be sent",
+    "cancelled": "Not sent (mail was switched off or it was withdrawn)",
+}
+"""How a past alert stands (``contracts.email.AlertState``), in plain words."""
+
+SETTLE_KIND: Final[dict[str, str]] = {
+    "unknown": "We did not hear back whether this gift was taken.",
+    "held": "This gift failed, but the processor did not confirm it was stopped.",
+}
+"""What each kind of item waiting on a person is (``scheduler.settle.ItemKind``)."""
+
+SETTLE_OUTCOME: Final[dict[str, str]] = {
+    "taken": "The processor says the money was taken. The gift is now recorded, and the giver"
+    " will get a receipt.",
+    "not_taken": "The processor says this payment was canceled and nothing was taken. It is"
+    " now closed.",
+    "no_answer": "The processor could not answer just now. Nothing was changed. Please try"
+    " again later.",
+    "not_found": "The processor has no record of this payment. Nothing was changed. The"
+    " daily check will close it if it is never found.",
+    "still_open": "The processor says this payment is not finished yet. Nothing was changed."
+    " If it shows as failed in the processor's own site, cancel it there, then ask again.",
+    "does_not_match": "The processor shows a payment that is not exactly this gift. Nothing"
+    " was changed. Please look at it in the processor's own site.",
+    "already_settled": "This was already settled. Nothing more was changed.",
+}
+"""What the officer is told after asking the processor (``scheduler.settle.SettleOutcome``)."""
 
 GIFT_FREQUENCY: Final[dict[str, str]] = {
     "once": "One time",

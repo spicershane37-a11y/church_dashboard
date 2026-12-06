@@ -54,10 +54,15 @@
 <p>You have no gifts yet.</p>
 {% endif %}
 <h2>Your statements</h2>
+<p>You can download a statement here, or have a copy emailed to you (up to three copies an hour).</p>
 {% if statements %}
 <ul>
 {% for st in statements %}
-<li><a href="{{ base }}/manage/statements/{{ st.id }}">Statement for {{ st.year }}</a></li>
+<li><a href="{{ base }}/manage/statements/{{ st.id }}">Statement for {{ st.year }}</a>
+<form method="post" action="{{ base }}/manage/statements/{{ st.id }}/resend" class="inline">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<button type="submit" class="quiet">Email me a copy of my {{ st.year }} statement</button>
+</form></li>
 {% endfor %}
 </ul>
 {% else %}

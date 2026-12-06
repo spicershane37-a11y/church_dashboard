@@ -66,6 +66,7 @@ RESOURCE_OF: Final = {
     A.VIEW_DEPOSIT_LINES: ResourceKind.DEPOSIT,
     A.SETTLE_UNKNOWN: ResourceKind.GIFT,
     A.ACKNOWLEDGE_DEPOSIT_LINE: ResourceKind.DEPOSIT,
+    A.VIEW_ALERTS: ResourceKind.ALERTS,
 }
 
 AUDITED_BY_HAND: Final = frozenset(Action) - {
@@ -116,6 +117,7 @@ _row(
         A.OPERATE_SWITCHES: EVERYTHING,
         A.SETTLE_UNKNOWN: EVERYTHING,
         A.ACKNOWLEDGE_DEPOSIT_LINE: EVERYTHING,
+        A.VIEW_ALERTS: EVERYTHING,
     },
 )
 REVIEWER_CAN: Final = {

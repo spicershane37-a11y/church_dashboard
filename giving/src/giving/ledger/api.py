@@ -284,6 +284,11 @@ class Ledger:
         shown = gifts[: page.limit]
         return Page(items=shown, next_cursor=encode_cursor(shown[-1].created_at, shown[-1].id))
 
+    def all_gifts(self, conn: Conn) -> list[GiftRecord]:
+        """Every gift of the church, oldest first: for the steward's church export only
+        (``EXPORT_CHURCH_DATA`` unredacted; the caller has that decision)."""
+        return [sql.gift_record(row) for row in conn.execute(sql.ALL_GIFTS).fetchall()]
+
     def move_gift(
         self,
         conn: Conn,
@@ -503,6 +508,14 @@ class Ledger:
         return [
             sql.attempt_record(row)
             for row in conn.execute(sql.UNKNOWN_ATTEMPTS_DUE, (now, UNKNOWN_DUE_LIMIT)).fetchall()
+        ]
+
+    def unknown_attempts(self, conn: Conn, *, limit: int = 100) -> list[AttemptRecord]:
+        """Every ``unknown`` attempt, due or not, oldest first, at most ``limit``: the list
+        an officer settles from (build-notes/screens.md item 2)."""
+        return [
+            sql.attempt_record(row)
+            for row in conn.execute(sql.UNKNOWN_ATTEMPTS, (limit,)).fetchall()
         ]
 
     # --- Adjustments and unmatched payments -------------------------------------------------

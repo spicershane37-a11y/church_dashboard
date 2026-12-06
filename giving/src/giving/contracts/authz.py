@@ -73,6 +73,8 @@ class Action(StrEnum):
     VIEW_DEPOSIT_LINES = "view_deposit_lines"  # one deposit's lines, gift by gift: steward only
     SETTLE_UNKNOWN = "settle_unknown"  # an officer settles a gift whose outcome is unknown
     ACKNOWLEDGE_DEPOSIT_LINE = "acknowledge_deposit_line"  # explain a processor line (D-2)
+    # Added by the remaining screens (build-notes/screens.md).
+    VIEW_ALERTS = "view_alerts"  # the list of past officer alerts: what, when, sent or not
     # The program itself.
     SEND_MESSAGE = "send_message"  # open a giver's or user's address to send them an email
 
@@ -150,6 +152,7 @@ DEFAULT_PERMISSIONS: Final[Mapping[Role, frozenset[Action]]] = {
             Action.OPERATE_SWITCHES,
             Action.SETTLE_UNKNOWN,
             Action.ACKNOWLEDGE_DEPOSIT_LINE,
+            Action.VIEW_ALERTS,
         }
     ),
 }
@@ -264,6 +267,7 @@ class ResourceKind(StrEnum):
     MONTH_SIGNOFF = "month_signoff"
     SWITCH = "switch"
     CHURCH_EXPORT = "church_export"
+    ALERTS = "alerts"  # the church's past officer alerts (no giver data)
 
 
 @dataclass(frozen=True, slots=True)

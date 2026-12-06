@@ -86,8 +86,12 @@ METHOD_TRANSITIONS: Final[dict[PaymentMethodStatus, frozenset[PaymentMethodStatu
 """Where a saved method may go next (the same status again is a no-op)."""
 
 IDENTITY_FIELDS: Final = frozenset({Field.GIVER_NAME, Field.GIVER_EMAIL})
-IDENTITY_ACTIONS: Final = frozenset({Action.LOOK_UP_GIVER, Action.SEND_MESSAGE})
-"""The actions whose decision may open a giver's identity (``GiversApi.read_identity``)."""
+IDENTITY_ACTIONS: Final = frozenset(
+    {Action.LOOK_UP_GIVER, Action.SEND_MESSAGE, Action.EXPORT_CHURCH_DATA}
+)
+"""The actions whose decision may open a giver's identity (``GiversApi.read_identity``).
+``EXPORT_CHURCH_DATA``: the steward's church export, one decision per giver (decision 19;
+``authz`` withholds the name from every other role's decision, which is refused here)."""
 
 
 def church_of(conn: Conn) -> TenantId:

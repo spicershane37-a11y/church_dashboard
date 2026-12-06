@@ -9,7 +9,7 @@ from giving.contracts.scheduler import GiverSchedule
 from giving.core.errors import Conflict
 from giving.core.ids import FundId, PaymentMethodId, ScheduleId
 from giving.core.money import Cents
-from giving.scheduler import charging, resolver, runner, schedules
+from giving.scheduler import charging, resolver, runner, schedules, settle
 
 _GIVER_SCHEDULES = (
     "select id, fund_id, amount_cents, fee_cover_cents, cadence, next_due_date, status,"
@@ -25,6 +25,8 @@ _SET_SETUP_CHECKOUT = (
 if TYPE_CHECKING:
     from datetime import date, datetime
 
+    from giving.contracts.audit import AuditFunction
+    from giving.contracts.authz import Principal
     from giving.contracts.provider import FailureCode
     from giving.contracts.scheduler import NewSchedule, ScheduleChange, SchedulerApi
     from giving.core.ids import (
@@ -150,6 +152,25 @@ class Scheduler:
 
     def resolve_unknown(self, tenant_id: TenantId) -> None:
         self.resolve(tenant_id)
+
+    def settle_items(self, conn: Conn) -> list[settle.SettleItem]:
+        """The items an officer may settle: unknown and held attempts (``settle``)."""
+        return settle.settle_items(self.deps, conn)
+
+    def settle(
+        self,
+        tenant_id: TenantId,
+        attempt_id: AttemptId,
+        *,
+        actor: Principal,
+        check: settle.Check,
+        audit: AuditFunction,
+    ) -> settle.SettleOutcome:
+        """An officer asks the processor about one item and the answer is recorded
+        (``scheduler.settle``; no transaction open while the processor is asked)."""
+        return settle.settle(
+            self.deps, tenant_id, attempt_id, actor=actor, check=check, audit=audit
+        )
 
     def resolve(self, tenant_id: TenantId) -> resolver.ResolveReport:
         """``resolve_unknown``, returning what the pass did."""

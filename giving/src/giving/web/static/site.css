@@ -43,3 +43,6 @@ table { border-collapse: collapse; width: 100%; }
 th, td { border: 1px solid #444444; padding: 0.4rem; text-align: left; }
 pre { white-space: pre-wrap; border: 2px solid #444444; padding: 1rem; }
 form.inline { display: inline; }
+.qr { margin: 1rem 0; }
+.qr svg { display: block; max-width: 100%; height: auto; border: 2px solid #444444; }
+.key { font-family: "Courier New", monospace; letter-spacing: 0.1em; }

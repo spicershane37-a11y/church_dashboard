@@ -169,6 +169,17 @@ def keys_like(conn: Conn, base_key: str) -> list[tuple[str, OutboxStatus]]:
     return [(str(r[0]), OutboxStatus(r[1])) for r in rows]
 
 
+def officer_alert_rows(conn: Conn, *, limit: int) -> list[tuple[str, OutboxStatus, datetime]]:
+    """``(dedupe key, status, created_at)`` of the newest officer alert rows, newest first,
+    at most ``limit`` rows. Keys and statuses only: nothing sealed is read."""
+    rows = conn.execute(
+        "select dedupe_key, status, created_at from outbox_emails where kind = %s"
+        " order by created_at desc, dedupe_key limit %s",
+        (TemplateKind.OFFICER_ALERT.value, limit),
+    ).fetchall()
+    return [(str(r[0]), OutboxStatus(r[1]), r[2]) for r in rows]
+
+
 def cancel_queued(conn: Conn, keys: list[str], *, error_code: str) -> int:
     """Cancel the queued rows with these keys that no worker holds now (``skip locked``: a
     row being sent is settled by its sender, which re-reads under the same lock). Their

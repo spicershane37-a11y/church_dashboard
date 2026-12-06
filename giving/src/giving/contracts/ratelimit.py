@@ -47,6 +47,11 @@ class LimitPurpose(StrEnum):
     WEBHOOK_PER_ADDRESS = "webhook_per_address"  # posts from one network address, any church
     RETURN_PAGE_PER_ADDRESS = "return_page_per_address"  # the public checkout return page
     SIGN_IN_LINK_PER_EMAIL_ALL_CHURCHES = "sign_in_link_per_email_all_churches"
+    # Added by the remaining screens (build-notes/screens.md).
+    STATEMENT_RESEND_PER_GIVER = "statement_resend_per_giver"  # copies to one giver's inbox
+    STATEMENT_RESEND_PER_USER = "statement_resend_per_user"  # copies one steward asks for
+    CHURCH_EXPORT_PER_USER = "church_export_per_user"  # downloads of the church's data
+    SETTLE_CHECK_PER_USER = "settle_check_per_user"  # asking the processor about a stuck gift
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,6 +87,16 @@ RATE_LIMITS: Final[dict[LimitPurpose, RateLimit]] = {
             10,
             timedelta(hours=1),
         ),
+        # The screens' limits use hour windows like the others: the limiter keeps a bucket for
+        # twice the longest window, so a day window would keep every bucket for two days.
+        RateLimit(
+            LimitPurpose.STATEMENT_RESEND_PER_GIVER, LimitScope.CHURCH, 3, timedelta(hours=1)
+        ),
+        RateLimit(
+            LimitPurpose.STATEMENT_RESEND_PER_USER, LimitScope.CHURCH, 20, timedelta(hours=1)
+        ),
+        RateLimit(LimitPurpose.CHURCH_EXPORT_PER_USER, LimitScope.CHURCH, 5, timedelta(hours=1)),
+        RateLimit(LimitPurpose.SETTLE_CHECK_PER_USER, LimitScope.CHURCH, 30, timedelta(hours=1)),
     )
 }
 """Phase 0's starting numbers; P09 and I1 may tighten them, never loosen them, without a

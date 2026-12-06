@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING, Annotated, cast
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import PlainTextResponse, Response
 
-from giving.authz import decide, raise_for
+from giving.authz import decide, raise_for, with_reason
 from giving.checkout.repository import PgCheckoutReads
 from giving.checkout.service import REVIEW_AGAIN
 from giving.contracts.audit import SubjectRef
@@ -40,6 +40,8 @@ from giving.contracts.authz import (
 )
 from giving.contracts.common import PageRequest
 from giving.contracts.ledger import PaymentMethodStatus
+from giving.contracts.ratelimit import LimitPurpose
+from giving.contracts.reasons import AccessReason
 from giving.contracts.scheduler import ScheduleChange
 from giving.contracts.settings import fee_cover_cents, fee_rate_for
 from giving.core.errors import Conflict, InvalidInput, NotFound
@@ -54,7 +56,15 @@ from giving.core.ids import (
 from giving.core.money import Cents
 from giving.notify import repository as statements_repo
 from giving.web import wording
-from giving.web.context import Church, church_tx, page, see_other, text_sha256, web_of
+from giving.web.context import (
+    Church,
+    church_tx,
+    page,
+    see_other,
+    text_sha256,
+    web_of,
+    within_limits,
+)
 from giving.web.forms import Form, checked_form
 from giving.web.money import money, parse_amount
 
@@ -138,7 +148,13 @@ def manage(request: Request, slug: str) -> Response:
             gift_status=wording.GIFT_STATUS,
             schedule_status=wording.SCHEDULE_STATUS,
             frequency=wording.GIFT_FREQUENCY,
-            notice=wording.SAVED if request.query_params.get("done") else None,
+            notice=(
+                wording.STATEMENT_RESENT
+                if request.query_params.get("resent")
+                else wording.SAVED
+                if request.query_params.get("done")
+                else None
+            ),
         )
 
 
@@ -333,20 +349,66 @@ def statement(request: Request, slug: str, statement: str) -> Response:
     """The giver's own statement, as kept (sealed) when it was made."""
     services = web_of(request).services
     with church_tx(request, slug) as church:
-        _giver(church)
-        try:
-            statement_id = StatementId(parse_id(statement))
-        except InvalidInput:
-            raise NotFound("no such statement") from None
-        found = statements_repo.get_statement(church.conn, statement_id)
-        decision = _own(
-            request, church, Action.VIEW_OWN_STATEMENTS, ResourceKind.STATEMENT,
-            found.giver_id, str(found.id),
-        )  # fmt: skip
+        found, decision = _own_statement(request, church, statement)
         text = services.statements.open_statement(
-            church.conn, statement_id, decision=decision, vault=services.vault
+            church.conn, found.id, decision=decision, vault=services.vault
         )
         return PlainTextResponse(
             text,
             headers={"content-disposition": f'attachment; filename="statement-{found.year}.txt"'},
         )
+
+
+def _own_statement(
+    request: Request, church: Church, statement: str
+) -> tuple[statements_repo.StatementRecord, Decision]:
+    """The signed-in giver's own statement and the decision that allows it, or "not
+    found" (another giver's statement, an id that is not one)."""
+    _giver(church)
+    try:
+        statement_id = StatementId(parse_id(statement))
+    except InvalidInput:
+        raise NotFound("no such statement") from None
+    found = statements_repo.get_statement(church.conn, statement_id)
+    decision = _own(
+        request, church, Action.VIEW_OWN_STATEMENTS, ResourceKind.STATEMENT,
+        found.giver_id, str(found.id),
+    )  # fmt: skip
+    return found, decision
+
+
+@router.post("/c/{slug}/manage/statements/{statement}/resend")
+def resend_statement(request: Request, slug: str, statement: str, form: CheckedForm) -> Response:
+    """Email the giver another copy of their own statement (the latest version of that
+    year), through ``StatementsApi.resend_statement``. Counted first against
+    ``STATEMENT_RESEND_PER_GIVER`` (committed, so a refused try still counts); then the
+    giver's own decision is asked again and the ``resend_statement`` entry written, whose
+    number keys the email, all in one transaction."""
+    del form
+    web = web_of(request)
+    services = web.services
+    with church_tx(request, slug) as church:
+        found, _ = _own_statement(request, church, statement)
+        tenant = church.tenant
+    within_limits(web, tenant, (LimitPurpose.STATEMENT_RESEND_PER_GIVER, str(found.giver_id)))
+    with church_tx(request, slug) as church:
+        found, _ = _own_statement(request, church, statement)
+        seq = services.audit(
+            church.conn,
+            # The record of a re-send always carries its reason (the giver asked for it).
+            actor=with_reason(_giver(church), AccessReason.RESEND_STATEMENT),
+            action=Action.RESEND_STATEMENT.value,
+            subject=SubjectRef(kind="statement", id=str(found.id)),
+            data={
+                "statement_id": str(found.id),
+                "year": found.year,
+                "version": found.version,
+                "delivery": "email",
+            },
+            occurred_at=church.at,
+            vault=services.vault,
+        )
+        services.statements.resend_statement(
+            church.conn, str(found.id), audit_seq=seq, vault=services.vault, at=church.at
+        )
+        return see_other(church.base + "/manage?resent=1")

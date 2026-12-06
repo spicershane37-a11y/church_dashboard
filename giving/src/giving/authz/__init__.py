@@ -32,7 +32,12 @@ from giving.authz.decide import (
 )
 from giving.authz.deposits import Deposits
 from giving.authz.guard import Guard, raise_for, with_reason
-from giving.authz.policy import SENSITIVE_ACTIONS, PolicyChange, check_policy_change
+from giving.authz.policy import (
+    SENSITIVE_ACTIONS,
+    PolicyChange,
+    check_policy_change,
+    describe_policy_change,
+)
 from giving.authz.roles import Roles
 from giving.authz.totals import Totals
 
@@ -49,6 +54,7 @@ __all__ = [
     "Totals",
     "check_policy_change",
     "decide",
+    "describe_policy_change",
     "effective_roles",
     "raise_for",
     "roles_holding",

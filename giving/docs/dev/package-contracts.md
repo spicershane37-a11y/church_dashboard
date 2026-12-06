@@ -200,6 +200,13 @@ Rules for every package:
   `ProviderAccountsApi.account_statuses`, `RolesApi.church_users`, `LedgerApi.
   fund_has_live_schedules`, and `AuthApi.user_names` (only for a `MANAGE_USERS` decision,
   which `Guard.require` audits as `manage_users` `listed` first).
+  The remaining screens (`build-notes/screens.md`) add: `ChurchAdmin.propose_policy`/
+  `approve_policy`/`withdraw_policy`/`pending_policy` (the second officer; proposals live in
+  the audit record), `Scheduler.settle_items`/`settle` (an officer asks the processor about
+  an unknown or held attempt; reads only, no transaction open), `LedgerApi.unknown_attempts`
+  and `all_gifts`, `Guard.check`, `view_alerts`, `resend_statement`, `export_church_data`
+  and `export_identities`, `Totals.export_cells`, `notify.alerts.officer_alerts` (keys and
+  statuses only), and `web.qr` (the set-up QR code, drawn by a template).
 - **Builds on** `giving.ops.compose` (the one composition root: `open_services` in the web
   process and the command line) and `giving.ops.settings` (the one settings module).
 - **Must never:** make its own privacy decision; put a church id from a form into a query;

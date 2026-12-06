@@ -1,0 +1,19 @@
+{% extends "base.html" %}
+{% block content %}
+<p>These are the emails the officers were sent about things that needed attention, newest first. They say what happened and when. They never name a giver or an amount.</p>
+{% if alerts %}
+<table>
+<caption>Past alerts</caption>
+<thead><tr><th scope="col">What happened</th><th scope="col">About the day</th><th scope="col">Sent on</th><th scope="col">Emails</th><th scope="col">Where it stands</th></tr></thead>
+<tbody>
+{% for alert in alerts %}
+<tr><td>{{ alert.what }}</td><td>{{ alert.day | day }}</td><td>{{ alert.queued | day }}</td><td>{{ alert.copies }}</td><td>{{ alert.state }}</td></tr>
+{% endfor %}
+</tbody>
+</table>
+{% else %}
+<p>There have been no alerts.</p>
+{% endif %}
+<p><a href="{{ base }}/church/stuck">Items that need a person</a></p>
+<p><a href="{{ base }}/church">Back</a></p>
+{% endblock %}
