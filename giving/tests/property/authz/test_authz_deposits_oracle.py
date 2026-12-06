@@ -453,6 +453,21 @@ PER_FUND = World(
 )  # fmt: skip
 
 
+# Found by the soak: one deposit shown as a single "other funds" row (its fund 1 part from
+# two givers), the other deposit's fund 1 row shown: fund 1's total less that row is the
+# first deposit's fund 1 part. Hence rule 1 checks each fund on its own.
+MERGED = World(
+    tuple(
+        Gift(g, f, 1, 0, -300 if r else 1_000, p, r)
+        for g, f, p, r in [(0, 1, 0, False), (0, 1, 1, True), (2, 0, 0, False),
+                           (2, 0, 1, True), (1, 1, 0, False), (1, 1, 1, True),
+                           (0, 0, 0, False), (0, 0, 1, True), (2, 1, 1, False),
+                           (1, 0, 0, False), (1, 0, 1, True)]
+    ),
+    arrivals=(0, 0), runs=1, funds=2,
+)  # fmt: skip
+
+
 @st.composite
 def worlds(draw: st.DrawFn) -> World:
     """Up to 7 givers, 3 funds, 3 runs, 3 payouts; gifts and refunds paid out in payouts that
@@ -536,6 +551,7 @@ def busy_worlds(draw: st.DrawFn) -> World:
 @example(REFUND)
 @example(STRADDLE)
 @example(PER_FUND)
+@example(MERGED)
 def test_nothing_an_officer_sees_isolates_a_small_group_through_the_deposits(
     world: World,
 ) -> None:
@@ -610,7 +626,7 @@ def test_the_oracle_catches_the_join_designs_leaks() -> None:
     assert any(p.startswith("blind") for p in checks(LONE, show_everything_big))
     assert any(p.startswith("known") for p in checks(REFUND, show_everything_big))
     assert any(p.startswith("known") for p in checks(PER_FUND, show_everything_big))
-    for world in (LONE, REFUND, STRADDLE, PER_FUND):
+    for world in (LONE, REFUND, STRADDLE, PER_FUND, MERGED):
         assert checks(world) == []
 
 

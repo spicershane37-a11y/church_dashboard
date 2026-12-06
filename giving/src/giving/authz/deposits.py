@@ -30,10 +30,11 @@ published, settled window. Until then it is shown total only. Ready deposits are
 order, most givers first, ties by id (so the smallest are hidden first), and one is shown
 only if, with it and every split shown before:
 
-1. **its rows hold no small part**: each row it would show (each fund, small funds merged
-   into "other funds" as before, and the corrections row if shown apart), cut by cell, comes
-   from at least *k* distinct givers; with corrections apart, so do each row's own
-   corrections (a gross row less its fund's net total), unless it has none;
+1. **its rows hold no small part**: each fund's part of it (gifts, and its corrections when
+   folded), cut by cell, comes from at least *k* distinct givers, and so do its corrections
+   when shown apart, together and fund by fund (a gross row less its fund's net total),
+   unless it has none. (So no shown deposit has an "other funds" row: a fund's part of a
+   merged row can come out by difference with the totals, which show each fund.)
 2. **what stays hidden in each cell it touches is no small group**: the entries of the cell
    (all funds together) not in a shown split come from at least *k* givers, or there are none;
 3. **nor in each of its fund-cells**: the entries of the cell in one fund not in a shown split,
@@ -156,10 +157,6 @@ class Rows:
     alone: tuple[FundId, ...]
     other: frozenset[FundId]
 
-    def all(self) -> list[frozenset[FundId]]:
-        rows = [frozenset({fund}) for fund in self.alone]
-        return rows + ([self.other] if self.other else [])
-
 
 def merged_funds(givers: Mapping[FundId, set[GiverId]], k: int) -> Rows:
     """A fund given to by fewer than ``k`` givers is merged into "other funds"; while
@@ -239,26 +236,27 @@ def _parts_ok(groups: Iterable[Iterable[Entry]], k: int) -> bool:
 
 def split_for(payout: Payout, k: int) -> Split:
     """How ``payout`` would be shown on its own (rule 1 and the corrections rule): corrections
-    apart if they pass as a row; folded if the folded rows pass; else hidden."""
+    apart if they pass; folded into their funds if that passes; else hidden. Each fund is
+    checked on its own, cut by cell: the totals show each fund, so a fund's part of a row
+    that merges funds can come out by difference (the oracle found it); a deposit shown by
+    fund therefore never holds a fund from fewer than ``k`` givers, and has no "other
+    funds" row."""
     gifts = [e for e in payout.entries if not e.correction]
     corrections = [e for e in payout.entries if e.correction]
 
-    def rows(entries: Sequence[Entry]) -> list[list[Entry]]:
-        givers: dict[FundId, set[GiverId]] = defaultdict(set)
-        for entry in entries:
-            givers[entry.fund].add(entry.giver)
-        return [[e for e in entries if e.fund in row] for row in merged_funds(givers, k).all()]
+    def by_fund(entries: Sequence[Entry]) -> list[list[Entry]]:
+        funds = sorted({e.fund for e in entries}, key=str)
+        return [[e for e in entries if e.fund == fund] for fund in funds]
 
-    if corrections and len(_givers(corrections)) >= k:
-        gift_rows = rows(gifts)
-        # Shown apart, a gross row less its funds' totals (which are net) is that row's
-        # corrections: each must be no small group either, cell by cell.
-        by_row = [
-            [e for e in corrections if any(e.fund == g.fund for g in row)] for row in gift_rows
-        ]
-        if _parts_ok([*gift_rows, corrections, *by_row], k):
-            return Split.SHOWN_CORRECTIONS_APART
-    if gifts and _parts_ok(rows(payout.entries), k):
+    if (
+        corrections
+        and len(_givers(corrections)) >= k
+        # Apart, a fund's gross row less its net total is its corrections: no small group
+        # either, cell by cell.
+        and _parts_ok([*by_fund(gifts), corrections, *by_fund(corrections)], k)
+    ):
+        return Split.SHOWN_CORRECTIONS_APART
+    if gifts and _parts_ok(by_fund(payout.entries), k):
         return Split.SHOWN
     return Split.HIDDEN
 
