@@ -46,6 +46,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from functools import partial
 from typing import TYPE_CHECKING, Final, Protocol
+from uuid import UUID
 
 import psycopg
 
@@ -231,6 +232,17 @@ class _Fetched:
     payment: PaymentState | None = None
     method: PaymentMethodState | None = None
     method_error: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _Returned:
+    """What the return page's first transaction found still to be learned (R5)."""
+
+    reference: str
+    schedule: bool
+    checkout_ref: str
+    bound: BoundProvider
+    wants_method: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -924,7 +936,7 @@ class CheckoutService:
     # --- CheckoutApi: the giver came back to our page -------------------------------------
 
     def complete_from_return(
-        self, conn: Conn, *, reference: str, checkout_ref: str | None, at: datetime
+        self, tenant_id: TenantId, *, reference: str, checkout_ref: str | None, at: datetime
     ) -> ReturnOutcome:
         """The giver landed on our return page for ``reference`` (from the address, so
         untrusted). Nothing in the address is believed: the page completed is the one
@@ -932,57 +944,91 @@ class CheckoutService:
         its state is fetched from the processor. A gift or schedule that is already final,
         or settled, makes no processor call and opens no key (review checkout F6): a
         succeeded gift or a set-up schedule answers ``COMPLETED``, a cancelled or failed one
-        ``NOTHING_TO_DO``."""
+        ``NOTHING_TO_DO``.
+
+        **R5.** Three steps: a short transaction reads the gift or schedule and binds its
+        processor account (the key opened and audited there, committed); then, **with no
+        transaction open**, the page, its payment and its saved method are fetched; then a
+        new transaction takes the completion lock, looks again, and records the answer."""
         del checkout_ref  # a hint only (contract-gaps 15); never trusted
         try:
             ref_id = parse_id(reference)
         except InvalidInput:
             return ReturnOutcome.NOTHING_TO_DO
-        tenant_id = self._tenancy.get_tenant(conn).id
+        with self._tx(tenant_id) as conn:
+            looked = self._look_on_return(conn, tenant_id, ref_id)
+        if isinstance(looked, ReturnOutcome):
+            return looked
+        result = looked.bound.provider.fetch_checkout(looked.checkout_ref)
+        if result.reference != looked.reference or (
+            looked.schedule and result.mode is not CheckoutMode.SETUP
+        ):
+            log.error("checkout: the page returned to names another reference (%s)", ref_id)
+            return ReturnOutcome.NOT_FINISHED
+        if result.status is CheckoutStatus.OPEN:
+            return ReturnOutcome.NOT_FINISHED
+        fetched = _gather(looked.bound, result, wants_method=looked.wants_method)
+        with self._tx(tenant_id) as conn:
+            return self._finish_return(conn, tenant_id, looked, result, fetched, at)
+
+    def _look_on_return(
+        self, conn: Conn, tenant_id: TenantId, ref_id: UUID
+    ) -> ReturnOutcome | _Returned:
+        """The first, short transaction of the return page: what it names, and (only if
+        something is left to learn) its processor account, bound."""
         try:
             gift: GiftRecord | None = self._ledger.get_gift(conn, GiftId(ref_id))
         except NotFound:
             gift = None
         if gift is not None:
-            return self._return_to_gift(conn, tenant_id, gift, at)
+            outcome = _gift_outcome(gift.status)
+            if outcome is not ReturnOutcome.NOT_FINISHED or gift.checkout_ref is None:
+                return outcome
+            bound = self._providers.provider_for_account(tenant_id, conn, gift.provider_account_id)
+            return _Returned(
+                reference=str(gift.id),
+                schedule=False,
+                checkout_ref=gift.checkout_ref,
+                bound=bound,
+                wants_method=gift.schedule_id is not None,
+            )
         schedule = self._reads.schedule(conn, ScheduleId(ref_id))
         if schedule is None:
             return ReturnOutcome.NOTHING_TO_DO
-        return self._return_to_schedule(conn, tenant_id, schedule, at)
-
-    def _return_to_gift(
-        self, conn: Conn, tenant_id: TenantId, gift: GiftRecord, at: datetime
-    ) -> ReturnOutcome:
-        outcome = _gift_outcome(gift.status)
-        if outcome is not ReturnOutcome.NOT_FINISHED or gift.checkout_ref is None:
-            return outcome
-        bound = self._providers.provider_for_account(tenant_id, conn, gift.provider_account_id)
-        result = bound.provider.fetch_checkout(gift.checkout_ref)
-        if result.reference != str(gift.id):
-            log.error("checkout: the page of gift %s names another reference", gift.id)
-            return ReturnOutcome.NOT_FINISHED
-        # Everything the processor is asked, before any row lock is taken (R5 as far as the
-        # contract's request transaction allows; see integration-seams.md).
-        fetched = _gather(bound, result, wants_method=gift.schedule_id is not None)
-        self._complete(conn, tenant_id, result, at, fetched)
-        return _gift_outcome(self._ledger.get_gift(conn, gift.id).status)
-
-    def _return_to_schedule(
-        self, conn: Conn, tenant_id: TenantId, schedule: ScheduleRow, at: datetime
-    ) -> ReturnOutcome:
         outcome = _schedule_outcome(schedule.status)
         account_id = schedule.setup_provider_account_id
         ref = schedule.setup_checkout_ref
         if outcome is not ReturnOutcome.NOT_FINISHED or ref is None or account_id is None:
             return outcome
-        bound = self._providers.provider_for_account(tenant_id, conn, account_id)
-        result = bound.provider.fetch_checkout(ref)
-        if result.reference != str(schedule.id) or result.mode is not CheckoutMode.SETUP:
-            log.error("checkout: the set-up page of schedule %s names another", schedule.id)
-            return ReturnOutcome.NOT_FINISHED
-        fetched = _gather(bound, result, wants_method=True)  # before any row lock (R5)
+        return _Returned(
+            reference=str(schedule.id),
+            schedule=True,
+            checkout_ref=ref,
+            bound=self._providers.provider_for_account(tenant_id, conn, account_id),
+            wants_method=True,
+        )
+
+    def _finish_return(
+        self,
+        conn: Conn,
+        tenant_id: TenantId,
+        looked: _Returned,
+        result: CheckoutResult,
+        fetched: _Fetched,
+        at: datetime,
+    ) -> ReturnOutcome:
+        """The last transaction of the return page: complete with what was fetched (safe to
+        repeat: a gift the webhook finished meanwhile is left as it is). A set-up is looked at
+        again under the completion lock first: one cancelled meanwhile is left alone, so its
+        saved method is never detached (a processor call) inside this transaction (R5)."""
+        if looked.schedule:
+            schedule_id = ScheduleId(parse_id(looked.reference))
+            self._reads.lock_reference(conn, tenant_id, looked.reference)
+            if self._schedule(conn, schedule_id).status is ScheduleStatus.PENDING_SETUP:
+                self._complete(conn, tenant_id, result, at, fetched)
+            return _schedule_outcome(self._schedule(conn, schedule_id).status)
         self._complete(conn, tenant_id, result, at, fetched)
-        return _schedule_outcome(self._schedule(conn, schedule.id).status)
+        return _gift_outcome(self._ledger.get_gift(conn, GiftId(parse_id(looked.reference))).status)
 
     # --- CheckoutApi: the sweep -------------------------------------------------------------
 

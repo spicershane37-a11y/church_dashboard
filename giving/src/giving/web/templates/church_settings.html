@@ -1,0 +1,128 @@
+{% extends "base.html" %}
+{% block content %}
+<h2>Set-up checklist</h2>
+<ul>
+{% for item, done in checklist %}
+<li>{{ "Done" if done else "Not yet" }}: {{ item }}</li>
+{% endfor %}
+</ul>
+
+<h2>Open for giving</h2>
+<p>The church is {{ "open for giving" if status == "active" else "not open for giving (" ~ status ~ ")" }}.</p>
+<form method="post" action="{{ base }}/church/status">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<input type="hidden" name="status" value="{{ 'pending' if status == 'active' else 'active' }}">
+<button type="submit">{{ "Stop taking gifts and go back to set-up" if status == "active" else "Open the church for giving" }}</button>
+</form>
+
+<h2>The off switch</h2>
+<p>{{ switch_wording }}</p>
+<p>Giving is {{ "on" if settings.giving_enabled else "off" }}. Repeating gifts are {{ "paused" if settings.recurring_paused else "running" }}.</p>
+<form method="post" action="{{ base }}/church/switches">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<fieldset>
+<legend>Giving</legend>
+<label class="choice"><input type="radio" name="giving" value="on"{% if settings.giving_enabled %} checked{% endif %}> On</label>
+<label class="choice"><input type="radio" name="giving" value="off"{% if not settings.giving_enabled %} checked{% endif %}> Off</label>
+</fieldset>
+<fieldset>
+<legend>Repeating gifts</legend>
+<label class="choice"><input type="radio" name="recurring" value="running"{% if not settings.recurring_paused %} checked{% endif %}> Running</label>
+<label class="choice"><input type="radio" name="recurring" value="paused"{% if settings.recurring_paused %} checked{% endif %}> Paused</label>
+</fieldset>
+<button type="submit">Save the switches</button>
+</form>
+
+<h2>The church's details</h2>
+<p>Church details only: never a person's own name, phone or email.</p>
+<form method="post" action="{{ base }}/church/settings/profile">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<label for="legal_name">Legal name</label>
+<input id="legal_name" name="legal_name" value="{{ settings.profile.legal_name or '' }}">
+<label for="display_name">The name people call the church</label>
+<input id="display_name" name="display_name" value="{{ settings.profile.display_name or '' }}">
+<label for="address">Postal address (one line each)</label>
+<textarea id="address" name="address" rows="4">{{ settings.profile.address_lines | join("\n") }}</textarea>
+<label for="phone">Office phone</label>
+<input id="phone" name="phone" value="{{ settings.profile.phone or '' }}">
+<label for="contact_email">Office email</label>
+<input id="contact_email" name="contact_email" type="email" value="{{ settings.profile.contact_email or '' }}">
+<label for="tax_id">Tax number (EIN)</label>
+<input id="tax_id" name="tax_id" value="{{ settings.profile.tax_id or '' }}">
+<label for="website">Website (https://)</label>
+<input id="website" name="website" value="{{ settings.profile.website or '' }}">
+<button type="submit">Save the details</button>
+</form>
+
+<h2>Gift limits</h2>
+<form method="post" action="{{ base }}/church/settings/limits">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<label for="min">Smallest gift, in dollars</label>
+<input id="min" name="min" value="{{ settings.limits.min_gift_cents | money }}">
+<label for="max">Largest gift, in dollars</label>
+<input id="max" name="max" value="{{ settings.limits.max_gift_cents | money }}">
+<label for="ceiling">Most the repeating gifts may take in one day, in dollars</label>
+<input id="ceiling" name="ceiling" value="{{ settings.limits.daily_run_ceiling_cents | money }}">
+<button type="submit">Save the limits</button>
+</form>
+
+<h2>Privacy</h2>
+<form method="post" action="{{ base }}/church/settings/policy">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<label for="threshold">Hide any total from fewer than this many givers (at least 3)</label>
+<input id="threshold" name="threshold" inputmode="numeric" value="{{ settings.policy.small_group_threshold }}">
+<label for="signoffs">How many people sign off each month</label>
+<input id="signoffs" name="signoffs" inputmode="numeric" value="{{ settings.policy.signoffs_required }}">
+<label class="choice"><input type="checkbox" name="reviewer" value="yes"{% if settings.policy.reviewer_enabled %} checked{% endif %}> Reviewers may see totals and the record of who did what</label>
+<button type="submit">Save privacy choices</button>
+</form>
+
+<h2>Payment account</h2>
+{% for account in accounts %}
+<p>Account {{ account.id }}: {{ account.processor }}, {{ account.mode }} mode, {{ account.status }}.</p>
+{% if account.status == "pending" %}
+{% if not account.has_secret %}
+<form method="post" action="{{ base }}/church/processor/{{ account.id }}/secret">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<label for="secret-{{ account.id }}">The signing secret the processor showed</label>
+<input id="secret-{{ account.id }}" name="secret" autocomplete="off">
+<button type="submit">Save the secret</button>
+</form>
+{% else %}
+<form method="post" action="{{ base }}/church/processor/{{ account.id }}/activate">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<button type="submit">Check the key and use this account</button>
+</form>
+{% endif %}
+{% endif %}
+{% endfor %}
+<form method="post" action="{{ base }}/church/processor">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<label for="key">A restricted key (it starts rk_)</label>
+<input id="key" name="key" autocomplete="off">
+<label for="mode">Mode</label>
+<select id="mode" name="mode"><option value="test">Test</option><option value="live">Live</option></select>
+<button type="submit">Add the key</button>
+</form>
+
+<h2>Funds</h2>
+<ul>
+{% for fund in funds %}
+<li>{{ fund.name }} ({{ fund.status.value }})
+{% if fund.status.value == "active" %}
+<form class="inline" method="post" action="{{ base }}/church/funds/{{ fund.id }}/archive">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<button type="submit" class="quiet">Close this fund</button>
+</form>
+{% endif %}
+</li>
+{% endfor %}
+</ul>
+<form method="post" action="{{ base }}/church/funds">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<label for="fund-name">New fund name</label>
+<input id="fund-name" name="name">
+<button type="submit">Add the fund</button>
+</form>
+<p><a href="{{ base }}/church">Back</a></p>
+{% endblock %}

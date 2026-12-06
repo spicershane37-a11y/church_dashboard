@@ -1,0 +1,37 @@
+{% extends "base.html" %}
+{% block content %}
+{% set states = {
+  "not_applied": "Not applied",
+  "applied": "Applied",
+  "church_says_approved": "The church says the processor approved it",
+  "verified": "Verified on real gifts",
+  "mismatch": "The rate no longer matches",
+} %}
+<p>The state now: <strong>{{ states[check.state.value] }}</strong>.</p>
+{% if check.entered_card_rate %}
+<p>The rate entered: {{ check.entered_card_rate.pct }} hundredths of a percent plus {{ check.entered_card_rate.fixed | money }}.</p>
+{% endif %}
+<p>Until the rate is verified on real gifts, "cover the fee" uses the standard rate.</p>
+{% if check.state.value == "not_applied" %}
+<h2>We applied</h2>
+<form method="post" action="{{ base }}/church/rate/applied">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<label for="applied-on">The date the church applied</label>
+<input id="applied-on" name="on" type="date" required>
+<button type="submit">Save</button>
+</form>
+{% endif %}
+<h2>Stripe said yes</h2>
+<p>Type the date and the card rate from the processor's email.</p>
+<form method="post" action="{{ base }}/church/rate/approved">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<label for="approved-on">The date of the email</label>
+<input id="approved-on" name="on" type="date" required>
+<label for="pct">The percentage (for example 2.2)</label>
+<input id="pct" name="pct" inputmode="decimal" required>
+<label for="fixed">The fixed part in dollars (for example 0.30)</label>
+<input id="fixed" name="fixed" inputmode="decimal" required>
+<button type="submit">Stripe said yes</button>
+</form>
+<p><a href="{{ base }}/church">Back</a></p>
+{% endblock %}

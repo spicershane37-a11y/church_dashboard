@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block content %}
+<h2>Your new permission</h2>
+<p>Please read this. It replaces your earlier permission when you press the button below.</p>
+<pre>{{ text }}</pre>
+<form method="post" action="{{ base }}/manage/schedules/{{ schedule_id }}/change/confirm">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+{% for name, value in values.items() %}
+<input type="hidden" name="{{ name }}" value="{{ value }}">
+{% endfor %}
+<input type="hidden" name="shown" value="{{ shown }}">
+<button type="submit">I agree. Make this change</button>
+</form>
+<p><a href="{{ base }}/manage/schedules/{{ schedule_id }}/change">Change something</a></p>
+{% endblock %}

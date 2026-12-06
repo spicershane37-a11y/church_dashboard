@@ -1,0 +1,18 @@
+{% extends "base.html" %}
+{% block content %}
+<p>These items kept failing and were set aside so the rest could go on. The officers were emailed about each one.</p>
+{% if items %}
+<table>
+<caption>Items set aside</caption>
+<thead><tr><th scope="col">Kind</th><th scope="col">Item</th><th scope="col">Tries</th><th scope="col">Last problem</th><th scope="col">Set aside</th></tr></thead>
+<tbody>
+{% for item in items %}
+<tr><td>{{ item.kind.value }}</td><td>{{ item.subject_id }}</td><td>{{ item.tries }}</td><td>{{ item.last_error_code }}</td><td>{{ item.set_aside_at.date() | day if item.set_aside_at else "" }}</td></tr>
+{% endfor %}
+</tbody>
+</table>
+{% else %}
+<p>Nothing is stuck.</p>
+{% endif %}
+<p><a href="{{ base }}/church">Back</a></p>
+{% endblock %}

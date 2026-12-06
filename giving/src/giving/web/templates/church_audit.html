@@ -1,0 +1,23 @@
+{% extends "base.html" %}
+{% block content %}
+<p>Every look at a record and every change is written here. Nobody can change or remove an entry. Looking at this page is written here too.</p>
+<table>
+<caption>Entries after number {{ after }}</caption>
+<thead><tr><th scope="col">Number</th><th scope="col">When</th><th scope="col">Who</th><th scope="col">What</th><th scope="col">About</th><th scope="col">Reason</th></tr></thead>
+<tbody>
+{% for e in entries %}
+<tr><td>{{ e.seq }}</td><td>{{ e.occurred_at.date() | day }}</td><td>{{ e.actor_kind }} {{ e.actor_id }}</td><td>{{ e.action }}</td><td>{{ e.subject_kind }} {{ e.subject_id }}</td><td>{{ e.reason_code or "" }}</td></tr>
+{% endfor %}
+</tbody>
+</table>
+{% if entries %}
+<p><a href="{{ base }}/church/audit?after={{ entries[-1].seq }}">Next page</a></p>
+{% endif %}
+<h2>Download the whole record</h2>
+<form method="post" action="{{ base }}/church/audit/export">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+{% include "reason.html" %}
+<button type="submit">Download</button>
+</form>
+<p><a href="{{ base }}/church">Back</a></p>
+{% endblock %}

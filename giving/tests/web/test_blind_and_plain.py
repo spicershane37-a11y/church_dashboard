@@ -1,0 +1,125 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Blind giving across every church screen, and plain, accessible pages.
+
+* Walk every GET route of the church screens (read from the app's route table) as each role
+  that is not the steward, with three givers who gave three different amounts: no page shows
+  any one gift's amount, a giver's name, email or number. Only the steward's logged look-up
+  may (``test_church_people``).
+* Every template and every word module: no em dash, no script, no inline style; every form
+  field has a label; headings go in order; every page says its wording is a DRAFT.
+"""
+
+from __future__ import annotations
+
+import itertools
+import re
+from pathlib import Path
+
+import pytest
+
+from giving.contracts.authz import Role
+from giving.contracts.provider import MethodKind
+from giving.web import wording
+from giving.web.app import route_table
+from giving.web.context import TEMPLATES
+from tests.fixtures.factories import giver_email, giver_name
+from tests.web.support import Site
+
+AMOUNTS = ("71.13", "82.27", "93.41")
+PARTIALS = frozenset({"base.html", "reason.html", "ack_code.html"})
+
+
+@pytest.mark.db
+@pytest.mark.parametrize("role", [Role.OFFICER, Role.BOOKKEEPER, Role.LEADER])
+def test_no_church_screen_shows_what_one_person_gave(site: Site, role: Role) -> None:
+    for n, amount in enumerate(AMOUNTS, start=1):
+        site.paid_gift(n, amount=amount)
+    payout = site.payout()
+    with site.tx() as conn:
+        site.stack.totals.publish_snapshot(
+            conn, year=2026, policy=site.stack.tenancy.get_policy(conn),
+            zone="America/New_York", at=site.now(),
+        )  # fmt: skip
+    givers = [str(g) for (g,) in site.rows("select id from givers")]
+    viewer = site.person(40 + len(role.value), role)
+    viewer.fresh_code()
+    pages = [
+        path.replace("{slug}", site.church.slug).replace("{payout}", payout)
+        for method, path in route_table(site.app)
+        if method == "GET"
+        and path.startswith("/c/{slug}/church")
+        and "{" not in path.replace("{slug}", "").replace("{payout}", "")
+    ]
+    assert len(pages) > 12
+    shown = 0
+    for path in pages:
+        page = viewer.client.get(path)
+        if page.status_code == 200:
+            shown += 1
+        for secret in (*AMOUNTS, *givers, *(giver_name(n) for n in (1, 2, 3)),
+                       *(giver_email(n) for n in (1, 2, 3))):  # fmt: skip
+            assert secret not in page.text, (role, path, secret)
+            assert secret not in page.headers.get("location", ""), (role, path, secret)
+    assert shown >= 3
+
+
+@pytest.mark.db
+def test_a_payment_that_is_no_gift_is_not_shown_to_officers(site: Site) -> None:
+    """A second payment for one gift (two tabs) is one giver's money but no gift's: its line
+    keeps the deposit open, and the explain screen still never shows it (decision 13)."""
+    answer = site.give(1, amount="64.37")
+    found = re.search(r"(cs_[A-Za-z0-9_]+)", answer.headers["location"])
+    assert found is not None
+    site.fake().complete_checkout(found.group(1), method_kind=MethodKind.CARD, pay_twice=True)
+    site.payout()
+    unexplained = site.rows(
+        "select count(*) from payout_lines l join payouts p on p.id = l.payout_id"
+        " where l.category = 'charge' and l.gift_id is null and p.reconcile_status = 'mismatch'"
+    )
+    assert unexplained[0][0] >= 1
+    site.sign_in_officer()
+    site.step_up()
+    page = site.client.get(f"{site.base}/church/explain")
+    assert page.status_code == 200
+    assert "64.37" not in page.text
+    assert "A charge line" not in page.text
+
+
+def template_texts() -> dict[str, str]:
+    return {p.name: p.read_text(encoding="utf-8") for p in sorted(TEMPLATES.glob("*.html"))}
+
+
+def test_no_page_or_word_has_an_em_dash_a_script_or_an_inline_style() -> None:
+    words = Path(wording.__file__).read_text(encoding="utf-8")
+    for name, text in {**template_texts(), "wording.py": words}.items():
+        assert chr(0x2014) not in text, name  # em dash
+        assert chr(0x2013) not in text, name  # en dash
+        assert "<script" not in text, name
+        assert "style=" not in text, name
+
+
+def test_every_form_field_has_a_label_and_headings_go_in_order() -> None:
+    for name, text in template_texts().items():
+        for field in re.findall(r"<(?:input|select|textarea)\b[^>]*>", text):
+            if 'type="hidden"' in field:
+                continue
+            found = re.search(r'id="([^"]+)"', field)
+            if found is None:  # then it must sit inside its own <label>...</label>
+                wrapped = re.findall(r"<label[^>]*>.*?</label>", text, flags=re.DOTALL)
+                assert any(field in label for label in wrapped), (name, field)
+                continue
+            assert f'for="{found.group(1)}"' in text, (name, field)
+        levels = [int(h) for h in re.findall(r"<h([1-6])", text)]
+        for before, after in itertools.pairwise(levels):
+            assert after <= before + 1, name
+        assert "<h1" not in text or name == "base.html", name  # one h1, from the base
+
+
+def test_every_page_is_marked_draft_and_in_english() -> None:
+    texts = template_texts()
+    base = texts["base.html"]
+    assert "{{ draft_line }}" in base
+    assert '<html lang="en">' in base
+    for name, text in texts.items():
+        if name not in PARTIALS:
+            assert text.startswith('{% extends "base.html" %}'), name

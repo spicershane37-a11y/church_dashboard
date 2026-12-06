@@ -1,0 +1,23 @@
+{% extends "base.html" %}
+{% block content %}
+{% if payouts %}
+<table>
+<caption>Deposits into the church's bank account</caption>
+<thead><tr><th scope="col">Arrives</th><th scope="col">Amount</th><th scope="col">Status</th><th scope="col">Checked</th></tr></thead>
+<tbody>
+{% for p in payouts %}
+<tr>
+<td><a href="{{ base }}/church/deposits/{{ p.id }}">{{ p.arrival_date | day }}</a></td>
+<td>{{ p.amount_cents | money }}</td>
+<td>{{ p.processor_status }}</td>
+<td>{{ {"matched": "Matches to the cent", "mismatch": "Does not match", "pending": "Not checked yet"}[p.reconcile_status] }}</td>
+</tr>
+{% endfor %}
+</tbody>
+</table>
+{% else %}
+<p>No deposits yet.</p>
+{% endif %}
+<p><a href="{{ base }}/church/explain">Explain a line the books cannot</a></p>
+<p><a href="{{ base }}/church">Back</a></p>
+{% endblock %}

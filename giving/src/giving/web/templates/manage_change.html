@@ -1,0 +1,20 @@
+{% extends "base.html" %}
+{% block content %}
+<form method="post" action="{{ base }}/manage/schedules/{{ schedule_id }}/change/review">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<label for="amount">New amount in dollars</label>
+<input id="amount" name="amount" inputmode="decimal" required value="{{ values.get('amount', '') }}">
+<label for="method">Pay with</label>
+<select id="method" name="method" required>
+{% for value, label in methods %}
+<option value="{{ value }}"{% if values.get('method') == value %} selected{% endif %}>{{ label }}</option>
+{% endfor %}
+</select>
+<p>To use a card or bank account that is not listed, start a new gift on the give page, then stop this one.</p>
+{% if cover_fee %}
+<label class="choice"><input type="checkbox" name="cover_fee" value="yes"{% if values.get('cover_fee') == 'yes' %} checked{% endif %}> Add a little to help with processing costs. This is optional.</label>
+{% endif %}
+<button type="submit">Check my change</button>
+</form>
+<p><a href="{{ base }}/manage">Back to Manage My Giving</a></p>
+{% endblock %}

@@ -1,0 +1,245 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""The officers' settings screen on the real stack: the set-up checklist, the church's
+details, limits, privacy choices (a change that needs a second officer is refused), the off
+switch, opening the church for giving, the payment account's three steps, and funds."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+from uuid import UUID
+
+import pytest
+
+from giving.contracts.authz import Role
+from giving.core.ids import ProviderAccountId
+from giving.tenancy import SWITCH_OFF_WORDING
+from giving.web import wording
+from tests.fixtures.factories import SAFE_CAPABILITIES, restricted_key
+from tests.web.support import Site
+
+pytestmark = pytest.mark.db
+
+
+@pytest.fixture
+def officer(site: Site) -> Site:
+    site.sign_in_officer()
+    site.step_up()
+    return site
+
+
+def settings_of(site: Site) -> str:
+    page = site.client.get(f"{site.base}/church/settings")
+    assert page.status_code == 200, page.text
+    return page.text
+
+
+def test_the_home_page_lists_the_screens(officer: Site) -> None:
+    page = officer.client.get(f"{officer.base}/church")
+    assert "Totals by fund" in page.text
+    assert "Nobody here sees what any one person gives." in page.text
+
+
+def test_the_set_up_checklist_of_a_ready_church_is_all_done(officer: Site) -> None:
+    text = settings_of(officer)
+    assert text.count("Done: ") == 5
+    assert SWITCH_OFF_WORDING in text
+
+
+def test_the_settings_screen_needs_the_settings_right(site: Site) -> None:
+    leader = site.person(5, Role.LEADER)
+    leader.fresh_code()
+    page = leader.client.get(f"{site.base}/church/settings")
+    assert page.status_code == 403
+    assert wording.NOT_ALLOWED in page.text
+
+
+def test_the_churchs_details_are_changed_and_checked(officer: Site) -> None:
+    form = {
+        "legal_name": "Test Church 900 Inc",
+        "display_name": "Test Church 900",
+        "address": "1 Test Street\n\nTestville, FL 00000",
+        "phone": "555-0100",
+        "contact_email": "office@example.test",
+        "tax_id": "",
+        "website": "",
+    }
+    answer = officer.post(f"{officer.base}/church/settings/profile", form)
+    assert answer.status_code == 303
+    text = settings_of(officer)
+    assert "Test Church 900 Inc" in text
+    assert "1 Test Street\nTestville, FL 00000" in text
+    bad = officer.post(f"{officer.base}/church/settings/profile", {**form, "phone": "call me"})
+    assert bad.status_code == 400
+    assert wording.REFUSED_CHANGE in bad.text
+
+
+def test_limits_are_changed_in_dollars_and_checked(officer: Site) -> None:
+    form = {"min": "10", "max": "$2,000.00", "ceiling": "60,000"}
+    assert officer.post(f"{officer.base}/church/settings/limits", form).status_code == 303
+    assert "$2,000.00" in settings_of(officer)
+    bad = officer.post(f"{officer.base}/church/settings/limits", {**form, "min": "5000"})
+    assert bad.status_code == 400
+
+
+def test_privacy_choices_that_hide_more_are_saved(officer: Site) -> None:
+    form = {"threshold": "5", "signoffs": "2", "reviewer": ""}
+    assert officer.post(f"{officer.base}/church/settings/policy", form).status_code == 303
+    rows = officer.rows("select policy->>'small_group_threshold' from tenant_settings")
+    assert rows == [("5",)]
+    reviewers = officer.post(f"{officer.base}/church/settings/policy", {**form, "reviewer": "yes"})
+    assert wording.NEEDS_SECOND_OFFICER in reviewers.text
+
+
+def test_privacy_choices_that_show_more_need_a_second_officer(officer: Site) -> None:
+    officer.post(
+        f"{officer.base}/church/settings/policy",
+        {"threshold": "5", "signoffs": "1", "reviewer": ""},
+    )
+    page = officer.post(
+        f"{officer.base}/church/settings/policy",
+        {"threshold": "3", "signoffs": "1", "reviewer": ""},
+    )
+    assert page.status_code == 400
+    assert wording.NEEDS_SECOND_OFFICER in page.text
+    rows = officer.rows("select policy->>'small_group_threshold' from tenant_settings")
+    assert rows == [("5",)]
+
+
+@pytest.mark.parametrize(
+    "form", [{"threshold": "x", "signoffs": "1"}, {"threshold": "2", "signoffs": "1"}]
+)
+def test_privacy_choices_that_are_not_numbers_or_too_small_are_refused(
+    officer: Site, form: dict[str, str]
+) -> None:
+    page = officer.post(f"{officer.base}/church/settings/policy", form)
+    assert page.status_code == 400
+    assert wording.REFUSED_CHANGE in page.text
+
+
+def test_an_unknown_settings_part_is_not_found(officer: Site) -> None:
+    assert officer.post(f"{officer.base}/church/settings/colour").status_code == 404
+
+
+def test_the_off_switch_and_the_pause(officer: Site) -> None:
+    form = {"giving": "off", "recurring": "paused"}
+    assert officer.post(f"{officer.base}/church/switches", form).status_code == 303
+    text = settings_of(officer)
+    assert "Giving is off" in text
+    assert "Repeating gifts are paused" in text
+    assert officer.client.get(f"{officer.base}/give").status_code == 503
+    officer.post(f"{officer.base}/church/switches", {"giving": "on", "recurring": "running"})
+    assert officer.client.get(f"{officer.base}/give").status_code == 200
+
+
+def test_stepping_back_and_opening_the_church_again(officer: Site) -> None:
+    assert officer.post(f"{officer.base}/church/status", {"status": "pending"}).status_code == 303
+    assert "Open the church for giving" in settings_of(officer)
+    assert officer.client.get(f"{officer.base}/give").status_code == 503
+    assert officer.post(f"{officer.base}/church/status", {"status": "active"}).status_code == 303
+    assert officer.client.get(f"{officer.base}/give").status_code == 200
+
+
+def test_a_church_that_is_not_ready_cannot_open(officer: Site) -> None:
+    officer.post(f"{officer.base}/church/status", {"status": "pending"})
+    officer.post(
+        f"{officer.base}/church/settings/profile",
+        {"legal_name": "Test Church Inc", "address": "", "phone": "", "contact_email": ""},
+    )
+    page = officer.post(f"{officer.base}/church/status", {"status": "active"})
+    assert page.status_code == 400
+    assert wording.REFUSED_CHANGE in page.text
+    assert "Not yet: The church&#39;s details are complete" in page.text
+
+
+def new_account(officer: Site, key: str) -> str:
+    page = officer.post(
+        f"{officer.base}/church/processor", {"processor": "fake", "mode": "test", "key": key}
+    )
+    assert page.status_code == 200, page.text
+    assert (
+        "Register this address with the processor: https://giving.example.test/hooks/" in page.text
+    )
+    rows = officer.rows("select id::text from provider_accounts where status = 'pending'")
+    return str(rows[-1][0])
+
+
+def test_the_payment_accounts_three_steps(officer: Site) -> None:
+    account = new_account(officer, restricted_key(901))
+    assert "The signing secret the processor showed" in settings_of(officer)
+    secret = officer.post(
+        f"{officer.base}/church/processor/{account}/secret", {"secret": "whsec_FAKE901"}
+    )
+    assert secret.status_code == 303
+    again = officer.post(
+        f"{officer.base}/church/processor/{account}/secret", {"secret": "whsec_FAKE902"}
+    )
+    assert again.status_code == 400  # set once
+    assert "Check the key and use this account" in settings_of(officer)
+    used = officer.post(f"{officer.base}/church/processor/{account}/activate")
+    assert used.status_code == 303
+    assert officer.rows("select status from provider_accounts where id = %s", account) == [
+        ("active",)
+    ]
+
+
+def test_a_key_that_can_do_more_than_take_gifts_is_not_used(officer: Site) -> None:
+    account = new_account(officer, restricted_key(902))
+    officer.post(f"{officer.base}/church/processor/{account}/secret", {"secret": "whsec_FAKE903"})
+    fake = officer.stack.fakes.provider(
+        officer.church.tenant_id, ProviderAccountId(UUID(account)), webhook_secret="whsec_FAKE903",
+        account_ref=None,
+    )  # fmt: skip
+    fake.set_capabilities(replace(SAFE_CAPABILITIES, can_refund=True))
+    page = officer.post(f"{officer.base}/church/processor/{account}/activate")
+    assert page.status_code == 400
+    assert "restricted key that can only take gifts" in page.text
+
+
+@pytest.mark.parametrize(
+    "form",
+    [
+        {"processor": "fake", "mode": "test", "key": "sk_test_FAKE_full_power"},
+        {"processor": "paypal", "mode": "test", "key": "rk_test_FAKE1"},
+    ],
+)
+def test_a_key_that_is_not_a_restricted_one_is_refused(officer: Site, form: dict[str, str]) -> None:
+    page = officer.post(f"{officer.base}/church/processor", form)
+    assert page.status_code == 400
+    assert wording.REFUSED_CHANGE in page.text
+
+
+def test_an_unknown_account_is_not_found(officer: Site) -> None:
+    for path in ("not-an-id/secret", "00000000-0000-4000-8000-000000000000/activate"):
+        assert officer.post(f"{officer.base}/church/processor/{path}").status_code == 404
+
+
+def test_funds_are_added_and_closed(officer: Site) -> None:
+    assert officer.post(f"{officer.base}/church/funds", {"name": "Missions"}).status_code == 303
+    assert "Missions" in officer.client.get(f"{officer.base}/give").text
+    twice = officer.post(f"{officer.base}/church/funds", {"name": "missions"})
+    assert twice.status_code == 400
+    ((fund_id,),) = officer.rows("select id::text from funds where name = 'Missions'")
+    closed = officer.post(f"{officer.base}/church/funds/{fund_id}/archive")
+    assert closed.status_code == 303
+    assert "Missions" not in officer.client.get(f"{officer.base}/give").text
+    changes = officer.rows(
+        "select data::jsonb->>'change' from audit_log where action = 'manage_funds' order by seq"
+    )
+    assert changes == [("created",), ("archived",)]
+    assert officer.post(f"{officer.base}/church/funds/nonsense/archive").status_code == 404
+
+
+def test_a_fund_with_repeating_gifts_cannot_be_closed(officer: Site) -> None:
+    from tests.web.test_manage_pages import monthly_gift
+
+    monthly_gift(officer)
+    page = officer.post(f"{officer.base}/church/funds/{officer.fund_id}/archive")
+    assert page.status_code == 400
+    assert "still has repeating gifts" in page.text
+
+
+def test_a_change_without_a_fresh_code_asks_for_one(site: Site) -> None:
+    site.sign_in_officer()  # signed in, but no fresh code
+    answer = site.post(f"{site.base}/church/settings/profile", {"legal_name": "Test Church X"})
+    assert answer.status_code == 303
+    assert answer.headers["location"] == f"{site.base}/church/step-up?next={site.base}/church"

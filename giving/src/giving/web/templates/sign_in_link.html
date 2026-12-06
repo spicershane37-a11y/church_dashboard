@@ -1,0 +1,9 @@
+{% extends "base.html" %}
+{% block content %}
+<p>Press the button to sign in. The link works once.</p>
+<form method="post" action="{{ action }}">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<input type="hidden" name="token" value="{{ token }}">
+<button type="submit">Sign me in</button>
+</form>
+{% endblock %}

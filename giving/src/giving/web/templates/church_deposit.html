@@ -1,0 +1,24 @@
+{% extends "base.html" %}
+{% block content %}
+<p>Deposit arriving {{ view.arrival_date | day }}: {{ view.amount_cents | money }}.</p>
+<table>
+<caption>This deposit by fund</caption>
+<thead><tr><th scope="col">Fund</th><th scope="col">Gifts</th></tr></thead>
+<tbody>
+{% for row in view.funds %}
+<tr><td>{{ "Other funds" if row.fund_id is none else funds.get(row.fund_id, "A fund") }}</td><td>{{ row.gross_cents | money }}</td></tr>
+{% endfor %}
+<tr><td>Processing fees</td><td>{{ view.fees_cents | money }}</td></tr>
+<tr><td>Refunds and corrections</td><td>{{ view.corrections_cents | money }}</td></tr>
+<tr><td>Not yet explained</td><td>{{ view.unexplained_cents | money }}</td></tr>
+</tbody>
+</table>
+<h2>For the giving steward only</h2>
+<p>The steward may see this deposit gift by gift, to fix a problem. Every look is written down with its reason.</p>
+<form method="post" action="{{ base }}/church/deposits/{{ view.payout_id }}/lines">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+{% include "reason.html" %}
+<button type="submit">Show the lines</button>
+</form>
+<p><a href="{{ base }}/church/deposits">Back</a></p>
+{% endblock %}
