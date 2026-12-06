@@ -97,8 +97,14 @@ made under the old key are dropped (the person asks again).
    for each church, look at **Changes waiting** on its settings page. **Do not drop a version
    while any church has a change waiting**; wait until each has taken effect or been
    cancelled, or tell that church's officers and contact address that their stop links will
-   stop working and that they must stop a change on the screens instead. (DRAFT: the program
-   does not yet refuse this itself; see `fix-integrity.md`, "Not done".)
+   stop working and that they must stop a change on the screens instead. Before removing a
+   version, run `retire-master-key VERSION` (with every version still in the environment):
+   it refuses the newest version and one still wrapping a church's keys, and for the lowest it
+   lists, church by church, the sessions, sign-in links and stop links that will end, and
+   refuses while any church has a change open. `--force` tells each such church's officers
+   and contact address that earlier links no longer work and that a change is stopped on the
+   screens. It changes nothing itself: then remove the version and restart. (DRAFT;
+   `fix-integrity-2.md` section 7.)
 
 ## After upgrading to this version
 

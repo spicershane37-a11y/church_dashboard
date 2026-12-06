@@ -21,6 +21,10 @@ can be the second person).
    press the button to use it. A live key is refused at once, with the reason.
 2. **A new key for the same account** (the processor says it is the account already in use):
    it is used at once. Every officer and the church's contact address get an email.
+   *In practice mode this step cannot be practised* (CONFIRM-3 Y12): the pretend processor
+   gives every pretend key an account of its own, so pasting a key again proposes a
+   different account (step 3), which waits. On a real install, a new key for the account
+   already in use takes effect at once as written here.
 3. **A different account**: it is only proposed. The account in use keeps receiving every
    gift. Every officer and the contact address get an email at once, and the settings page
    shows the proposal ("The account that receives your church's gifts is about to change").

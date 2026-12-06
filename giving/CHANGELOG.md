@@ -339,6 +339,33 @@ Nothing has been released yet.
 - Guides corrected (X10); `keys.md` says exactly which links die when the lowest master key is
   dropped (X8).
 
+### Security (integrity leftovers and the third confirming review, DRAFT)
+
+- Each church's officers, roles, contact address, privacy policy, payment account in use and
+  every change are now one signed list, signed again with every change the program makes and
+  compared with the database before every decision. A deleted officer role, an older contact
+  address or user status put back, a change revived by hand, or an old payment account made
+  active again is refused, everything is held, and every officer and the contact address
+  (as the last signed list names them too) are told. The weekly digest carries the list's
+  version and fingerprint; `verify-audit --expect-manifest` checks it. (CONFIRM-3 Y1 to Y4.)
+- The privacy policy and its proposals carry the program's MACs: a policy set round the
+  program is never used (the church runs on the narrowest policy until two officers agree
+  one). The lists earlier migrations wrote carry MACs too. (Y8.)
+- `upgrade-integrity` runs once per church and only for churches that existed at migration
+  0013. A new `recover-integrity` command (master keys, everyone told, 72 hours, open changes
+  cancelled) is the way out when a church's records cannot be put back. (Y6, Y9.)
+- The contact address's stop is held only on signed inputs. An integrity alert cannot be
+  silenced by a row recorded first. (Y5, Y7.)
+- Migration 0014 does what three earlier migrations meant on a database that already held
+  churches (first activation times, accounts in use before 0012, where the record needs
+  MACs). A new test tier upgrades a database built at earlier migration levels. No real
+  install exists yet.
+- `retire-master-key` says which sessions and links a master key's retirement ends, and
+  refuses while a change is open unless forced, telling each church. (X8.)
+- Not done: officer grants counted from proven delivery; the backup login's own session
+  limits (PostgreSQL lets any login change them); an outsider using up an officer's sign-in
+  requests for an hour (Y10).
+
 ### Being phased out
 
 Nothing yet.

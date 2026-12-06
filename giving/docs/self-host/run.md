@@ -45,7 +45,9 @@ plain lines of ids, codes and counts, never a person's name, an email address or
 | `serve [--host H] [--port P] [--forwarded-allow-ips A]` | run the web process (no access log; above) |
 | `setup-database` | make the roles and the database, harden it, migrate (once; `install.md`) |
 | `migrate` | apply new migrations (every upgrade) |
-| `upgrade-integrity SLUG` | once per church after migration 0013: the rows as they stand get their keyed MACs and older sealed values are bound to their row (`upgrade.md`) |
+| `upgrade-integrity SLUG` | once per church after migration 0013 (refused after that, and for a church made since): the rows as they stand get their keyed MACs, older sealed values are bound to their row, and the church's signed list is made (`upgrade.md`) |
+| `recover-integrity SLUG` | a church whose records no longer match its signed list and cannot be put back from a backup: first run tells every officer and the contact address; at least 72 hours later the second run cancels every open change and accepts the records as they stand (`alerts.md`, `integrity_failed`) |
+| `retire-master-key VERSION [--force]` | before removing a master key version: what its removal ends, refused while a change is open (`keys.md`) |
 | `create-church SLUG --name N --time-zone Z --contact-email C` | a new church, `pending`, with its first keys and its contact address, which may not be yours (`GIVING_OPERATOR_EMAIL`) |
 | `invite-officer SLUG --name N --email E` | invite an officer only to a church with **no** officer account at all, none active and none invited (its first, or after every officer left): refused otherwise, since officers invite officers. A church's first officer ever starts at once; after that the operator's officer starts 72 hours later, and the contact address is emailed a link that cancels it (`runbooks/officer-changing.md`). It prints who was emailed |
 | `backup --file FILE` | a complete, checked backup with the backup login (`backup-restore.md`) |
@@ -57,7 +59,7 @@ plain lines of ids, codes and counts, never a person's name, an email address or
 | `rotate-index-key SLUG` | new blind-index key, every index recomputed |
 | `rewrap-keys SLUG` | re-wrap a church's keys under the newest master key |
 | `confirm-master-key VERSION` | record a new master key version, after checking it against the password manager (`keys.md`) |
-| `verify-audit [SLUG] [--expect-head N:FINGERPRINT] [--expect-count C]` | walk one church's audit chain and check its keyed MACs and its anchor, or every church's; with the values of a weekly digest email, also check the record still holds that entry and that many sealed entries (`runbooks/monthly-check.md`) |
+| `verify-audit [SLUG] [--expect-head N:FINGERPRINT] [--expect-count C] [--expect-manifest V:FINGERPRINT]` | walk one church's audit chain and check its keyed MACs and its anchor, and its signed list against the rows, or every church's; with the values of a weekly digest email, also check the record still holds that entry and that many sealed entries, and the signed list is not older than the digest's (`runbooks/monthly-check.md`) |
 | `unmatched SLUG` | the payments a church's steward must explain (when seen, why, which deposit; no amount, no giver), so the operator can point the church to **Payments waiting for a decision**; the operator decides nothing |
 | `run-scheduler [SLUG]` | today's recurring gifts now (each church's own today, never another day) |
 | `run-job JOB [SLUG]` | run one job now, for every church or one |
