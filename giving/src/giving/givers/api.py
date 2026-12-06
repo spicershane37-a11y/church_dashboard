@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import logging
 import secrets
+import uuid
 from datetime import datetime
 from typing import Any, Final
 
@@ -51,7 +52,7 @@ from giving.contracts.givers import GiverIdentity, GiverRecord, PaymentMethodRec
 from giving.contracts.ledger import GiverStatus, PaymentMethodStatus
 from giving.contracts.provider import CardBrand, Funding, MethodKind, PaymentMethodState
 from giving.contracts.states import DataKeyKind
-from giving.contracts.vault import IndexPurpose, KeyVault, Sealed, SealPurpose
+from giving.contracts.vault import IndexPurpose, KeyVault, Sealed, SealPurpose, place
 from giving.core.errors import Conflict, InvalidInput, NotFound
 from giving.core.ids import GiftId, GiverId, PaymentMethodId, ScheduleId, TenantId
 from giving.db.pool import Conn
@@ -188,21 +189,24 @@ class Givers:
         bidx, version = blind_index_versioned(
             email, tenant_id=tenant_id, purpose=IndexPurpose.GIVER_EMAIL, vault=vault, conn=conn
         )
+        new_id = uuid.uuid4()
         sealed = seal(
             identity_bytes(name, email),
             tenant_id=tenant_id,
             purpose=SealPurpose.GIVER_IDENTITY,
             vault=vault,
             conn=conn,
+            bind=place(SealPurpose.GIVER_IDENTITY, new_id),
         )
         # Two first gifts from one address at once make one giver. The no-op update on a
         # conflict returns the existing row; an existing giver's name is not changed.
         rows = conn.execute(
-            "insert into givers (tenant_id, email_bidx, email_bidx_key_version, identity_sealed,"
-            " status, created_at, updated_at) values (%s, %s, %s, %s, 'active', %s, %s)"
+            "insert into givers (id, tenant_id, email_bidx, email_bidx_key_version,"
+            " identity_sealed, status, created_at, updated_at)"
+            " values (%s, %s, %s, %s, %s, 'active', %s, %s)"
             " on conflict (tenant_id, email_bidx) do update set updated_at = givers.updated_at"
             " returning id, status, processor_customer_ref, created_at, xmax = 0",
-            (tenant_id, bidx, version, sealed.encode(), at, at),
+            (new_id, tenant_id, bidx, version, sealed.encode(), at, at),
         ).fetchall()
         *giver, inserted = rows[0]
         if inserted:
@@ -263,6 +267,7 @@ class Givers:
                 purpose=SealPurpose.GIVER_IDENTITY,
                 vault=vault,
                 conn=conn,
+                bind=place(SealPurpose.GIVER_IDENTITY, giver_id),
             )
         )
         if identity is None:
@@ -343,6 +348,7 @@ class Givers:
             purpose=SealPurpose.GIVER_IDENTITY,
             vault=vault,
             conn=conn,
+            bind=place(SealPurpose.GIVER_IDENTITY, giver_id),
         )
         # Random bytes in place of the email index: nothing links the address to this row.
         conn.execute(
@@ -390,6 +396,7 @@ class Givers:
             else PaymentMethodStatus.PENDING_VERIFICATION
         )
         bank_name = None
+        new_id = uuid.uuid4()
         if state.bank_name is not None:
             bank_name = seal(
                 state.bank_name.encode(),
@@ -397,16 +404,18 @@ class Givers:
                 purpose=SealPurpose.BANK_NAME,
                 vault=vault,
                 conn=conn,
+                bind=place(SealPurpose.BANK_NAME, new_id),
             ).encode()
         rows = conn.execute(
-            "insert into payment_methods (tenant_id, giver_id, processor_ref, kind, card_brand,"
-            " bank_name_sealed, last4, funding, mandate_ref, status, created_at, updated_at)"
-            " values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
+            "insert into payment_methods (id, tenant_id, giver_id, processor_ref, kind,"
+            " card_brand, bank_name_sealed, last4, funding, mandate_ref, status, created_at,"
+            " updated_at) values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
             " on conflict (tenant_id, processor_ref)"
             " do update set updated_at = payment_methods.updated_at"
             " returning id, giver_id, kind, processor_ref, card_brand, last4, funding,"
             " mandate_ref, status, xmax = 0",
             (
+                new_id,
                 tenant_id,
                 giver_id,
                 state.payment_method_ref,

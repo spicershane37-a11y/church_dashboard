@@ -38,7 +38,7 @@ from giving.contracts.provider import (
     WebhookVerifier,
 )
 from giving.contracts.states import ProcessorName, ProviderAccountStatus, ProviderMode
-from giving.contracts.vault import KeyVault, OpenFunction, Sealed, SealPurpose
+from giving.contracts.vault import KeyVault, OpenFunction, Sealed, SealPurpose, place
 from giving.core.clock import Clock
 from giving.core.errors import ConfigError, InvalidInput, NotFound, SwitchedOff
 from giving.core.ids import ProviderAccountId, TenantId
@@ -161,7 +161,7 @@ class DefaultProviderFactory:
         if row is None:
             raise NotFound("no such processor account")
         raw_mode, secret_sealed = row
-        secret = self._open_secret(tenant_id, conn, secret_sealed)
+        secret = self._open_secret(tenant_id, conn, account_id, secret_sealed)
         return SignatureVerifier(
             secret=secret, livemode=ProviderMode(raw_mode) is ProviderMode.LIVE, clock=self._clock
         )
@@ -174,10 +174,14 @@ class DefaultProviderFactory:
         ).fetchall()
         return [ProviderAccountId(r[0]) for r in rows]
 
-    def _open_secret(self, tenant_id: TenantId, conn: Conn, sealed: object) -> str | None:
+    def _open_secret(
+        self, tenant_id: TenantId, conn: Conn, account_id: ProviderAccountId, sealed: object
+    ) -> str | None:
         if sealed is None:
             return None
-        return self._open_text(tenant_id, conn, sealed, SealPurpose.PROVIDER_WEBHOOK_SIGNING_KEY)
+        return self._open_text(
+            tenant_id, conn, account_id, sealed, SealPurpose.PROVIDER_WEBHOOK_SIGNING_KEY
+        )
 
     def _bind(self, tenant_id: TenantId, conn: Conn, row: tuple[Any, ...]) -> BoundProvider:
         raw_id, raw_processor, raw_mode, status, key_sealed, secret_sealed, account_ref = row
@@ -191,8 +195,10 @@ class DefaultProviderFactory:
         processor = ProcessorName(raw_processor)
         mode = ProviderMode(raw_mode)
         key_version = self._key_version(key_sealed)
-        api_key = self._open_text(tenant_id, conn, key_sealed, SealPurpose.PROVIDER_API_KEY)
-        secret = self._open_secret(tenant_id, conn, secret_sealed)
+        api_key = self._open_text(
+            tenant_id, conn, account_id, key_sealed, SealPurpose.PROVIDER_API_KEY
+        )
+        secret = self._open_secret(tenant_id, conn, account_id, secret_sealed)
         self._audit(
             conn,
             actor=Principal(kind=PrincipalKind.SYSTEM, tenant_id=tenant_id, label=ACTOR_LABEL),
@@ -238,7 +244,12 @@ class DefaultProviderFactory:
         return Sealed.decode(bytes(sealed)).key_version
 
     def _open_text(
-        self, tenant_id: TenantId, conn: Conn, sealed: object, purpose: SealPurpose
+        self,
+        tenant_id: TenantId,
+        conn: Conn,
+        account_id: ProviderAccountId,
+        sealed: object,
+        purpose: SealPurpose,
     ) -> str:
         if not isinstance(sealed, bytes | memoryview):
             raise InvalidInput("a sealed value is missing")
@@ -248,6 +259,7 @@ class DefaultProviderFactory:
             purpose=purpose,
             vault=self._vault,
             conn=conn,
+            bind=place(purpose, account_id),
         )
         try:
             return plain.decode("ascii")

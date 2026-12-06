@@ -15,6 +15,7 @@ from giving.contracts.vault import (
     IndexPurpose,
     KeyVault,
     OpenFunction,
+    RowBinding,
     Sealed,
     SealFunction,
     SealPurpose,
@@ -29,6 +30,25 @@ from giving.vault.crypto import (
 )
 from giving.vault.keys import NoDataKey, current_key, load_key, share_church_keys
 
+_BEFORE_0013 = (
+    "select 1 from sealed_before_0013 where tenant_id = %s and tbl = %s and col = %s"
+    " and row_ref = %s and digest = sha256(%s)"
+)
+
+
+def check_place(conn: Conn, tenant_id: TenantId, sealed: Sealed, bind: RowBinding) -> None:
+    """Refuse (``SealedValueDoesNotOpen``) a format-1 value that is not exactly the value the
+    migration found in this row and column (``open_sealed``). A format-2 value carries its
+    place in its associated data, checked when it is opened."""
+    if (
+        not sealed.bound
+        and conn.execute(
+            _BEFORE_0013, (tenant_id, bind.table, bind.column, bind.row, sealed.encode())
+        ).fetchone()
+        is None
+    ):
+        raise SealedValueDoesNotOpen("the sealed value does not open")
+
 
 def seal(
     plaintext: bytes,
@@ -37,10 +57,13 @@ def seal(
     purpose: SealPurpose,
     vault: KeyVault,
     conn: Conn,
+    bind: RowBinding,
 ) -> Sealed:
-    """Seal under the church's current seal key. Store ``.encode()``."""
+    """Seal under the church's current seal key, bound to the row and column it will be
+    stored in (``bind``). Store ``.encode()``."""
     version, key = current_key(conn, tenant_id, DataKeyKind.SEAL, vault=vault)
-    return seal_with_key(key, version, plaintext, tenant_id=tenant_id, purpose=purpose)
+    return seal_with_key(key, version, plaintext, tenant_id=tenant_id, purpose=purpose,
+                         bind=bind)  # fmt: skip
 
 
 def open_sealed(
@@ -50,16 +73,21 @@ def open_sealed(
     purpose: SealPurpose,
     vault: KeyVault,
     conn: Conn,
+    bind: RowBinding,
 ) -> bytes:
     """Open with the seal key of the version the value names (retired keys still open).
-    Raises ``SealedValueDoesNotOpen`` on the wrong church, purpose or any tampering,
-    including a version this church has no key for (a changed version byte, or a
-    ``tenant_id`` other than this transaction's church)."""
+    Raises ``SealedValueDoesNotOpen`` on the wrong church, purpose, table, column or row, or
+    any tampering, including a version this church has no key for (a changed version byte,
+    or a ``tenant_id`` other than this transaction's church). A value sealed before
+    migration 0013 (format 1, not bound to its row) opens only if the migration found exactly
+    these bytes in exactly this row and column (``sealed_before_0013``, written only by the
+    migration): a copy of it anywhere else does not open."""
+    check_place(conn, tenant_id, sealed, bind)
     try:
         key = load_key(conn, tenant_id, DataKeyKind.SEAL, sealed.key_version, vault=vault)
     except NoDataKey:
         raise SealedValueDoesNotOpen("the sealed value does not open") from None
-    return open_with_key(key, sealed, tenant_id=tenant_id, purpose=purpose)
+    return open_with_key(key, sealed, tenant_id=tenant_id, purpose=purpose, bind=bind)
 
 
 def blind_index_versioned(

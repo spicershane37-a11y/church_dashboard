@@ -586,6 +586,38 @@ ALERT_WORDS: Final[Mapping[AlertCode, tuple[str, str]]] = {
         " will not take effect. This can mean someone changed the database behind the"
         " program. Call the other officers and the person who runs the service.",
     ),
+    AlertCode.INTEGRITY_FAILED: (
+        "A record failed its check and was refused",
+        "DRAFT. The program found a record it depends on (a sign-in, a role, a change, an"
+        " alert or its proof of sending) that it did not write itself, or that was changed"
+        " after it wrote it. It refused that record and will not act on it. This can mean"
+        " someone changed the database behind the program. Call the other officers and the"
+        " person who runs the service.",
+    ),
+    AlertCode.OFFICER_RESET_PROPOSED: (
+        "An officer's authenticator is about to be reset",
+        "DRAFT. An officer asked to reset another officer's authenticator. Until they set up"
+        " again, that officer cannot sign in. It takes effect at least 24 hours after"
+        " everyone, the officer too, has been emailed, and that officer still gets every"
+        " alert. If you did not expect this, use the link below to stop it. You do not need"
+        " to sign in.",
+    ),
+    AlertCode.CHANGE_PAUSED: (
+        "The church's contact address stopped a change",
+        "DRAFT. The church's contact address used its stop link, so this change will not take"
+        " effect now. The officers can propose it again. If the same change is stopped from"
+        " the contact address three times, each time approved by two officers who are not"
+        " linked, it takes effect after 30 days instead, with an email every week.",
+    ),
+    AlertCode.CHANGE_OVERRIDING_STOPS: (
+        "A change stopped three times will take effect in 30 days",
+        "DRAFT. This change was stopped from the church's contact address three times, each"
+        " time after two officers who are not linked approved it. It now takes effect 30 days"
+        " after this email reached everyone; you will get this email every week until then."
+        " An officer can still stop it with the link below or on the screens. If the contact"
+        " address is not in your hands, read the recovery steps in the officer-changing"
+        " runbook.",
+    ),
 }
 """What each officer alert says (a test checks that none is missing)."""
 

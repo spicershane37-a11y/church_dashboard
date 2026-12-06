@@ -18,7 +18,7 @@ Who may read or download the log is decided by ``authz.decide``; the guarded flo
 from giving.audit.actions import ACTION_DATA_KEYS
 from giving.audit.export import export_lines, verify_export
 from giving.audit.log import DENIED_SUBJECT, AuditEntry, AuditRow, entry_for, iter_rows, read_rows
-from giving.audit.macs import EntrySealer, MacChecker, seal_entry
+from giving.audit.macs import EntrySealer, MacChecker, seal_entry, sealing_database_entries
 from giving.audit.verify import (
     TIME_ALLOWANCE,
     ChainHead,
@@ -52,6 +52,7 @@ __all__ = [
     "last_digest_head",
     "read_rows",
     "seal_entry",
+    "sealing_database_entries",
     "verify_chain",
     "verify_export",
     "verify_rows",

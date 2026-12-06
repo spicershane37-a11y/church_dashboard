@@ -18,6 +18,7 @@ from datetime import date, datetime, timedelta
 from enum import StrEnum
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Protocol
+from uuid import UUID
 
 from giving.contracts.reasons import AccessReason
 from giving.core.errors import InvalidInput, PermissionDenied
@@ -257,6 +258,9 @@ class Principal:
     reason_code: AccessReason | None = None
     reason_note: str | None = field(default=None, repr=False)
     label: str | None = None
+    session_id: UUID | None = None
+    """The session a giver or church user is acting in (``principal_for``), so that what a
+    person proposes or approves is bound to it (fix-integrity item 2)."""
 
     def __post_init__(self) -> None:
         if self.label is not None and not _LABEL.match(self.label):

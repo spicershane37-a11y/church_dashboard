@@ -19,9 +19,11 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from giving.contracts.vault import (
     NONCE_BYTES,
     IndexPurpose,
+    RowBinding,
     Sealed,
     SealPurpose,
     aad_for,
+    aad_for_row,
     index_message,
 )
 from giving.core.errors import InvalidInput
@@ -47,27 +49,41 @@ def _check_key(key: bytes) -> None:
 
 
 def seal_with_key(
-    key: bytes, key_version: int, plaintext: bytes, *, tenant_id: TenantId, purpose: SealPurpose
+    key: bytes,
+    key_version: int,
+    plaintext: bytes,
+    *,
+    tenant_id: TenantId,
+    purpose: SealPurpose,
+    bind: RowBinding,
 ) -> Sealed:
-    """Seal ``plaintext`` under ``key`` (version ``key_version``) with a fresh random nonce.
-    The associated data binds the church, the purpose and the key version (``aad_for``)."""
+    """Seal ``plaintext`` under ``key`` (version ``key_version``) with a fresh random nonce,
+    bound to its row (format 2): the associated data binds the church, the purpose, the
+    table, column and row, and the key version (``aad_for_row``)."""
     _check_key(key)
     nonce = secrets.token_bytes(NONCE_BYTES)
-    aad = aad_for(tenant_id, purpose, key_version)
+    aad = aad_for_row(tenant_id, purpose, bind, key_version)
     return Sealed(
         key_version=key_version,
         nonce=nonce,
         ciphertext=AESGCM(key).encrypt(nonce, plaintext, aad),
+        bound=True,
     )
 
 
 def open_with_key(
-    key: bytes, sealed: Sealed, *, tenant_id: TenantId, purpose: SealPurpose
+    key: bytes, sealed: Sealed, *, tenant_id: TenantId, purpose: SealPurpose, bind: RowBinding
 ) -> bytes:
     """Open ``sealed`` with ``key``. Raises ``SealedValueDoesNotOpen`` for the wrong church,
-    purpose, key or version, or any change to nonce, ciphertext or tag."""
+    purpose, table, column, row, key or version, or any change to nonce, ciphertext or tag.
+    A format-1 value (sealed before migration 0013) is opened with the associated data it was
+    made with; the caller has checked it is where the migration found it
+    (``vault.sealing``)."""
     _check_key(key)
-    aad = aad_for(tenant_id, purpose, sealed.key_version)
+    if sealed.bound:
+        aad = aad_for_row(tenant_id, purpose, bind, sealed.key_version)
+    else:
+        aad = aad_for(tenant_id, purpose, sealed.key_version)
     try:
         return AESGCM(key).decrypt(sealed.nonce, sealed.ciphertext, aad)
     except InvalidTag:

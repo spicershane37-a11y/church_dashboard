@@ -362,9 +362,9 @@ RESOLVE_UNMATCHED: Final = (
 GIVER_EXISTS: Final = "select 1 from givers where id = %s"
 SCHEDULE_OF_GIVER: Final = "select 1 from schedules where id = %s and giver_id = %s"
 INSERT_AUTHORIZATION: Final = (
-    "insert into authorizations (tenant_id, giver_id, payment_method_id, schedule_id, kind,"
+    "insert into authorizations (id, tenant_id, giver_id, payment_method_id, schedule_id, kind,"
     " wording_version, text_sealed, text_key_version, text_sha256, accepted_at)"
-    " values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s) returning id"
+    " values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) returning id"
 )
 AUTHORIZATION_FOR_UPDATE: Final = (
     "select payment_method_id, revoked_at, accepted_at from authorizations where id = %s for update"

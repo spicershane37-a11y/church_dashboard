@@ -71,7 +71,7 @@ from giving.contracts.provider import FailureCode
 from giving.contracts.settings import ChurchProfile
 from giving.contracts.states import SubjectKind
 from giving.contracts.stuck import StuckKind, StuckState
-from giving.contracts.vault import KeyVault, Sealed, SealPurpose
+from giving.contracts.vault import KeyVault, Sealed, SealPurpose, place
 from giving.core.clock import Clock, local_date
 from giving.core.errors import GivingError, PermissionDenied
 from giving.core.ids import (
@@ -87,6 +87,8 @@ from giving.db.pool import Conn, Pool
 from giving.db.stuck import stuck_items
 from giving.db.tx import tenant_tx
 from giving.givers import claims
+from giving.integrity import events as integrity_events
+from giving.integrity import rows as integrity_rows
 from giving.notify import repository as repo
 from giving.notify import templates as t
 from giving.notify.deps import NotifyDeps
@@ -97,8 +99,8 @@ from giving.notify.outbox import (
     SIGN_IN_KINDS,
     STATEMENT_KINDS,
     Outbox,
+    parse_params,
 )
-from giving.vault.church_mac import MacPurpose, church_mac
 
 T = TemplateKind
 
@@ -159,6 +161,15 @@ class _SendFailed(Exception):  # noqa: N818 - internal signal
     pass
 
 
+class _Hostile(t.RenderProblem):
+    """The row's MAC does not check: the program did not queue it (or not as it is now).
+    It is never sent; it is cancelled, recorded and alerted (fix-integrity item 2)."""
+
+    def __init__(self, bound: integrity_rows.Bound) -> None:
+        super().__init__("integrity_failed", final=True, cancel=True)
+        self.bound = bound
+
+
 class _Readdress(Exception):  # noqa: N818 - internal signal
     """The giver's address changed after the email was queued."""
 
@@ -214,6 +225,9 @@ class Delivery:
                     self._sender.send(msg)
                 except Exception as exc:
                     raise _SendFailed(error_code_of(exc)) from exc
+        except _Hostile as hostile:
+            self._hostile(conn, tenant_id, hostile.bound, now)
+            self._problem(conn, tenant_id, row, hostile, now, report)
         except t.RenderProblem as problem:
             self._problem(conn, tenant_id, row, problem, now, report)
         except _Readdress as change:
@@ -237,18 +251,39 @@ class Delivery:
         self, conn: Conn, tenant_id: TenantId, row: repo.OutboxRow, now: datetime
     ) -> None:
         """The evidence the waits count from (CONFIRM N12, N3 c; migration 0012): the
-        database's own time of the hand-over, under a MAC of the church's key that only the
-        key vault can make. In the same transaction as the row is marked sent."""
+        database's own time of the hand-over, under a row MAC bound to the outbox row's own
+        MAC (so to its recipient, address and change; ``giving.integrity.rows.delivery``),
+        which only the key vault can make. In the same transaction as the row is marked
+        sent. Only a row whose own MAC checked was sent (``_ready``)."""
         ((sent_at,),) = conn.execute("select db_now()").fetchall()
-        version, mac = church_mac(
-            conn, tenant_id, MacPurpose.DELIVERY, row.id, row.dedupe_key, sent_at,
-            vault=self._vault, at=now,
-        )  # fmt: skip
+        bound = integrity_rows.delivery(row.id, outbox_mac=row.row_mac or b"", sent_at=sent_at)
         conn.execute(
-            "insert into outbox_deliveries (tenant_id, outbox_id, sent_at, key_version, mac)"
-            " values (%s, %s, %s, %s, %s)",
-            (tenant_id, row.id, sent_at, version, mac),
-        )
+            "insert into outbox_deliveries (tenant_id, outbox_id, sent_at, row_mac)"
+            " values (%s, %s, %s, %s)",
+            (tenant_id, row.id, sent_at,
+             integrity_rows.mac(conn, tenant_id, bound, vault=self._vault, at=now)),
+        )  # fmt: skip
+
+    def _hostile(
+        self, conn: Conn, tenant_id: TenantId, bound: integrity_rows.Bound, now: datetime
+    ) -> None:
+        def alert(conn: Conn, subject_id: str) -> None:
+            self._outbox(
+                conn,
+                kind=T.OFFICER_ALERT,
+                recipient=Recipient(RecipientKind.OFFICERS_AND_CONTACT),
+                params={
+                    "alert": AlertCode.INTEGRITY_FAILED.value,
+                    "subject_id": subject_id,
+                    "day": local_date(
+                        now, self._deps.tenancy.get_settings(conn).time_zone
+                    ).isoformat(),
+                },
+                vault=self._vault,
+                at=now,
+            )
+
+        integrity_events.hostile(conn, tenant_id, bound, vault=self._vault, at=now, alert=alert)
 
     # --- Settling a row -----------------------------------------------------------------
 
@@ -265,11 +300,11 @@ class Delivery:
         wiped = no_address = None
         if row.kind in SIGN_IN_KINDS or code == "giver_erased":
             wiped = self._outbox.seal(
-                conn, tenant_id, b"{}", SealPurpose.OUTBOX_PARAMS, self._vault
+                conn, tenant_id, row.id, b"{}", SealPurpose.OUTBOX_PARAMS, self._vault
             )
         if code == "giver_erased":  # cancelled: the erased giver's address goes too (N6)
             no_address = self._outbox.seal(
-                conn, tenant_id, b"", SealPurpose.OUTBOX_RECIPIENT, self._vault
+                conn, tenant_id, row.id, b"", SealPurpose.OUTBOX_RECIPIENT, self._vault
             )
         repo.finish_outbox(
             conn,
@@ -372,7 +407,7 @@ class Delivery:
             with conn.transaction():
                 if row.kind in STATEMENT_KINDS:
                     params = self._outbox.open_params(
-                        conn, tenant_id, row.params_sealed, self._vault
+                        conn, tenant_id, row.id, row.params_sealed, self._vault
                     )
                     alert, subject = AlertCode.STATEMENT_UNSENT, str(params["statement_id"])
                 zone = self._deps.tenancy.get_settings(conn).time_zone
@@ -430,22 +465,25 @@ class Delivery:
 
     # --- Rendering from the current rows ------------------------------------------------
 
-    def _open(self, conn: Conn, tenant_id: TenantId, sealed: bytes, purpose: SealPurpose) -> str:
-        return self._deps.open_sealed(
-            Sealed.decode(sealed),
-            tenant_id=tenant_id,
-            purpose=purpose,
-            vault=self._vault,
-            conn=conn,
-        ).decode()
-
     def _ready(
         self, conn: Conn, tenant_id: TenantId, row: repo.OutboxRow, now: datetime
     ) -> OutgoingEmail:
         if row.template_version != t.TEMPLATE_VERSIONS[row.kind]:
             raise t.RenderProblem("unknown_template_version", final=True)
-        address = self._open(conn, tenant_id, row.recipient_sealed, SealPurpose.OUTBOX_RECIPIENT)
-        params = self._outbox.open_params(conn, tenant_id, row.params_sealed, self._vault)
+        address = self._outbox.open_raw(
+            conn, tenant_id, row.id, row.recipient_sealed, SealPurpose.OUTBOX_RECIPIENT,
+            self._vault,
+        )  # fmt: skip
+        raw = self._outbox.open_raw(
+            conn, tenant_id, row.id, row.params_sealed, SealPurpose.OUTBOX_PARAMS, self._vault
+        )
+        bound = integrity_rows.outbox(
+            row.id, kind=row.kind.value, template_version=row.template_version,
+            dedupe_key=row.dedupe_key, address=address, params_json=raw,
+        )  # fmt: skip
+        if not integrity_rows.checks(conn, tenant_id, bound, row.row_mac, vault=self._vault):
+            raise _Hostile(bound)
+        params = parse_params(raw)
         if row.kind in GIVER_KINDS:
             self._check_giver(conn, tenant_id, row, params, address)
         ready = self._render(conn, tenant_id, row, params, now)
@@ -712,9 +750,11 @@ class Delivery:
             raise t.RenderProblem("statement_superseded", final=True, cancel=True)
         if statement.sent_at is not None and not resend:
             raise t.RenderProblem("statement_already_sent", final=True, cancel=True)
-        content = self._open(
-            conn, tenant_id, statement.content_sealed, SealPurpose.STATEMENT_CONTENT
-        )
+        content = self._deps.open_sealed(
+            Sealed.decode(statement.content_sealed), tenant_id=tenant_id,
+            purpose=SealPurpose.STATEMENT_CONTENT, vault=self._vault, conn=conn,
+            bind=place(SealPurpose.STATEMENT_CONTENT, statement.id),
+        ).decode()  # fmt: skip
         out = t.statement_email(
             profile,
             statement.year,

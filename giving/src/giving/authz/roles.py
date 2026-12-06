@@ -38,10 +38,9 @@ from typing import TYPE_CHECKING, cast
 
 from psycopg import errors as pg
 
+from giving.audit.macs import sealing_database_entries
 from giving.contracts.authz import (
     CHURCH_ROLES,
-    OFFICER_GRANT_DELAY,
-    OPERATOR_OFFICER_DELAY,
     STEWARD_GRANT_DELAY,
     ChurchUserRoles,
     PendingGrant,
@@ -53,6 +52,7 @@ from giving.contracts.email import AlertCode, Recipient, RecipientKind, Template
 from giving.contracts.scheduler import ADVISORY_XACT_LOCK, LockName, lock_text
 from giving.core.errors import ConfigError, Conflict, InvalidInput, NotFound, PermissionDenied
 from giving.core.ids import TenantId, UserId
+from giving.integrity import rows as integrity_rows
 
 if TYPE_CHECKING:
     from giving.contracts.audit import AuditFunction
@@ -72,6 +72,10 @@ _OFFICER_MADE_BY = "select granted_by from user_roles where user_id = %s and rol
 # Migration 0002 (decision 16): user_roles is written only by these database functions,
 # which write the role.granted / role.removed / role.grant_cancelled entry themselves.
 _GRANT = "select role_grant(%s, %s, %s, %s, %s, %s, %s)"
+_GRANTED = (
+    "select granted_at, granted_by, effective_at from user_roles where user_id = %s and role = %s"
+)
+_SEAL_ROLE = "select user_role_seal(%s, %s, %s)"
 _REMOVE = "select role_remove(%s, %s, %s, %s, %s)"
 _ROLES_OF = "select role from user_roles where user_id = %s and effective_at <= %s"
 _CHURCH_USERS = "select id, status from users order by created_at, id"
@@ -202,22 +206,31 @@ class Roles:
             if _officer_chain_includes(conn, granter, user_id):
                 raise PermissionDenied("nobody who made you an officer can be made steward by you")
         alert = None
-        effective = at
+        effective: datetime | None = at
         if steward:
             effective, alert = at + STEWARD_GRANT_DELAY, AlertCode.STEWARD_GRANTED
         elif officer and _had_officer(conn):
-            if by.kind is PrincipalKind.OPERATOR:
-                effective, alert = at + OPERATOR_OFFICER_DELAY, AlertCode.OFFICER_ADDED_BY_OPERATOR
-            else:
-                effective, alert = at + OFFICER_GRANT_DELAY, AlertCode.OFFICER_GRANTED
+            # CONFIRM-2 X5 (migration 0013): the database sets the start of an officer who
+            # waits from its own clock; a start sent from the program's clock, read when the
+            # request began, was always a moment too early on a real server.
+            effective = None
+            alert = (
+                AlertCode.OFFICER_ADDED_BY_OPERATOR
+                if by.kind is PrincipalKind.OPERATOR
+                else AlertCode.OFFICER_GRANTED
+            )
         if alert is not None and self._enqueue is None:
             raise ConfigError("an officer grant must alert: no email outbox")
         try:
-            with conn.transaction():
+            with (
+                conn.transaction(),
+                sealing_database_entries(conn, tenant_id, vault=self._vault, at=at),
+            ):
                 conn.execute(
                     _GRANT,
                     (user_id, role.value, granter, by.kind.value, by.actor_id, effective, at),
                 )
+                self._seal_role(conn, tenant_id, user_id, role, at)
         except pg.InsufficientPrivilege as exc:
             # Migration 0009 (hardening fix A): the database's own rules for officer and
             # steward grants (who may grant, the waits, the 7-day and 30-day rules).
@@ -239,6 +252,26 @@ class Roles:
                 at=at,
             )
 
+    def _seal_role(
+        self, conn: Conn, tenant_id: TenantId, user_id: UserId, role: Role, at: datetime
+    ) -> None:
+        """The MAC of the role row the database function just wrote, as it wrote it, in the
+        same transaction (fix-integrity item 2): a role row written any other way is no
+        role (``AuthService.verified_roles``)."""
+        ((granted_at, granted_by, effective_at),) = conn.execute(
+            _GRANTED, (user_id, role.value)
+        ).fetchall()
+        bound = integrity_rows.role(
+            user_id, role.value, granted_at=granted_at,
+            granted_by=None if granted_by is None else UserId(granted_by),
+            effective_at=effective_at,
+        )  # fmt: skip
+        conn.execute(
+            _SEAL_ROLE,
+            (user_id, role.value, integrity_rows.mac(conn, tenant_id, bound, vault=self._vault,
+                                                     at=at)),
+        )  # fmt: skip
+
     def remove_role(
         self, conn: Conn, user_id: UserId, role: Role, *, by: Principal, at: datetime
     ) -> None:
@@ -258,4 +291,5 @@ class Roles:
             # everyone is told of (``ChurchAdmin.remove_officer``, ``leave``); the database
             # refuses this too.
             raise PermissionDenied("an officer leaves only through a change everyone is told of")
-        conn.execute(_REMOVE, (user_id, role.value, by.kind.value, by.actor_id, at))
+        with sealing_database_entries(conn, tenant_id, vault=self._vault, at=at):
+            conn.execute(_REMOVE, (user_id, role.value, by.kind.value, by.actor_id, at))

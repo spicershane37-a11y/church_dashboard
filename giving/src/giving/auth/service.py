@@ -32,6 +32,7 @@ import ipaddress
 import json
 import logging
 import re
+import uuid as _uuid
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Final, cast
@@ -75,9 +76,17 @@ from giving.contracts.scheduler import (
 )
 from giving.contracts.states import LoginPurpose, SignInRequestStatus, SubjectKind, UserStatus
 from giving.contracts.stuck import StuckKind
-from giving.contracts.vault import IndexPurpose, Sealed, SealPurpose, normalize_for_index
+from giving.contracts.vault import (
+    IndexPurpose,
+    Sealed,
+    SealPurpose,
+    normalize_for_index,
+    place,
+)
 from giving.core.errors import ConfigError, Conflict, InvalidInput, NotFound, PermissionDenied
-from giving.core.ids import GiverId, UserId
+from giving.core.ids import GiverId, LoginTokenId, SessionId, UserId
+from giving.integrity import events as integrity_events
+from giving.integrity import rows as integrity_rows
 
 if TYPE_CHECKING:
     import uuid
@@ -397,15 +406,24 @@ class AuthService:
         # A new link retires every older unused one of the same person (hardening fix A item
         # 9): only the newest email signs in, so an old one left in an inbox is worth nothing.
         repo.use_up_links_of(conn, tenant_id, giver_id=giver_id, user_id=user_id, at=at)
-        token_id = repo.insert_login_token(
+        token_id = LoginTokenId(_uuid.uuid4())
+        stored = self._stored(token)
+        expires_at = at + LOGIN_LINK_LIFETIME
+        bound = integrity_rows.login_token(
+            token_id, token_hash=stored, purpose=purpose.value, giver_id=giver_id,
+            user_id=user_id, created_at=at, expires_at=expires_at,
+        )  # fmt: skip
+        repo.insert_login_token(
             conn,
             tenant_id,
-            token_hash=self._stored(token),
+            token_id=token_id,
+            token_hash=stored,
             purpose=purpose.value,
             giver_id=giver_id,
             user_id=user_id,
             at=at,
-            expires_at=at + LOGIN_LINK_LIFETIME,
+            expires_at=expires_at,
+            row_mac=integrity_rows.mac(conn, tenant_id, bound, vault=self._vault, at=at),
         )
         if giver_id is not None:
             kind = TemplateKind.GIVER_SIGN_IN_LINK
@@ -429,13 +447,95 @@ class AuthService:
         the database alone cannot make one (CONFIRM N3; ``auth.tokens.token_mac``)."""
         return token_mac(self._vault, token)
 
+    # --- Row MACs (fix-integrity items 1, 2; CONFIRM-2 X1) ------------------------------------
+
+    def _row_ok(
+        self,
+        conn: Conn,
+        tenant_id: TenantId,
+        bound: integrity_rows.Bound,
+        stored: bytes | None,
+        at: datetime,
+    ) -> bool:
+        """Whether a row's MAC checks; a row that fails is recorded and alerted (once) and
+        the caller refuses it."""
+        if integrity_rows.checks(conn, tenant_id, bound, stored, vault=self._vault):
+            return True
+
+        def alert(conn: Conn, subject_id: str) -> None:
+            self._alert(
+                conn, AlertCode.INTEGRITY_FAILED, subject_id, vault=self._vault, at=at,
+                to=RecipientKind.OFFICERS_AND_CONTACT,
+            )  # fmt: skip
+
+        integrity_events.hostile(conn, tenant_id, bound, vault=self._vault, at=at, alert=alert)
+        return False
+
+    def _live(
+        self, conn: Conn, tenant_id: TenantId, token: str, at: datetime
+    ) -> repo.SessionRow | None:
+        """The live session of this token whose row MAC checks (``None`` otherwise): a row
+        written or changed by anyone but the program is no session (CONFIRM-2 X1)."""
+        session = repo.live_session(conn, tenant_id, self._stored(token), at)
+        if session is None:
+            return None
+        bound = integrity_rows.session(
+            session.id, token_hash=session.token_hash, subject_kind=session.subject_kind.value,
+            giver_id=session.giver_id, user_id=session.user_id, created_at=session.created_at,
+            expires_at=session.expires_at, code_confirmed_at=session.code_confirmed_at,
+            stepped_up_at=session.stepped_up_at,
+        )  # fmt: skip
+        return session if self._row_ok(conn, tenant_id, bound, session.row_mac, at) else None
+
+    def _user_row(
+        self, conn: Conn, tenant_id: TenantId, user_id: UserId, at: datetime
+    ) -> repo.UserRow | None:
+        """The user, if their row's MAC checks (their status is what the program wrote)."""
+        user = repo.user_by_id(conn, tenant_id, user_id)
+        if user is None:
+            return None
+        bound = integrity_rows.user(user.id, status=user.status.value)
+        return user if self._row_ok(conn, tenant_id, bound, user.row_mac, at) else None
+
+    def _seal_user(
+        self, conn: Conn, tenant_id: TenantId, user_id: UserId, status: UserStatus, at: datetime
+    ) -> None:
+        """Write the MAC of the status the program just set."""
+        bound = integrity_rows.user(user_id, status=status.value)
+        repo.set_user_mac(
+            conn, tenant_id, user_id,
+            integrity_rows.mac(conn, tenant_id, bound, vault=self._vault, at=at),
+        )  # fmt: skip
+
+    def verified_roles(
+        self, conn: Conn, tenant_id: TenantId, user_id: UserId, at: datetime
+    ) -> frozenset[Role]:
+        """The user's roles in effect at ``at`` whose rows' MACs check; a row that fails is
+        no role (and is recorded and alerted)."""
+        found: set[Role] = set()
+        for row in repo.user_roles(conn, tenant_id, user_id, at):
+            bound = integrity_rows.role(
+                row.user_id, row.role, granted_at=row.granted_at, granted_by=row.granted_by,
+                effective_at=row.effective_at,
+            )  # fmt: skip
+            if self._row_ok(conn, tenant_id, bound, row.row_mac, at):
+                found.add(Role(row.role))
+        return frozenset(found)
+
     def _alert(
-        self, conn: Conn, alert: AlertCode, subject_id: str, *, vault: KeyVault, at: datetime
+        self,
+        conn: Conn,
+        alert: AlertCode,
+        subject_id: str,
+        *,
+        vault: KeyVault,
+        at: datetime,
+        to: RecipientKind = RecipientKind.OFFICERS,
     ) -> None:
         self._enqueue_email(
             conn,
             kind=TemplateKind.OFFICER_ALERT,
-            recipient=Recipient(RecipientKind.OFFICERS),
+            recipient=Recipient(to),
             params={"alert": alert.value, "subject_id": subject_id, "day": _day(at)},
             vault=vault,
             at=at,
@@ -455,9 +555,18 @@ class AuthService:
         tenant_id = _church(conn)
         if not is_token_shaped(token):
             raise NotFound("this sign-in link is not valid")
-        link = repo.use_login_token(conn, tenant_id, self._stored(token), _PURPOSE_OF[expect], at)
-        if link is None:
+        found = repo.find_login_token(conn, tenant_id, self._stored(token), _PURPOSE_OF[expect], at)
+        if found is None or not self._row_ok(
+            conn, tenant_id,
+            integrity_rows.login_token(
+                found.id, token_hash=found.token_hash, purpose=found.purpose,
+                giver_id=found.giver_id, user_id=found.user_id, created_at=found.created_at,
+                expires_at=found.expires_at,
+            ),
+            found.row_mac, at,
+        ):  # fmt: skip
             raise NotFound("this sign-in link is not valid")
+        link = repo.use_login_token(conn, tenant_id, found, at)
         giver_id: GiverId | None = None
         user_id: UserId | None = None
         if link.kind is SubjectKind.GIVER:
@@ -467,7 +576,7 @@ class AuthService:
             lifetime = GIVER_SESSION_LIFETIME
         else:
             user_id = UserId(link.subject_id)
-            user = repo.user_by_id(conn, tenant_id, user_id)
+            user = self._user_row(conn, tenant_id, user_id, at)
             if user is None or user.status is UserStatus.DISABLED:
                 raise NotFound("this sign-in link is not valid")
             lifetime = USER_SESSION_LIFETIME
@@ -475,15 +584,24 @@ class AuthService:
             repo.revoke_session(conn, tenant_id, self._stored(previous_token), at)
         session_token = new_token()
         expires_at = at + lifetime
-        session_id = repo.insert_session(
+        session_id = SessionId(_uuid.uuid4())
+        stored = self._stored(session_token)
+        bound = integrity_rows.session(
+            session_id, token_hash=stored, subject_kind=link.kind.value, giver_id=giver_id,
+            user_id=user_id, created_at=at, expires_at=expires_at, code_confirmed_at=None,
+            stepped_up_at=None,
+        )  # fmt: skip
+        repo.insert_session(
             conn,
             tenant_id,
-            token_hash=self._stored(session_token),
+            session_id=session_id,
+            token_hash=stored,
             subject_kind=link.kind,
             giver_id=giver_id,
             user_id=user_id,
             at=at,
             expires_at=expires_at,
+            row_mac=integrity_rows.mac(conn, tenant_id, bound, vault=self._vault, at=at),
         )
         return NewSession(
             session_id=session_id,
@@ -502,7 +620,7 @@ class AuthService:
     ) -> repo.SessionRow | None:
         if not is_token_shaped(token):
             return None
-        session = repo.live_session(conn, tenant_id, self._stored(token), at)
+        session = self._live(conn, tenant_id, token, at)
         if (
             session is None
             or session.subject_kind is not SubjectKind.USER
@@ -534,6 +652,7 @@ class AuthService:
             purpose=SealPurpose.USER_TOTP_SEED,
             vault=vault,
             conn=conn,
+            bind=place(SealPurpose.USER_TOTP_SEED, user_id),
         )
         repo.set_totp_secret(conn, tenant_id, user_id, sealed.encode(), at)
         return totp_codes.provisioning_uri(secret, repo.church_slug(conn, tenant_id))
@@ -551,7 +670,7 @@ class AuthService:
         tenant_id = _church(conn)
         if not is_token_shaped(session_token):
             return None
-        session = repo.live_session(conn, tenant_id, self._stored(session_token), at)
+        session = self._live(conn, tenant_id, session_token, at)
         if session is None or session.subject_kind is not SubjectKind.USER:
             return None
         user_id = UserId(session.subject_id)
@@ -571,7 +690,7 @@ class AuthService:
             conn, LimitPurpose.TOTP_PER_USER, str(user_id), now=at, vault=vault
         ):
             return None
-        user = repo.user_by_id(conn, tenant_id, user_id)
+        user = self._user_row(conn, tenant_id, user_id, at)
         if user is None or user.status is UserStatus.DISABLED or user.totp_secret_sealed is None:
             return None
         if user.totp_locked_until is not None and at < user.totp_locked_until:
@@ -582,27 +701,38 @@ class AuthService:
             purpose=SealPurpose.USER_TOTP_SEED,
             vault=vault,
             conn=conn,
+            bind=place(SealPurpose.USER_TOTP_SEED, user.id),
         ).decode("ascii")
         step = totp_codes.match_step(secret, code, at=at, last_step=user.totp_last_step)
         if step is None or not repo.advance_totp_step(conn, tenant_id, user.id, step, at):
             self._limits.hit(conn, LimitPurpose.TOTP_PER_USER, str(user_id), now=at, vault=vault)
             self._code_refused(conn, tenant_id, user.id, vault=vault, at=at)
             return None
-        if user.status is UserStatus.INVITED:
-            repo.activate_user(conn, tenant_id, user.id, at)
+        if user.status is UserStatus.INVITED and repo.activate_user(conn, tenant_id, user.id, at):
+            self._seal_user(conn, tenant_id, user.id, UserStatus.ACTIVE, at)
         if not repo.revoke_session_by_id(conn, tenant_id, session.id, at):
             return None  # another request replaced this session first, with its own code
         new_token_text = new_token()
-        new_id = repo.insert_confirmed_session(
+        new_id = SessionId(_uuid.uuid4())
+        stored = self._stored(new_token_text)
+        stepped_up_at = _stepped_up_at(
+            at, step_up=step_up, signing_in=not confirmed, before=session.stepped_up_at
+        )
+        bound = integrity_rows.session(
+            new_id, token_hash=stored, subject_kind=SubjectKind.USER.value, giver_id=None,
+            user_id=user.id, created_at=at, expires_at=session.expires_at,
+            code_confirmed_at=at, stepped_up_at=stepped_up_at,
+        )  # fmt: skip
+        repo.insert_confirmed_session(
             conn,
             tenant_id,
-            token_hash=self._stored(new_token_text),
+            session_id=new_id,
+            token_hash=stored,
             user_id=user.id,
             at=at,
             expires_at=session.expires_at,
-            stepped_up_at=_stepped_up_at(
-                at, step_up=step_up, signing_in=not confirmed, before=session.stepped_up_at
-            ),
+            stepped_up_at=stepped_up_at,
+            row_mac=integrity_rows.mac(conn, tenant_id, bound, vault=self._vault, at=at),
         )
         self._audit(
             conn,
@@ -656,7 +786,7 @@ class AuthService:
     ) -> Principal | None:
         if _church(conn) != tenant_id or not is_token_shaped(token):
             return None
-        session = repo.live_session(conn, tenant_id, self._stored(token), at)
+        session = self._live(conn, tenant_id, token, at)
         if session is None:
             return None
         if session.subject_kind is SubjectKind.GIVER:
@@ -669,13 +799,14 @@ class AuthService:
                 tenant_id=tenant_id,
                 giver_id=giver_id,
                 roles=frozenset({Role.GIVER}),
+                session_id=session.id,
             )
         if session.code_confirmed_at is None or at - session.last_seen_at >= SESSION_IDLE_LIMIT:
             return None
-        user = repo.user_by_id(conn, tenant_id, UserId(session.subject_id))
+        user = self._user_row(conn, tenant_id, UserId(session.subject_id), at)
         if user is None or user.status is not UserStatus.ACTIVE:
             return None
-        roles = frozenset(Role(r) for r in repo.user_roles(conn, tenant_id, user.id, at))
+        roles = self.verified_roles(conn, tenant_id, user.id, at)
         repo.touch_session(conn, tenant_id, session.id, at)
         stepped = session.stepped_up_at
         return Principal(
@@ -684,6 +815,7 @@ class AuthService:
             user_id=user.id,
             roles=roles,
             stepped_up=stepped is not None and stepped <= at < stepped + STEP_UP_MAX_AGE,
+            session_id=session.id,
         )
 
     def sign_out(self, conn: Conn, token: str, *, at: datetime) -> None:
@@ -728,23 +860,28 @@ class AuthService:
         bidx, version = self._index_versioned(
             address, tenant_id=tenant_id, purpose=IndexPurpose.USER_EMAIL, vault=vault, conn=conn
         )
+        new_id = UserId(_uuid.uuid4())
         identity = self._seal(
             json.dumps({"name": person, "email": address}, separators=(",", ":")).encode(),
             tenant_id=tenant_id,
             purpose=SealPurpose.USER_IDENTITY,
             vault=vault,
             conn=conn,
+            bind=place(SealPurpose.USER_IDENTITY, new_id),
         )
-        user_id = repo.insert_user(
+        made = repo.insert_user(
             conn,
             tenant_id,
+            user_id=new_id,
             email_bidx=bidx,
             email_bidx_key_version=version,
             identity_sealed=identity.encode(),
             at=at,
         )
-        if user_id is None:
+        if made is None:
             raise Conflict("the church already has a user with this email")
+        user_id = made
+        self._seal_user(conn, tenant_id, user_id, UserStatus.INVITED, at)
         as_giver, _ = self._index_versioned(
             address, tenant_id=tenant_id, purpose=IndexPurpose.GIVER_EMAIL, vault=vault, conn=conn
         )
@@ -765,6 +902,7 @@ class AuthService:
                 self._open(
                     Sealed.decode(sealed), tenant_id=tenant_id,
                     purpose=SealPurpose.USER_IDENTITY, vault=vault, conn=conn,
+                    bind=place(SealPurpose.USER_IDENTITY, user_id),
                 )
             )  # fmt: skip
             bidx, version = self._index_versioned(
@@ -788,6 +926,7 @@ class AuthService:
                     purpose=SealPurpose.USER_IDENTITY,
                     vault=vault,
                     conn=conn,
+                    bind=place(SealPurpose.USER_IDENTITY, user_id),
                 )
             )
             names[UserId(user_id)] = str(identity["name"])
@@ -797,6 +936,7 @@ class AuthService:
         tenant_id = _church(conn)
         if not repo.disable_user(conn, tenant_id, user_id, at):
             raise NotFound("no such user")
+        self._seal_user(conn, tenant_id, user_id, UserStatus.DISABLED, at)
         self._end_everything(conn, tenant_id, giver_id=None, user_id=user_id, at=at)
 
     def reset_authenticator(
@@ -830,6 +970,7 @@ class AuthService:
         if user.status is UserStatus.DISABLED:
             raise Conflict("a disabled user is not reset")
         repo.reset_user(conn, tenant_id, user_id, at)
+        self._seal_user(conn, tenant_id, user_id, UserStatus.INVITED, at)
         self._end_everything(conn, tenant_id, giver_id=None, user_id=user_id, at=at)
         by_operator = by.kind is PrincipalKind.OPERATOR
         seq = self._audit(

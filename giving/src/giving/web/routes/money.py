@@ -33,6 +33,7 @@ from giving.contracts.authz import Action, ResourceKind
 from giving.contracts.reasons import LineAcknowledgement, UnmatchedResolution
 from giving.contracts.settings import FeeRate
 from giving.contracts.stuck import StuckKind
+from giving.contracts.vault import bind
 from giving.core.errors import Conflict, InvalidInput, NotFound
 from giving.core.ids import PayoutLineId, parse_id
 from giving.db.stuck import stuck_items
@@ -263,7 +264,10 @@ def acknowledge(request: Request, slug: str, what: str, item: str, form: Checked
                 request, church, "church_problem.html", "A reason is needed",
                 problem=wording.REASON_NEEDED, status_code=400,
             )  # fmt: skip
-        note = sealed_note(request, church, form.raw("note"))
+        table = "payout_lines" if what == "line" else "payout_status_changes"
+        note = sealed_note(
+            request, church, form.raw("note"), bind=bind(table, "ack_note_sealed", item_id)
+        )
         if what == "line":
             reconciler.acknowledge_line(
                 church.conn, PayoutLineId(item_id), code=code, note_sealed=note,

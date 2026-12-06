@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
 
@@ -49,7 +50,7 @@ from giving.contracts.authz import (
 from giving.contracts.email import AlertCode, OutboxStatus, Recipient, RecipientKind, TemplateKind
 from giving.contracts.ledger import GiverStatus, StatementLine
 from giving.contracts.stuck import StuckKind
-from giving.contracts.vault import KeyVault, Sealed, SealPurpose
+from giving.contracts.vault import KeyVault, Sealed, SealPurpose, place
 from giving.core.clock import local_date
 from giving.core.errors import Conflict, InvalidInput, PermissionDenied
 from giving.core.ids import GiverId, OutboxEmailId, StatementId, TenantId, parse_id
@@ -143,15 +144,18 @@ class Statements:
         )  # fmt: skip
         version = versions[-1].version + 1 if versions else 1
         total = sum(row.amount_cents for row in rows)
+        statement_id = StatementId(uuid.uuid4())
         sealed = self._deps.seal(
             content.encode(),
             tenant_id=tenant_id,
             purpose=SealPurpose.STATEMENT_CONTENT,
             vault=vault,
             conn=conn,
+            bind=place(SealPurpose.STATEMENT_CONTENT, statement_id),
         )
-        statement_id = repo.insert_statement(
+        repo.insert_statement(
             conn,
+            statement_id=statement_id,
             tenant_id=tenant_id,
             giver_id=giver_id,
             year=year,
@@ -460,6 +464,7 @@ class Statements:
                 purpose=SealPurpose.STATEMENT_CONTENT,
                 vault=vault,
                 conn=conn,
+                bind=place(SealPurpose.STATEMENT_CONTENT, statement.id),
             )
         ).decode()
 

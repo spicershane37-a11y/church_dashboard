@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from datetime import date, datetime, timedelta
@@ -52,7 +53,14 @@ from giving.contracts.reasons import (
     UnmatchedReason,
     UnmatchedResolution,
 )
-from giving.contracts.vault import KeyVault, OpenFunction, Sealed, SealFunction, SealPurpose
+from giving.contracts.vault import (
+    KeyVault,
+    OpenFunction,
+    Sealed,
+    SealFunction,
+    SealPurpose,
+    place,
+)
 from giving.core.clock import local_date
 from giving.core.clock import zone as clock_zone
 from giving.core.errors import Conflict, InvalidInput, NotFound
@@ -692,17 +700,20 @@ class Ledger:
         ):
             raise NotFound("no such schedule of this giver")
         plain = text.encode("utf-8")
+        new_id = AuthorizationId(uuid.uuid4())
         sealed = self._seal(
             plain,
             tenant_id=church,
             purpose=SealPurpose.AUTHORIZATION_TEXT,
             vault=vault,
             conn=conn,
+            bind=place(SealPurpose.AUTHORIZATION_TEXT, new_id),
         )
         with savepoint(conn, "the authorization"):
             row = conn.execute(
                 sql.INSERT_AUTHORIZATION,
                 (
+                    new_id,
                     church,
                     giver_id,
                     payment_method_id,
@@ -771,6 +782,7 @@ class Ledger:
             purpose=SealPurpose.AUTHORIZATION_TEXT,
             vault=vault,
             conn=conn,
+            bind=place(SealPurpose.AUTHORIZATION_TEXT, authorization_id),
         )
         if not hmac.compare_digest(hashlib.sha256(plain).digest(), bytes(digest)):
             raise Conflict("the authorization text does not match its hash")

@@ -61,6 +61,8 @@ def outbox_key_exists(conn: Conn, dedupe_key: str) -> bool:
 def insert_outbox(
     conn: Conn,
     *,
+    outbox_id: OutboxEmailId,
+    row_mac: bytes,
     tenant_id: TenantId,
     kind: TemplateKind,
     template_version: str,
@@ -72,11 +74,12 @@ def insert_outbox(
 ) -> OutboxEmailId | None:
     """Insert one queued email; ``None`` if the key is already there (a repeat)."""
     row = conn.execute(
-        "insert into outbox_emails (tenant_id, kind, template_version, recipient_sealed,"
-        " params_sealed, dedupe_key, status, tries, created_at, send_after)"
-        " values (%s, %s, %s, %s, %s, %s, 'queued', 0, %s, %s)"
+        "insert into outbox_emails (id, tenant_id, kind, template_version, recipient_sealed,"
+        " params_sealed, dedupe_key, status, tries, created_at, send_after, row_mac)"
+        " values (%s, %s, %s, %s, %s, %s, %s, 'queued', 0, %s, %s, %s)"
         " on conflict (tenant_id, dedupe_key) do nothing returning id",
         (
+            outbox_id,
             tenant_id,
             kind.value,
             template_version,
@@ -85,6 +88,7 @@ def insert_outbox(
             dedupe_key,
             at,
             send_after,
+            row_mac,
         ),
     ).fetchone()
     return None if row is None else OutboxEmailId(row[0])
@@ -100,6 +104,7 @@ class OutboxRow:
     dedupe_key: str
     tries: int
     created_at: datetime
+    row_mac: bytes | None = None
 
 
 def claim_next_due(
@@ -111,7 +116,7 @@ def claim_next_due(
     wanted = None if kinds is None else sorted(k.value for k in kinds)
     row = conn.execute(
         "select id, kind, template_version, recipient_sealed, params_sealed, dedupe_key, tries,"
-        " created_at from outbox_emails where status = 'queued' and send_after <= %s"
+        " created_at, row_mac from outbox_emails where status = 'queued' and send_after <= %s"
         " and (%s::text[] is null or kind = any(%s::text[]))"
         " order by send_after, id limit 1 for update skip locked",
         (now, wanted, wanted),
@@ -127,7 +132,47 @@ def claim_next_due(
         dedupe_key=str(row[5]),
         tries=int(row[6]),
         created_at=row[7],
+        row_mac=None if row[8] is None else bytes(row[8]),
     )
+
+
+@dataclass(frozen=True, slots=True)
+class PrefixRow:
+    """An outbox row and its delivery, as a change's alerts are checked
+    (``Outbox.announced_at``)."""
+
+    id: OutboxEmailId
+    kind: TemplateKind
+    template_version: str
+    recipient_sealed: bytes
+    params_sealed: bytes
+    dedupe_key: str
+    status: str
+    error_code: str | None
+    row_mac: bytes | None
+    sent_at: datetime | None
+    delivery_mac: bytes | None
+
+
+def rows_with_prefix(conn: Conn, prefix: str) -> list[PrefixRow]:
+    """Every officer alert whose key starts ``prefix``, with its delivery if any."""
+    found = conn.execute(
+        "select o.id, o.kind, o.template_version, o.recipient_sealed, o.params_sealed,"
+        " o.dedupe_key, o.status, o.last_error_code, o.row_mac, d.sent_at, d.row_mac"
+        " from outbox_emails o left join outbox_deliveries d"
+        " on d.tenant_id = o.tenant_id and d.outbox_id = o.id"
+        " where o.kind = 'officer_alert' and left(o.dedupe_key, length(%s)) = %s"
+        " order by o.created_at, o.dedupe_key",
+        (prefix, prefix),
+    ).fetchall()
+    return [
+        PrefixRow(
+            OutboxEmailId(r[0]), TemplateKind(r[1]), str(r[2]), bytes(r[3]), bytes(r[4]),
+            str(r[5]), str(r[6]), r[7], None if r[8] is None else bytes(r[8]), r[9],
+            None if r[10] is None else bytes(r[10]),
+        )
+        for r in found
+    ]  # fmt: skip
 
 
 def finish_outbox(
@@ -251,7 +296,8 @@ def sealed_below_version(
     names = {"c": _RESEALABLE[column]}
     rows = conn.execute(
         sql.SQL(
-            "select id, {c} from outbox_emails where sealed_key_version({c}) < %s"
+            "select id, {c} from outbox_emails"
+            " where (sealed_key_version({c}) < %s or get_byte({c}, 0) = 1)"
             " and not (id = any(%s)) order by id limit %s"
         ).format(**names),
         (version, leave_out, limit),
@@ -480,6 +526,7 @@ def statements_for_giver(conn: Conn, giver_id: GiverId) -> list[StatementRecord]
 def insert_statement(
     conn: Conn,
     *,
+    statement_id: StatementId,
     tenant_id: TenantId,
     giver_id: GiverId,
     year: int,
@@ -490,10 +537,20 @@ def insert_statement(
     at: datetime,
 ) -> StatementId:
     (row,) = conn.execute(
-        "insert into statements (tenant_id, giver_id, year, version, total_cents,"
-        " content_sha256, content_sealed, created_at) values (%s, %s, %s, %s, %s, %s, %s, %s)"
-        " returning id",
-        (tenant_id, giver_id, year, version, total_cents, content_sha256, content_sealed, at),
+        "insert into statements (id, tenant_id, giver_id, year, version, total_cents,"
+        " content_sha256, content_sealed, created_at)"
+        " values (%s, %s, %s, %s, %s, %s, %s, %s, %s) returning id",
+        (
+            statement_id,
+            tenant_id,
+            giver_id,
+            year,
+            version,
+            total_cents,
+            content_sha256,
+            content_sealed,
+            at,
+        ),
     ).fetchall()
     return StatementId(row[0])
 

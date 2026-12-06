@@ -18,7 +18,7 @@ import logging
 from typing import TYPE_CHECKING
 
 from giving.auth import repo
-from giving.contracts.vault import IndexPurpose, Sealed, SealPurpose
+from giving.contracts.vault import IndexPurpose, Sealed, SealPurpose, place
 from giving.core.errors import Conflict, InvalidInput
 
 if TYPE_CHECKING:
@@ -84,13 +84,15 @@ class UserColumnResealer:
                         purpose=self._purpose,
                         vault=vault,
                         conn=conn,
+                        bind=place(self._purpose, user_id),
                     )
                 except InvalidInput:
                     log.warning("%s of user %s does not open; skipped", self.name, user_id)
                     continue
                 new = self._seal(
-                    plaintext, tenant_id=tenant_id, purpose=self._purpose, vault=vault, conn=conn
-                )
+                    plaintext, tenant_id=tenant_id, purpose=self._purpose, vault=vault,
+                    conn=conn, bind=place(self._purpose, user_id),
+                )  # fmt: skip
                 if repo.replace_sealed(conn, tenant_id, self._column, user_id, old, new.encode()):
                     done += 1
         return done
@@ -120,6 +122,7 @@ class UserEmailReindexer:
                     purpose=SealPurpose.USER_IDENTITY,
                     vault=vault,
                     conn=conn,
+                    bind=place(SealPurpose.USER_IDENTITY, user_id),
                 )
             )
             new, made_under = self._index(

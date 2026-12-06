@@ -197,6 +197,11 @@ class AlertCode(StrEnum):
     ACCOUNT_CHANGE_COMPLETE = "account_change_complete"  # 7 days on: givers asked now
     ACCOUNT_NOT_CONFIRMED = "account_not_confirmed"  # an active account without its MAC
     DELIVERY_NOT_PROVEN = "delivery_not_proven"  # an alert marked sent without its MAC
+    # Added in the integrity round (CONFIRM-2; migration 0013).
+    INTEGRITY_FAILED = "integrity_failed"  # a protected row failed its MAC: refused
+    OFFICER_RESET_PROPOSED = "officer_reset_proposed"  # another officer's reset: 24 h, stop
+    CHANGE_PAUSED = "change_paused"  # the contact address stopped it: it can be proposed again
+    CHANGE_OVERRIDING_STOPS = "change_overriding_stops"  # stopped 3 times: 30 days, weekly
 
 
 STOP_LINK_ALERTS: Final = frozenset(
@@ -206,10 +211,29 @@ STOP_LINK_ALERTS: Final = frozenset(
         AlertCode.CONTACT_CHANGE_PROPOSED,
         AlertCode.CONTACT_CHANGE_APPROVED,
         AlertCode.OFFICER_REMOVAL_PROPOSED,
+        AlertCode.OFFICER_RESET_PROPOSED,
+        AlertCode.CHANGE_OVERRIDING_STOPS,
     }
 )
 """The alerts that announce a change and carry a "Stop this change" link for each recipient
 (migration 0012 ``stop_tokens``). Their ``subject_id`` is the change's id."""
+
+CHANGE_ALERTS: Final = frozenset(
+    {
+        *STOP_LINK_ALERTS,
+        AlertCode.ACCOUNT_CHANGED,
+        AlertCode.ACCOUNT_CHANGE_COMPLETE,
+        AlertCode.CONTACT_CHANGED,
+        AlertCode.OFFICER_REMOVED,
+        AlertCode.CHANGE_CANCELLED,
+        AlertCode.CHANGE_STOPPED,
+        AlertCode.CHANGE_PAUSED,
+    }
+)
+"""The alerts whose ``subject_id`` is a change (``church_changes.id``). They go to everyone
+the program re-derives must be told of that change (``giving.integrity.recipients``): every
+officer and the contact address when it was proposed and now, and officers removed, disabled
+or reset in the last 30 days (fix-integrity item 3)."""
 
 FORMER_OFFICERS_TOLD: Final = frozenset(
     {
@@ -222,6 +246,9 @@ FORMER_OFFICERS_TOLD: Final = frozenset(
         AlertCode.CONTACT_CHANGED,
         AlertCode.CHANGE_CANCELLED,
         AlertCode.CHANGE_STOPPED,
+        AlertCode.CHANGE_PAUSED,
+        AlertCode.CHANGE_OVERRIDING_STOPS,
+        AlertCode.OFFICER_RESET_PROPOSED,
     }
 )
 """The alerts an officer removed or disabled in the last 30 days still receives (CONFIRM

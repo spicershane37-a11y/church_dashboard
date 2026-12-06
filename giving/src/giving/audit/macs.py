@@ -33,6 +33,8 @@ after: only the head and count mailed in the weekly digest show that
 from __future__ import annotations
 
 import hmac
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, Protocol
@@ -40,8 +42,8 @@ from typing import TYPE_CHECKING, Protocol
 from giving.contracts.audit import audit_mac
 from giving.contracts.states import DataKeyKind
 from giving.core.ids import TenantId
+from giving.integrity import rows as integrity_rows
 from giving.vault import NoDataKey, audit_key
-from giving.vault.church_mac import MacPurpose, church_mac, church_mac_checks
 from giving.vault.keys import KeyRing
 
 if TYPE_CHECKING:
@@ -100,15 +102,15 @@ def _move_anchor(
         ((count,),) = conn.execute("select count(*) from audit_macs").fetchall()
     else:
         count = int(row[0]) + 1
-    version, mac = church_mac(
-        conn, tenant_id, MacPurpose.ANCHOR, seq, entry_hash, count, vault=vault, at=at
-    )
+    bound = integrity_rows.anchor(tenant_id, seq=seq, entry_hash=entry_hash, mac_count=count)
+    mac = integrity_rows.mac(conn, tenant_id, bound, vault=vault, at=at)
     conn.execute(
-        "insert into audit_anchors (tenant_id, seq, entry_hash, mac_count, key_version, mac,"
-        " updated_at) values (%s, %s, %s, %s, %s, %s, %s) on conflict (tenant_id) do update set"
+        "insert into audit_anchors (tenant_id, seq, entry_hash, mac_count, row_mac, updated_at)"
+        " values (%s, %s, %s, %s, %s, %s) on conflict (tenant_id) do update set"
         " seq = excluded.seq, entry_hash = excluded.entry_hash, mac_count = excluded.mac_count,"
-        " key_version = excluded.key_version, mac = excluded.mac, updated_at = excluded.updated_at",
-        (tenant_id, seq, entry_hash, count, version, mac, at),
+        " key_version = null, mac = null, row_mac = excluded.row_mac,"
+        " updated_at = excluded.updated_at",
+        (tenant_id, seq, entry_hash, count, mac, at),
     )
 
 
@@ -123,16 +125,12 @@ class Anchor:
 
 
 def read_anchor(conn: Conn, tenant_id: TenantId, *, vault: KeyVault) -> Anchor | None:
-    row = conn.execute(
-        "select seq, entry_hash, mac_count, key_version, mac from audit_anchors"
-    ).fetchone()
+    row = conn.execute("select seq, entry_hash, mac_count, row_mac from audit_anchors").fetchone()
     if row is None:
         return None
-    seq, entry_hash, count, version, mac = int(row[0]), bytes(row[1]), int(row[2]), row[3], row[4]
-    right = church_mac_checks(
-        conn, tenant_id, MacPurpose.ANCHOR, seq, entry_hash, count,
-        version=version, mac=bytes(mac), vault=vault,
-    )  # fmt: skip
+    seq, entry_hash, count = int(row[0]), bytes(row[1]), int(row[2])
+    bound = integrity_rows.anchor(tenant_id, seq=seq, entry_hash=entry_hash, mac_count=count)
+    right = integrity_rows.checks(conn, tenant_id, bound, row[3], vault=vault)
     return Anchor(seq, entry_hash, count, right)
 
 
@@ -173,3 +171,34 @@ class MacChecker:
     def count_through(self, seq: int) -> int:
         """How many entries up to ``seq`` carry a MAC."""
         return sum(1 for n in self._macs if n <= seq)
+
+
+# --- Entries the database's own functions write (CONFIRM-2 X6; migration 0013) -----------
+
+_AUDIT_LOCK = "select pg_advisory_xact_lock(hashtextextended(%s, 0))"
+_HEAD = "select coalesce(max(seq), 0) from audit_log"
+_UNSEALED = (
+    "select a.seq, a.hash from audit_log a where a.seq > %s"
+    " and not exists (select 1 from audit_macs m where m.tenant_id = a.tenant_id"
+    " and m.seq = a.seq) order by a.seq"
+)
+
+
+@contextmanager
+def sealing_database_entries(
+    conn: Conn, tenant_id: TenantId, *, vault: KeyVault, at: datetime
+) -> Iterator[None]:
+    """Around a call of a database function that writes audit entries itself (a role grant,
+    a change and each of its steps): the church's audit lock is taken first (the lock
+    ``append_audit`` takes, held to the end of the transaction), so every entry after the
+    head read here is this call's own; once it returns, each gets its MAC in the same
+    transaction, and the anchor moves. An entry anyone else writes (``append_audit`` called
+    directly) has no MAC, and the verifier refuses it (``Problem.MAC_MISSING``)."""
+    conn.execute(_AUDIT_LOCK, (f"giving.audit_log:{tenant_id}",))
+    ((before,),) = conn.execute(_HEAD).fetchall()
+    yield
+    for seq, entry_hash in conn.execute(_UNSEALED, (before,)).fetchall():
+        seal_entry(
+            conn, tenant_id=tenant_id, seq=int(seq), entry_hash=bytes(entry_hash), vault=vault,
+            at=at,
+        )  # fmt: skip

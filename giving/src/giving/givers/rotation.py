@@ -28,23 +28,43 @@ from typing import Final
 from psycopg import sql
 
 from giving.contracts.states import DataKeyKind
-from giving.contracts.vault import IndexPurpose, KeyVault, Reindexer, Resealer, Sealed, SealPurpose
+from giving.contracts.vault import (
+    IndexPurpose,
+    KeyVault,
+    Reindexer,
+    Resealer,
+    RowBinding,
+    Sealed,
+    SealPurpose,
+    bind,
+)
 from giving.core.errors import InvalidInput
 from giving.core.ids import TenantId
 from giving.db.pool import Conn
 from giving.givers.identity import parse_identity
 from giving.vault.crypto import index_with_key, open_with_key, seal_with_key
 from giving.vault.keys import KeyRing, NoDataKey
+from giving.vault.sealing import check_place
 
 log = logging.getLogger(__name__)
 
 
-def _open(ring: KeyRing, stored: bytes, *, tenant_id: TenantId, purpose: SealPurpose) -> bytes:
-    """Open a stored value with the key it names. ``InvalidInput`` (including
-    ``SealedValueDoesNotOpen``) or ``NoDataKey`` when it will not open."""
+def _open(
+    conn: Conn,
+    ring: KeyRing,
+    stored: bytes,
+    *,
+    tenant_id: TenantId,
+    purpose: SealPurpose,
+    bind: RowBinding,
+) -> bytes:
+    """Open a stored value with the key it names, in its own row and column only
+    (``vault.sealing.check_place``). ``InvalidInput`` (including ``SealedValueDoesNotOpen``)
+    or ``NoDataKey`` when it will not open."""
     sealed = Sealed.decode(stored)
+    check_place(conn, tenant_id, sealed, bind)
     key = ring.key(DataKeyKind.SEAL, sealed.key_version)
-    return open_with_key(key, sealed, tenant_id=tenant_id, purpose=purpose)
+    return open_with_key(key, sealed, tenant_id=tenant_id, purpose=purpose, bind=bind)
 
 
 class ColumnResealer:
@@ -67,7 +87,8 @@ class ColumnResealer:
             # A stored value that is not a sealed value at all has no version: it is
             # visited (and skipped) too, never silently passed over.
             "select id, {c} from {t} where tenant_id = %s and {c} is not null"
-            " and coalesce(sealed_key_version({c}), 0) < %s and id > %s order by id limit %s"
+            " and (coalesce(sealed_key_version({c}), 0) < %s or get_byte({c}, 0) = 1)"
+            " and id > %s order by id limit %s"
         ).format(**names)
         # Compare and swap: only if the value is still the one that was read.
         update = sql.SQL(
@@ -82,8 +103,11 @@ class ColumnResealer:
                 break
             for row_id, stored in batch:
                 old = bytes(stored)
+                place = bind(self._table, self._column, row_id)
                 try:
-                    plaintext = _open(ring, old, tenant_id=tenant_id, purpose=self._purpose)
+                    plaintext = _open(
+                        conn, ring, old, tenant_id=tenant_id, purpose=self._purpose, bind=place
+                    )
                 except (InvalidInput, NoDataKey):
                     skipped.append(str(row_id))
                     continue
@@ -93,6 +117,7 @@ class ColumnResealer:
                     plaintext,
                     tenant_id=tenant_id,
                     purpose=self._purpose,
+                    bind=place,
                 ).encode()
                 done += conn.execute(update, (new, tenant_id, row_id, old)).rowcount
             after = batch[-1][0]
@@ -123,7 +148,14 @@ class GiverEmailReindexer:
         ).fetchall()
         for giver_id, sealed in rows:
             identity = parse_identity(
-                _open(ring, bytes(sealed), tenant_id=tenant_id, purpose=SealPurpose.GIVER_IDENTITY)
+                _open(
+                    conn,
+                    ring,
+                    bytes(sealed),
+                    tenant_id=tenant_id,
+                    purpose=SealPurpose.GIVER_IDENTITY,
+                    bind=bind("givers", "identity_sealed", giver_id),
+                )
             )
             bidx = (
                 secrets.token_bytes(32)

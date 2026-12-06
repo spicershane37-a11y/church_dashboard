@@ -63,18 +63,24 @@ class UserRow:
     totp_secret_sealed: bytes | None
     totp_last_step: int | None
     totp_locked_until: datetime | None = None
+    created_at: datetime | None = None
+    row_mac: bytes | None = None
 
 
 def _user(row: tuple[object, ...]) -> UserRow:
     secret = row[2]
     last = row[3]
     locked = row[4]
+    created = row[5]
+    mac = row[6]
     return UserRow(
         id=UserId(uuid.UUID(str(row[0]))),
         status=UserStatus(str(row[1])),
         totp_secret_sealed=bytes(secret) if isinstance(secret, (bytes, memoryview)) else None,
         totp_last_step=int(last) if isinstance(last, int) else None,
         totp_locked_until=locked if isinstance(locked, datetime) else None,
+        created_at=created if isinstance(created, datetime) else None,
+        row_mac=bytes(mac) if isinstance(mac, (bytes, memoryview)) else None,
     )
 
 
@@ -82,7 +88,8 @@ def user_by_email_index(conn: Conn, tenant_id: TenantId, email_bidx: bytes) -> U
     """The church's user with this email who is not disabled (at most one: migration 0003).
     A disabled account is never brought back; inviting the address again makes a new one."""
     row = conn.execute(
-        "select id, status, totp_secret_sealed, totp_last_step, totp_locked_until from users"
+        "select id, status, totp_secret_sealed, totp_last_step, totp_locked_until, created_at,"
+        " row_mac from users"
         " where tenant_id = %s and email_bidx = %s and status <> 'disabled'",
         (tenant_id, email_bidx),
     ).fetchone()
@@ -91,7 +98,8 @@ def user_by_email_index(conn: Conn, tenant_id: TenantId, email_bidx: bytes) -> U
 
 def user_by_id(conn: Conn, tenant_id: TenantId, user_id: UserId) -> UserRow | None:
     row = conn.execute(
-        "select id, status, totp_secret_sealed, totp_last_step, totp_locked_until from users"
+        "select id, status, totp_secret_sealed, totp_last_step, totp_locked_until, created_at,"
+        " row_mac from users"
         " where tenant_id = %s and id = %s",
         (tenant_id, user_id),
     ).fetchone()
@@ -102,6 +110,7 @@ def insert_user(
     conn: Conn,
     tenant_id: TenantId,
     *,
+    user_id: UserId,
     email_bidx: bytes,
     email_bidx_key_version: int,
     identity_sealed: bytes,
@@ -111,10 +120,10 @@ def insert_user(
     is not disabled (a disabled one is never brought back: the new invitation is a fresh
     account, migration 0003)."""
     row = conn.execute(
-        "insert into users (tenant_id, email_bidx, email_bidx_key_version, identity_sealed,"
-        " status, created_at, updated_at) values (%s, %s, %s, %s, 'invited', %s, %s)"
+        "insert into users (tenant_id, id, email_bidx, email_bidx_key_version, identity_sealed,"
+        " status, created_at, updated_at) values (%s, %s, %s, %s, %s, 'invited', %s, %s)"
         " on conflict (tenant_id, email_bidx) where status <> 'disabled' do nothing returning id",
-        (tenant_id, email_bidx, email_bidx_key_version, identity_sealed, at, at),
+        (tenant_id, user_id, email_bidx, email_bidx_key_version, identity_sealed, at, at),
     ).fetchone()
     return None if row is None else UserId(row[0])
 
@@ -174,11 +183,20 @@ def lock_user(
     return row is not None
 
 
-def activate_user(conn: Conn, tenant_id: TenantId, user_id: UserId, at: datetime) -> None:
-    conn.execute(
+def activate_user(conn: Conn, tenant_id: TenantId, user_id: UserId, at: datetime) -> bool:
+    row = conn.execute(
         "update users set status = 'active', updated_at = %s"
-        " where tenant_id = %s and id = %s and status = 'invited'",
+        " where tenant_id = %s and id = %s and status = 'invited' returning id",
         (at, tenant_id, user_id),
+    ).fetchone()
+    return row is not None
+
+
+def set_user_mac(conn: Conn, tenant_id: TenantId, user_id: UserId, row_mac: bytes) -> None:
+    """The row MAC of the status the caller just wrote (``giving.integrity.rows.user``)."""
+    conn.execute(
+        "update users set row_mac = %s where tenant_id = %s and id = %s",
+        (row_mac, tenant_id, user_id),
     )
 
 
@@ -201,13 +219,31 @@ def reset_user(conn: Conn, tenant_id: TenantId, user_id: UserId, at: datetime) -
     )
 
 
-def user_roles(conn: Conn, tenant_id: TenantId, user_id: UserId, at: datetime) -> list[str]:
-    """The roles in effect at ``at`` (a steward grant waits a day: decision 16)."""
+@dataclass(frozen=True, slots=True)
+class RoleRow:
+    """One ``user_roles`` row with what its MAC binds."""
+
+    user_id: UserId
+    role: str
+    granted_at: datetime
+    granted_by: UserId | None
+    effective_at: datetime
+    row_mac: bytes | None
+
+
+def user_roles(conn: Conn, tenant_id: TenantId, user_id: UserId, at: datetime) -> list[RoleRow]:
+    """The roles in effect at ``at`` (a steward grant waits a day: decision 16), as stored;
+    the caller checks each row's MAC."""
     rows = conn.execute(
-        "select role from user_roles where tenant_id = %s and user_id = %s and effective_at <= %s",
+        "select user_id, role, granted_at, granted_by, effective_at, row_mac from user_roles"
+        " where tenant_id = %s and user_id = %s and effective_at <= %s",
         (tenant_id, user_id, at),
     ).fetchall()
-    return [str(r[0]) for r in rows]
+    return [
+        RoleRow(UserId(r[0]), str(r[1]), r[2], None if r[3] is None else UserId(r[3]), r[4],
+                None if r[5] is None else bytes(r[5]))
+        for r in rows
+    ]  # fmt: skip
 
 
 def active_officers(conn: Conn, tenant_id: TenantId, at: datetime) -> set[UserId]:
@@ -325,17 +361,22 @@ def insert_login_token(
     conn: Conn,
     tenant_id: TenantId,
     *,
+    token_id: LoginTokenId,
     token_hash: bytes,
     purpose: str,
     giver_id: GiverId | None,
     user_id: UserId | None,
     at: datetime,
     expires_at: datetime,
+    row_mac: bytes,
 ) -> LoginTokenId:
+    """A new sign-in link, with the row MAC the caller made for exactly these values
+    (``giving.integrity.rows.login_token``)."""
     row = conn.execute(
-        "insert into login_tokens (tenant_id, token_hash, purpose, giver_id, user_id,"
-        " created_at, expires_at) values (%s, %s, %s, %s, %s, %s, %s) returning id",
-        (tenant_id, token_hash, purpose, giver_id, user_id, at, expires_at),
+        "insert into login_tokens (tenant_id, id, token_hash, purpose, giver_id, user_id,"
+        " created_at, expires_at, row_mac) values (%s, %s, %s, %s, %s, %s, %s, %s, %s)"
+        " returning id",
+        (tenant_id, token_id, token_hash, purpose, giver_id, user_id, at, expires_at, row_mac),
     ).fetchone()
     return LoginTokenId(_returned(row)[0])
 
@@ -349,24 +390,55 @@ class UsedLink:
     subject_id: uuid.UUID
 
 
-def use_login_token(
+@dataclass(frozen=True, slots=True)
+class LinkRow:
+    """An unused, unexpired sign-in link as stored, with its row MAC."""
+
+    id: LoginTokenId
+    token_hash: bytes
+    purpose: str
+    giver_id: GiverId | None
+    user_id: UserId | None
+    created_at: datetime
+    expires_at: datetime
+    row_mac: bytes | None
+
+
+def find_login_token(
     conn: Conn, tenant_id: TenantId, token_hash: bytes, purpose: LoginPurpose, at: datetime
-) -> UsedLink | None:
-    """Mark the link used, once: only an unused, unexpired link of this church made for
-    ``purpose`` matches (a link for another purpose is left as it was), and of two
-    concurrent uses only the first does."""
+) -> LinkRow | None:
+    """The unused, unexpired link of this church with this token MAC made for ``purpose``,
+    locked until the transaction ends (of two concurrent uses only the first finds it
+    unused)."""
     row = conn.execute(
-        "update login_tokens set used_at = %s"
-        " where tenant_id = %s and token_hash = %s and purpose = %s and used_at is null"
-        " and expires_at > %s and created_at <= %s"
-        " returning giver_id, user_id",
-        (at, tenant_id, token_hash, purpose.value, at, at),
+        "select id, token_hash, purpose, giver_id, user_id, created_at, expires_at, row_mac"
+        " from login_tokens where tenant_id = %s and token_hash = %s and purpose = %s"
+        " and used_at is null and expires_at > %s and created_at <= %s for update",
+        (tenant_id, token_hash, purpose.value, at, at),
     ).fetchone()
     if row is None:
         return None
-    if purpose is LoginPurpose.GIVER_SIGN_IN:
-        return UsedLink(SubjectKind.GIVER, row[0])
-    return UsedLink(SubjectKind.USER, row[1])
+    return LinkRow(
+        id=LoginTokenId(row[0]),
+        token_hash=bytes(row[1]),
+        purpose=str(row[2]),
+        giver_id=row[3],
+        user_id=row[4],
+        created_at=row[5],
+        expires_at=row[6],
+        row_mac=None if row[7] is None else bytes(row[7]),
+    )
+
+
+def use_login_token(conn: Conn, tenant_id: TenantId, link: LinkRow, at: datetime) -> UsedLink:
+    """Mark a link ``find_login_token`` found (and its MAC checked) used."""
+    conn.execute(
+        "update login_tokens set used_at = %s where tenant_id = %s and id = %s",
+        (at, tenant_id, link.id),
+    )
+    if link.purpose == LoginPurpose.GIVER_SIGN_IN.value:
+        return UsedLink(SubjectKind.GIVER, uuid.UUID(str(link.giver_id)))
+    return UsedLink(SubjectKind.USER, uuid.UUID(str(link.user_id)))
 
 
 def use_up_links_of(
@@ -405,19 +477,24 @@ def insert_session(
     conn: Conn,
     tenant_id: TenantId,
     *,
+    session_id: SessionId,
     token_hash: bytes,
     subject_kind: SubjectKind,
     giver_id: GiverId | None,
     user_id: UserId | None,
     at: datetime,
     expires_at: datetime,
+    row_mac: bytes,
 ) -> SessionId:
+    """A new session, with the row MAC the caller made for exactly these values
+    (``giving.integrity.rows.session``)."""
     row = conn.execute(
-        "insert into sessions (tenant_id, token_hash, subject_kind, giver_id, user_id,"
-        " created_at, expires_at, last_seen_at) values (%s, %s, %s, %s, %s, %s, %s, %s)"
-        " returning id",
-        (tenant_id, token_hash, subject_kind.value, giver_id, user_id, at, expires_at, at),
-    ).fetchone()
+        "insert into sessions (tenant_id, id, token_hash, subject_kind, giver_id, user_id,"
+        " created_at, expires_at, last_seen_at, row_mac)"
+        " values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s) returning id",
+        (tenant_id, session_id, token_hash, subject_kind.value, giver_id, user_id, at,
+         expires_at, at, row_mac),
+    ).fetchone()  # fmt: skip
     return SessionId(_returned(row)[0])
 
 
@@ -425,20 +502,23 @@ def insert_confirmed_session(
     conn: Conn,
     tenant_id: TenantId,
     *,
+    session_id: SessionId,
     token_hash: bytes,
     user_id: UserId,
     at: datetime,
     expires_at: datetime,
     stepped_up_at: datetime | None,
+    row_mac: bytes,
 ) -> SessionId:
     """The session that replaces a user's session when a code is confirmed (decision 20):
     a new token, ``code_confirmed_at`` now, the old session's end."""
     row = conn.execute(
-        "insert into sessions (tenant_id, token_hash, subject_kind, user_id, created_at,"
-        " expires_at, last_seen_at, code_confirmed_at, stepped_up_at)"
-        " values (%s, %s, 'user', %s, %s, %s, %s, %s, %s) returning id",
-        (tenant_id, token_hash, user_id, at, expires_at, at, at, stepped_up_at),
-    ).fetchone()
+        "insert into sessions (tenant_id, id, token_hash, subject_kind, user_id, created_at,"
+        " expires_at, last_seen_at, code_confirmed_at, stepped_up_at, row_mac)"
+        " values (%s, %s, %s, 'user', %s, %s, %s, %s, %s, %s, %s) returning id",
+        (tenant_id, session_id, token_hash, user_id, at, expires_at, at, at, stepped_up_at,
+         row_mac),
+    ).fetchone()  # fmt: skip
     return SessionId(_returned(row)[0])
 
 
@@ -452,17 +532,22 @@ class SessionRow:
     last_seen_at: datetime
     stepped_up_at: datetime | None
     code_confirmed_at: datetime | None = None
+    token_hash: bytes = b""
+    giver_id: GiverId | None = None
+    user_id: UserId | None = None
+    row_mac: bytes | None = None
 
 
 def live_session(
     conn: Conn, tenant_id: TenantId, token_hash: bytes, at: datetime
 ) -> SessionRow | None:
     """The unrevoked, unexpired session with this token hash in this church, made at or
-    before ``at``."""
+    before ``at``, with what its row MAC binds."""
     row = conn.execute(
         "select id, subject_kind, giver_id, user_id, created_at, expires_at, last_seen_at,"
-        " stepped_up_at, code_confirmed_at from sessions where tenant_id = %s"
-        " and token_hash = %s and revoked_at is null and expires_at > %s and created_at <= %s",
+        " stepped_up_at, code_confirmed_at, token_hash, row_mac from sessions"
+        " where tenant_id = %s and token_hash = %s and revoked_at is null and expires_at > %s"
+        " and created_at <= %s",
         (tenant_id, token_hash, at, at),
     ).fetchone()
     if row is None:
@@ -476,6 +561,10 @@ def live_session(
         last_seen_at=row[6],
         stepped_up_at=row[7],
         code_confirmed_at=row[8],
+        token_hash=bytes(row[9]),
+        giver_id=row[2],
+        user_id=row[3],
+        row_mac=None if row[10] is None else bytes(row[10]),
     )
 
 
@@ -564,7 +653,8 @@ def users_sealed_below(
     rows = conn.execute(
         sql.SQL(
             "select id, {c} from users where tenant_id = %s and {c} is not null"
-            " and sealed_key_version({c}) < %s and (%s::uuid is null or id > %s::uuid)"
+            " and (sealed_key_version({c}) < %s or get_byte({c}, 0) = 1)"
+            " and (%s::uuid is null or id > %s::uuid)"
             " order by id limit %s"
         ).format(c=_sealed_column(column)),
         (tenant_id, version, after, after, limit),

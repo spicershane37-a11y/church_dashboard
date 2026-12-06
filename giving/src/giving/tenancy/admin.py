@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Final, cast
@@ -40,6 +41,7 @@ from uuid import UUID
 from psycopg import errors as pg
 from psycopg.types.json import Jsonb
 
+from giving.audit.macs import sealing_database_entries
 from giving.auth.tokens import is_token_shaped, token_mac
 from giving.authz import check_policy_change, describe_policy_change
 from giving.contracts.audit import AuditFunction, JsonValue, SubjectRef, canonical_json
@@ -72,6 +74,11 @@ from giving.core.errors import Conflict, InvalidInput, NotFound, PermissionDenie
 from giving.core.ids import ProviderAccountId, TenantId, UserId
 from giving.db.pool import Conn, Pool
 from giving.db.tx import tenant_tx
+from giving.integrity import events as integrity_events
+from giving.integrity import recipients
+from giving.integrity import rows as integrity_rows
+from giving.integrity.changes import read_change, seal_applied, seal_approval, seal_proposal
+from giving.integrity.users import seal_contact, seal_user_status
 from giving.tenancy.rules import fee_rate_changes, known, policy_changes
 
 SWITCH_OFF_WORDING: Final = (
@@ -89,6 +96,10 @@ PROPOSER_CANNOT_APPROVE: Final = "proposer_cannot_approve"
 CONTACT_NEEDS_CHANGE: Final = "contact_address_needs_a_confirmed_change"
 """The refusal (``PermissionDenied``) of a settings change that would change a contact
 address already set: use ``propose_contact``."""
+
+INTEGRITY_REFUSED: Final = "a_record_failed_its_check"
+"""The refusal (``PermissionDenied``) of a change while a record it depends on (an officer's
+role or status, the contact address, another change) fails its MAC (fix-integrity item 2)."""
 
 NOT_ELIGIBLE: Final = "not_eligible_to_approve"
 """The refusal (``PermissionDenied``) of an officer who may not be the second person on this
@@ -114,6 +125,11 @@ _CHANGE_DECIDE: Final = "select church_change_decide(%s, %s, %s, %s, %s, %s)"
 _REMOVAL_PROPOSE: Final = "select church_change_propose_removal(%s, %s, %s, %s, %s, %s)"
 _SELF_REMOVAL: Final = "select officer_self_removal(%s, %s, %s, %s, %s)"
 _STOP: Final = "select church_change_stop(%s, %s)"
+_RESET_PROPOSE: Final = "select church_change_propose_reset(%s, %s, %s, %s, %s)"
+_STOP_TOKEN: Final = (
+    "select id, token_mac, change_id, recipient, created_at, row_mac from stop_tokens"
+    " where token_mac = %s"
+)
 _CHANGE_ROWS: Final = (
     "select id, seq, kind, mode, proposed_by, proposed_at, account_id,"
     " case when status in ('pending', 'approved') and mode in ('two_officer', 'wait')"
@@ -301,6 +317,13 @@ class ChurchAdmin:
             limits=limits,
         )
         self._record(conn, actor, "settings.update", "settings", tenant_id, at, changed=changed)
+        if profile is not None and profile.contact_email != before.profile.contact_email:
+            # The church's first contact address (one already set changes only by a change):
+            # its MAC, so the alerts that must reach it can trust it (fix-integrity item 2).
+            seal_contact(
+                conn, tenant_id, profile.contact_email, set_by_change=None, vault=self._vault,
+                at=at,
+            )  # fmt: skip
         if policy is not None and policy != before.policy:
             self._enqueue_email(
                 conn,
@@ -351,11 +374,12 @@ class ChurchAdmin:
                 "changed": changed,
             }
         )
-        ((seq,),) = conn.execute(
-            _PROPOSE,
-            (_user(actor), actor.kind.value, actor.actor_id, Jsonb(policy.to_json()),
-             policy_hash(before), expires, data, at, mode),
-        ).fetchall()  # fmt: skip
+        with self._sealing(conn, at):
+            ((seq,),) = conn.execute(
+                _PROPOSE,
+                (_user(actor), actor.kind.value, actor.actor_id, Jsonb(policy.to_json()),
+                 policy_hash(before), expires, data, at, mode),
+            ).fetchall()  # fmt: skip
         if waits:
             self._policy_alert(
                 conn, AlertCode.POLICY_WAITING, int(seq), at, RecipientKind.OFFICERS_AND_CONTACT
@@ -430,8 +454,9 @@ class ChurchAdmin:
         self._record(conn, approver, "settings.update", "settings", tenant_id, at, changed=changed)
         # Migration 0009: policy_decide applies the policy itself (R2 F2), and checks again
         # that the approver is an eligible second officer (fix A item 2).
-        conn.execute(_DECIDE, (seq, _user(approver), approver.kind.value, approver.actor_id,
-                               "approved", at))  # fmt: skip
+        with self._sealing(conn, at):
+            conn.execute(_DECIDE, (seq, _user(approver), approver.kind.value,
+                                   approver.actor_id, "approved", at))  # fmt: skip
         self._policy_alert(conn, AlertCode.POLICY_APPROVED, seq, at)
         return self._tenancy.get_settings(conn)
 
@@ -448,7 +473,8 @@ class ChurchAdmin:
                 continue
             if not _active_officer(conn, proposal.proposed_by, at):
                 continue
-            conn.execute(_APPLY_POLICY, (proposal.seq, at))
+            with self._sealing(conn, at):
+                conn.execute(_APPLY_POLICY, (proposal.seq, at))
             self._policy_alert(conn, AlertCode.POLICY_CHANGED, proposal.seq, at)
             applied.append(proposal.seq)
         return applied
@@ -458,8 +484,9 @@ class ChurchAdmin:
         tenant_id = self._allow(conn, actor, Action.MANAGE_SETTINGS, ResourceKind.SETTINGS)
         conn.execute(_PROPOSAL_LOCK, (str(tenant_id),))
         self._pending(conn, seq, at)
-        conn.execute(_DECIDE, (seq, _user(actor), actor.kind.value, actor.actor_id,
-                               "withdrawn", at))  # fmt: skip
+        with self._sealing(conn, at):
+            conn.execute(_DECIDE, (seq, _user(actor), actor.kind.value, actor.actor_id,
+                                   "withdrawn", at))  # fmt: skip
 
     def _pending(self, conn: Conn, seq: int, at: datetime) -> PolicyProposal:
         for proposal in self.policy_proposals(conn, at=at):
@@ -578,6 +605,10 @@ class ChurchAdmin:
         if not _eligible(conn, _user(approver), change.proposed_by, at):
             raise PermissionDenied(NOT_ELIGIBLE)
         self._decide_change(conn, approver, change_id, "approved", at)
+        seal_approval(
+            conn, self._church(conn), change_id, session=_session(approver), vault=self._vault,
+            at=at,
+        )  # fmt: skip
         if change.kind == "processor_account":
             self._alert(conn, AlertCode.ACCOUNT_CHANGE_APPROVED, str(change_id), at)
         else:
@@ -611,24 +642,60 @@ class ChurchAdmin:
         officer removing themselves is ``leave``. Refused: ``PermissionDenied`` for the actor
         themselves or one who may not manage users; ``NotFound`` for someone who is not an
         officer; ``Conflict`` while their removal is already waiting."""
-        tenant_id = self._allow(conn, actor, Action.MANAGE_USERS, ResourceKind.USER)
+        self._allow(conn, actor, Action.MANAGE_USERS, ResourceKind.USER)
         if user_id == _user(actor):
             raise PermissionDenied("an officer removes themselves with leave")
+        change_id = self._propose_officer_change(
+            conn, actor, _REMOVAL_PROPOSE,
+            (user_id, removal, _user(actor), actor.kind.value, actor.actor_id, at), at,
+        )  # fmt: skip
+        self._alert(conn, AlertCode.OFFICER_REMOVAL_PROPOSED, str(change_id), at)
+        return self._change(conn, change_id, at)
+
+    def reset_officer(
+        self, conn: Conn, actor: Principal, user_id: UserId, *, at: datetime
+    ) -> ChurchChange:
+        """Reset another officer's authenticator (CONFIRM-2 X3). Like a removal it is a
+        change, never at once: it takes effect 24 hours after every officer (the one affected
+        too) and the contact address were emailed with a stop link
+        (``OFFICER_RESET_PROPOSED``), and anyone can stop it. The reset officer stays an
+        officer for every alert, stop link and the 30-day rules. An officer's own lost
+        authenticator is reset by another officer this way; a church's only officer is
+        reset by the operator (``ops``)."""
+        self._allow(conn, actor, Action.MANAGE_USERS, ResourceKind.USER)
+        if user_id == _user(actor):
+            raise PermissionDenied("another officer resets your authenticator")
+        change_id = self._propose_officer_change(
+            conn, actor, _RESET_PROPOSE,
+            (user_id, _user(actor), actor.kind.value, actor.actor_id, at), at,
+        )  # fmt: skip
+        self._alert(conn, AlertCode.OFFICER_RESET_PROPOSED, str(change_id), at)
+        return self._change(conn, change_id, at)
+
+    def _propose_officer_change(
+        self,
+        conn: Conn,
+        actor: Principal,
+        statement: str,
+        args: tuple[object, ...],
+        at: datetime,
+    ) -> UUID:
+        session = _session(actor)
+        told = self._told_now(conn, at)
         try:
-            with conn.transaction():
-                ((change_id,),) = conn.execute(
-                    _REMOVAL_PROPOSE,
-                    (user_id, removal, _user(actor), actor.kind.value, actor.actor_id, at),
-                ).fetchall()
+            with conn.transaction(), self._sealing(conn, at):
+                ((made,),) = conn.execute(statement, args).fetchall()
+                seal_proposal(
+                    conn, self._church(conn), made, session=session, recipients=told,
+                    vault=self._vault, at=at,
+                )  # fmt: skip
         except pg.UniqueViolation as exc:
-            raise Conflict("this officer's removal is already waiting") from exc
+            raise Conflict("a change to this officer is already waiting") from exc
         except pg.NoDataFound as exc:
             raise NotFound("not an officer") from exc
         except pg.InsufficientPrivilege as exc:
             raise PermissionDenied("only another active officer proposes this") from exc
-        del tenant_id
-        self._alert(conn, AlertCode.OFFICER_REMOVAL_PROPOSED, str(change_id), at)
-        return self._change(conn, UUID(str(change_id)), at)
+        return UUID(str(made))
 
     def leave(self, conn: Conn, actor: Principal, removal: str, *, at: datetime) -> UUID:
         """An officer disables themselves or gives up the officer role: at once, and every
@@ -637,11 +704,21 @@ class ChurchAdmin:
         officer."""
         self._allow(conn, actor, Action.MANAGE_USERS, ResourceKind.USER)
         me = _user(actor)
+        session = _session(actor)
+        told = self._told_now(conn, at)
+        tenant_id = self._church(conn)
         try:
-            with conn.transaction():
+            with conn.transaction(), self._sealing(conn, at):
                 ((change_id,),) = conn.execute(
                     _SELF_REMOVAL, (me, removal, actor.kind.value, actor.actor_id, at)
                 ).fetchall()
+                seal_proposal(
+                    conn, tenant_id, change_id, session=session, recipients=told,
+                    vault=self._vault, at=at,
+                )  # fmt: skip
+                seal_applied(conn, tenant_id, change_id, vault=self._vault, at=at)
+                if removal == "disable":
+                    seal_user_status(conn, tenant_id, me, "disabled", vault=self._vault, at=at)
         except pg.NoDataFound as exc:
             raise NotFound("not an officer") from exc
         except pg.RaiseException as exc:
@@ -656,10 +733,31 @@ class ChurchAdmin:
         (``CHANGE_STOPPED``). False for anything else; the caller answers the same way."""
         if not is_token_shaped(token):
             return False
-        ((change_id,),) = conn.execute(_STOP, (token_mac(self._vault, token), at)).fetchall()
+        found = conn.execute(_STOP_TOKEN, (token_mac(self._vault, token),)).fetchone()
+        if found is None:
+            return False
+        token_id, stored, change, recipient, created_at, mac = found
+        bound = integrity_rows.stop_token(
+            token_id, token_mac=bytes(stored), change_id=change, recipient=recipient,
+            created_at=created_at,
+        )  # fmt: skip
+        tenant_id = self._church(conn)
+        if not integrity_rows.checks(conn, tenant_id, bound, mac, vault=self._vault):
+            self._hostile(conn, tenant_id, bound, at)
+            return False
+        with self._sealing(conn, at):
+            ((change_id,),) = conn.execute(_STOP, (bytes(stored), at)).fetchall()
         if change_id is None:
             return False
-        self._alert(conn, AlertCode.CHANGE_STOPPED, str(change_id), at)
+        row = read_change(conn, change_id)
+        assert row is not None  # noqa: S101 - the database just stopped or held it
+        if row.status in {"pending", "approved"}:
+            code = AlertCode.CHANGE_OVERRIDING_STOPS
+        elif row.stopped_by == "contact":
+            code = AlertCode.CHANGE_PAUSED
+        else:
+            code = AlertCode.CHANGE_STOPPED
+        self._alert(conn, code, str(change_id), at)
         return True
 
     def _change(self, conn: Conn, change_id: UUID, at: datetime) -> ChurchChange:
@@ -672,7 +770,7 @@ class ChurchAdmin:
         self, conn: Conn, actor: Principal, change_id: UUID, status: str, at: datetime
     ) -> None:
         try:
-            with conn.transaction():
+            with conn.transaction(), self._sealing(conn, at):
                 conn.execute(
                     _CHANGE_DECIDE,
                     (change_id, status, _user(actor), actor.kind.value, actor.actor_id, at),
@@ -694,16 +792,49 @@ class ChurchAdmin:
         """Propose a change decided by a second officer, or, with no eligible one, by the
         7-day wait. ``Conflict`` while another change of the same kind is open."""
         mode = "two_officer" if _has_eligible(conn, _user(actor), at) else "wait"
+        session = _session(actor)
+        told = self._told_now(conn, at)
         try:
-            with conn.transaction():
+            with conn.transaction(), self._sealing(conn, at):
                 ((change_id,),) = conn.execute(
                     _CHANGE_PROPOSE,
                     (kind, mode, _user(actor), actor.kind.value, actor.actor_id, account_id,
                      contact_email, at),
                 ).fetchall()  # fmt: skip
+                seal_proposal(
+                    conn, self._church(conn), change_id, session=session, recipients=told,
+                    vault=self._vault, at=at,
+                )  # fmt: skip
         except pg.UniqueViolation as exc:
             raise Conflict("another change of this kind is waiting") from exc
         return UUID(str(change_id))
+
+    # --- Integrity (fix-integrity items 2, 6, 8) -----------------------------------------
+
+    def _church(self, conn: Conn) -> TenantId:
+        return self._tenancy.get_tenant(conn).id
+
+    def _sealing(self, conn: Conn, at: datetime) -> AbstractContextManager[None]:
+        """Around a database function that writes audit entries itself: each gets its MAC
+        in this transaction (``audit.sealing_database_entries``; CONFIRM-2 X6)."""
+        return sealing_database_entries(conn, self._church(conn), vault=self._vault, at=at)
+
+    def _told_now(self, conn: Conn, at: datetime) -> str:
+        """Who must be told of a change proposed now, to bind into its proposal. A row that
+        fails its check refuses the proposal (``PermissionDenied``); the change-applying job
+        and the daily sweep record and alert it."""
+        try:
+            return recipients.snapshot(conn, self._church(conn), vault=self._vault)
+        except recipients.Hostile as exc:
+            raise PermissionDenied(INTEGRITY_REFUSED) from exc
+
+    def _hostile(
+        self, conn: Conn, tenant_id: TenantId, bound: integrity_rows.Bound, at: datetime
+    ) -> None:
+        def alert(conn: Conn, subject_id: str) -> None:
+            self._alert(conn, AlertCode.INTEGRITY_FAILED, subject_id, at)
+
+        integrity_events.hostile(conn, tenant_id, bound, vault=self._vault, at=at, alert=alert)
 
     def set_church_switches(
         self,
@@ -918,6 +1049,14 @@ class ChurchAdmin:
             occurred_at=at,
             vault=self._vault,
         )
+
+
+def _session(principal: Principal) -> UUID:
+    """The session a person proposes or approves a change in: a change made with none (a
+    principal not from a signed-in session) is refused (fix-integrity item 2)."""
+    if principal.session_id is None:
+        raise PermissionDenied("a change is made only in a signed-in session")
+    return principal.session_id
 
 
 def _user(principal: Principal) -> UserId:

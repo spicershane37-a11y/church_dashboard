@@ -32,7 +32,9 @@ from __future__ import annotations
 
 import json
 import re
+import uuid
 from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Final, cast
 from uuid import UUID
@@ -40,6 +42,7 @@ from uuid import UUID
 from giving.contracts.audit import JsonValue
 from giving.contracts.authz import Resource, ResourceKind
 from giving.contracts.email import (
+    CHANGE_ALERTS,
     FORMER_OFFICERS_TOLD,
     AlertCode,
     Recipient,
@@ -51,7 +54,8 @@ from giving.contracts.email import (
 from giving.contracts.ledger import GiverStatus
 from giving.contracts.provider import FailureCode
 from giving.contracts.stuck import StuckKind
-from giving.contracts.vault import KeyVault, Sealed, SealPurpose
+from giving.contracts.vault import KeyVault, Sealed, SealPurpose, place
+from giving.core.clock import local_date
 from giving.core.errors import GivingError, InvalidInput, PermissionDenied
 from giving.core.ids import (
     GiftId,
@@ -64,6 +68,10 @@ from giving.core.ids import (
 )
 from giving.db.pool import Conn
 from giving.db.stuck import stuck_items
+from giving.integrity import events as integrity_events
+from giving.integrity import recipients
+from giving.integrity import rows as integrity_rows
+from giving.integrity.changes import read_change
 from giving.notify import repository as repo
 from giving.notify.deps import NotifyDeps, require_send
 from giving.notify.templates import TEMPLATE_VERSIONS
@@ -276,23 +284,51 @@ class Outbox:
         targets = self._targets(conn, tenant_id, recipient, key, vault, at, canon)
         first: OutboxEmailId | None = None
         for row_key, address in targets:
-            made = repo.insert_outbox(
-                conn,
-                tenant_id=tenant_id,
-                kind=kind,
-                template_version=TEMPLATE_VERSIONS[kind],
-                recipient_sealed=self.seal(
-                    conn, tenant_id, address.encode(), SealPurpose.OUTBOX_RECIPIENT, vault
-                ),
-                params_sealed=self.seal(
-                    conn, tenant_id, params_json.encode(), SealPurpose.OUTBOX_PARAMS, vault
-                ),
-                dedupe_key=row_key,
-                at=at,
-                send_after=send_after or at,
-            )
+            made = self.insert_row(
+                conn, tenant_id, kind=kind, dedupe_key=row_key, address=address,
+                params_json=params_json, vault=vault, at=at, send_after=send_after or at,
+            )  # fmt: skip
             first = first or made
         return first
+
+    def insert_row(
+        self,
+        conn: Conn,
+        tenant_id: TenantId,
+        *,
+        kind: TemplateKind,
+        dedupe_key: str,
+        address: str,
+        params_json: str,
+        vault: KeyVault,
+        at: datetime,
+        send_after: datetime,
+    ) -> OutboxEmailId | None:
+        """Write one queued row: the address and parameters sealed to this row, and the row's
+        MAC over its kind, wording version, key, exact address and parameters
+        (``giving.integrity.rows.outbox``): the sender sends nothing else (CONFIRM-2 X2)."""
+        outbox_id = OutboxEmailId(uuid.uuid4())
+        bound = integrity_rows.outbox(
+            outbox_id, kind=kind.value, template_version=TEMPLATE_VERSIONS[kind],
+            dedupe_key=dedupe_key, address=address, params_json=params_json,
+        )  # fmt: skip
+        return repo.insert_outbox(
+            conn,
+            outbox_id=outbox_id,
+            row_mac=integrity_rows.mac(conn, tenant_id, bound, vault=vault, at=at),
+            tenant_id=tenant_id,
+            kind=kind,
+            template_version=TEMPLATE_VERSIONS[kind],
+            recipient_sealed=self.seal(
+                conn, tenant_id, outbox_id, address.encode(), SealPurpose.OUTBOX_RECIPIENT, vault
+            ),
+            params_sealed=self.seal(
+                conn, tenant_id, outbox_id, params_json.encode(), SealPurpose.OUTBOX_PARAMS, vault
+            ),
+            dedupe_key=dedupe_key,
+            at=at,
+            send_after=send_after,
+        )
 
     # --- Whose record is it -------------------------------------------------------------
 
@@ -355,6 +391,12 @@ class Outbox:
         queued. An erased giver, or a user who is not active or invited, gets nothing."""
         if recipient.kind is RecipientKind.OFFICERS:
             return self._officer_targets(conn, tenant_id, key, vault, at)
+        if recipient.kind is RecipientKind.OFFICERS_AND_CONTACT and params.get("alert") in (
+            CHANGE_ALERTS
+        ):
+            told = self._told_of_change(conn, tenant_id, str(params["subject_id"]), vault, at)
+            if told is not None:
+                return self._change_targets(conn, tenant_id, key, told, vault, at)
         if recipient.kind is RecipientKind.OFFICERS_AND_CONTACT:
             targets = self._officers_and_contact(conn, tenant_id, key, vault, at)
             if params.get("alert") in FORMER_OFFICERS_TOLD:
@@ -369,6 +411,179 @@ class Outbox:
             return [(key, self._user_address(conn, tenant_id, user, vault))]
         address = self.giver_address(conn, tenant_id, cast(GiverId, recipient.giver_id), vault)
         return [] if address is None else [(key, address)]
+
+    # --- A change's alerts: re-derived recipients, proven delivery (fix-integrity item 3) ----
+
+    def _told_of_change(
+        self, conn: Conn, tenant_id: TenantId, subject_id: str, vault: KeyVault, at: datetime
+    ) -> recipients.Told | None:
+        """Who must be told of the change ``subject_id`` (``giving.integrity.recipients``).
+        ``None`` when that cannot be known: no such change, or a row it depends on failed its
+        check (recorded and alerted here); the alert then goes to the officers and contact
+        address as the rows stand, so it still reaches someone."""
+        change = read_change(conn, parse_id(subject_id))
+        if change is None:
+            return None
+        try:
+            return recipients.required(conn, tenant_id, change, vault=vault)
+        except recipients.Hostile as found:
+            self.report_hostile(conn, tenant_id, found.bound, vault=vault, at=at)
+            return None
+
+    def report_hostile(
+        self,
+        conn: Conn,
+        tenant_id: TenantId,
+        bound: integrity_rows.Bound,
+        *,
+        vault: KeyVault,
+        at: datetime,
+    ) -> None:
+        """Record a row that failed its check and alert every officer and the contact
+        address (once per row), through the officers and contact address as they stand (a
+        path that does not depend on the failing row)."""
+
+        def alert(conn: Conn, subject_id: str) -> None:
+            self(
+                conn,
+                kind=T.OFFICER_ALERT,
+                recipient=Recipient(RecipientKind.OFFICERS_AND_CONTACT),
+                params={
+                    "alert": AlertCode.INTEGRITY_FAILED.value,
+                    "subject_id": subject_id,
+                    "day": local_date(
+                        at, self._deps.tenancy.get_settings(conn).time_zone
+                    ).isoformat(),
+                },
+                vault=vault,
+                at=at,
+            )
+
+        integrity_events.hostile(conn, tenant_id, bound, vault=vault, at=at, alert=alert)
+
+    def _addresses(
+        self, conn: Conn, tenant_id: TenantId, told: recipients.Told, vault: KeyVault, at: datetime
+    ) -> dict[str, str]:
+        """Each recipient key and the address it must be told at now. An officer whose
+        address will not open is recorded (``address_unreadable``) and left out: nothing can
+        then prove they were told, so the change waits."""
+        found: dict[str, str] = {}
+        for officer in sorted(told.officers, key=str):
+            user = repo.get_user(conn, UserId(officer))
+            address = self._readable_address(conn, tenant_id, user, vault, str(officer), at)
+            if address is not None:
+                found[str(officer)] = address
+        found.update(told.contacts)
+        return found
+
+    def _change_targets(
+        self,
+        conn: Conn,
+        tenant_id: TenantId,
+        key: str,
+        told: recipients.Told,
+        vault: KeyVault,
+        at: datetime,
+    ) -> list[tuple[str, str]]:
+        """One row per recipient who must be told of the change, keyed ``<key>:<recipient>``
+        (``.r<n>`` added when a row of that key exists but is not this recipient's at this
+        address, so the real alert is never skipped because some row is there)."""
+        # A change is announced once to each recipient, whatever the day; a held change's
+        # weekly alert once a week (its day is the week's Monday).
+        weekly = key.split(":")[1] == AlertCode.CHANGE_OVERRIDING_STOPS.value
+        prefix = key + ":" if weekly else ":".join(key.split(":")[:3]) + ":"
+        copies = self._copies(conn, tenant_id, prefix, vault, at)
+        targets: list[tuple[str, str]] = []
+        for who, address in self._addresses(conn, tenant_id, told, vault, at).items():
+            if any(c.recipient == who and c.address == address and c.live for c in copies):
+                continue
+            row_key, n = f"{key}:{who}", 1
+            while repo.outbox_key_exists(conn, row_key):
+                n += 1
+                row_key = f"{key}:{who}.r{n}"
+            targets.append((row_key, address))
+        return targets
+
+    def _copies(
+        self, conn: Conn, tenant_id: TenantId, prefix: str, vault: KeyVault, at: datetime
+    ) -> list[Copy]:
+        """Every row whose key starts ``prefix`` and whose MAC checks, with its recipient,
+        address, status and the time of its delivery if that delivery's MAC checks. A row
+        that does not check (or will not open) is recorded and alerted, and counts for
+        nothing."""
+        found: list[Copy] = []
+        for row in repo.rows_with_prefix(conn, prefix):
+            try:
+                address = self.open_raw(
+                    conn, tenant_id, row.id, row.recipient_sealed, SealPurpose.OUTBOX_RECIPIENT,
+                    vault,
+                )  # fmt: skip
+                raw = self.open_raw(
+                    conn, tenant_id, row.id, row.params_sealed, SealPurpose.OUTBOX_PARAMS, vault
+                )
+            except GivingError:
+                address = raw = ""
+            bound = integrity_rows.outbox(
+                row.id, kind=row.kind.value, template_version=row.template_version,
+                dedupe_key=row.dedupe_key, address=address, params_json=raw,
+            )  # fmt: skip
+            if row.status == "cancelled" and row.error_code == "integrity_failed":
+                continue  # refused by the sender, recorded then
+            if not integrity_rows.checks(conn, tenant_id, bound, row.row_mac, vault=vault):
+                self.report_hostile(conn, tenant_id, bound, vault=vault, at=at)
+                continue
+            sent_at = None
+            if row.sent_at is not None:
+                delivered = integrity_rows.delivery(
+                    row.id, outbox_mac=row.row_mac or b"", sent_at=row.sent_at
+                )
+                if integrity_rows.checks(conn, tenant_id, delivered, row.delivery_mac, vault=vault):
+                    sent_at = row.sent_at
+                else:
+                    self.report_hostile(conn, tenant_id, delivered, vault=vault, at=at)
+            found.append(
+                Copy(
+                    recipient=row.dedupe_key.split(":")[4].split(".")[0],
+                    address=address,
+                    live=row.status in {"queued", "sent"},
+                    delivered_at=sent_at,
+                )
+            )
+        return found
+
+    def announced_at(
+        self,
+        conn: Conn,
+        *,
+        codes: list[AlertCode],
+        change_id: UUID,
+        told: recipients.Told,
+        vault: KeyVault,
+        at: datetime,
+    ) -> datetime | None:
+        """When everyone who must be told of the change was told of each of ``codes``: for
+        each recipient and code, the first delivery (whose MAC checks) of a row (whose MAC
+        checks) bound to that recipient, at their address now, and that change; the latest
+        of those. ``None`` while anyone is missing. A row merely there proves nothing."""
+        tenant_id = repo.current_church(conn)
+        addresses = self._addresses(conn, tenant_id, told, vault, at)
+        if len(addresses) < len(told.officers) + len(told.contacts):
+            return None
+        latest: datetime | None = None
+        for code in codes:
+            copies = self._copies(
+                conn, tenant_id, f"officer_alert:{code.value}:{change_id}:", vault, at
+            )
+            for who, address in addresses.items():
+                times = [
+                    c.delivered_at
+                    for c in copies
+                    if c.recipient == who and c.address == address and c.delivered_at is not None
+                ]
+                if not times:
+                    return None
+                latest = max(min(times), latest or min(times))
+        return latest
 
     def _officer_targets(
         self, conn: Conn, tenant_id: TenantId, key: str, vault: KeyVault, at: datetime
@@ -512,6 +727,7 @@ class Outbox:
             purpose=SealPurpose.USER_IDENTITY,
             vault=vault,
             conn=conn,
+            bind=place(SealPurpose.USER_IDENTITY, user.id),
         )
         identity = json.loads(raw)
         email = identity.get("email") if isinstance(identity, dict) else None
@@ -520,26 +736,42 @@ class Outbox:
         return email
 
     def seal(
-        self, conn: Conn, tenant_id: TenantId, data: bytes, purpose: SealPurpose, vault: KeyVault
+        self,
+        conn: Conn,
+        tenant_id: TenantId,
+        outbox_id: OutboxEmailId,
+        data: bytes,
+        purpose: SealPurpose,
+        vault: KeyVault,
     ) -> bytes:
+        """``data`` sealed to one outbox row's column of ``purpose``."""
         return self._deps.seal(
-            data, tenant_id=tenant_id, purpose=purpose, vault=vault, conn=conn
-        ).encode()
+            data, tenant_id=tenant_id, purpose=purpose, vault=vault, conn=conn,
+            bind=place(purpose, outbox_id),
+        ).encode()  # fmt: skip
+
+    def open_raw(
+        self,
+        conn: Conn,
+        tenant_id: TenantId,
+        outbox_id: OutboxEmailId,
+        sealed: bytes,
+        purpose: SealPurpose,
+        vault: KeyVault,
+    ) -> str:
+        """One sealed column of one outbox row, as text."""
+        return self._deps.open_sealed(
+            Sealed.decode(sealed), tenant_id=tenant_id, purpose=purpose, vault=vault, conn=conn,
+            bind=place(purpose, outbox_id),
+        ).decode()  # fmt: skip
 
     def open_params(
-        self, conn: Conn, tenant_id: TenantId, sealed: bytes, vault: KeyVault
-    ) -> dict[str, object]:
-        raw = self._deps.open_sealed(
-            Sealed.decode(sealed),
-            tenant_id=tenant_id,
-            purpose=SealPurpose.OUTBOX_PARAMS,
-            vault=vault,
-            conn=conn,
+        self, conn: Conn, tenant_id: TenantId, outbox_id: OutboxEmailId, sealed: bytes,
+        vault: KeyVault,
+    ) -> dict[str, object]:  # fmt: skip
+        return parse_params(
+            self.open_raw(conn, tenant_id, outbox_id, sealed, SealPurpose.OUTBOX_PARAMS, vault)
         )
-        params = json.loads(raw)
-        if not isinstance(params, dict):
-            raise InvalidInput("an outbox row's parameters are an object")
-        return params
 
     # --- An erased giver ------------------------------------------------------------------
 
@@ -553,7 +785,7 @@ class Outbox:
         cancelled = 0
         for row in repo.queued_of_kinds(conn, GIVER_KINDS):
             try:
-                params = self.open_params(conn, tenant_id, row.params_sealed, vault)
+                params = self.open_params(conn, tenant_id, row.id, row.params_sealed, vault)
                 owner = self.owner_of(conn, row.kind, params)
             except (GivingError, ValueError):
                 continue  # a row about nothing this giver owns, or one delivery gives up
@@ -563,11 +795,30 @@ class Outbox:
                     row.id,
                     error_code="giver_erased",
                     params_sealed=self.seal(
-                        conn, tenant_id, b"{}", SealPurpose.OUTBOX_PARAMS, vault
+                        conn, tenant_id, row.id, b"{}", SealPurpose.OUTBOX_PARAMS, vault
                     ),
                     recipient_sealed=self.seal(
-                        conn, tenant_id, b"", SealPurpose.OUTBOX_RECIPIENT, vault
+                        conn, tenant_id, row.id, b"", SealPurpose.OUTBOX_RECIPIENT, vault
                     ),
                 )
                 cancelled += 1
         return cancelled
+
+
+@dataclass(frozen=True, slots=True)
+class Copy:
+    """One checked row of a change's alert: to whom (``contact``, ``contactp`` or a user
+    id), at which address, whether it is queued or sent, and its proven delivery time."""
+
+    recipient: str
+    address: str
+    live: bool
+    delivered_at: datetime | None
+
+
+def parse_params(raw: str) -> dict[str, object]:
+    """An outbox row's parameters, opened: a JSON object."""
+    params = json.loads(raw)
+    if not isinstance(params, dict):
+        raise InvalidInput("an outbox row's parameters are an object")
+    return params

@@ -53,7 +53,7 @@ from giving.contracts.states import (
     TenantStatus,
 )
 from giving.contracts.tenancy import TenancyApi
-from giving.contracts.vault import KeyVault, SealFunction, SealPurpose
+from giving.contracts.vault import KeyVault, SealFunction, SealPurpose, place
 from giving.core.clock import local_date
 from giving.core.errors import ConfigError, Conflict, InvalidInput, NotFound
 from giving.core.ids import ProviderAccountId, TenantId, new_uuid
@@ -128,12 +128,18 @@ class ProviderAccounts:
         # provider_accounts_fake_is_test_only still refuses it.
         tenant_id = church_of(conn)
         account_id = ProviderAccountId(new_uuid())
-        key_sealed = self._seal_text(conn, tenant_id, api_key, SealPurpose.PROVIDER_API_KEY)
+        key_sealed = self._seal_text(
+            conn, tenant_id, account_id, api_key, SealPurpose.PROVIDER_API_KEY
+        )
         secret_sealed = (
             None
             if webhook_secret is None
             else self._seal_text(
-                conn, tenant_id, webhook_secret, SealPurpose.PROVIDER_WEBHOOK_SIGNING_KEY
+                conn,
+                tenant_id,
+                account_id,
+                webhook_secret,
+                SealPurpose.PROVIDER_WEBHOOK_SIGNING_KEY,
             )
         )
         conn.execute(
@@ -169,7 +175,9 @@ class ProviderAccounts:
             raise NotFound("no such processor account")
         if row[0] != _PENDING or row[1]:
             raise Conflict("a webhook secret is set once, while the account is pending")
-        sealed = self._seal_text(conn, tenant_id, secret, SealPurpose.PROVIDER_WEBHOOK_SIGNING_KEY)
+        sealed = self._seal_text(
+            conn, tenant_id, account_id, secret, SealPurpose.PROVIDER_WEBHOOK_SIGNING_KEY
+        )
         conn.execute(
             "update provider_accounts set webhook_secret_sealed = %s, updated_at = %s"
             " where tenant_id = %s and id = %s",
@@ -280,10 +288,20 @@ class ProviderAccounts:
 
     # --- internals -------------------------------------------------------------------------
 
-    def _seal_text(self, conn: Conn, tenant_id: TenantId, text: str, purpose: SealPurpose) -> bytes:
+    def _seal_text(
+        self,
+        conn: Conn,
+        tenant_id: TenantId,
+        account_id: ProviderAccountId,
+        text: str,
+        purpose: SealPurpose,
+    ) -> bytes:
+        """A credential sealed to its own account's row and column: a key copied to another
+        account's row does not open there (fix-integrity item 1)."""
         sealed = self._seal(
-            text.encode("ascii"), tenant_id=tenant_id, purpose=purpose, vault=self._vault, conn=conn
-        )
+            text.encode("ascii"), tenant_id=tenant_id, purpose=purpose, vault=self._vault,
+            conn=conn, bind=place(purpose, account_id),
+        )  # fmt: skip
         return sealed.encode()
 
     def _require_status(

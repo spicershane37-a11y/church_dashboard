@@ -48,7 +48,7 @@ from giving.contracts.audit import (
 )
 from giving.contracts.authz import REASON_REQUIRED, Principal
 from giving.contracts.reasons import REASON_NOTE_REQUIRED
-from giving.contracts.vault import SealFunction, SealPurpose
+from giving.contracts.vault import SealFunction, SealPurpose, bind
 from giving.core.errors import DatabaseError, InvalidInput
 from giving.core.ids import TenantId
 from giving.vault import seal as vault_seal
@@ -59,6 +59,8 @@ if TYPE_CHECKING:
 
 _REASON_REQUIRED_NAMES: Final = frozenset(a.value for a in REASON_REQUIRED)
 
+_AUDIT_LOCK = "select pg_advisory_xact_lock(hashtextextended(%s, 0))"
+_NEXT_SEQ = "select coalesce(max(seq), 0) + 1 from audit_log"
 _INSERT = (
     # Migration 0002: the program may only append through append_audit(), which takes the
     # church from the transaction, refuses a backdated entry and stamps recorded_at
@@ -117,12 +119,18 @@ class AuditWriter:
         tenant_id, data_json = _check(actor, action, subject, data, occurred_at)
         sealed: bytes | None = None
         if actor.reason_note is not None:
+            # Sealed to the entry it goes in (fix-integrity item 1): under the church's audit
+            # lock (the one append_audit takes, held to the end of the transaction) the next
+            # entry's number is known before it is written.
+            conn.execute(_AUDIT_LOCK, (f"giving.audit_log:{tenant_id}",))
+            ((predicted,),) = conn.execute(_NEXT_SEQ).fetchall()
             sealed = self._seal(
                 actor.reason_note.encode("utf-8"),
                 tenant_id=tenant_id,
                 purpose=SealPurpose.AUDIT_REASON_NOTE,
                 vault=vault,
                 conn=conn,
+                bind=bind("audit_log", "reason_sealed", predicted),
             ).encode()
         reason_code = None if actor.reason_code is None else actor.reason_code.value
         [(seq, prev_hash, digest)] = conn.execute(
@@ -140,6 +148,8 @@ class AuditWriter:
                 data_json,
             ),
         ).fetchall()
+        if sealed is not None and seq != predicted:  # pragma: no cover - the lock forbids it
+            raise AuditChainError("the entry's number is not the one its note was sealed to")
         prev_hash, digest = bytes(prev_hash), bytes(digest)
         payload = audit_payload(
             tenant_id=tenant_id,

@@ -29,7 +29,7 @@ from giving.contracts.authz import (
     ResourceKind,
 )
 from giving.contracts.reasons import AccessReason
-from giving.contracts.vault import SealPurpose
+from giving.contracts.vault import RowBinding, SealPurpose
 from giving.core.errors import InvalidInput, NotFound
 from giving.vault import seal
 from giving.web.context import Church, web_of
@@ -101,7 +101,7 @@ def reason_of(form: Form) -> tuple[AccessReason, str | None]:
     return code, note
 
 
-def sealed_note(request: Request, church: Church, note: str) -> bytes:
+def sealed_note(request: Request, church: Church, note: str, *, bind: RowBinding) -> bytes:
     """An officer's own words, sealed for the church (``SealPurpose.AUDIT_REASON_NOTE``).
     The caller has refused an empty note, and every form field is at most 2,000 characters
     (``web.forms.checked_form``, fix-round-2 D7), so the length check that stood here could
@@ -112,6 +112,7 @@ def sealed_note(request: Request, church: Church, note: str) -> bytes:
         purpose=SealPurpose.AUDIT_REASON_NOTE,
         vault=web_of(request).services.vault,
         conn=church.conn,
+        bind=bind,
     ).encode()
 
 

@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING, Final
 
 from psycopg import sql
 
-from giving.contracts.vault import Sealed, SealPurpose
+from giving.contracts.vault import Sealed, SealPurpose, bind
 from giving.core.errors import GivingError
 
 if TYPE_CHECKING:
@@ -64,7 +64,8 @@ class AckNoteResealer:
             found = conn.execute(
                 sql.SQL(
                     "select id, {c} from {t} where tenant_id = %s and {c} is not null"
-                    " and coalesce(sealed_key_version({c}), 0) < %s and not (id = any(%s))"
+                    " and (coalesce(sealed_key_version({c}), 0) < %s or get_byte({c}, 0) = 1)"
+                    " and not (id = any(%s))"
                     " order by id limit %s"
                 ).format(**names),
                 (tenant_id, version, sorted(skipped), limit - dealt),
@@ -82,12 +83,14 @@ class AckNoteResealer:
                         purpose=_PURPOSE,
                         vault=vault,
                         conn=conn,
+                        bind=bind(table, column, row_id),
                     )
                 except GivingError:
                     skipped.add(row_id)
                     continue
                 new = self._seal(
-                    plain, tenant_id=tenant_id, purpose=_PURPOSE, vault=vault, conn=conn
-                ).encode()
+                    plain, tenant_id=tenant_id, purpose=_PURPOSE, vault=vault, conn=conn,
+                    bind=bind(table, column, row_id),
+                ).encode()  # fmt: skip
                 conn.execute(swap, (new, tenant_id, row_id, old))  # changed meanwhile: left
         return dealt

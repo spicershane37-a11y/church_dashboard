@@ -17,7 +17,14 @@ from __future__ import annotations
 
 from typing import Final
 
-from giving.contracts.vault import KeyVault, OpenFunction, Sealed, SealFunction, SealPurpose
+from giving.contracts.vault import (
+    KeyVault,
+    OpenFunction,
+    Sealed,
+    SealFunction,
+    SealPurpose,
+    place,
+)
 from giving.core.errors import GivingError
 from giving.core.ids import OutboxEmailId, TenantId
 from giving.db.pool import Conn
@@ -57,6 +64,7 @@ class OutboxColumnResealer:
                     purpose=self._purpose,
                     vault=vault,
                     conn=conn,
+                    bind=place(self._purpose, outbox_id),
                 )
             except GivingError:
                 skipped.add(outbox_id)
@@ -67,6 +75,7 @@ class OutboxColumnResealer:
                 purpose=self._purpose,
                 vault=vault,
                 conn=conn,
+                bind=place(self._purpose, outbox_id),
             ).encode()
             # A value changed meanwhile is newer: the swap leaves it.
             repo.swap_sealed(conn, self._column, outbox_id, old, new)

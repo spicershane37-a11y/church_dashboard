@@ -57,7 +57,7 @@ from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from psycopg_pool import ConnectionPool
 
 from giving.audit.verify import verify_chain
-from giving.contracts.vault import Sealed, SealPurpose
+from giving.contracts.vault import Sealed, SealPurpose, bind
 from giving.core.errors import ConfigError, GivingError
 from giving.db.bootstrap import (
     acting_as_app,
@@ -343,15 +343,17 @@ def _open_all(pool: Pool, tenant_id: TenantId, vault: LocalKeyVault) -> tuple[in
             purpose = SEAL_PURPOSES[(table, column)]
             if purpose is None:
                 continue
+            key = "seq" if table == "audit_log" else "id"
             rows = conn.execute(
-                sql.SQL("select {c} from {t} where {c} is not null").format(
-                    c=sql.Identifier(column), t=sql.Identifier(table)
+                sql.SQL("select {k}, {c} from {t} where {c} is not null").format(
+                    k=sql.Identifier(key), c=sql.Identifier(column), t=sql.Identifier(table)
                 )
             ).fetchall()
-            for (value,) in rows:
+            for row_key, value in rows:
                 try:
                     open_sealed(Sealed.decode(bytes(value)), tenant_id=tenant_id,
-                                purpose=purpose, vault=vault, conn=conn)  # fmt: skip
+                                purpose=purpose, vault=vault, conn=conn,
+                                bind=bind(table, column, row_key))  # fmt: skip
                     opened += 1
                 except GivingError:  # SealedValueDoesNotOpen, or bytes that are not sealed
                     failed += 1
