@@ -144,6 +144,7 @@ REVIEW_AGAIN: Final = "The wording changed after it was shown. Please review it 
 TAKEN: Final = frozenset({PaymentStatus.SUCCEEDED, PaymentStatus.PROCESSING})
 """A first payment in one of these starts its schedule (review checkout F13)."""
 
+
 _FAILURES: Final = (GivingError, psycopg.Error)
 """What a refusal from a neighbour or the database can raise. Caught only where an item must
 not stop the rest (R2) or a refusal must not undo money already recorded (R4)."""
@@ -657,14 +658,18 @@ class CheckoutService:
             return done(not other_page and self._expire_gift(conn, gift, attempt, at))
         if result.payment_ref is None:
             raise InvalidInput("a completed payment checkout names its payment")
-        if not result.method_ready:
-            raise InvalidInput(METHOD_NOT_READY)
         bind = _Binder(
             lambda: self._providers.provider_for_account(tenant_id, conn, gift.provider_account_id)
         )
         payment = fetched.payment if fetched is not None else None
         if payment is None:
             payment = bind().provider.fetch_payment(result.payment_ref)
+        if not result.method_ready and payment.status is PaymentStatus.REQUIRES_ACTION:
+            # A method not usable yet (decision 33): the payment waits on the giver. A page
+            # whose payment failed reads "not ready" too; it follows the cancel-first rule
+            # below (follow-ups note, item 3), and money its payment took after all is
+            # recorded (R4), never refused on a page read before it was taken.
+            raise InvalidInput(METHOD_NOT_READY)
         fits = _fits(gift, attempt, payment, result, other_page=other_page)
         if isinstance(fits, UnmatchedReason):
             return done(self._unmatched(conn, gift, payment, fits, at))

@@ -375,12 +375,19 @@ def test_a_later_failure_of_money_on_its_way_is_left_to_the_scheduler(world: Wor
 
 
 def test_a_payment_that_needs_the_giver_changes_nothing_yet(world: World) -> None:
+    """A completed page whose payment still waits on the giver reads "not ready" (P04's
+    mapping, R6): refused plainly, by the webhook and on the return page alike, and nothing
+    changes. Read inside a transaction with the page read ready earlier, it changes nothing
+    either."""
     gift_id = start_one_time(world)
     world.provider.pay(page(world), status=PaymentStatus.REQUIRES_ACTION)
-    assert complete(world).already is True
+    with pytest.raises(InvalidInput, match="not verified"):
+        complete(world)
+    with pytest.raises(InvalidInput, match="not verified"):
+        from_return(world, gift_id)
+    assert complete(world, replace(fetched(world), method_ready=True)).already is True
     assert world.ledger.gifts[gift_id].status is GiftStatus.PENDING
     assert world.ledger.attempts_of(gift_id)[0].status is AttemptStatus.STARTED
-    assert from_return(world, gift_id) is ReturnOutcome.NOT_FINISHED
 
 
 def test_a_page_still_open_changes_nothing(world: World) -> None:
@@ -445,13 +452,29 @@ def test_a_payment_with_no_method_kind_uses_the_pages_or_is_refused(world: World
 
 
 def test_a_method_not_ready_is_refused_plainly_and_nothing_changes(world: World) -> None:
-    """Decision 33, contract-gaps 11: never complete on a method that is not usable."""
+    """Decision 33, contract-gaps 11: never complete on a method that is not usable (a bank
+    account awaiting micro-deposits leaves the payment waiting on the giver)."""
     gift_id = start_one_time(world, method_kind=MethodKind.BANK)
-    world.provider.pay(page(world), kind=MethodKind.BANK, method_ready=False)
+    world.provider.pay(page(world), kind=MethodKind.BANK, status=PaymentStatus.REQUIRES_ACTION)
+    assert not fetched(world).method_ready
     with pytest.raises(InvalidInput, match="not verified"):
         complete(world)
     assert world.ledger.gifts[gift_id].status is GiftStatus.PENDING
     assert str(InvalidInput(METHOD_NOT_READY)) == METHOD_NOT_READY
+
+
+def test_money_taken_after_the_page_read_not_ready_is_recorded(world: World) -> None:
+    """R4 (follow-ups note, item 3): the page was read while its payment had failed (not
+    ready), and the payment read afterwards took the money: the money is recorded, never
+    refused on the older read of the page."""
+    gift_id = start_one_time(world, method_kind=MethodKind.BANK)
+    session = world.provider.pay(page(world), kind=MethodKind.BANK, status=PaymentStatus.FAILED)
+    stale = fetched(world)
+    assert not stale.method_ready
+    assert session.payment_ref is not None
+    world.provider.succeed(session.payment_ref, LATER)
+    complete(world, stale)
+    assert world.ledger.gifts[gift_id].status is GiftStatus.SUCCEEDED
 
 
 # --- References that are not ours, or not yet --------------------------------------------------
@@ -789,7 +812,7 @@ def test_a_set_up_page_still_open_or_expired(world: World) -> None:
 
 def test_a_set_up_completion_refuses_a_method_not_ready(world: World) -> None:
     schedule_id = start_monthly(world, start=TODAY + timedelta(days=9), kind=MethodKind.BANK)
-    world.provider.pay(page(world), kind=MethodKind.BANK, method_ready=False)
+    world.provider.pay(page(world), kind=MethodKind.BANK, setup_waiting=True)
     with pytest.raises(InvalidInput):
         complete(world)
     assert world.scheduler.rows[schedule_id].status is ScheduleStatus.PENDING_SETUP

@@ -110,6 +110,9 @@ from tests.fixtures.factories import church_profile, giver_email, giver_name
 _refs = itertools.count(1)
 
 
+_TAKING = frozenset({PaymentStatus.SUCCEEDED, PaymentStatus.PROCESSING})
+
+
 def ref(prefix: str) -> str:
     return f"{prefix}_FAKE{next(_refs):06d}"
 
@@ -820,7 +823,7 @@ class Session:
     customer_ref: str | None = None
     method_kind: MethodKind | None = None
     mandate_ref: str | None = None
-    method_ready: bool = True
+    setup_waiting: bool = False
 
 
 @dataclass
@@ -888,6 +891,14 @@ class FakeProvider:
             raise ProviderError("down")
         s = self.sessions[ref_]
         complete = s.status is CheckoutStatus.COMPLETE
+        # As P04 maps a Stripe session (stripe_shapes.checkout_result), never set by hand: in
+        # payment mode ready only while the payment is taking the money (succeeded or
+        # processing, read now); in set-up mode once the set-up succeeded.
+        if s.request.mode is CheckoutMode.PAYMENT:
+            payment = None if s.payment_ref is None else self.payments[s.payment_ref]
+            ready = complete and payment is not None and payment.status in _TAKING
+        else:
+            ready = complete and not s.setup_waiting
         return CheckoutResult(
             checkout_ref=ref_,
             reference=s.request.reference,
@@ -899,7 +910,7 @@ class FakeProvider:
             customer_ref=s.customer_ref if complete else None,
             method_kind=s.method_kind,
             mandate_ref=s.mandate_ref,
-            method_ready=s.method_ready,
+            method_ready=ready,
         )
 
     def fetch_payment(self, ref_: str) -> PaymentState:
@@ -956,14 +967,17 @@ class FakeProvider:
         verified: bool = True,
         failure_code: FailureCode | None = None,
         customer_ref: str | None = "new",
-        method_ready: bool = True,
         mandate_on_method: bool = True,
+        setup_waiting: bool = False,
     ) -> Session:
-        """The giver finishes the page: a payment (payment mode) and/or a saved method."""
+        """The giver finishes the page: a payment (payment mode) and/or a saved method.
+        ``verified=False``: the saved method reads unverified. ``setup_waiting``: the set-up
+        still waits on the giver (a bank account awaiting micro-deposits), so the page is
+        not ready; in payment mode that is a payment ``requires_action``."""
         s = self.sessions[checkout_ref]
         s.status = CheckoutStatus.COMPLETE
         s.method_kind = kind
-        s.method_ready = method_ready
+        s.setup_waiting = setup_waiting
         s.customer_ref = s.request.customer_ref or (ref("cus") if customer_ref == "new" else None)
         if s.request.save_method:
             method_ref = ref("pm")
