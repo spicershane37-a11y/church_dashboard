@@ -340,6 +340,18 @@ def test_a_new_cadence_waits_for_the_old_cadences_period_too(world: World) -> No
     assert first == date(2027, 1, 5)
 
 
+def test_a_new_monthly_cadence_waits_for_its_own_period(world: World) -> None:
+    """Weekly charged on Tuesday 1 December, then monthly on the 10th: the old period (a
+    week) would allow 10 December, but the new one (the month) has had its charge."""
+    gift = Gift(world, Cadence.WEEKLY, D)
+    world.run()
+    with world.tx() as conn:
+        first = world.scheduler.next_date_for_change(
+            conn, gift.id, cadence=Cadence.MONTHLY, anchor_day_1=10
+        )
+    assert first == date(2027, 1, 10)
+
+
 # --- what the giver was shown ------------------------------------------------------------------
 
 
