@@ -53,12 +53,27 @@ def test_a_program_clock_ahead_does_not_make_an_officer_active_early(site: Site)
 def test_a_program_clock_behind_cannot_shorten_a_grants_wait(site: Site) -> None:
     third = site.person(78, Role.LEADER)
     behind = site.now() - timedelta(days=3)
-    with pytest.raises(psycopg.errors.InsufficientPrivilege), site.tx() as conn:
+    # Dated three days back, the grant is refused: the record takes no entry dated before
+    # its latest (the integrity round: before, the 24-hour rule refused it).
+    with pytest.raises(psycopg.errors.RaiseException, match="dated before"), site.tx() as conn:
         conn.execute(  # effective "24 hours after" a program time three days behind
             "select role_grant(%s, 'officer', %s, 'user', %s, %s, %s)",
             (third.user_id, site.church.officer, str(site.church.officer),
              behind + timedelta(hours=24), behind),
         )  # fmt: skip
+    # Dated now, with a start from a clock three days behind: CONFIRM-2 X5 (migration 0013),
+    # the database sets the start from its own clock, 24 hours on.
+    with site.tx() as conn, conn.transaction(force_rollback=True):
+        conn.execute(
+            "select role_grant(%s, 'officer', %s, 'user', %s, %s, %s)",
+            (third.user_id, site.church.officer, str(site.church.officer),
+             behind + timedelta(hours=24), site.now()),
+        )  # fmt: skip
+        ((effective, db),) = conn.execute(
+            "select effective_at, db_now() from user_roles where user_id = %s and role = 'officer'",
+            (third.user_id,),
+        ).fetchall()
+        assert effective >= db + timedelta(hours=24)
 
 
 def test_a_change_records_the_databases_time_not_the_programs(site: Site) -> None:

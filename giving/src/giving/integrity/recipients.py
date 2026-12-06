@@ -78,14 +78,21 @@ def _check(
         raise Hostile(bound)
 
 
-def trusted_changes(conn: Conn, tenant_id: TenantId, *, vault: KeyVault) -> list[ChangeRow]:
+def trusted_changes(
+    conn: Conn, tenant_id: TenantId, *, vault: KeyVault, strict: bool = True
+) -> list[ChangeRow]:
     """Every change whose proposal (and each step it claims) checks; a change that claims a
-    step that does not check raises ``Hostile``. A proposal that does not check is skipped
-    here (it is no change); the job sets it aside (``tenancy.changes``)."""
+    step that does not check raises ``Hostile`` (``strict``) or is left out. A proposal that
+    does not check is skipped here (it is no change); the job sets it aside
+    (``tenancy.changes``).
+
+    Who an alert goes to uses ``strict=False``: a row someone damaged must never stop the
+    alerts (that would let anyone with the database login silence the contact address by
+    damaging an unrelated change); the job and the sweep still find and report it."""
     found = []
     for row in all_changes(conn):
         checked = trust(conn, tenant_id, row, vault=vault)
-        if not checked.proposed:
+        if not checked.proposed or (not checked.whole and not strict):
             continue
         if not checked.whole:
             from giving.integrity.changes import applied, approval
@@ -98,7 +105,8 @@ def trusted_changes(conn: Conn, tenant_id: TenantId, *, vault: KeyVault) -> list
 def officers_now(
     conn: Conn, tenant_id: TenantId, *, vault: KeyVault, changes: list[ChangeRow] | None = None
 ) -> frozenset[UUID]:
-    """Every officer who must be told of a change now (module docstring)."""
+    """Every officer who must be told of a change now (module docstring). Without
+    ``changes``, the changes whose every step checks (``trusted_changes``, not strict)."""
     ((now,),) = conn.execute(_NOW).fetchall()
     officers: set[UUID] = set()
     for user_id, granted_at, granted_by, effective_at, role_mac, status, user_mac in conn.execute(
@@ -110,7 +118,9 @@ def officers_now(
         _check(conn, tenant_id, rows.user(user_id, status=str(status)), user_mac, vault)
         if status != "disabled":
             officers.add(user_id)
-    for change in trusted_changes(conn, tenant_id, vault=vault) if changes is None else changes:
+    if changes is None:
+        changes = trusted_changes(conn, tenant_id, vault=vault, strict=False)
+    for change in changes:
         if (
             change.kind in _REMOVALS
             and change.status == "applied"
@@ -127,15 +137,13 @@ def contact_now(
 ) -> str | None:
     """The church's contact address, if its MAC checks and names the newest contact change
     that took effect (``None``: the church has none, and that too is what the program
-    wrote)."""
+    wrote). Without ``changes``, as ``officers_now``."""
     ((address, set_by, stored),) = conn.execute(_CONTACT).fetchall()
     bound = rows.contact(tenant_id, address=address, set_by_change=set_by)
     _check(conn, tenant_id, bound, stored, vault)
-    applied = [
-        c
-        for c in (trusted_changes(conn, tenant_id, vault=vault) if changes is None else changes)
-        if c.kind == "contact_email" and c.status == "applied"
-    ]
+    if changes is None:
+        changes = trusted_changes(conn, tenant_id, vault=vault, strict=False)
+    applied = [c for c in changes if c.kind == "contact_email" and c.status == "applied"]
     newest = max(applied, key=lambda c: (c.applied_at, c.seq)).id if applied else None
     if newest != set_by:
         raise Hostile(bound)

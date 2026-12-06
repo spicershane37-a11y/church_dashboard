@@ -133,9 +133,7 @@ def migrate(
                     continue
                 try:
                     with conn.transaction():
-                        conn.execute(
-                            "select set_config('lock_timeout', %s, true)", (lock_timeout,)
-                        )
+                        conn.execute("select set_config('lock_timeout', %s, true)", (lock_timeout,))
                         conn.execute(migration.sql)
                         conn.execute(
                             "insert into schema_migrations (version, name, sha256, applied_at)"

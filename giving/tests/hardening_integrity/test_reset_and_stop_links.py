@@ -72,9 +72,7 @@ def test_the_officer_being_reset_stops_it_with_their_link(site: Site) -> None:
     )[0]
     site.run_mail()
     assert _press(site, stop_links(site)[str(second.user_id)][-1]) == 200
-    assert site.rows("select status from church_changes where id = %s", change) == [
-        ("cancelled",)
-    ]
+    assert site.rows("select status from church_changes where id = %s", change) == [("cancelled",)]
     site.later(timedelta(days=2))
     run_job(site)
     assert site.rows("select status from users where id = %s", second.user_id) == [("active",)]
@@ -109,9 +107,7 @@ def test_an_account_change_within_30_days_of_a_reset_waits_14_days(site: Site) -
     ]
     site.later(timedelta(days=7))
     run_job(site)
-    assert site.rows("select status from provider_accounts where id = %s", account) == [
-        ("active",)
-    ]
+    assert site.rows("select status from provider_accounts where id = %s", account) == [("active",)]
 
 
 # --- X4 -----------------------------------------------------------------------------------
@@ -134,9 +130,7 @@ def test_a_real_token_works_whatever_was_posted_before(site: Site) -> None:
     for _ in range(12):  # and this address's own
         _press(site, made_up, "198.51.100.42")
     assert _press(site, stop_links(site)["contact"][0], "198.51.100.42") == 200
-    assert site.rows("select status from church_changes where id = %s", change) == [
-        ("cancelled",)
-    ]
+    assert site.rows("select status from church_changes where id = %s", change) == [("cancelled",)]
 
 
 def test_failures_are_limited_per_address(site: Site) -> None:

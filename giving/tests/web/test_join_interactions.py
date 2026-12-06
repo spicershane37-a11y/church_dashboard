@@ -107,17 +107,15 @@ def test_a_test_key_whose_account_is_live_is_never_proposed(site: Site) -> None:
 def test_a_key_that_turns_live_during_the_wait_is_dropped_before_it_takes_effect(
     site: Site,
 ) -> None:
-    eligible = site.person(63, Role.OFFICER, settle=timedelta(days=91)).user_id
+    eligible = site.person(63, Role.OFFICER, settle=timedelta(days=91))
     _signed_in(site)
     old = str(site.church.account_id)
     account = _new_account(site)
     assert site.post(f"{site.base}/church/processor/{account}/activate").status_code == 200
     ((change,),) = site.rows("select id::text from church_changes where status = 'pending'")
-    with site.tx() as conn:
-        conn.execute(
-            "select church_change_decide(%s, 'approved', %s, 'user', %s, %s)",
-            (change, eligible, str(eligible), site.now()),
-        )
+    eligible.fresh_code()  # approved on the screens (an approval only the program writes)
+    eligible.post(f"{site.base}/church/changes/{change}/approve")
+    assert site.rows("select status from church_changes where id = %s", change) == [("approved",)]
     fake = site.stack.fakes.get(site.church.tenant_id, ProviderAccountId(UUID(account)))
     fake.set_capabilities(replace(SAFE_CAPABILITIES, livemode=True))
     apply_changes(services_of(site.stack), site.church.tenant_id, site.now())  # queues alerts

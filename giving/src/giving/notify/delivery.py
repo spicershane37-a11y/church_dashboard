@@ -88,7 +88,6 @@ from giving.db.stuck import stuck_items
 from giving.db.tx import tenant_tx
 from giving.givers import claims
 from giving.integrity import events as integrity_events
-from giving.vault.crypto import SealedValueDoesNotOpen
 from giving.integrity import rows as integrity_rows
 from giving.notify import repository as repo
 from giving.notify import templates as t
@@ -102,6 +101,7 @@ from giving.notify.outbox import (
     Outbox,
     parse_params,
 )
+from giving.vault.crypto import SealedValueDoesNotOpen
 
 T = TemplateKind
 

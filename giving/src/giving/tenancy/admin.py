@@ -77,7 +77,12 @@ from giving.db.tx import tenant_tx
 from giving.integrity import events as integrity_events
 from giving.integrity import recipients
 from giving.integrity import rows as integrity_rows
-from giving.integrity.changes import read_change, seal_applied, seal_approval, seal_proposal
+from giving.integrity.changes import (
+    seal_applied,
+    seal_approval,
+    seal_proposal,
+    the_change,
+)
 from giving.integrity.users import seal_contact, seal_user_status
 from giving.tenancy.rules import fee_rate_changes, known, policy_changes
 
@@ -760,8 +765,7 @@ class ChurchAdmin:
             ((change_id,),) = conn.execute(_STOP, (stored if right else _NO_TOKEN, at)).fetchall()
         if change_id is None:
             return False
-        row = read_change(conn, change_id)
-        assert row is not None  # noqa: S101 - the database just stopped or held it
+        row = the_change(conn, change_id)  # the database just stopped or held it
         if row.status in {"pending", "approved"}:
             code = AlertCode.CHANGE_OVERRIDING_STOPS
         elif row.stopped_by == "contact":

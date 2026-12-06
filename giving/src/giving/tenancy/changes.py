@@ -54,7 +54,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, cast
 
 from giving.audit.macs import sealing_database_entries
 from giving.audit.verify import verify_chain
@@ -360,8 +360,7 @@ class ChangeApplier:
             )  # fmt: skip
             self._alert(conn, AlertCode.CONTACT_CHANGED, str(change.id), at)
             return
-        subject = change.subject_user
-        assert subject is not None  # noqa: S101 - the database requires it for these kinds
+        subject = cast("UUID", change.subject_user)  # the database requires it for these kinds
         if change.removal in {"disable", "reset"}:
             status = "disabled" if change.removal == "disable" else "invited"
             seal_user_status(conn, tenant_id, subject, status, vault=self._vault, at=at)

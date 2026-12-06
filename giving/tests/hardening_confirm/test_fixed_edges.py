@@ -37,7 +37,7 @@ def _as_officer(site: Site, user_id: object) -> Principal:
     decides whether it really is one."""
     return Principal(kind=PrincipalKind.USER, tenant_id=site.church.tenant_id,
                      user_id=user_id, roles=frozenset({Role.OFFICER}),  # type: ignore[arg-type]
-                     stepped_up=True)  # fmt: skip
+                     stepped_up=True, session_id=uuid4())  # fmt: skip
 
 
 # --- Removing an officer (item 2) ------------------------------------------------------------
@@ -198,15 +198,16 @@ def test_an_activation_mac_is_checked_for_this_account_and_this_key(
         superuser.execute("set local session_replication_role = replica")
         superuser.execute(  # another processor account's activation, copied over
             "insert into account_activations (tenant_id, account_id, change_id, account_ref,"
-            " activated_at, key_version, mac, created_at) select tenant_id, account_id,"
-            " gen_random_uuid(), 'acct_FAKE_other', activated_at, key_version, mac, created_at"
+            " activated_at, key_version, mac, row_mac, created_at) select tenant_id,"
+            " account_id, gen_random_uuid(), 'acct_FAKE_other', activated_at, key_version, mac,"
+            " row_mac, created_at"  # row_mac: the activation's MAC from migration 0013 on
             " from account_activations where tenant_id = %s and account_id = %s",
             (tenant, account),
         )
         superuser.execute(  # and the account's own MAC overwritten
-            "update account_activations set mac = %s where tenant_id = %s and account_id = %s"
-            " and account_ref <> 'acct_FAKE_other'",
-            (b"\x01" * 32, tenant, account),
+            "update account_activations set mac = %s, row_mac = %s where tenant_id = %s"
+            " and account_id = %s and account_ref <> 'acct_FAKE_other'",
+            (b"\x01" * 32, b"\x02" + b"\x00\x00\x00\x01" + b"\x01" * 32, tenant, account),
         )
     with site.tx() as conn:
         assert not activation_confirmed(conn, tenant, account, vault=vault)

@@ -36,7 +36,7 @@ from giving.core.ids import OutboxEmailId, TenantId, UserId
 from giving.db import tenant_tx
 from giving.db.pool import Conn, Pool
 from giving.integrity.users import seal_user_status
-from giving.vault import seal
+from giving.vault import LocalKeyVault, seal
 from tests.fixtures.factories import (
     fake_sealed,
     insert_user,
@@ -46,7 +46,7 @@ from tests.fixtures.factories import (
     user_name,
 )
 from tests.fixtures.real_stack import RealStack, ready_church
-from tests.integration.audit.fakes import FakeSeal, FakeVault, church_user
+from tests.integration.audit.fakes import FakeSeal, church_user
 
 
 @dataclass
@@ -75,10 +75,15 @@ class StrictOutbox:
         return OutboxEmailId(uuid.uuid4())
 
 
+ROLE_VAULT = LocalKeyVault.from_spec(LocalKeyVault.generate_spec())
+"""A real vault: every role row now carries its MAC under the church's audit key (made the
+first time it is needed), which a stand-in that refuses to wrap cannot give."""
+
+
 def make_roles(outbox: StrictOutbox | None = None) -> Roles:
     return Roles(
         audit=AuditWriter(seal=FakeSeal()),
-        vault=FakeVault(),
+        vault=ROLE_VAULT,
         enqueue_email=outbox or StrictOutbox(),
     )
 
@@ -155,7 +160,7 @@ def test_an_officer_grant_waits_a_day_and_tells_every_officer_and_the_contact_ad
 ) -> None:
     """Fix A item 2 (R3 F2): the church's first officer takes effect at once; every later
     one 24 hours after an officer grants it, with every officer and the contact address told
-    at once; any officer may cancel it meanwhile. The database refuses a shorter wait."""
+    at once; any officer may cancel it meanwhile. The database gives no shorter wait."""
     tid, (alice, bob, carol) = people(app_pool, clock, 3)
     outbox = StrictOutbox()
     roles = make_roles(outbox)
@@ -173,11 +178,18 @@ def test_an_officer_grant_waits_a_day_and_tells_every_officer_and_the_contact_ad
         (RecipientKind.OFFICERS_AND_CONTACT, "officer_granted"),
         (RecipientKind.OFFICERS_AND_CONTACT, "officer_granted"),
     ]
-    with pytest.raises(InsufficientPrivilege), tenant_tx(app_pool, tid) as conn:
+    with tenant_tx(app_pool, tid) as conn, conn.transaction(force_rollback=True):
         conn.execute(  # straight to the database function, a minute's wait
             "select role_grant(%s, 'officer', %s, 'user', %s, %s, %s)",
             (carol, alice, str(alice), now + timedelta(minutes=1), now),
         )
+        # CONFIRM-2 X5 (migration 0013): the database sets the start from its own clock, so
+        # the wait asked for is not the wait given: still 24 hours.
+        assert conn.execute(
+            "select effective_at >= db_now() + interval '24 hours' from user_roles"
+            " where user_id = %s and role = 'officer'",
+            (carol,),
+        ).fetchall() == [(True,)]
     with pytest.raises(InsufficientPrivilege), tenant_tx(app_pool, tid) as conn:
         conn.execute(  # nor by someone who is not an officer
             "select role_grant(%s, 'officer', %s, 'user', %s, %s, %s)",
@@ -393,7 +405,7 @@ def test_a_steward_grant_with_no_way_to_alert_the_officers_is_refused(
     app_pool: Pool, clock: FakeClock
 ) -> None:
     tid, (alice, bob) = people(app_pool, clock, 2)
-    silent = Roles(audit=AuditWriter(seal=FakeSeal()), vault=FakeVault())
+    silent = Roles(audit=AuditWriter(seal=FakeSeal()), vault=ROLE_VAULT)
     with tenant_tx(app_pool, tid) as conn:
         silent.grant_role(conn, alice, Role.OFFICER, by=operator(tid), at=clock.now())
         with pytest.raises(ConfigError):

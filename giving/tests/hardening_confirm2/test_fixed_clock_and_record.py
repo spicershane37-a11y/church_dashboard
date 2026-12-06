@@ -61,9 +61,7 @@ def test_a_cut_of_entries_the_database_wrote_is_seen(site: Site, superuser: Any)
     # itself: ``test_an_entry_written_round_the_program_is_seen``).
     cancelled = site.post(f"{site.base}/church/changes/{change}/cancel")
     assert cancelled.status_code in {200, 303}, cancelled.text
-    assert site.rows("select status from church_changes where id = %s", change) == [
-        ("cancelled",)
-    ]
+    assert site.rows("select status from church_changes where id = %s", change) == [("cancelled",)]
     tenant = site.church.tenant_id
     with superuser.transaction():
         superuser.execute("set local session_replication_role = replica")

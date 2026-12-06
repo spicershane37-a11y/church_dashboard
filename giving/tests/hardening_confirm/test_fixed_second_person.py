@@ -92,7 +92,9 @@ def test_the_officer_who_made_the_proposer_is_not_its_second_person(site: Site) 
     assert wording.STOP_DONE in html.unescape(done)
     assert _status(site, change) == "cancelled"
     assert site.audited("change.stopped") == [("done", "church_change", change, None)]
-    assert "contact" in alerts(site, "change_stopped")
+    # The integrity round (X7): a stop by the contact address pauses the change (it may be
+    # proposed again), and everyone is told so.
+    assert "contact" in alerts(site, "change_paused")
     site.later(timedelta(days=8))
     _job(site)
     assert _active(site) == old

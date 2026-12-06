@@ -354,7 +354,10 @@ def test_with_no_contact_address_the_officers_are_told_and_it_is_recorded(site: 
     keys = _told(site)
     assert keys == [f"officer_alert:change_cancelled:x:{site.now().date().isoformat()}:"
                     f"{site.church.officer}"]  # fmt: skip
-    assert site.rows("select last_error_code from stuck_items") == [("no_contact",)]
+    # Recorded for this alert and for the integrity alert the program sent about the contact
+    # row (changed by the owner, its MAC no longer checks: the integrity round).
+    assert site.rows("select last_error_code from stuck_items") == [("no_contact",)] * 2
+    assert site.rows("select purpose from integrity_events") == [("contact",)]
 
 
 def test_the_same_alert_again_reaches_the_contact_address_once(site: Site) -> None:

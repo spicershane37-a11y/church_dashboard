@@ -166,9 +166,7 @@ def test_an_older_churchs_rows_are_given_their_macs_and_its_values_bound(
     from tests.hardening_confirm.conftest import use_stop_link
 
     use_stop_link(site, link)
-    assert site.rows("select status from church_changes where id = %s", change) == [
-        ("cancelled",)
-    ]
+    assert site.rows("select status from church_changes where id = %s", change) == [("cancelled",)]
     again = upgrade_integrity(services_of(site.stack), site.church.tenant_id)
     assert again.sealed == {}
     assert again.refused == []
@@ -191,7 +189,8 @@ def test_the_command_says_what_it_did(ops: Ops) -> None:
     out = io.StringIO()
     code = main(["upgrade-integrity", church.slug], env=ops.env(), out=out, clock=ops.clock)
     assert (code, out.getvalue().splitlines()[-1]) == (
-        0, "rows trusted as they stand now; sessions and sign-in links end (people sign in again)"
+        0,
+        "rows trusted as they stand now; sessions and sign-in links end (people sign in again)",
     )
     with psycopg.Connection.connect(ops.db.admin_url, autocommit=True) as admin:
         admin.execute("set session_replication_role = replica")

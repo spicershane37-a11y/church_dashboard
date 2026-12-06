@@ -33,8 +33,8 @@ _COLUMNS: Final = (
     " approval_mac, applied_at, applied_mac, cancelled_at, cancelled_by, seq, stopped_by,"
     " override_from"
 )
-_ONE: Final = "select " + _COLUMNS + " from church_changes where id = %s"  # noqa: S608
-_ALL: Final = "select " + _COLUMNS + " from church_changes order by proposed_at, seq"  # noqa: S608
+_ONE: Final = "select " + _COLUMNS + " from church_changes where id = %s"  # noqa: S608  # nosec B608
+_ALL: Final = "select " + _COLUMNS + " from church_changes order by proposed_at, seq"  # noqa: S608  # nosec B608
 _SEAL: Final = "select church_change_seal(%s, %s, %s, %s, %s)"
 
 
@@ -95,6 +95,12 @@ def read_change(conn: Conn, change_id: UUID) -> ChangeRow | None:
     return None if row is None else _row(row)
 
 
+def the_change(conn: Conn, change_id: UUID) -> ChangeRow:
+    """The change this transaction just made, decided or applied (it is there)."""
+    ((found),) = conn.execute(_ONE, (change_id,)).fetchall()
+    return _row(found)
+
+
 def all_changes(conn: Conn) -> list[ChangeRow]:
     return [_row(r) for r in conn.execute(_ALL)]
 
@@ -131,8 +137,7 @@ def seal_proposal(
     at: datetime,
 ) -> None:
     """Write the proposal's MAC, with the session it was made in and who had to be told."""
-    row = read_change(conn, change_id)
-    assert row is not None  # noqa: S101 - the caller just made it, in this transaction
+    row = the_change(conn, change_id)
     sealed = replace(row, proposed_session=session, recipients=recipients)
     mac = rows.mac(conn, tenant_id, proposal(sealed), vault=vault, at=at)
     conn.execute(_SEAL, (change_id, "proposed", session, recipients, mac))
@@ -148,8 +153,7 @@ def seal_approval(
     at: datetime,
 ) -> None:
     """Write the approval's MAC, with the session it was given in."""
-    row = read_change(conn, change_id)
-    assert row is not None  # noqa: S101 - the caller just approved it, in this transaction
+    row = the_change(conn, change_id)
     sealed = replace(row, approved_session=session)
     mac = rows.mac(conn, tenant_id, approval(sealed), vault=vault, at=at)
     conn.execute(_SEAL, (change_id, "approved", session, None, mac))
@@ -159,8 +163,7 @@ def seal_applied(
     conn: Conn, tenant_id: TenantId, change_id: UUID, *, vault: KeyVault, at: datetime
 ) -> None:
     """Write the MAC of a change that just took effect."""
-    row = read_change(conn, change_id)
-    assert row is not None  # noqa: S101 - the caller just applied it, in this transaction
+    row = the_change(conn, change_id)
     mac = rows.mac(conn, tenant_id, applied(row), vault=vault, at=at)
     conn.execute(_SEAL, (change_id, "applied", None, None, mac))
 

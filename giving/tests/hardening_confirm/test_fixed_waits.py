@@ -7,10 +7,11 @@ effect while a contact change is open, nor sooner than 30 days after one took ef
 from __future__ import annotations
 
 from datetime import timedelta
+from uuid import UUID, uuid4
 
 import pytest
 
-from giving.contracts.authz import Role
+from giving.contracts.authz import Principal, PrincipalKind, Role
 from giving.ops.jobs import apply_changes
 from tests.fixtures.factories import owner_tx
 from tests.hardening_confirm.conftest import open_change, propose_new_account
@@ -40,11 +41,18 @@ def _propose_contact(site: Site, address: str) -> str:
     return str(change.id)
 
 
+def _officer(site: Site, user_id: object) -> Principal:
+    """The officer as signed in with a fresh code (the integrity round: a decision written
+    straight into the database is no decision)."""
+    return Principal(kind=PrincipalKind.USER, tenant_id=site.church.tenant_id,
+                     user_id=user_id, roles=frozenset({Role.OFFICER}),  # type: ignore[arg-type]
+                     stepped_up=True, session_id=uuid4())  # fmt: skip
+
+
 def _approve(site: Site, change: str, by: object) -> None:
     with site.tx() as conn:
-        conn.execute(
-            "select church_change_decide(%s, 'approved', %s, 'user', %s, %s)",
-            (change, by, str(by), site.now()),
+        site.stack.church_admin.approve_change(
+            conn, _officer(site, by), UUID(change), at=site.now()
         )
     _job(site)  # queues the approval's alert
 
@@ -125,9 +133,8 @@ def test_no_account_change_while_the_contact_address_is_changing(site: Site) -> 
     _job(site)
     assert _active(site) == old
     with site.tx() as conn:  # the contact change is cancelled: the account change may go
-        conn.execute(
-            "select church_change_decide(%s, 'cancelled', %s, 'user', %s, %s)",
-            (contact, site.church.officer, str(site.church.officer), site.now()),
+        site.stack.church_admin.cancel_change(
+            conn, site.church.officer_principal(), UUID(contact), at=site.now()
         )
     _job(site)
     assert _active(site) != old

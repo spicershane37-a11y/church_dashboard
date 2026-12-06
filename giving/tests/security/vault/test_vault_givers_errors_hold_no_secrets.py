@@ -49,6 +49,7 @@ from giving.vault import (
 )
 from giving.vault.crypto import open_with_key, seal_with_key
 from giving.vault.keys import current_key, first_church_keys, load_key
+from giving.vault.sealing import check_place
 from tests.fixtures.factories import fake_ref, insert_user, make_church, restricted_key
 from tests.integration.vault.support import bank_state, card_state, send_to
 
@@ -479,6 +480,10 @@ TRIGGERS: dict[str, tuple[Site, Trigger]] = {
     "sealed-value-unknown-version": (
         (S, "open_sealed", "the sealed value does not open"),
         _in_church(_unknown_version),
+    ),
+    "sealed-before-0013-not-where-found": (
+        (S, "check_place", "the sealed value does not open"),
+        _in_church(lambda w, c: check_place(c, w.tenant, Sealed(1, bytes(12), BANK.encode()), ROW)),
     ),
     "no-such-key-version": (
         (K, "load_key", "the church has no such data key"),

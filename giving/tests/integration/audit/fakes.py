@@ -21,7 +21,7 @@ from giving.contracts.authz import (
 )
 from giving.contracts.givers import GiverIdentity
 from giving.contracts.reasons import AccessReason
-from giving.contracts.vault import KeyVault, Sealed, SealPurpose, WrappedKey
+from giving.contracts.vault import KeyVault, RowBinding, Sealed, SealPurpose, WrappedKey
 from giving.core.errors import NotFound
 from giving.core.ids import GiverId, TenantId, UserId
 from giving.db.pool import Conn
@@ -49,6 +49,7 @@ class FakeSeal:
     value made from a hash, so the words themselves never reach the database."""
 
     calls: list[tuple[TenantId, SealPurpose]] = field(default_factory=list)
+    places: list[RowBinding] = field(default_factory=list)
 
     def __call__(
         self,
@@ -58,10 +59,12 @@ class FakeSeal:
         purpose: SealPurpose,
         vault: KeyVault,
         conn: Conn,
+        bind: RowBinding,
     ) -> Sealed:
         self.calls.append((tenant_id, purpose))
+        self.places.append(bind)
         digest = hashlib.sha256(b"fake-seal|" + plaintext).digest()
-        return Sealed(key_version=1, nonce=digest[:12], ciphertext=digest + bytes(16))
+        return Sealed(key_version=1, nonce=digest[:12], ciphertext=digest + bytes(16), bound=True)
 
 
 @dataclass

@@ -28,6 +28,7 @@ from giving.core.clock import FakeClock
 from giving.core.ids import GiverId, TenantId, UserId
 from giving.db.pool import Pool
 from giving.db.tx import service_tx, tenant_tx
+from giving.integrity.users import seal_contact
 from giving.vault import LocalKeyVault, ensure_church_keys, open_sealed
 from tests.fixtures.factories import (
     Church,
@@ -97,6 +98,9 @@ class Kit:
             )
         with tenant_tx(self.pool, tenant_id) as conn:
             ensure_church_keys(conn, tenant_id, vault=self.vault, at=self.now())
+            # As ``create-church`` does: the contact address's MAC (fix-integrity item 2).
+            seal_contact(conn, tenant_id, church_profile(n).contact_email, set_by_change=None,
+                         vault=self.vault, at=self.now())  # fmt: skip
         return Church(tenant_id=tenant_id, number=n, slug=slug)
 
     def add_giver(self, church: Church, *, status: str = "active") -> tuple[GiverId, str]:
@@ -240,7 +244,7 @@ class Kit:
                 "select church_had_officer()"
             ).fetchone() == (True,)
             for role in roles:
-                grant_role_row(conn, user_id, role, self.clock)
+                grant_role_row(conn, user_id, role, self.clock, vault=self.vault)
         if waits:  # a second officer takes effect a day later (migration 0009)
             self.clock.advance(OFFICER_GRANT_DELAY + timedelta(minutes=1))
         pending = self.user_link_session(church, email)

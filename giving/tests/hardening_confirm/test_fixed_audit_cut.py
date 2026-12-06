@@ -123,8 +123,9 @@ def test_a_rollback_to_a_kept_anchor_is_caught_only_by_the_digest(
     the cut (``verify-audit --expect-head --expect-count``)."""
     tenant = officer.church.tenant_id
     with officer.tx() as conn:
-        ((seq, entry_hash, count, version, mac, at),) = conn.execute(
-            "select seq, entry_hash, mac_count, key_version, mac, updated_at from audit_anchors"
+        ((seq, entry_hash, count, version, mac, row_mac, at),) = conn.execute(
+            "select seq, entry_hash, mac_count, key_version, mac, row_mac, updated_at"
+            " from audit_anchors"  # row_mac: the anchor's MAC from migration 0013 on
         ).fetchall()
     _switches(officer)
     digest = _verify(officer)
@@ -135,8 +136,8 @@ def test_a_rollback_to_a_kept_anchor_is_caught_only_by_the_digest(
         superuser.execute("delete from audit_log where tenant_id = %s and seq > %s", (tenant, seq))
         superuser.execute(
             "update audit_anchors set seq = %s, entry_hash = %s, mac_count = %s,"
-            " key_version = %s, mac = %s, updated_at = %s where tenant_id = %s",
-            (seq, entry_hash, count, version, mac, at, tenant),
+            " key_version = %s, mac = %s, row_mac = %s, updated_at = %s where tenant_id = %s",
+            (seq, entry_hash, count, version, mac, row_mac, at, tenant),
         )
     assert _verify(officer).ok  # the inherent limit
     assert digest.head is not None

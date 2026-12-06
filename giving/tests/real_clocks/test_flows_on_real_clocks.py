@@ -13,7 +13,6 @@ proposal."""
 from __future__ import annotations
 
 import html
-from collections.abc import Iterator
 from datetime import timedelta
 from typing import cast
 
@@ -33,9 +32,9 @@ pytestmark = pytest.mark.db
 
 
 @pytest.fixture
-def site(app_pool: Pool) -> Iterator[Site]:
+def site(app_pool: Pool) -> Site:
     clock = TickingClock()
-    yield make_site(build_real_stack(app_pool, cast(FakeClock, clock)))
+    return make_site(build_real_stack(app_pool, cast(FakeClock, clock)))
 
 
 def _officer(site: Site) -> Site:
@@ -101,9 +100,7 @@ def test_a_new_account_takes_effect_after_its_wait(site: Site) -> None:
     ]
     site.later(timedelta(hours=2))
     _apply(site)
-    assert site.rows("select status from provider_accounts where id = %s", account) == [
-        ("active",)
-    ]
+    assert site.rows("select status from provider_accounts where id = %s", account) == [("active",)]
 
 
 def test_a_new_contact_address_takes_effect_after_its_wait(site: Site) -> None:

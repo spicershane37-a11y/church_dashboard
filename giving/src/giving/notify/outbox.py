@@ -56,7 +56,7 @@ from giving.contracts.provider import FailureCode
 from giving.contracts.stuck import StuckKind
 from giving.contracts.vault import KeyVault, Sealed, SealPurpose, place
 from giving.core.clock import local_date
-from giving.core.errors import GivingError, InvalidInput, PermissionDenied
+from giving.core.errors import GivingError, InvalidId, InvalidInput, PermissionDenied
 from giving.core.ids import (
     GiftId,
     GiverId,
@@ -424,7 +424,10 @@ class Outbox:
         ``None`` when that cannot be known: no such change, or a row it depends on failed its
         check (recorded and alerted here); the alert then goes to the officers and contact
         address as the rows stand, so it still reaches someone."""
-        change = read_change(conn, parse_id(subject_id))
+        try:
+            change = read_change(conn, parse_id(subject_id))
+        except InvalidId:  # an alert about something else under a change's code
+            return None
         if change is None:
             return None
         try:
@@ -477,15 +480,21 @@ class Outbox:
             return None
 
     def _addresses(
-        self, conn: Conn, tenant_id: TenantId, told: recipients.Told, vault: KeyVault, at: datetime
+        self,
+        conn: Conn,
+        tenant_id: TenantId,
+        key: str,
+        told: recipients.Told,
+        vault: KeyVault,
+        at: datetime,
     ) -> dict[str, str]:
         """Each recipient key and the address it must be told at now. An officer whose
-        address will not open is recorded (``address_unreadable``) and left out: nothing can
-        then prove they were told, so the change waits."""
+        address will not open is recorded (``address_unreadable``, under ``<key>:<officer>``)
+        and left out: nothing can then prove they were told, so the change waits."""
         found: dict[str, str] = {}
         for officer in sorted(told.officers, key=str):
             user = repo.get_user(conn, UserId(officer))
-            address = self._readable_address(conn, tenant_id, user, vault, str(officer), at)
+            address = self._readable_address(conn, tenant_id, user, vault, f"{key}:{officer}", at)
             if address is not None:
                 found[str(officer)] = address
         found.update(told.contacts)
@@ -509,7 +518,7 @@ class Outbox:
         prefix = key + ":" if weekly else ":".join(key.split(":")[:3]) + ":"
         copies = self._copies(conn, tenant_id, prefix, vault, at)
         targets: list[tuple[str, str]] = []
-        for who, address in self._addresses(conn, tenant_id, told, vault, at).items():
+        for who, address in self._addresses(conn, tenant_id, key, told, vault, at).items():
             if any(c.recipient == who and c.address == address and c.live for c in copies):
                 continue
             row_key, n = f"{key}:{who}", 1
@@ -583,7 +592,9 @@ class Outbox:
         checks) bound to that recipient, at their address now, and that change; the latest
         of those. ``None`` while anyone is missing. A row merely there proves nothing."""
         tenant_id = repo.current_church(conn)
-        addresses = self._addresses(conn, tenant_id, told, vault, at)
+        addresses = self._addresses(
+            conn, tenant_id, f"officer_alert:{codes[0].value}:{change_id}", told, vault, at
+        )
         if len(addresses) < len(told.officers) + len(told.contacts):
             return None
         latest: datetime | None = None

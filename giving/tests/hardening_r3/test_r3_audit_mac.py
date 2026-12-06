@@ -56,9 +56,19 @@ def test_every_entry_the_program_writes_gets_a_mac_that_checks(officer: Site) ->
     assert head is not None
     assert result.sealed_through == head.seq  # the newest entry is the program's own
     assert DataKeyKind.AUDIT in kinds
-    # Entries written inside the database's own functions (the role grant) have no MAC of
-    # their own: the next MAC covers them through the chain.
-    assert 0 < macs < head.seq
+    # The integrity round (X6): entries written inside the database's own functions (the
+    # role grant) get the program's MAC in the same transaction too, so every entry has one.
+    assert macs == head.seq
+
+
+def _bare_entry(officer: Site, conn: object) -> int:
+    """An entry the program's login appended itself (it may call ``append_audit``): no MAC."""
+    ((seq,),) = conn.execute(  # type: ignore[attr-defined]
+        "select seq from append_audit(app_tenant_id(), %s, 'system', 'giving',"
+        " 'settings.update', 'settings', app_tenant_id()::text, null, null, '{\"changed\":[]}')",
+        (officer.now(),),
+    ).fetchall()
+    return int(seq)
 
 
 def test_a_chain_rebuilt_without_the_vault_is_caught(officer: Site) -> None:
@@ -91,10 +101,7 @@ def test_a_mac_made_without_the_churchs_key_does_not_check(officer: Site) -> Non
     daily self-check alerts the officers."""
     tenant = officer.church.tenant_id
     with officer.tx() as conn:
-        ((bare,),) = conn.execute(
-            "select min(a.seq) from audit_log a where not exists"
-            " (select 1 from audit_macs m where m.seq = a.seq)"
-        ).fetchall()
+        bare = _bare_entry(officer, conn)
         ((entry_hash,),) = conn.execute("select hash from audit_log where seq = %s", (bare,))
         forged = audit_mac(bytes(32), tenant_id=tenant, seq=bare, entry_hash=bytes(entry_hash))
         conn.execute(
@@ -112,10 +119,7 @@ def test_a_mac_made_without_the_churchs_key_does_not_check(officer: Site) -> Non
 def test_a_mac_under_a_key_the_church_never_had_does_not_check(officer: Site) -> None:
     tenant = officer.church.tenant_id
     with officer.tx() as conn:
-        ((bare,),) = conn.execute(
-            "select min(a.seq) from audit_log a where not exists"
-            " (select 1 from audit_macs m where m.seq = a.seq)"
-        ).fetchall()
+        bare = _bare_entry(officer, conn)
         conn.execute(
             "insert into audit_macs (tenant_id, seq, key_version, mac) values (%s, %s, 9, %s)",
             (tenant, bare, bytes(32)),

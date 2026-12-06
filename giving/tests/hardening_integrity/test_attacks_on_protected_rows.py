@@ -73,13 +73,9 @@ def test_a_session_row_inserted_with_a_copied_mac_is_no_session(site: Site) -> N
 
 
 @pytest.mark.parametrize("who", ["giving_app", "owner"])
-def test_a_session_changed_to_look_stepped_up_is_refused(
-    site: Site, owner: Any, who: str
-) -> None:
+def test_a_session_changed_to_look_stepped_up_is_refused(site: Site, owner: Any, who: str) -> None:
     site.sign_in_officer()
-    update = (
-        "update sessions set stepped_up_at = %s where user_id = %s and revoked_at is null"
-    )
+    update = "update sessions set stepped_up_at = %s where user_id = %s and revoked_at is null"
     if who == "owner":
         as_church(owner, site)
         owner.execute(update, (site.now(), site.church.officer))
@@ -230,9 +226,7 @@ def test_a_change_row_with_a_copied_proposal_mac_is_set_aside(site: Site, owner:
     )
     site.later(timedelta(days=8))
     run_job(site)
-    assert site.rows("select status from provider_accounts where id = %s", first) == [
-        ("pending",)
-    ]
+    assert site.rows("select status from provider_accounts where id = %s", first) == [("pending",)]
     _refused(site, "change.proposed")
 
 
@@ -276,9 +270,7 @@ def test_an_approval_written_by_the_owner_is_set_aside(site: Site, owner: Any) -
     assert site.rows("select status from provider_accounts where id = %s", account) == [
         ("pending",)
     ]
-    assert site.rows("select status from church_changes where id = %s", change) == [
-        ("cancelled",)
-    ]
+    assert site.rows("select status from church_changes where id = %s", change) == [("cancelled",)]
     _refused(site, "change.approved")
 
 

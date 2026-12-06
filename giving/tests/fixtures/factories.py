@@ -26,11 +26,12 @@ from datetime import date, datetime, timedelta
 
 import psycopg
 
+from giving.audit.macs import sealing_database_entries
 from giving.contracts.authz import ChurchPolicy
 from giving.contracts.ledger import idempotency_key_for
 from giving.contracts.provider import ALL_MONEY_ROUTES, Capabilities, KeyKind
 from giving.contracts.settings import ChurchProfile, Features, FeeRates, Limits
-from giving.contracts.vault import IndexPurpose, Sealed, index_message
+from giving.contracts.vault import IndexPurpose, KeyVault, Sealed, index_message
 from giving.core.clock import FakeClock
 from giving.core.ids import (
     AttemptId,
@@ -46,6 +47,7 @@ from giving.core.ids import (
 )
 from giving.db.pool import Conn, Pool
 from giving.db.tx import service_tx, tenant_tx
+from giving.integrity import rows as integrity_rows
 
 # Church numbers start far above every person number a test uses (``user_email(n)``, up to
 # a few thousand): a church's first officer is ``user_email(<church number>)``, and a test's
@@ -584,6 +586,7 @@ def grant_role_row(
     *,
     by: UserId | None = None,
     effective_now: bool = True,
+    vault: KeyVault | None = None,
 ) -> None:
     """A ``user_roles`` row as the program now writes one: through ``role_grant`` (migration
     0002, decision 16), which writes the audit entry too. A steward waits a day unless
@@ -591,7 +594,11 @@ def grant_role_row(
 
     An officer after the church's first (migration 0009) is granted by an active officer
     (``by``, or the church's first active one) and takes effect a day later: the caller
-    moves the clock (``OFFICER_GRANT_DELAY``) before it counts."""
+    moves the clock (``OFFICER_GRANT_DELAY``) before it counts.
+
+    With ``vault`` (a church with real keys), the row gets its MAC and the audit entry the
+    function wrote gets the program's MAC, as ``authz.roles`` does (fix-integrity item 2):
+    without it the row is no role to the program."""
     now = clock.now()
     granted = now - timedelta(days=1) if role == "steward" and effective_now else now
     effective = granted + timedelta(days=1) if role == "steward" else granted
@@ -605,10 +612,30 @@ def grant_role_row(
                 (now,),
             ).fetchone()
             by = None if found is None else UserId(found[0])
-    conn.execute(
-        "select role_grant(%s, %s, %s, 'system', 'tests', %s, %s)",
-        (user_id, role, by, effective, granted),
-    )
+    if vault is None:
+        conn.execute(
+            "select role_grant(%s, %s, %s, 'system', 'tests', %s, %s)",
+            (user_id, role, by, effective, granted),
+        )
+        return
+    ((tenant_id,),) = conn.execute("select app_tenant_id()").fetchall()
+    with sealing_database_entries(conn, TenantId(tenant_id), vault=vault, at=now):
+        conn.execute(
+            "select role_grant(%s, %s, %s, 'system', 'tests', %s, %s)",
+            (user_id, role, by, effective, granted),
+        )
+        ((granted_at, granted_by, effective_at),) = conn.execute(
+            "select granted_at, granted_by, effective_at from user_roles"
+            " where user_id = %s and role = %s",
+            (user_id, role),
+        ).fetchall()
+        bound = integrity_rows.role(user_id, role, granted_at=granted_at, granted_by=granted_by,
+                                    effective_at=effective_at)  # fmt: skip
+        conn.execute(
+            "select user_role_seal(%s, %s, %s)",
+            (user_id, role, integrity_rows.mac(conn, TenantId(tenant_id), bound, vault=vault,
+                                               at=now)),
+        )  # fmt: skip
 
 
 def append_audit_row(
@@ -865,6 +892,11 @@ def populate_church(pool: Pool, clock: FakeClock) -> PopulatedChurch:
             " updated_at) values (%s, 1, %s, 1, 1, %s, %s)",
             (tid, b"\x05" * 32, b"\x06" * 32, now),
         )
+        conn.execute(  # migration 0013: a row set aside
+            "insert into integrity_events (tenant_id, id, ref, purpose, seen_at)"
+            " values (%s, gen_random_uuid(), 'users.x', 'user', %s)",
+            (tid, now),
+        )
     with owner_tx(tid) as owner:  # migration 0012: written by the migration only
         owner.execute(
             "insert into accounts_before_0012 (tenant_id, account_id, account_ref)"
@@ -872,6 +904,15 @@ def populate_church(pool: Pool, clock: FakeClock) -> PopulatedChurch:
             (tid, account),
         )
         owner.execute("insert into audit_rules_from (tenant_id, from_seq) values (%s, 1)", (tid,))
+        # migration 0013: written by the migration only
+        owner.execute(
+            "insert into sealed_before_0013 (tenant_id, tbl, col, row_ref, digest)"
+            " values (%s, 'users', 'identity_sealed', 'x', sha256('x'))",
+            (tid,),
+        )
+        owner.execute(
+            "insert into audit_all_macs_from (tenant_id, from_seq) values (%s, 1)", (tid,)
+        )
     return PopulatedChurch(
         church=church, giver_id=giver_id, fund_id=fund_id, gift_id=gift_id, user_id=user_id
     )

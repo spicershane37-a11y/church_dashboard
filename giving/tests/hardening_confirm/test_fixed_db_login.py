@@ -111,29 +111,37 @@ def test_an_account_made_active_by_forged_deliveries_is_never_charged(site: Site
     site.step_up()
     new = propose_new_account(site)
     change, _, _ = open_change(site)
-    with site.tx() as conn:
-        conn.execute(
-            "select church_change_decide(%s, 'approved', %s, 'user', %s, %s)",
-            (change, second.user_id, str(second.user_id), site.now()),
-        )
+    # The second officer approves on the screens (the integrity round: an approval written
+    # straight into the database is no approval, test_attacks_on_protected_rows).
+    second.fresh_code()
+    second.post(f"{site.base}/church/changes/{change}/approve")
     apply_changes(services_of(site.stack), site.church.tenant_id, site.now())  # queues alerts
-    with site.tx() as conn:
-        conn.execute(
-            "update outbox_emails set status = 'sent', sent_at = %s"
-            " where kind = 'officer_alert' and status = 'queued'",
-            (site.now(),),
-        )
-        conn.execute(
-            "insert into outbox_deliveries (tenant_id, outbox_id, sent_at, key_version, mac)"
-            " select tenant_id, id, db_now(), 1, decode(repeat('ab', 32), 'hex')"
-            " from outbox_emails where kind = 'officer_alert' and status = 'sent'"
-            " and id not in (select outbox_id from outbox_deliveries)"
-        )
+
+    def forge() -> None:
+        with site.tx() as conn:
+            conn.execute(
+                "update outbox_emails set status = 'sent', sent_at = %s"
+                " where kind = 'officer_alert' and status = 'queued'",
+                (site.now(),),
+            )
+            conn.execute(
+                "insert into outbox_deliveries (tenant_id, outbox_id, sent_at, key_version, mac)"
+                " select tenant_id, id, db_now(), 1, decode(repeat('ab', 32), 'hex')"
+                " from outbox_emails where kind = 'officer_alert' and status = 'sent'"
+                " and id not in (select outbox_id from outbox_deliveries)"
+            )
+
+    forge()
     site.later(timedelta(hours=73))
     # The job will not apply it: the deliveries' MACs do not check.
     apply_changes(services_of(site.stack), site.church.tenant_id, site.now())
     assert site.rows("select status from church_changes where id = %s", change) == [("approved",)]
-    assert "contact" in alerts(site, "delivery_not_proven")
+    # The integrity round: a delivery record whose MAC does not check is set aside and
+    # everyone is told of it (``integrity_failed``), the contact address too; the real alerts
+    # are queued again, so the database too waits for them.
+    assert "contact" in alerts(site, "integrity_failed")
+    forge()  # the copies queued again are forged as well
+    site.later(timedelta(hours=73))
     # The database login applies it itself: the database cannot tell the MACs are false.
     with site.tx() as conn:
         conn.execute("select church_change_apply(%s, %s)", (change, site.now()))

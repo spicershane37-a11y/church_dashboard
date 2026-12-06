@@ -46,6 +46,8 @@ CHURCH_TABLES = {
     # migration 0012 (the confirming review's fixes)
     "outbox_deliveries", "stop_tokens", "account_activations", "accounts_before_0012",
     "audit_anchors", "audit_rules_from",
+    # migration 0013 (the integrity round)
+    "integrity_events", "sealed_before_0013", "audit_all_macs_from",
 }  # fmt: skip
 
 

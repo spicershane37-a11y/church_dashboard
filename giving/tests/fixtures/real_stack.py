@@ -23,6 +23,7 @@ The pytest fixture ``real_stack`` (``tests/conftest.py``) gives one stack per te
 from __future__ import annotations
 
 import io
+import uuid
 from dataclasses import dataclass
 from datetime import timedelta
 from functools import partial
@@ -202,12 +203,16 @@ class ReadyChurch:
     officer: UserId
 
     def officer_principal(self, *, stepped_up: bool = True) -> Principal:
+        """The officer as ``principal_for`` returns them in a signed-in session. The session's
+        id stands for that session (the packages take it as the web layer found it; a change
+        proposed or approved in it binds it, fix-integrity item 2)."""
         return Principal(
             kind=PrincipalKind.USER,
             tenant_id=self.tenant_id,
             user_id=self.officer,
             roles=frozenset({Role.OFFICER}),
             stepped_up=stepped_up,
+            session_id=uuid.uuid5(uuid.NAMESPACE_URL, f"test-session:{self.officer}"),
         )
 
 

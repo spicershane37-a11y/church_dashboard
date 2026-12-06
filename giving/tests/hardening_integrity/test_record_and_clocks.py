@@ -69,9 +69,7 @@ def test_a_database_clock_moved_ahead_does_not_end_a_wait(
         run_job(site)
         admin.execute("update test_support.clock set at = at - interval '30 days'")
     assert _status(site, account) == "pending"
-    assert site.rows("select status from church_changes where id = %s", change) == [
-        ("pending",)
-    ]
+    assert site.rows("select status from church_changes where id = %s", change) == [("pending",)]
 
 
 def test_a_value_sealed_before_0013_opens_only_where_it_was_found(

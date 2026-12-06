@@ -116,12 +116,14 @@ def test_a_giver_principal_holds_exactly_the_giver_role_and_is_never_stepped_up(
 ) -> None:
     church = kit.church()
     giver_id, email = kit.add_giver(church)
-    principal = kit.principal(church, kit.giver_session(church, email).token)
+    session = kit.giver_session(church, email)
+    principal = kit.principal(church, session.token)
     assert principal == Principal(
         kind=PrincipalKind.GIVER,
         tenant_id=church.tenant_id,
         giver_id=giver_id,
         roles=frozenset({Role.GIVER}),
+        session_id=session.session_id,  # the integrity round: the session it was found in
     )
 
 
@@ -312,7 +314,13 @@ def test_a_role_counts_only_from_when_it_takes_effect(kit: Kit) -> None:
     user = kit.signed_in_user(church, roles=("bookkeeper",))
     with tenant_tx(kit.pool, church.tenant_id) as conn:
         grant_role_row(
-            conn, user.user_id, "steward", kit.clock, by=officer.user_id, effective_now=False
+            conn,
+            user.user_id,
+            "steward",
+            kit.clock,
+            by=officer.user_id,
+            effective_now=False,
+            vault=kit.vault,
         )
     principal = kit.principal(church, user.session.token)
     assert principal is not None

@@ -56,8 +56,8 @@ class RowPurpose(StrEnum):
     """What a row MAC vouches for. Each has its own key."""
 
     SESSION = "session"
-    LOGIN_TOKEN = "login_token"  # noqa: S105 - a purpose name, not a secret
-    STOP_TOKEN = "stop_token"  # noqa: S105 - a purpose name, not a secret
+    LOGIN_TOKEN = "login_token"  # noqa: S105  # nosec B105 - a purpose name, not a secret
+    STOP_TOKEN = "stop_token"  # noqa: S105  # nosec B105 - a purpose name, not a secret
     USER = "user"
     USER_ROLE = "user_role"
     CONTACT = "contact"

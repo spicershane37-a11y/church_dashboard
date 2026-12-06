@@ -976,7 +976,9 @@ def test_a_missing_sealed_value_is_refused(world: World) -> None:
     tenant_id = new_church(world)
     with tenant_tx(world.pool, tenant_id) as conn:
         with pytest.raises(InvalidInput, match="missing"):
-            world.factory._open_text(tenant_id, conn, None, SealPurpose.PROVIDER_API_KEY)
+            world.factory._open_text(
+                tenant_id, conn, ProviderAccountId(new_uuid()), None, SealPurpose.PROVIDER_API_KEY
+            )
         with pytest.raises(InvalidInput, match="missing"):
             world.factory._key_version(None)
 

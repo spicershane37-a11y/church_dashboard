@@ -28,6 +28,8 @@ EXPECTED: dict[str, tuple[set[str], str | set[str]]] = {
             "recurring_paused",
             "updated_at",
             "mail_paused",  # migration 0004
+            "contact_change",  # migration 0013: the contact address's row MAC
+            "contact_mac",
         },
     ),
     "tenant_keys": ({S, INS}, {"retired_at", "wrapped_key", "kek_id", "kek_version"}),
@@ -53,7 +55,14 @@ EXPECTED: dict[str, tuple[set[str], str | set[str]]] = {
     "login_tokens": ({S, INS, D}, {"used_at"}),
     "sessions": (
         {S, INS, D},
-        {"last_seen_at", "stepped_up_at", "revoked_at", "expires_at", "code_confirmed_at"},
+        {
+            "last_seen_at",
+            "stepped_up_at",
+            "revoked_at",
+            "expires_at",
+            "code_confirmed_at",
+            "row_mac",
+        },  # row_mac: migration 0013 (set once, a trigger)
     ),
     "audit_log": ({S}, set()),  # appended only by append_audit (decision 17)
     "outbox_emails": (
@@ -68,6 +77,7 @@ EXPECTED: dict[str, tuple[set[str], str | set[str]]] = {
             "sent_at",
             "params_sealed",
             "recipient_sealed",
+            "row_mac",  # migration 0013 (set once, a trigger)
         },
     ),
     "statements": ({S, INS}, {"sent_at", "delivery", "outbox_email_id"}),
@@ -119,12 +129,17 @@ EXPECTED: dict[str, tuple[set[str], str | set[str]]] = {
     # migration 0011 (join of fixes A and B; R3 F6)
     "gift_claims": ({S, INS}, {"status", "decided_at", "decided_by"}),
     # migration 0012 (the confirming review's fixes)
-    "outbox_deliveries": ({S, INS}, set()),  # the sender's MACed delivery records
-    "stop_tokens": ({S, INS}, set()),  # used up only by church_change_stop
-    "account_activations": ({S, INS}, set()),  # the activation MACs
+    # row_mac on the next three: migration 0013, written once (a trigger)
+    "outbox_deliveries": ({S, INS}, {"row_mac"}),  # the sender's MACed delivery records
+    "stop_tokens": ({S, INS}, {"row_mac"}),  # used up only by church_change_stop
+    "account_activations": ({S, INS}, {"row_mac"}),  # the activation MACs
     "accounts_before_0012": ({S}, set()),  # written by the migration only
     "audit_anchors": ({S, INS, U}, ALL_COLUMNS),  # moved forward only (a trigger)
     "audit_rules_from": ({S}, set()),  # written by the migration only
+    # migration 0013 (the integrity round)
+    "integrity_events": ({S, INS}, set()),  # rows set aside, appended only
+    "sealed_before_0013": ({S}, set()),  # written by the migration only
+    "audit_all_macs_from": ({S}, set()),  # written by the migration only
 }
 
 APPEND_ONLY = {
@@ -132,6 +147,7 @@ APPEND_ONLY = {
     "rate_check_payments", "totals_snapshots", "totals_snapshot_cells", "payout_pulls",
     "deposit_splits", "totals_payouts", "audit_macs", "master_key_checks", "installation",
     "outbox_deliveries", "account_activations",  # migration 0012
+    "integrity_events",  # migration 0013
 }  # fmt: skip
 
 
@@ -227,6 +243,8 @@ SECURITY_DEFINER = {
     "church_change_drop", "church_change_apply",
     # migration 0012 (the confirming review's fixes)
     "church_change_propose_removal", "officer_self_removal", "church_change_stop",
+    # migration 0013 (the integrity round)
+    "user_role_seal", "church_change_seal", "church_change_propose_reset",
 }  # fmt: skip
 
 

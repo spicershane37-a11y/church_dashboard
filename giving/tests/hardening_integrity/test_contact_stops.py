@@ -108,9 +108,7 @@ def test_the_third_stop_of_the_same_approved_change_holds_it_30_days_with_weekly
     assert sent >= weeks  # one a week, to everyone
     site.later(timedelta(days=3))
     run_job(site)
-    assert site.rows("select status from provider_accounts where id = %s", account) == [
-        ("active",)
-    ]
+    assert site.rows("select status from provider_accounts where id = %s", account) == [("active",)]
 
 
 def test_an_officer_still_stops_a_held_change(two: tuple[Site, Site]) -> None:
