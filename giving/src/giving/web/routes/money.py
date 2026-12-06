@@ -130,12 +130,9 @@ def deposit(request: Request, slug: str, payout: str) -> Response:
     with church_tx(request, slug) as church:
         principal = user(church)
         policy = services.tenancy.get_policy(church.conn)
-        try:
-            view = services.deposits.view_deposit(
-                church.conn, principal, payout, policy=policy, at=church.at
-            )
-        except InvalidInput:
-            raise NotFound("no such deposit") from None
+        view = services.deposits.view_deposit(
+            church.conn, principal, payout, policy=policy, at=church.at
+        )  # another church's or no such deposit: "not found"
         return _page(
             request, church, "church_deposit.html", "One deposit", view=view,
             funds=_fund_names(request, church), reasons=REASONS,
@@ -150,13 +147,9 @@ def deposit_lines(request: Request, slug: str, payout: str, form: CheckedForm) -
         principal = user(church)
         code, note = reason_of(form)
         policy = services.tenancy.get_policy(church.conn)
-        try:
-            lines = services.deposits.deposit_lines(
-                church.conn, with_reason(principal, code, note), payout, policy=policy,
-                at=church.at,
-            )  # fmt: skip
-        except InvalidInput:
-            raise NotFound("no such deposit") from None
+        lines = services.deposits.deposit_lines(
+            church.conn, with_reason(principal, code, note), payout, policy=policy, at=church.at
+        )
         return _page(request, church, "church_deposit_lines.html", "Deposit lines", lines=lines)
 
 

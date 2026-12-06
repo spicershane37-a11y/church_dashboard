@@ -202,9 +202,10 @@ def audit_log(request: Request, slug: str) -> Response:
 def audit_export(request: Request, slug: str, form: CheckedForm) -> Response:
     services = web_of(request).services
     with church_tx(request, slug) as church:
+        principal = user(church)
         code, note = reason_of(form)
         lines = services.guard.export_audit_log(
-            church.conn, with_reason(user(church), code, note),
+            church.conn, with_reason(principal, code, note),
             services.tenancy.get_policy(church.conn), at=church.at,
         )  # fmt: skip
         return PlainTextResponse(

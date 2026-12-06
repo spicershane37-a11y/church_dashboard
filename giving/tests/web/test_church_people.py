@@ -77,7 +77,9 @@ def test_a_steward_starts_a_day_later_and_can_be_cancelled_before(officer: Site)
     assert "Cancel" in page.text
     cancelled = officer.post(f"{officer.base}/church/people/{user_id}/remove", {"role": "steward"})
     assert cancelled.status_code == 303
-    actions = officer.rows("select action from audit_log where left(action, 5) = 'role.' order by seq")
+    actions = officer.rows(
+        "select action from audit_log where left(action, 5) = 'role.' order by seq"
+    )
     # the first officer's, the new person's leader role, the steward, its cancel
     assert actions == [("role.granted",)] * 3 + [("role.grant_cancelled",)]
 

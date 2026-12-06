@@ -24,7 +24,7 @@ NOT_FOUND = wording.NOT_FOUND
 
 def monthly_gift(site: Site, n: int = 1) -> str:
     """Giver ``n`` starts a monthly card gift (first gift today) and pays on the page."""
-    answer = site.give(n, frequency="monthly", start="2026-12-01")
+    answer = site.give(n, frequency="monthly")  # first gift today
     ref = re.search(r"(cs_[A-Za-z0-9_]+)", answer.headers["location"])
     assert ref is not None
     fake = site.stack.fakes.get(site.church.tenant_id, site.church.account_id)

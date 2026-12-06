@@ -30,6 +30,7 @@ from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, Response
 from starlette.exceptions import HTTPException
+from starlette.routing import Route
 
 from giving.core.clock import SystemClock
 from giving.core.errors import (
@@ -147,6 +148,23 @@ def create_app(services: Services, settings: WebSettings) -> FastAPI:
     return app
 
 
+def route_table(app: FastAPI) -> list[tuple[str, str]]:
+    """Every ``(method, path pattern)`` the app answers, read from its own routes (FastAPI
+    keeps an included router as one entry: its routes are walked too). The route-enumerated
+    tests (S3) read this, so a new route cannot be forgotten. ``HEAD`` is left out."""
+    found: list[tuple[str, str]] = []
+    pending: list[object] = list(app.routes)
+    while pending:
+        route = pending.pop(0)
+        inner = getattr(route, "original_router", None)
+        if inner is not None:
+            pending.extend(inner.routes)
+            continue
+        if isinstance(route, Route):
+            found.extend((m, route.path) for m in sorted(route.methods or ()) if m != "HEAD")
+    return found
+
+
 def create_app_from_env(env: Mapping[str, str]) -> FastAPI:
     """Settings from ``env``, the pool, the vault, the services, the app."""
     config, settings = load_web_settings(env)
@@ -179,4 +197,4 @@ def main() -> FastAPI:  # pragma: no cover - the process entry point, run by uvi
     return create_app_from_env(os.environ)
 
 
-__all__ = ["TEMPLATES", "create_app", "create_app_from_env", "plain_page"]
+__all__ = ["TEMPLATES", "create_app", "create_app_from_env", "plain_page", "route_table"]
