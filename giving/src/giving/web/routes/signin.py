@@ -23,6 +23,7 @@ same with ``step_up=True`` and returns to the page that asked for it.
 
 from __future__ import annotations
 
+import re
 from typing import Annotated, Any, Final
 from urllib.parse import parse_qs, urlsplit
 
@@ -236,10 +237,18 @@ def _confirm(request: Request, slug: str, form: Form, *, step_up: bool) -> Respo
         return response
 
 
+_NEXT_TAIL = re.compile(r"(?:/[A-Za-z0-9_-]+)+")
+"""What may follow the church's home in a ``next``: plain path segments only. No dot (so no
+``.`` or ``..`` segment), no percent sign (so no encoded variant of either, or of a slash or
+backslash), no backslash, no empty segment, no query, no control character (I2-D6)."""
+
+
 def _safe_next(church: Church, asked: str) -> str:
-    """Only a page of this church's own screens; anything else goes to its home."""
+    """Only a page of this church's own screens; anything else goes to its home. The tail is
+    matched whole against plain segments (``_NEXT_TAIL``), so a ``..`` that would climb to
+    another church's address, in any spelling, is refused rather than normalised."""
     home = church.base + "/church"
-    if asked.startswith(home + "/") and "//" not in asked and "\\" not in asked:
+    if asked.startswith(home + "/") and _NEXT_TAIL.fullmatch(asked[len(home) :]):
         return asked
     return home
 

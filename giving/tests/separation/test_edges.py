@@ -15,6 +15,7 @@ from __future__ import annotations
 import logging
 import re
 from datetime import timedelta
+from posixpath import normpath
 from typing import Any
 
 import pytest
@@ -62,11 +63,12 @@ def site(real_stack: RealStack) -> Site:
     return made
 
 
-def assert_safe(answer: Any, label: object = "", *, static: bool = False) -> None:
+def assert_safe(answer: Any, label: object = "") -> None:
     for name, value in HEADERS.items():
         assert answer.headers.get(name) == value, (label, name, answer.status_code)
-    if not static:  # an error under /static/ is cached: defect I2-D5 (defect_static_cache.py)
-        assert answer.headers.get("cache-control") == "no-store", label
+    # Every answer here is an error or a page: never kept (I2-D5 fixed: an error under
+    # /static/ was marked shared-cacheable for an hour).
+    assert answer.headers.get("cache-control") == "no-store", label
     assert re.fullmatch(r"[0-9a-f]{16}", answer.headers["x-request-id"]), label
     assert "server" not in {k.lower() for k in answer.headers} or "uvicorn" not in str(
         answer.headers.get("server", "")
@@ -143,7 +145,7 @@ def test_every_route_answers_any_other_method_as_not_found_and_changes_nothing(
         answer = site.client.request(method, url, data={"csrf": good})
         assert answer.status_code in {404, 405}, (method, path, answer.status_code)
         assert answer.text == NOT_FOUND, (method, path)
-        assert_safe(answer, (method, path), static=path.startswith("/static/"))
+        assert_safe(answer, (method, path))
     assert site.rows("select count(*) from audit_log") == before
 
 
@@ -432,7 +434,14 @@ def test_a_forged_host_header_changes_no_link_redirect_or_return_address(site: S
 
 
 NEXT_VALUES = [
-    # "/c/{slug}/church/../../{other}/church" is defect I2-D6 (defect_safe_next.py).
+    # I2-D6 (fixed): ".." segments, plain and encoded, never climb to another church.
+    "/c/{slug}/church/../../{other}/church/settings",
+    "/c/{slug}/church/%2e%2e/%2e%2e/{other}/church/settings",
+    "/c/{slug}/church/%2E%2E%2F%2E%2E%2F{other}/church/settings",
+    "/c/{slug}/church/.%2e/.%2e/{other}/church/settings",
+    "/c/{slug}/church/..%5c..%5c{other}/church/settings",
+    "/c/{slug}/church/./settings",
+    "/c/{slug}/church/%252e%252e/%252e%252e/{other}/church/settings",
     "https://evil.example.test/",
     "//evil.example.test/",
     "/\\evil.example.test",
@@ -468,12 +477,52 @@ def test_no_address_parameter_sends_anyone_off_the_churchs_own_pages(site: Site)
         location = answer.headers["location"]
         assert _ours(location, site), (raw, location)
         assert "planted" not in str(answer.headers.get_list("set-cookie")), raw
-        if "evil" in raw or "{other}" in raw or "X" in raw:
-            assert location == home or location.startswith(home + "/"), (raw, location)
+        if "evil" in raw or "{other}" in raw or "X" in raw or "." in raw or "%" in raw:
+            assert location == home, (raw, location)
+        assert normpath(location).startswith(home), (raw, location)
     # Every other redirect the app makes is to its own pages (or the processor's page).
     for answer in (site.give(1), site.post(f"{site.base}/sign-out")):
         location = answer.headers["location"]
         assert location.startswith(("/c/", "https://checkout.")) or "FAKE" in location, location
+
+
+def test_the_step_up_keeps_a_plain_page_of_the_church_as_it_is(site: Site) -> None:
+    """The strict ``next`` still lets the step-up come back to the page asked for."""
+    site.sign_in_officer()
+    target = f"{site.base}/church/settings"
+    site.later(timedelta(seconds=31))
+    answer = site.post(f"{site.base}/church/step-up", {"code": site.officer_code(),
+                                                       "next": target})  # fmt: skip
+    assert answer.status_code == 303
+    assert answer.headers["location"] == target
+
+
+def test_the_step_up_never_sends_the_officer_to_another_churchs_page(site: Site) -> None:
+    """I2-D6 (was ``tests/e2e/defects_found/defect_web_edges.py``)."""
+    other = other_site(site, ("198.51.100.90", 1))
+    site.sign_in_officer()
+    target = f"{site.base}/church/../../{other.church.slug}/church/settings"
+    site.later(timedelta(seconds=31))
+    answer = site.post(f"{site.base}/church/step-up", {"code": site.officer_code(),
+                                                       "next": target})  # fmt: skip
+    assert answer.status_code == 303
+    resolved = normpath(answer.headers["location"])
+    assert resolved.startswith(site.base + "/"), resolved
+
+
+def test_an_error_page_under_static_is_never_cached(site: Site) -> None:
+    """I2-D5 (was ``tests/e2e/defects_found/defect_web_edges.py``): only the stylesheet's
+    own successful answer is cacheable."""
+    for answer in (
+        site.client.get("/static/other.css"),
+        site.client.put("/static/site.css"),
+        site.client.post("/static/site.css"),
+    ):
+        assert answer.status_code in {404, 405}
+        assert answer.headers["cache-control"] == "no-store"
+    good = site.client.get("/static/site.css")
+    assert good.status_code == 200
+    assert good.headers["cache-control"] == "public, max-age=3600"
 
 
 def _ours(location: str, site: Site) -> bool:

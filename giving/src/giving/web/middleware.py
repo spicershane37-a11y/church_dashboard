@@ -9,8 +9,10 @@
    strict Content-Security-Policy (our own stylesheet only, no script at all, no third-party
    source, no framing, forms only to ourselves), HSTS, ``X-Frame-Options: DENY``,
    ``Referrer-Policy: no-referrer`` (a sign-in link's token never leaves in a referrer),
-   ``nosniff``, and ``Cache-Control: no-store`` on every page but the stylesheet, so no
-   private page is kept by a browser or a proxy.
+   ``nosniff``, and ``Cache-Control: no-store`` on every answer but the stylesheet itself
+   (``GET``/``HEAD`` of ``/static/site.css`` answered 200), so no private page, and no
+   error page, is kept by a browser or a proxy (I2-D5: every answer under ``/static/``,
+   error pages included, used to be marked shared-cacheable).
 4. **Safe failure.** Any error the app did not turn into a page becomes the plain 500 page:
    no stack trace, no error message (a database error can quote a value). The log line names
    only the error's type and the request id.
@@ -40,7 +42,8 @@ ASGIApp = Callable[[Scope, Receive, Send], Awaitable[None]]
 MAX_BODY_BYTES: Final = 64 * 1024
 MAX_HOOK_BODY_BYTES: Final = 256 * 1024
 HOOK_PREFIX: Final = "/hooks/"
-STATIC_PREFIX: Final = "/static/"
+CACHED_PATHS: Final = frozenset({"/static/site.css"})
+"""The only addresses whose successful answer may be kept (the stylesheet)."""
 
 CONTENT_SECURITY_POLICY: Final = (
     "default-src 'none'; style-src 'self'; img-src 'self'; form-action 'self';"
@@ -61,11 +64,15 @@ STATIC_CACHE: Final = ("cache-control", "public, max-age=3600")
 _REPLACED: Final = frozenset({name for name, _ in SECURITY_HEADERS} | {"cache-control"})
 
 
+def _cacheable(method: str, path: str, status: int) -> bool:
+    return status == 200 and method in {"GET", "HEAD"} and path in CACHED_PATHS
+
+
 def _headers(
-    path: str, given: list[tuple[bytes, bytes]], request_id: str
+    cacheable: bool, given: list[tuple[bytes, bytes]], request_id: str
 ) -> list[tuple[bytes, bytes]]:
     kept = [(k, v) for k, v in given if k.decode("latin-1").lower() not in _REPLACED]
-    cache = STATIC_CACHE if path.startswith(STATIC_PREFIX) else NO_STORE
+    cache = STATIC_CACHE if cacheable else NO_STORE
     ours = [*SECURITY_HEADERS, cache, ("x-request-id", request_id)]
     return kept + [(k.encode("latin-1"), v.encode("latin-1")) for k, v in ours]
 
@@ -84,6 +91,7 @@ class SafeEdges:
             return
         request_id = secrets.token_hex(8)
         path: str = scope.get("path", "")
+        method: str = scope.get("method", "")
         limit = MAX_HOOK_BODY_BYTES if path.startswith(HOOK_PREFIX) else MAX_BODY_BYTES
         started = time.monotonic()
         sent_start = False
@@ -104,7 +112,9 @@ class SafeEdges:
             if message["type"] == "http.response.start":
                 sent_start = True
                 status = int(message["status"])
-                message["headers"] = _headers(path, list(message.get("headers", [])), request_id)
+                message["headers"] = _headers(
+                    _cacheable(method, path, status), list(message.get("headers", [])), request_id
+                )
             await send(message)
 
         declared = _declared_length(scope)
@@ -113,10 +123,10 @@ class SafeEdges:
                 raise TooLarge("the request body is too large")
             await self.app(scope, counted, guarded)
         except TooLarge:
-            status = await self._plain(413, send, sent_start, path, request_id)
+            status = await self._plain(413, send, sent_start, request_id)
         except Exception as exc:  # noqa: BLE001 - the one place every unexpected error ends
             log.error("request %s failed: %s", request_id, type(exc).__name__)
-            status = await self._plain(500, send, sent_start, path, request_id)
+            status = await self._plain(500, send, sent_start, request_id)
         route = scope.get("route")
         pattern = getattr(route, "path", "<unmatched>")
         log.info(
@@ -128,9 +138,7 @@ class SafeEdges:
             request_id,
         )
 
-    async def _plain(
-        self, status: int, send: Send, sent_start: bool, path: str, request_id: str
-    ) -> int:
+    async def _plain(self, status: int, send: Send, sent_start: bool, request_id: str) -> int:
         if sent_start:  # the page had begun: nothing more can be said safely
             return status
         body = self.fallback(status)
@@ -139,7 +147,7 @@ class SafeEdges:
             {
                 "type": "http.response.start",
                 "status": status,
-                "headers": _headers(path, headers, request_id),
+                "headers": _headers(False, headers, request_id),
             }
         )
         await send({"type": "http.response.body", "body": body})
