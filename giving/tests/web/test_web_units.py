@@ -154,10 +154,14 @@ def test_the_program_starts_from_its_environment(test_db: TestDatabase) -> None:
         f"postgresql://{parts['user']}:{parts['password']}@{parts.get('host', '127.0.0.1')}"
         f":{parts.get('port', 5432)}/{parts['dbname']}"
     )
-    app = create_app_from_env(env_for(url, GIVING_WEB_THREADS="3"))
+    app = create_app_from_env(
+        env_for(url, GIVING_WEB_THREADS="3", GIVING_POOL_MIN_SIZE="1", GIVING_POOL_MAX_SIZE="2")
+    )
     services = app.state.web.services
     try:
-        assert services.pool.max_size >= 6  # two connections per request (decision 15)
+        # Two connections per request handled at once (the read log, decision 15), whatever
+        # smaller size the plain database setting asked for.
+        assert services.pool.max_size == 6
         from tests.web.support import browser
 
         client = browser(app)

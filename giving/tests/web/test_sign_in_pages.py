@@ -224,3 +224,12 @@ def test_links_for_one_address_are_limited_across_churches(site: Site) -> None:
         assert wording.LINK_SENT in page.text  # the same words whatever happened
     queued = site.rows("select count(*) from sign_in_requests")
     assert queued[0][0] <= limit
+
+
+def test_a_givers_session_opens_no_church_screen(site: Site) -> None:
+    gave(site)
+    site.sign_in_giver()
+    for path in ("/church", "/church/totals", "/church/settings"):
+        page = site.client.get(site.base + path)
+        assert page.status_code == 404
+        assert wording.NOT_FOUND in page.text

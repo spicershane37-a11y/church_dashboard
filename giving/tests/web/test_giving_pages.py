@@ -202,3 +202,9 @@ def test_the_return_page_is_limited_per_address(site: Site) -> None:
 def test_the_give_page_dates_default_to_the_churchs_today(site: Site) -> None:
     page = site.client.get(f"{site.base}/give")
     assert f'value="{date(2026, 12, 1).isoformat()}"' in page.text
+
+
+def test_what_a_giver_types_is_shown_as_text_never_as_markup(site: Site) -> None:
+    page = site.post(f"{site.base}/give/edit", site.gift_form(name="<b>Test Giver</b>"))
+    assert "&lt;b&gt;Test Giver&lt;/b&gt;" in page.text
+    assert "<b>Test Giver</b>" not in page.text

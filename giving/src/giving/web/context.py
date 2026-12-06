@@ -50,7 +50,7 @@ if TYPE_CHECKING:
     from giving.web.wiring import Services
 
 TEMPLATES: Final = Path(__file__).parent / "templates"
-UNKNOWN_ADDRESS: Final = "0.0.0.0"  # noqa: S104 - a bucket name, not a listening address
+UNKNOWN_ADDRESS: Final = "unknown-address"
 """The rate-limit bucket for a client whose address is not an IP address (all such clients
 share it, which limits them more, never less)."""
 
