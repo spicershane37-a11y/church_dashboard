@@ -83,6 +83,29 @@ ALERT_STATE: Final[dict[str, str]] = {
 }
 """How a past alert stands (``contracts.email.AlertState``), in plain words."""
 
+SETTLE_KIND: Final[dict[str, str]] = {
+    "unknown": "We did not hear back whether this gift was taken.",
+    "held": "This gift failed, but the processor did not confirm it was stopped.",
+}
+"""What each kind of item waiting on a person is (``scheduler.settle.ItemKind``)."""
+
+SETTLE_OUTCOME: Final[dict[str, str]] = {
+    "taken": "The processor says the money was taken. The gift is now recorded, and the giver"
+    " will get a receipt.",
+    "not_taken": "The processor says this payment was canceled and nothing was taken. It is"
+    " now closed.",
+    "no_answer": "The processor could not answer just now. Nothing was changed. Please try"
+    " again later.",
+    "not_found": "The processor has no record of this payment. Nothing was changed. The"
+    " daily check will close it if it is never found.",
+    "still_open": "The processor says this payment is not finished yet. Nothing was changed."
+    " If it shows as failed in the processor's own site, cancel it there, then ask again.",
+    "does_not_match": "The processor shows a payment that is not exactly this gift. Nothing"
+    " was changed. Please look at it in the processor's own site.",
+    "already_settled": "This was already settled. Nothing more was changed.",
+}
+"""What the officer is told after asking the processor (``scheduler.settle.SettleOutcome``)."""
+
 GIFT_FREQUENCY: Final[dict[str, str]] = {
     "once": "One time",
     "weekly": "Every week",

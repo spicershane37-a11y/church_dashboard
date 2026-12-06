@@ -56,6 +56,7 @@ from giving.web.routes import (
     manage,
     money,
     people,
+    settle,
     signin,
     site,
 )
@@ -152,7 +153,8 @@ def create_app(services: Services, settings: Settings) -> FastAPI:
     )
     app.state.web = Web.build(services, settings)
     for router in (site.router, hooks.router, giving.router, manage.router, signin.router,
-                   church.router, money.router, people.router, alerts.router):  # fmt: skip
+                   church.router, money.router, people.router, alerts.router,
+                   settle.router):  # fmt: skip
         app.include_router(router)
     app.add_middleware(SafeEdges, fallback=plain_page)
     return app

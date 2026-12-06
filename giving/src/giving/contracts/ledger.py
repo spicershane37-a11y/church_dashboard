@@ -652,6 +652,10 @@ class LedgerApi(Protocol):
 
     def unknown_attempts_due(self, conn: Conn, *, now: datetime) -> list[AttemptRecord]: ...
 
+    def unknown_attempts(self, conn: Conn, *, limit: int = 100) -> list[AttemptRecord]:
+        """Every ``unknown`` attempt, oldest first (the officers' list to settle from)."""
+        ...
+
     # Corrections learned from the processor (decision D20).
     def record_adjustment(
         self,

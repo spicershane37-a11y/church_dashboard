@@ -235,6 +235,13 @@ RECORD_UNKNOWN_CHECK: Final = (
     " amount_cents, idempotency_key, status, checkout_ref, payment_ref, failure_code,"
     " started_at, finished_at, next_check_at, check_count, needs_person"
 )
+UNKNOWN_ATTEMPTS: Final = (
+    "select id, gift_id, attempt_no, kind, provider_account_id, amount_cents,"
+    " idempotency_key, status, checkout_ref, payment_ref, failure_code, started_at,"
+    " finished_at, next_check_at, check_count, needs_person from gift_attempts where"
+    " status = 'unknown' order by started_at, id limit %s"
+)
+
 UNKNOWN_ATTEMPTS_DUE: Final = (
     "select id, gift_id, attempt_no, kind, provider_account_id, amount_cents,"
     " idempotency_key, status, checkout_ref, payment_ref, failure_code, started_at,"

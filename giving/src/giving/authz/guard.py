@@ -151,6 +151,24 @@ class Guard:
             )
         return decision
 
+    def check(
+        self,
+        conn: Conn,
+        principal: Principal,
+        action: Action,
+        resource_kind: ResourceKind,
+        policy: ChurchPolicy,
+        *,
+        at: datetime,
+        ref: str | None = None,
+    ) -> Decision:
+        """Decide only: a refusal is logged (committed) and raised; an allowed decision is
+        returned and **nothing is written**, for a caller that writes its own entry later in
+        the transaction with the outcome (``scheduler.settle``)."""
+        tenant_id = church_of(conn)
+        resource = Resource(kind=resource_kind, tenant_id=tenant_id, ref=ref)
+        return self._decide(tenant_id, principal, action, resource, policy, at=at)
+
     def look_up_giver(
         self,
         conn: Conn,

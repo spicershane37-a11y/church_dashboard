@@ -505,6 +505,14 @@ class Ledger:
             for row in conn.execute(sql.UNKNOWN_ATTEMPTS_DUE, (now, UNKNOWN_DUE_LIMIT)).fetchall()
         ]
 
+    def unknown_attempts(self, conn: Conn, *, limit: int = 100) -> list[AttemptRecord]:
+        """Every ``unknown`` attempt, due or not, oldest first, at most ``limit``: the list
+        an officer settles from (build-notes/screens.md item 2)."""
+        return [
+            sql.attempt_record(row)
+            for row in conn.execute(sql.UNKNOWN_ATTEMPTS, (limit,)).fetchall()
+        ]
+
     # --- Adjustments and unmatched payments -------------------------------------------------
 
     def record_adjustment(
