@@ -787,8 +787,8 @@ class TotalsApi(Protocol):
         self, conn: Conn, *, year: int, policy: ChurchPolicy, zone: str, at: datetime
     ) -> int | None:
         """Publish a new snapshot of ``year`` at ``at`` if the rule above allows, counting
-        the deposits of its window; returns its ``seq`` or ``None``. Runs in the church's ``tenant_tx`` under the
-        ``LockName.TOTALS_SNAPSHOT`` lock."""
+        the deposits of its window; returns its ``seq`` or ``None``. Runs in the church's
+        ``tenant_tx`` under the ``LockName.TOTALS_SNAPSHOT`` lock."""
         ...
 
 

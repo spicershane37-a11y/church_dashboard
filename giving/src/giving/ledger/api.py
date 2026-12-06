@@ -529,9 +529,7 @@ class Ledger:
         require_aware(started_after, "started_after")
         return [
             sql.attempt_record(row)
-            for row in conn.execute(
-                sql.NEVER_CONFIRMED_ATTEMPTS, (started_after, limit)
-            ).fetchall()
+            for row in conn.execute(sql.NEVER_CONFIRMED_ATTEMPTS, (started_after, limit)).fetchall()
         ]
 
     # --- Adjustments and unmatched payments -------------------------------------------------
@@ -1035,13 +1033,15 @@ class Ledger:
                 raise NotFound("no such attempt of this gift")
             status = AttemptStatus(row[0])
             if payment is not None and to is GiftStatus.SUCCEEDED:
-                if status is AttemptStatus.REQUIRES_ACTION and row[1] == payment.payment_ref:
-                    late = status
-                elif (
+                needed_giver = (
+                    status is AttemptStatus.REQUIRES_ACTION and row[1] == payment.payment_ref
+                )
+                never_confirmed = (
                     status is AttemptStatus.NOT_SENT
                     and gift.status is GiftStatus.FAILED
                     and row[1] in {None, payment.payment_ref}
-                ):
+                )
+                if needed_giver or never_confirmed:
                     late = status
             if to is GiftStatus.SUCCEEDED and status not in _TOOK_MONEY and late is None:
                 raise Conflict(f"a {status.value} attempt did not take the money")
