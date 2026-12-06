@@ -11,6 +11,14 @@
 {% endfor %}
 </select>
 <p>To use a card or bank account that is not listed, start a new gift on the give page, then stop this one.</p>
+<label for="day">New day (optional)</label>
+<select id="day" name="day">
+<option value="">Keep the same day</option>
+{% for value, label in days %}
+<option value="{{ value }}"{% if values.get('day') == value %} selected{% endif %}>{{ label }}</option>
+{% endfor %}
+</select>
+<p>Moving the day never takes a gift twice for the same week or month. If a gift was already taken this time, the new day starts next time. The next page shows the exact date of your next gift before you agree.</p>
 {% if cover_fee %}
 <label class="choice"><input type="checkbox" name="cover_fee" value="yes"{% if values.get('cover_fee') == 'yes' %} checked{% endif %}> Add a little to help with processing costs. This is optional.</label>
 {% endif %}

@@ -708,15 +708,121 @@ def test_money_on_a_charge_never_confirmed_is_recorded_and_the_officers_told(
     assert world.outbox.alerts().count(("late_money_recorded", str(gift.id))) == 1
 
 
-def test_money_through_an_attempt_held_as_never_sent_on_an_open_gift_is_unmatched(
+def _held(world: World, gift: Gift) -> bool:
+    return bool(
+        world.one(
+            "select count(*) from stuck_items where kind = 'money_held' and subject_id = %s"
+            " and status = 'set_aside'",
+            str(gift.id),
+        )
+    )
+
+
+def _new_attempt_refused(world: World, gift: Gift) -> None:
+    """Fix-round-3 item 1: neither the ledger nor a direct insert can start another
+    attempt for the gift (the database refuses it, migration 0008)."""
+    import psycopg
+
+    from giving.contracts.ledger import AttemptKind
+    from giving.core.errors import Conflict
+    from giving.db.tx import tenant_tx
+    from tests.fixtures.factories import insert_attempt
+
+    with tenant_tx(world.pool, world.tenant_id) as conn:
+        with pytest.raises(Conflict, match="refused the attempt"):
+            world.ledger.start_attempt(
+                conn, gift.id, kind=AttemptKind.SAVED_CHARGE, at=world.clock.now()
+            )
+        assert world.ledger.money_held(conn, gift.id)
+    with (
+        pytest.raises(psycopg.errors.RaiseException, match="has already arrived"),
+        tenant_tx(world.pool, world.tenant_id) as conn,
+    ):
+        insert_attempt(conn, world.tenant_id, gift.id, world.clock)
+
+
+def test_money_through_an_attempt_held_as_never_sent_on_an_open_gift_stops_the_gift(
     world: World,
 ) -> None:
-    """Not the gift's through that attempt (the gift may still be charged by its own
-    rules): the money is recorded as an unmatched payment and the officers alerted."""
+    """Not the gift's through that attempt (it is recorded as an unmatched payment, R4), but
+    the giver has paid for that date: fix-round-3 item 1. The gift is never tried again (the
+    database refuses a new attempt), it is set aside for a person, and the officers told."""
     gift = _closed(world, never_confirmed=False)
     pay = _pay(world, gift, PaymentStatus.SUCCEEDED)
     assert world.receive(world.processor.emit("payment_intent.succeeded", pay)).outcome == "applied"
     assert world.gift_status(gift.id) == "created"
     assert world.attempt_status(gift.attempt_id) == "not_sent"
+    assert world.unmatched() == [(pay.ref, "duplicate_payment", gift.id)]
+    assert world.outbox.alerts() == [
+        ("unmatched_payment", world.one("select id::text from unmatched_payments")),
+        ("money_held", str(gift.id)),
+    ]
+    assert _held(world, gift)
+    _new_attempt_refused(world, gift)
+    # The same news again: nothing more.
+    assert world.receive(world.processor.emit("payment_intent.succeeded", pay)).outcome == (
+        "ignored")  # fmt: skip
+    assert len(world.outbox.alerts()) == 2
+
+
+def test_more_money_for_a_held_gift_is_alerted_as_unmatched_only(world: World) -> None:
+    gift = _closed(world, never_confirmed=False)
+    for _ in range(2):
+        pay = _pay(world, gift, PaymentStatus.SUCCEEDED)
+        world.receive(world.processor.emit("payment_intent.succeeded", pay))
+    assert len(world.unmatched()) == 2
+    assert [a[0] for a in world.outbox.alerts()] == [
+        "unmatched_payment", "money_held", "unmatched_payment"
+    ]  # fmt: skip
+
+
+def test_money_naming_only_our_attempt_stops_its_gift(world: World) -> None:
+    """A payment that carries our attempt's reference and no gift reference is still that
+    gift's money (fix-round-3 item 1): found through the attempt."""
+    gift = _closed(world, never_confirmed=False)
+    pay = payment_obj(
+        ref("pi"), status=PaymentStatus.SUCCEEDED, amount=5000, gift_id=None,
+        attempt_id=gift.attempt_id, created_at=world.clock.now(),
+    )  # fmt: skip
+    assert world.receive(world.processor.emit("payment_intent.succeeded", pay)).outcome == "applied"
+    assert world.unmatched() == [(pay.ref, "duplicate_payment", gift.id)]
+    assert _held(world, gift)
+    _new_attempt_refused(world, gift)
+
+
+def test_money_naming_an_attempt_we_do_not_know_claims_no_gift(world: World) -> None:
+    gift = _closed(world, never_confirmed=False)
+    for attempt in (new_gift_id(), "not-an-id"):
+        pay = payment_obj(
+            ref("pi"), status=PaymentStatus.SUCCEEDED, amount=5000, gift_id=None,
+            attempt_id=attempt, created_at=world.clock.now(),
+        )  # fmt: skip
+        world.receive(world.processor.emit("payment_intent.succeeded", pay))
+    assert [u[1:] for u in world.unmatched()] == [("unknown_reference", None)] * 2
+    assert not _held(world, gift)
+
+
+def test_money_naming_an_attempt_on_another_account_claims_no_gift(world: World) -> None:
+    gift = _closed(world, never_confirmed=False)
+    other = world.second_account()
+    pay = payment_obj(
+        ref("pi"), status=PaymentStatus.SUCCEEDED, amount=5000, gift_id=None,
+        attempt_id=gift.attempt_id, created_at=world.clock.now(),
+    )  # fmt: skip
+    delivery = world.factory.processors[other].emit("payment_intent.succeeded", pay)
+    world.receive(delivery, account_id=other)
+    assert [u[1:] for u in world.unmatched()] == [("unknown_reference", None)]
+    assert not _held(world, gift)
+
+
+def test_a_second_payment_for_a_paid_gift_is_not_held(world: World) -> None:
+    """A paid gift cannot be tried again anyway: only the unmatched payment's alert."""
+    gift = world.charged_gift(method=MethodKind.CARD, status="unknown")
+    first = _pay(world, gift, PaymentStatus.SUCCEEDED)
+    world.receive(world.processor.emit("payment_intent.succeeded", first))
+    second = _pay(world, gift, PaymentStatus.SUCCEEDED)
+    world.receive(world.processor.emit("payment_intent.succeeded", second))
+    assert world.gift_status(gift.id) == "succeeded"
     assert [u[1] for u in world.unmatched()] == ["duplicate_payment"]
-    assert [a[0] for a in world.outbox.alerts()] == ["unmatched_payment"]
+    assert "money_held" not in [a[0] for a in world.outbox.alerts()]
+    assert not _held(world, gift)

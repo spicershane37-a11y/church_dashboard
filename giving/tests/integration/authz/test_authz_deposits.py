@@ -307,6 +307,52 @@ def test_only_the_steward_sees_the_lines_with_a_reason_and_it_is_logged_first(
     ]
 
 
+def test_only_the_steward_explains_a_payment_with_a_reason_and_it_is_logged_first(
+    app_pool: Pool, clock: FakeClock
+) -> None:
+    """Fix-round-3 item 4: ``explain_payment`` is decided and logged as the lines are."""
+    tid, pid, reconcile = payout(app_pool, clock)
+    steward = church_user(tid, Role.STEWARD, code=AccessReason.FIX_FAILED_GIFT)
+    line_id = str(uuid.uuid4())
+
+    def explain(who: object, policy: ChurchPolicy = POLICY) -> PayoutId:
+        with tenant_tx(app_pool, tid) as conn:
+            return deposits(app_pool, reconcile).explain_payment(
+                conn, who, str(pid), line_id=line_id, resolution="not_a_gift",  # type: ignore[arg-type]
+                policy=policy, at=clock.now(),
+            )  # fmt: skip
+
+    assert explain(steward) == pid
+    refused = [
+        church_user(tid, Role.OFFICER, code=AccessReason.FIX_FAILED_GIFT),
+        church_user(tid, Role.BOOKKEEPER, code=AccessReason.FIX_FAILED_GIFT),
+        church_user(tid, Role.STEWARD),  # no reason
+        church_user(tid, Role.STEWARD, code=AccessReason.FIX_FAILED_GIFT, stepped_up=False),
+    ]
+    for who in refused:
+        with pytest.raises(PermissionDenied):
+            explain(who)
+    # An officer the church's policy widened with the steward's actions still cannot.
+    widened = ChurchPolicy(widen={Role.OFFICER: frozenset({*POLICY.permissions(Role.STEWARD)})})
+    with pytest.raises(PermissionDenied):
+        explain(refused[0], widened)
+    with tenant_tx(app_pool, tid) as conn:
+        rows = read_rows(conn)
+    assert (rows[0].action, rows[0].subject_kind, json.loads(rows[0].data)) == (
+        "explain_unmatched_payment",
+        "payout",
+        {"payout_id": str(pid), "line_id": line_id, "resolution": "not_a_gift"},
+    )
+    assert [reason for _, reason in refusals(rows[1:])] == [
+        "not_permitted",
+        "not_permitted",
+        "reason_required",
+        "step_up_required",
+        "not_permitted",
+    ]
+    assert reconcile.asked == []  # nothing is read here: the caller reads the line after
+
+
 def test_a_deposit_from_the_real_reconciler(real_stack: RealStack) -> None:
     church = ready_church(real_stack)
     tid, clock = church.tenant_id, real_stack.clock

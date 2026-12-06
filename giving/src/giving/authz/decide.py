@@ -95,6 +95,7 @@ IDENTITY_ACTIONS: Final[frozenset[Action]] = frozenset(
         Action.RESEND_STATEMENT,
         Action.VIEW_DEPOSIT_LINES,
         Action.EXPORT_CHURCH_DATA,
+        Action.EXPLAIN_UNMATCHED_PAYMENT,
     }
 )
 """The actions that open one giver's record, or names: the steward sees identity only on
@@ -127,6 +128,7 @@ KINDS_BY_ACTION: Final[Mapping[Action, frozenset[ResourceKind]]] = {
     Action.VIEW_DEPOSIT_LINES: frozenset({_K.DEPOSIT}),
     Action.SETTLE_UNKNOWN: frozenset({_K.GIFT}),
     Action.ACKNOWLEDGE_DEPOSIT_LINE: frozenset({_K.DEPOSIT}),
+    Action.EXPLAIN_UNMATCHED_PAYMENT: frozenset({_K.DEPOSIT}),
     Action.VIEW_ALERTS: frozenset({_K.ALERTS}),
     Action.SEND_MESSAGE: frozenset({_K.GIVER_RECORD, _K.USER}),
 }

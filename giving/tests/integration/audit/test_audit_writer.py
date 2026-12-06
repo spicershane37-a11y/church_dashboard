@@ -212,6 +212,25 @@ def test_only_a_refusal_is_logged_without_the_reason_its_action_needs(
         assert count(conn) == 1
 
 
+def test_the_stewards_explanation_of_a_payment_is_logged_only_with_its_reason(
+    app_pool: Pool, clock: FakeClock
+) -> None:
+    """Fix-round-3 item 4: ``explain_unmatched_payment`` is a reason-only action, so even
+    its own entry is refused without the reason."""
+    church = make_church(app_pool, clock)
+    no_reason = church_user(church.tenant_id, Role.STEWARD)
+    writer = AuditWriter(seal=FakeSeal())
+    data = {"payout_id": "p-1", "line_id": "l-1", "resolution": "not_a_gift"}
+    with tenant_tx(app_pool, church.tenant_id) as conn:
+        with pytest.raises(InvalidInput, match="only with the reason"):
+            writer(
+                conn, actor=no_reason, action="explain_unmatched_payment",
+                subject=SubjectRef(kind="payout", id="p-1"), data=data,
+                occurred_at=clock.now(), vault=VAULT,
+            )  # fmt: skip
+        assert count(conn) == 0
+
+
 def _refused(
     app_pool: Pool, clock: FakeClock, actor: Principal | None = None, **change: Any
 ) -> None:

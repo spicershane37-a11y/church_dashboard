@@ -122,6 +122,48 @@ def next_due_date(
     return _month_days(year, month, days)[0]
 
 
+def next_period_starts(cadence: Cadence, charged: date) -> date:
+    """The first day a charge may fall on after a charge due on ``charged``, when a giver
+    moves the gift's day (fix-round-3 item 2): never two charges in one giving period.
+    Monthly and twice a month: the 1st of the next calendar month (a twice-monthly gift moved
+    may skip its other date that month: never two charges too close). Weekly and every two
+    weeks: one full period after ``charged`` (7 or 14 days)."""
+    step = _STEP_DAYS.get(cadence)
+    if step is not None:
+        return charged + timedelta(days=step)
+    year, month = _next_month(charged.year, charged.month)
+    return date(year, month, 1)
+
+
+def first_on_rule(
+    cadence: Cadence,
+    *,
+    anchor_weekday: int | None,
+    anchor_day_1: int | None,
+    anchor_day_2: int | None,
+    on_or_after: date,
+) -> date:
+    """The first day on or after ``on_or_after`` that the rule falls on: the anchor weekday
+    for weekly and every two weeks (the first date then sets the two-week rhythm), the
+    anchor day (or days) of the month otherwise, moved to a short month's last day. This is
+    the start date of a schedule whose days change (fix-round-3 item 2)."""
+    step = _STEP_DAYS.get(cadence)
+    if step is not None:
+        if anchor_weekday is None or not 1 <= anchor_weekday <= 7:
+            raise InvalidInput("a weekly or biweekly schedule's anchor is a weekday")
+        ahead = (anchor_weekday - on_or_after.isoweekday()) % 7
+        return on_or_after + timedelta(days=ahead)
+    after = on_or_after - timedelta(days=1)
+    return next_due_date(
+        cadence,
+        start_date=after,
+        anchor_weekday=None,
+        anchor_day_1=anchor_day_1,
+        anchor_day_2=anchor_day_2,
+        after=after,
+    )
+
+
 def due_dates(
     cadence: Cadence,
     *,

@@ -323,6 +323,25 @@ class SchedulerApi(Protocol):
         Queues ``schedule_changed``."""
         ...
 
+    def next_date_for_change(
+        self,
+        conn: Conn,
+        schedule_id: ScheduleId,
+        *,
+        cadence: Cadence,
+        anchor_weekday: int | None = None,
+        anchor_day_1: int | None = None,
+        anchor_day_2: int | None = None,
+    ) -> date:
+        """The first due date the schedule would have with these days (fix-round-3 item 2):
+        shown to the giver before they confirm, and the only ``start_date`` a
+        ``ScheduleChange`` with new days may carry (``change_schedule`` refuses any other with
+        ``Conflict``). Never two charges in one giving period: after the last gift that took,
+        may take or may have taken money, the first day of the next period (monthly and twice
+        a month, the next calendar month; weekly and every two weeks, one full period after
+        that due date), never before today, never on a date that already has a gift."""
+        ...
+
     def record_failure(
         self,
         conn: Conn,

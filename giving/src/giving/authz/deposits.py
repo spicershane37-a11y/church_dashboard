@@ -89,7 +89,6 @@ from giving.contracts.authz import (
     require_decision_for,
 )
 from giving.contracts.provider import PayoutLineCategory
-from giving.core.clock import zone as clock_zone
 from giving.core.errors import NotFound
 from giving.core.ids import FundId, GiverId, PayoutId, TenantId
 from giving.core.money import SignedCents
@@ -380,8 +379,9 @@ _COUNTED = (
     " join totals_snapshots s on s.id = t.snapshot_id"
 )
 _PAID_IN = (
-    "select payout_id, category, gift_id::text, adjustment_id::text from payout_lines"
-    " where gift_id is not null or adjustment_id is not null"
+    "select l.payout_id, l.category, l.gift_id::text, l.adjustment_id::text, p.arrival_date"
+    " from payout_lines l join payouts p on p.id = l.payout_id"
+    " where l.gift_id is not null or l.adjustment_id is not null"
 )
 _DECIDED = "select payout_id, split from deposit_splits"
 _DECIDE = (
@@ -400,25 +400,25 @@ _PAYOUT = "select arrival_date, amount_cents, reconcile_status from payouts wher
 def read_entries(conn: Conn, zone: str) -> tuple[list[Entry], dict[str, str]]:
     """Every ledger entry with its cell; and, for each, the gift or adjustment it is (so a
     payout line can find it: ``g:<gift>`` for a gift's success, ``a:<adjustment>``). An
-    entry's cell is the totals snapshot that counted the payout holding it, for the year it
-    was recorded in (``totals_payouts``, fix-round-2 C1), and its month; ``None`` while no
+    entry's cell is the totals snapshot that counted the payout holding it
+    (``totals_payouts``, fix-round-2 C1), in the year and month **the payout is dated**
+    (fix-round-3 item 3: a deposit's money is counted in its own month); ``None`` while no
     published snapshot counted it (not paid out, or not yet published)."""
     counted = {(PayoutId(p), int(year)): int(seq) for p, year, seq in conn.execute(_COUNTED)}
-    paid_in: dict[str, PayoutId] = {}
-    for payout_id, category, gift_id, adjustment_id in conn.execute(_PAID_IN):
+    paid_in: dict[str, tuple[PayoutId, date]] = {}
+    for payout_id, category, gift_id, adjustment_id, arrival in conn.execute(_PAID_IN):
         if _C(category) is _C.CHARGE and gift_id is not None:
-            paid_in[f"g:{gift_id}"] = PayoutId(payout_id)
+            paid_in[f"g:{gift_id}"] = (PayoutId(payout_id), arrival)
         elif adjustment_id is not None:
-            paid_in[f"a:{adjustment_id}"] = PayoutId(payout_id)
-    local = clock_zone(zone)
+            paid_in[f"a:{adjustment_id}"] = (PayoutId(payout_id), arrival)
+    del zone  # a deposit's date is a calendar date
     entries: list[Entry] = []
     owners: dict[str, str] = {}
-    for key, giver, fund, at, correction, owner in conn.execute(_ENTRIES):
-        when = at.astimezone(local)
+    for key, giver, fund, _, correction, owner in conn.execute(_ENTRIES):
         mine = ("a:" if correction else "g:") + str(owner)
-        payout = paid_in.get(mine)
-        seq = None if payout is None else counted.get((payout, when.year))
-        cell = None if seq is None else (when.year, seq, when.month)
+        found = paid_in.get(mine)
+        seq = None if found is None else counted.get((found[0], found[1].year))
+        cell = None if seq is None or found is None else (found[1].year, seq, found[1].month)
         entries.append(Entry(str(key), GiverId(giver), FundId(fund), cell, bool(correction)))
         # A gift succeeds once (contracts.ledger.GIFT_TRANSITIONS: nothing leaves succeeded).
         owners[mine] = str(key)
@@ -615,6 +615,39 @@ class Deposits:
             at=at,
         )
         return self._reconcile.deposit_lines(conn, payout)
+
+    def explain_payment(
+        self,
+        conn: Conn,
+        principal: Principal,
+        payout_id: str,
+        *,
+        line_id: str,
+        resolution: str,
+        policy: ChurchPolicy,
+        at: datetime,
+    ) -> PayoutId:
+        """``contracts.authz.DepositsApi.explain_payment`` (fix-round-3 item 4): the
+        steward's alone, as the lines are; officers and the bookkeeper see only that the
+        deposit has something to explain."""
+        tenant_id = church_of(conn)
+        payout = _payout_id(payout_id)
+        action = Action.EXPLAIN_UNMATCHED_PAYMENT
+        resource = Resource(kind=ResourceKind.DEPOSIT, tenant_id=tenant_id, ref=str(payout))
+        decision = self._decide(tenant_id, principal, action, resource, policy, at)
+        if decision.redact & _LINE_FIELDS:
+            refusal = Decision(effect=Effect.DENY, deny_reason=DenyReason.NOT_PERMITTED)
+            self._log.refused(tenant_id, principal, action, resource, refusal, at=at)
+            raise_for(refusal)
+        self._log.write(
+            tenant_id,
+            actor=principal,
+            action=action,
+            subject=SubjectRef(kind="payout", id=str(payout)),
+            data={"payout_id": str(payout), "line_id": line_id, "resolution": resolution},
+            at=at,
+        )
+        return payout
 
 
 def split_view(

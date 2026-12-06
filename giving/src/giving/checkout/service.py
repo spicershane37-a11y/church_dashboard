@@ -41,9 +41,10 @@ from __future__ import annotations
 import hashlib
 import logging
 import re
+from calendar import monthrange
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import date, datetime
 from functools import partial
 from typing import TYPE_CHECKING, Final, Protocol
 from uuid import UUID
@@ -74,6 +75,7 @@ from giving.contracts.ledger import (
     AttemptKind,
     AttemptOutcome,
     AttemptStatus,
+    Cadence,
     FundStatus,
     GiftStatus,
     GiverStatus,
@@ -97,7 +99,7 @@ from giving.contracts.provider import (
 from giving.contracts.reasons import GiftEventReason, UnmatchedReason
 from giving.contracts.scheduler import NewSchedule
 from giving.contracts.settings import fee_cover_cents, fee_rate_for
-from giving.contracts.stuck import HELD_ATTEMPT_CODE, StuckKind
+from giving.contracts.stuck import HELD_ATTEMPT_CODE, MONEY_HELD_CODE, StuckKind
 from giving.core.clock import local_date
 from giving.core.errors import ConfigError, Conflict, GivingError, InvalidInput, NotFound
 from giving.core.ids import AttemptId, GiftId, ScheduleId, parse_id
@@ -1337,9 +1339,8 @@ class CheckoutService:
             ):
                 raise InvalidInput("new dates need a start date from today, within a year")
             start = change.start_date
-            rule = schedule_anchors(cadence, start)
-            anchors = (rule.weekday, rule.day_1, rule.day_2)
-            if (change.anchor_weekday, change.anchor_day_1, change.anchor_day_2) != anchors:
+            anchors = (change.anchor_weekday, change.anchor_day_1, change.anchor_day_2)
+            if not _anchors_fit(cadence, start, anchors):
                 raise InvalidInput("the new dates are not the days the start date gives")
             if cadence not in settings.features.cadences:
                 raise InvalidInput("the church does not offer that repeating gift")
@@ -1475,7 +1476,21 @@ class CheckoutService:
         if unmatched_id is None:
             return False
         self._alert(conn, AlertCode.UNMATCHED_PAYMENT, str(unmatched_id), at)
+        self._hold_gift(conn, gift.id, at)
         return True
+
+    def _hold_gift(self, conn: Conn, gift_id: GiftId, at: datetime) -> None:
+        """Fix-round-3 item 1 (R3): the gift this money names is never tried again (the
+        ledger and the database refuse a new attempt); one that could still have been tried
+        is set aside for a person at once and the officers told."""
+        gift = self._ledger.get_gift(conn, gift_id)
+        if gift.status in {GiftStatus.SUCCEEDED, GiftStatus.CANCELLED}:
+            return
+        if self._stuck.set_aside_now(
+            conn, kind=StuckKind.MONEY_HELD, subject_id=str(gift_id),
+            error_code=MONEY_HELD_CODE, at=at,
+        ):  # fmt: skip
+            self._alert(conn, AlertCode.MONEY_HELD, str(gift_id), at)
 
     def _alert(self, conn: Conn, code: AlertCode, subject_id: str, at: datetime) -> None:
         day = local_date(at, self._tenancy.get_settings(conn).time_zone)
@@ -1604,6 +1619,29 @@ def _schedule_outcome(status: ScheduleStatus) -> ReturnOutcome:
     if status is ScheduleStatus.CANCELLED:
         return ReturnOutcome.NOTHING_TO_DO
     return ReturnOutcome.COMPLETED
+
+
+def _anchors_fit(
+    cadence: Cadence, start: date, anchors: tuple[int | None, int | None, int | None]
+) -> bool:
+    """Whether new days fit a start date (a giver's change of days). The days the start date
+    gives (``schedule_anchors``) always fit; a day of the month past a short month's end also
+    fits a start on that month's last day (the 31st, starting on 28 February; the 16th and
+    31st, likewise), as the scheduler's calendar counts it (fix-round-3 item 2)."""
+    rule = schedule_anchors(cadence, start)
+    if anchors == (rule.weekday, rule.day_1, rule.day_2):
+        return True
+    weekday, day_1, day_2 = anchors
+    if weekday is not None or day_1 is None:
+        return False
+    if cadence is Cadence.MONTHLY and day_2 is None:
+        late = day_1
+    elif cadence is Cadence.SEMIMONTHLY and day_2 == day_1 + 15:
+        late = day_2
+    else:
+        return False
+    last = monthrange(start.year, start.month)[1]
+    return start.day == last < late <= 31
 
 
 def _check_shown(text: str, shown_text_sha256: bytes | None) -> None:

@@ -263,6 +263,12 @@ class Ledger:
             raise NotFound("no such attempt")
         return sql.attempt_record(row)
 
+    def money_held(self, conn: Conn, gift_id: GiftId) -> bool:
+        """Whether a payment naming this gift, or a gift of its schedule and due date, was
+        recorded as an unmatched payment: the gift is never tried again (fix-round-3 item
+        1; migration 0008 refuses a new attempt too)."""
+        return conn.execute(sql.MONEY_HELD_FOR_GIFT, (gift_id,)).fetchone() is not None
+
     def latest_attempt(
         self, conn: Conn, gift_id: GiftId, *, kind: AttemptKind | None = None
     ) -> AttemptRecord | None:
@@ -390,8 +396,10 @@ class Ledger:
         idempotency key, its amount (the gift's total) and its account come from the gift.
         ``Conflict`` while another attempt of the gift is open, once the gift cannot take
         money, or once an earlier attempt took it or carries a payment that still might
-        (review ledger M2): never a second key after money may have moved. The gift's row
-        lock keeps two starters apart."""
+        (review ledger M2): never a second key after money may have moved; or once money
+        naming the gift was recorded as unmatched (``money_held``; fix-round-3 item 1: the
+        database refuses that attempt, migration 0008). The gift's row lock keeps two
+        starters apart."""
         require_aware(at, "at")
         gift = self._lock_gift(conn, gift_id)
         if gift.status not in {GiftStatus.CREATED, GiftStatus.PENDING, GiftStatus.FAILED}:
@@ -835,17 +843,18 @@ class Ledger:
     def paid_breakdown(
         self, conn: Conn, *, year: int, zone: str, payout_ids: Sequence[PayoutId]
     ) -> Mapping[PayoutId, Sequence[BreakdownCell]]:
-        """``contracts.ledger.LedgerApi.paid_breakdown`` (fix-round-2 C1): the breakdown of
-        the money each payout holds, from its charge and correction lines."""
+        """``contracts.ledger.LedgerApi.paid_breakdown`` (fix-round-2 C1; fix-round-3 item
+        3): the breakdown of the money each payout holds, from its charge and correction
+        lines, all of it in the month its deposit is dated (its arrival date). ``zone`` is
+        not needed: an arrival date is already a calendar date."""
         _require_year(year)
-        local = clock_zone(zone)
+        del zone
         rows = conn.execute(
             sql.PAID_BREAKDOWN,
             {
                 "payouts": [str(p) for p in payout_ids],
-                "year_start": datetime(year, 1, 1, tzinfo=local),
-                "year_end": datetime(year + 1, 1, 1, tzinfo=local),
-                "zone": zone,
+                "year_start": date(year, 1, 1),
+                "year_end": date(year + 1, 1, 1),
             },
         ).fetchall()
         cells: dict[PayoutId, dict[tuple[FundId, int], tuple[int, set[GiverId]]]] = {}

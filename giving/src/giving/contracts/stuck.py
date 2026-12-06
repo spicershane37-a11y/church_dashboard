@@ -46,6 +46,10 @@ class StuckKind(StrEnum):
     HELD_ATTEMPT = "held_attempt"  # an attempt kept blocking because its failed payment could
     #                                not be shown canceled (its id; migration 0005): set aside
     #                                at once, resolved by the self-check once it is final
+    MONEY_HELD = "money_held"  # a gift money arrived for that could not be taken as it (an
+    #                            unmatched payment naming it): set aside at once, never tried
+    #                            again (fix-round-3 item 1, migration 0008); resolved when the
+    #                            steward explains the payment
 
 
 HELD_ATTEMPT_CODE: Final = "cancel_not_confirmed"
@@ -55,6 +59,10 @@ canceled at the processor, so it may still take the money."""
 HELD_RETRIED_CODE: Final = "cancel_retried"
 """The error code of a ``HELD_ATTEMPT`` item the daily retry asked about and could not
 release yet (``WebhookService.settle_held``; follow-ups note, item 4)."""
+
+MONEY_HELD_CODE: Final = "money_arrived"
+"""The error code of a ``MONEY_HELD`` item: money naming the gift arrived and was recorded
+as an unmatched payment; nothing more is tried for that gift or due date."""
 
 HELD_RETRY_EVERY: Final = timedelta(days=1)
 """How often the retry asks again about a held payment it could not release. One newly held

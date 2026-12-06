@@ -628,6 +628,12 @@ The log of who looked at what cannot be edited, and the church's officers get a 
 > totals screen later. What can still be worked out is listed in
 > `giving/docs/build-notes/fix-round-2.md` (for example, a deposit that holds the end of one month and the
 > start of the next).
+>
+> **Note, 2026-12-06 (build, fix round 3).** A month's total now means **the money that reached the bank in
+> deposits dated in that month**: all of a deposit's money is counted in the month (and year) the deposit is
+> dated, never split across two months. A gift made on 31 December and deposited on 3 January is in January's
+> total of the next year. This closes the month-end case above. A giver's own year-end statement is still by
+> the date of each gift (the tax rules need that). See `giving/docs/build-notes/fix-round-3.md`.
 
 **A hole to know about:** the Stripe dashboard shows names and amounts to nearly every kind of user, including
 "View only". The blind design holds only if very few people have a Stripe login. Refunds and disputes need

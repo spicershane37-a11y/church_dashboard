@@ -15,7 +15,7 @@ from datetime import date, datetime
 from typing import TYPE_CHECKING, Final, Protocol
 
 from giving.contracts.provider import PayoutLineCategory
-from giving.core.ids import FundId, GiverId, PayoutId, PayoutLineId
+from giving.core.ids import FundId, GiftId, GiverId, PayoutId, PayoutLineId
 from giving.core.money import SignedCents
 
 if TYPE_CHECKING:
@@ -80,6 +80,16 @@ class LineToExplain:
     payout_id: PayoutId
     category: PayoutLineCategory
     net_cents: SignedCents
+
+
+@dataclass(frozen=True, slots=True)
+class UnmatchedLine:
+    """A deposit line holding a payment no gift's, waiting for the steward
+    (``ReconcileApi.unmatched_line``): the processor's payment reference and the gift the
+    payment named, if any (its money is held for a person, fix-round-3 item 1)."""
+
+    payment_ref: str
+    claimed_gift_id: GiftId | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -197,6 +207,21 @@ class ReconcileApi(Protocol):
 
     def signoffs(self, conn: Conn) -> list[MonthSignoff]:
         """Every month sign-off of the church, oldest month first (the church export)."""
+        ...
+
+    def unmatched_line(
+        self, conn: Conn, payout_id: PayoutId, line_id: PayoutLineId
+    ) -> UnmatchedLine:
+        """The steward is about to explain one payment no gift's (fix-round-3 item 4): the
+        charge line ``line_id`` of ``payout_id`` whose payment is an open unmatched payment.
+        ``NotFound`` for any other line (another payout's, a gift's, one explained already);
+        ``Conflict`` while the payout's stored verdict is not what its rows show (pull it
+        again first). Reads only; ``recheck_payout`` after the ledger records the decision."""
+        ...
+
+    def recheck_payout(self, conn: Conn, payout_id: PayoutId, *, at: datetime) -> None:
+        """Work the payout's verdict out again from the rows and store it (after an
+        unmatched payment on it was explained): ``matched`` once every line is."""
         ...
 
     def lines_to_explain(self, conn: Conn) -> list[LineToExplain]:

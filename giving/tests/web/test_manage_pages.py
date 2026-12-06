@@ -6,7 +6,7 @@ permission shown first and stored as shown); another giver's records are "not fo
 from __future__ import annotations
 
 import re
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 
 import pytest
 
@@ -148,6 +148,97 @@ def test_a_change_that_is_not_right_is_asked_again(
     page = site.post(f"{site.base}/manage/schedules/{schedule_id}/change/review", values)
     assert page.status_code == 400
     assert words in page.text
+
+
+def _review_day(site: Site, schedule_id: str, day: str) -> tuple[dict[str, str], str]:
+    form = site.client.get(f"{site.base}/manage/schedules/{schedule_id}/change")
+    assert "Keep the same day" in form.text
+    method = re.search(r'<option value="([0-9a-f-]+)"', form.text)
+    assert method is not None
+    values = {"amount": "50.00", "method": method.group(1), "cover_fee": "", "day": day}
+    review = site.post(f"{site.base}/manage/schedules/{schedule_id}/change/review", values)
+    return values, review.text
+
+
+def test_moving_the_day_shows_the_exact_next_date_first(site: Site) -> None:
+    """Fix-round-3 item 2: the first gift was taken today (1 December); moving to the 15th
+    starts in January, and the review page and the permission both say so."""
+    schedule_id = monthly_gift(site)
+    site.sign_in_giver()
+    values, review = _review_day(site, schedule_id, "15")
+    assert "your next gift will be taken on January 15, 2027" in review
+    assert "every month on the 15th, starting January 15, 2027" in review
+    shown = re.search(r'name="shown" value="([0-9a-f]+)"', review)
+    assert shown is not None
+    assert 'name="day" value="15"' in review  # carried to the confirm step
+    done = site.post(
+        f"{site.base}/manage/schedules/{schedule_id}/change/confirm",
+        {**values, "shown": shown.group(1)},
+    )
+    assert done.status_code == 303
+    rows = site.rows(
+        "select anchor_day_1, start_date::text, next_due_date::text from schedules where id = %s",
+        schedule_id,
+    )
+    assert rows == [(15, "2027-01-15", "2027-01-15")]
+
+
+def test_a_day_whose_date_moved_since_it_was_shown_is_reviewed_again(site: Site) -> None:
+    """The permission names the first date: one shown before a charge moved it is refused,
+    and the review shows the new date."""
+    schedule_id = monthly_gift(site)
+    site.sign_in_giver()
+    values, review = _review_day(site, schedule_id, "15")
+    shown = re.search(r'name="shown" value="([0-9a-f]+)"', review)
+    assert shown is not None
+    site.later(timedelta(days=31))  # 1 January: the old day's gift is charged
+    report = site.stack.scheduler.run(site.church.tenant_id, run_date=date(2027, 1, 1))
+    assert report.outcome.value == "completed"
+    site.sign_in_giver()
+    page = site.post(
+        f"{site.base}/manage/schedules/{schedule_id}/change/confirm",
+        {**values, "shown": shown.group(1)},
+    )
+    assert page.status_code == 200
+    assert REVIEW_AGAIN in page.text
+    assert "your next gift will be taken on February 15, 2027" in page.text
+    assert site.rows("select anchor_day_1 from schedules where id = %s", schedule_id) == [(1,)]
+
+
+@pytest.mark.parametrize("day", ["0", "32", "monday", "1.5"])
+def test_a_day_not_in_the_list_is_asked_again(site: Site, day: str) -> None:
+    schedule_id = monthly_gift(site)
+    site.sign_in_giver()
+    _, review = _review_day(site, schedule_id, day)
+    assert "Please choose a day from the list." in review
+
+
+@pytest.mark.parametrize(
+    ("frequency", "day", "labels"),
+    [
+        ("weekly", "5", ("Friday", "Monday")),
+        ("biweekly", "4", ("Thursday", "Sunday")),
+        ("semimonthly", "5", ("The 5th and the 20th", "The 16th and the 31st")),
+    ],
+)
+def test_each_cadence_offers_its_own_days(
+    site: Site, frequency: str, day: str, labels: tuple[str, ...]
+) -> None:
+    answer = site.give(1, frequency=frequency)
+    ref = re.search(r"(cs_[A-Za-z0-9_]+)", answer.headers["location"])
+    assert ref is not None
+    fake = site.stack.fakes.get(site.church.tenant_id, site.church.account_id)
+    fake.complete_checkout(ref.group(1), method_kind=MethodKind.CARD)
+    ((gift_id, schedule_id),) = site.rows(
+        "select id, schedule_id::text from gifts where checkout_ref = %s", ref.group(1)
+    )
+    site.client.get(f"{site.base}/give/return/{gift_id}")
+    site.sign_in_giver()
+    form = site.client.get(f"{site.base}/manage/schedules/{schedule_id}/change")
+    for label in labels:
+        assert label in form.text
+    _, review = _review_day(site, schedule_id, day)
+    assert "your next gift will be taken on" in review
 
 
 def test_another_givers_repeating_gift_is_not_found(site: Site) -> None:

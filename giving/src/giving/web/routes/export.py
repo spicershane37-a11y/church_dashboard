@@ -8,8 +8,9 @@ needs a reason and a fresh code. What the download holds follows the decision ``
 makes, never a choice of this page:
 
 * **every holder** (officers, if the church allows them): ``church.csv`` (the church's own
-  details), ``funds.csv``, ``totals.csv`` (exactly the published snapshots, hidden cells with
-  no figure), ``deposits.csv`` (each bank deposit's date, amount and states),
+  details), ``funds.csv``, ``totals.csv`` (exactly the published snapshots, by the month
+  the money was deposited; hidden cells with no figure), ``deposits.csv`` (each bank
+  deposit's date, amount and states),
   ``deposit_funds.csv`` (the split by fund of each deposit **only where the hiding rule
   shows it**: ``Deposits.export_rows``, the deposit screen's own figures) and
   ``signoffs.csv`` (each month's sign-offs: who and when). No giver, no one person's gift;
@@ -113,7 +114,8 @@ def _files(
             ("fund_id", "name", "status"), [(f.id, f.name, f.status.value) for f in funds]
         ),
         "totals.csv": csv_text(
-            ("year", "quarter", "month", "fund_id", "net_cents", "hidden"),
+            # By the month the money was deposited (fix-round-3 item 3).
+            ("deposit_year", "deposit_quarter", "deposit_month", "fund_id", "net_cents", "hidden"),
             [
                 (year, c.period.quarter, c.period.month, c.fund_id, c.net_cents, c.hidden)
                 for year, c in services.totals.export_cells(conn, decision=decision)

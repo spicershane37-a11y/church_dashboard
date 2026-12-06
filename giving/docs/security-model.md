@@ -36,6 +36,15 @@ count belongs to. Per-column statistics, which could show values, are hidden fro
   and every look is recorded in a log that the program cannot change or delete.
 - Blind does not mean the records do not exist: the church must be able to answer a giver,
   the IRS, an auditor or a court.
+- Totals count money that has reached the church's bank, each month by the deposits dated
+  in it. A bank deposit's amount is on the church's bank statement anyway, so a deposit
+  holding one gift tells that gift's amount (less the fee). This is inherent and accepted.
+- A deposit that also holds a payment that is no gift (for example a giver who paid twice)
+  is counted in no total until the steward explains that payment. Only the steward can, with
+  a reason, and it is recorded; officers see only that the deposit has something to explain.
+  Once it is explained, the deposit's gifts are counted, and the bank amount less those
+  gifts tells the size of the extra payment (less the fee). Accepted by the lead (build
+  notes, fix round 3, item 4).
 - **The Stripe dashboard is a hole in "blind":** anyone with a login to the church's Stripe
   account can see every giver and amount. Churches should keep very few Stripe logins.
 
@@ -55,6 +64,45 @@ count belongs to. Per-column statistics, which could show values, are hidden fro
 - Reasons ("why did the steward look?"): a code from a fixed list; anything a person typed
   is sealed. The record of who did what holds ids and codes, never names or sentences.
 - A stolen copy of the database should show no usable keys and no names.
+
+## Sign-in links (for the outside reviewer)
+
+**What is built.** A giver signs in with a link we email; a church user needs the link and
+an authenticator code, always. The link's token is 32 random bytes; we store only its hash.
+It works once and for 15 minutes. Opening the link does nothing by itself: the page it opens
+shows a button, and only pressing that button (a form posted to us, with the token in the
+form) signs the person in. So a mail scanner or a link preview that fetches the address does
+not use the link up and does not sign anyone in. Asking for a link does the same work
+whether or not the email is known, and links are limited per email and per network address.
+
+**Why the token is still in the address.** Taking it out of the address entirely needs either
+a part after `#` read by a script (our pages run no script: the content policy forbids it) or
+a short code the person types (a different sign-in design). The lead decided to keep the
+link as it is (fix round 3, item 5). What keeps the address from spreading:
+
+- the program never writes the address of a request to its logs: our own request line names
+  only the route's pattern, and the program **refuses to start** if the web server's access
+  log would still write (`giving.web.serve`, `create_app`; build notes fix round 2, D4);
+- every page is sent with `Referrer-Policy: no-referrer`, so the browser does not pass the
+  address on to any other site, and with `Cache-Control: no-store`, so it is not kept in a
+  shared cache;
+- the token works once and for 15 minutes, and only through the posted form.
+
+**What remains (residual risk, accepted).** The address, with the token, can still be seen:
+
+- in the person's own email and browser history, on their device;
+- by anything between the person and us that records full addresses: a proxy or load
+  balancer **in front of** the program with its own access log turned on (`run.md` warns the
+  person who installs it to turn that off), or a company or school network that inspects
+  encrypted traffic;
+- by a mail service or security scanner that follows links: it sees the page with the button,
+  and could press it only by posting the form, which ordinary scanners do not do.
+
+Someone who obtains an unused link within its 15 minutes can sign in as that giver (a giver
+needs nothing else), and can then see that giver's own gifts and change or stop their
+repeating gifts. They cannot see anyone else's giving. A church user's link alone is not
+enough: their authenticator code is also needed. A typed code instead of a link would close
+the address paths above; it is a change of design, flagged for a later decision.
 
 ## What the operator can and cannot see
 

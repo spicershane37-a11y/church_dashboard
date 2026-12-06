@@ -368,15 +368,22 @@ def test_new_dates_start_from_the_new_start_date(world: World) -> None:
     sid = world.schedule(start=D, giver=giver, cadence=Cadence.WEEKLY)
     world.run()
     auth = world.authorize(giver[0], giver[1], sid)
-    start = date(2026, 12, 15)
-    _change(world, sid, payment_method_id=giver[1], authorization_id=auth,
-            amount_cents=Cents(5000), cadence=Cadence.SEMIMONTHLY, start_date=start,
-            anchor_day_1=15, anchor_day_2=31)  # fmt: skip
+    values = {"payment_method_id": giver[1], "authorization_id": auth,
+              "amount_cents": Cents(5000), "cadence": Cadence.SEMIMONTHLY,
+              "anchor_day_1": 15, "anchor_day_2": 31}  # fmt: skip
+    # Fix-round-3 item 2: after a charge on 1 December, a twice-monthly gift's new days start
+    # in the next calendar month, never on 15 December (two charges too close).
+    with pytest.raises(Conflict, match="has moved"):
+        _change(world, sid, start_date=date(2026, 12, 15), **values)
+    start = date(2027, 1, 15)
+    _change(world, sid, start_date=start, **values)
     assert _next(world, sid) == start
-    for day in (start, date(2026, 12, 31), date(2027, 1, 15)):
+    for day in (date(2026, 12, 15), start, date(2027, 1, 31), date(2027, 2, 15)):
         world.go_to(day)
         world.run()
-    assert [g[0] for g in world.gifts(sid)] == [D, start, date(2026, 12, 31), date(2027, 1, 15)]
+    assert [g[0] for g in world.gifts(sid)] == [
+        D, start, date(2027, 1, 31), date(2027, 2, 15)
+    ]  # fmt: skip
 
 
 def test_a_change_cancels_a_retry_under_the_old_terms(world: World) -> None:

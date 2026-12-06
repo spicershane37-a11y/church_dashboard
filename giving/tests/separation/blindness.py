@@ -66,6 +66,7 @@ CHANGE_POSTS: frozenset[str] = frozenset(
         "/c/{slug}/church/funds",
         "/c/{slug}/church/funds/{fund}/archive",
         "/c/{slug}/church/explain/{what}/{item}",
+        "/c/{slug}/church/deposits/{payout}/lines/{line}/explain",
         "/c/{slug}/church/sign-off",
         "/c/{slug}/church/rate/{step}",
         "/c/{slug}/church/people",

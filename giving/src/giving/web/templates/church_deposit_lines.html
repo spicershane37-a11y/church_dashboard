@@ -10,5 +10,20 @@
 {% endfor %}
 </tbody>
 </table>
+{% for line in lines if line.category.value == "charge" and line.fund_id is none %}
+<h2>A payment that is no gift's ({{ line.gross_cents | money }})</h2>
+<p>The processor took this money, but our records hold it as no gift: for example a giver who paid twice. Refund it in the processor's site if it should not have been taken, then say here what happened. This is written in the church's record with your reason.</p>
+<form method="post" action="{{ base }}/church/deposits/{{ payout }}/lines/{{ line.line_id }}/explain">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<label for="resolution-{{ line.line_id }}">What happened</label>
+<select id="resolution-{{ line.line_id }}" name="resolution" required>
+{% for value, label in resolutions %}
+<option value="{{ value }}">{{ label }}</option>
+{% endfor %}
+</select>
+{% include "reason.html" %}
+<button type="submit">Record what happened</button>
+</form>
+{% endfor %}
 <p><a href="{{ base }}/church/deposits">Back</a></p>
 {% endblock %}

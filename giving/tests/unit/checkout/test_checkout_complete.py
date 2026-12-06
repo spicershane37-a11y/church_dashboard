@@ -502,13 +502,22 @@ def assert_unmatched(world: World, gift_id: GiftId, reason: UnmatchedReason) -> 
     (found,) = world.ledger.unmatched.values()
     assert found.reason is reason
     assert found.claimed_gift_id == gift_id
-    (alert,) = world.outbox.of(TemplateKind.OFFICER_ALERT)
+    alert, *held = world.outbox.of(TemplateKind.OFFICER_ALERT)
     assert alert.params == {
         "alert": AlertCode.UNMATCHED_PAYMENT.value,
         "subject_id": str(found.id),  # the unmatched payment, as P07 does (contract-gaps 17)
         "day": "2026-12-01",
     }
     assert alert.recipient.kind is RecipientKind.OFFICERS  # type: ignore[attr-defined]
+    # Fix-round-3 item 1: a gift that could still be tried is held for a person, once.
+    open_gift = world.ledger.gifts[gift_id].status not in {
+        GiftStatus.SUCCEEDED, GiftStatus.CANCELLED
+    }  # fmt: skip
+    assert [a.params["alert"] for a in held] == ([AlertCode.MONEY_HELD.value] if open_gift else [])
+    assert [h.params["subject_id"] for h in held] == ([str(gift_id)] if open_gift else [])
+    assert world.stuck.is_set_aside(
+        world.conn, kind=StuckKind.MONEY_HELD, subject_id=str(gift_id)
+    ) is open_gift  # fmt: skip
 
 
 def test_a_second_payment_for_a_paid_gift_is_unmatched_and_alerted(world: World) -> None:
@@ -587,6 +596,20 @@ def test_a_payment_that_does_not_fit_the_gift_never_changes_it(
     assert world.ledger.attempts_of(gift_id)[0].status is AttemptStatus.STARTED
     assert_unmatched(world, gift_id, reason)
     assert world.outbox.of(TemplateKind.GIFT_RECEIPT) == []
+
+
+def test_a_gift_already_held_is_not_alerted_again(world: World) -> None:
+    """Fix-round-3 item 1: the gift is set aside once; more money for it is alerted as an
+    unmatched payment only."""
+    gift_id = start_one_time(world)
+    world.stuck.set_aside_now(
+        world.conn, kind=StuckKind.MONEY_HELD, subject_id=str(gift_id),
+        error_code="money_arrived", at=EPOCH,
+    )  # fmt: skip
+    world.provider.pay(page(world), amount=4999)  # type: ignore[arg-type]
+    complete(world)
+    alerts = [a.params["alert"] for a in world.outbox.of(TemplateKind.OFFICER_ALERT)]
+    assert alerts == [AlertCode.UNMATCHED_PAYMENT.value]
 
 
 def test_a_payment_of_another_method_kind_is_unmatched_not_dropped(world: World) -> None:

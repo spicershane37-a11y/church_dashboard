@@ -30,8 +30,9 @@ from fastapi.responses import Response
 from giving.authz import with_reason
 from giving.contracts.audit import SubjectRef
 from giving.contracts.authz import Action, ResourceKind
-from giving.contracts.reasons import LineAcknowledgement
+from giving.contracts.reasons import LineAcknowledgement, UnmatchedResolution
 from giving.contracts.settings import FeeRate
+from giving.contracts.stuck import StuckKind
 from giving.core.errors import Conflict, InvalidInput, NotFound
 from giving.core.ids import PayoutLineId, parse_id
 from giving.db.stuck import stuck_items
@@ -52,6 +53,10 @@ if TYPE_CHECKING:
     from giving.core.ids import UserId
 
 router = APIRouter()
+RESOLUTIONS: Final = (
+    (UnmatchedResolution.REFUNDED_BY_CHURCH.value, "Refunded to the giver in the processor's site"),
+    (UnmatchedResolution.NOT_A_GIFT.value, "Not a gift (for example a test by the church)"),
+)
 ACK_CODES: Final = (
     (LineAcknowledgement.PROCESSOR_RESERVE.value, "Money the processor held back or released"),
     (LineAcknowledgement.PROCESSOR_ADJUSTMENT.value, "The processor's own correction"),
@@ -74,11 +79,13 @@ def _page(request: Request, church: Church, template: str, title: str, **context
 
 
 def _period(quarter: int | None, month: int | None, year: int) -> str:
+    """When the money was deposited (fix-round-3 item 3: a month's total is the money in
+    deposits dated in that month)."""
     if month is not None:
-        return f"{MONTHS[month - 1]} {year}"
+        return f"Deposited in {MONTHS[month - 1]} {year}"
     if quarter is not None:
-        return f"Quarter {quarter} of {year}"
-    return f"The year {year}"
+        return f"Deposited in quarter {quarter} of {year}"
+    return f"Deposited in {year}"
 
 
 def _fund_names(request: Request, church: Church) -> dict[object, str]:
@@ -155,7 +162,52 @@ def deposit_lines(request: Request, slug: str, payout: str, form: CheckedForm) -
         lines = services.deposits.deposit_lines(
             church.conn, with_reason(principal, code, note), payout, policy=policy, at=church.at
         )
-        return _page(request, church, "church_deposit_lines.html", "Deposit lines", lines=lines)
+        return _page(
+            request, church, "church_deposit_lines.html", "Deposit lines", lines=lines,
+            payout=payout, reasons=REASONS, resolutions=RESOLUTIONS,
+        )  # fmt: skip
+
+
+@router.post("/c/{slug}/church/deposits/{payout}/lines/{line}/explain")
+def explain_payment(
+    request: Request, slug: str, payout: str, line: str, form: CheckedForm
+) -> Response:
+    """The steward explains one payment in a deposit that is no gift's (fix-round-3 item 4):
+    decided and logged first (``DepositsApi.explain_payment``), then the line is read, the
+    decision recorded by the ledger, the gift its money named (if any) released from the
+    people's list, and the deposit checked again."""
+    services = web_of(request).services
+    with church_tx(request, slug) as church:
+        principal = user(church)
+        code, note = reason_of(form)
+        try:
+            line_id = PayoutLineId(parse_id(line))
+        except InvalidInput:
+            raise NotFound("nothing to explain") from None
+        try:
+            resolution = UnmatchedResolution(form.get("resolution"))
+        except ValueError:
+            return _page(
+                request, church, "church_problem.html", "A choice is needed",
+                problem="Please choose what happened to this payment.", status_code=400,
+            )  # fmt: skip
+        payout_id = services.deposits.explain_payment(
+            church.conn, with_reason(principal, code, note), payout, line_id=str(line_id),
+            resolution=resolution.value, policy=services.tenancy.get_policy(church.conn),
+            at=church.at,
+        )  # fmt: skip
+        found = services.reconciler.unmatched_line(church.conn, payout_id, line_id)
+        services.ledger.resolve_unmatched_payment(
+            church.conn, found.payment_ref, resolution=resolution,
+            by=cast("UserId", principal.user_id), at=church.at,
+        )  # fmt: skip
+        if found.claimed_gift_id is not None:
+            stuck_items.resolve(
+                church.conn, kind=StuckKind.MONEY_HELD, subject_id=str(found.claimed_gift_id),
+                at=church.at,
+            )  # fmt: skip
+        services.reconciler.recheck_payout(church.conn, payout_id, at=church.at)
+        return see_other(f"{church.base}/church?done=1")
 
 
 # --- Explaining what the books cannot --------------------------------------------------------

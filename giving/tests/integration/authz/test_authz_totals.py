@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import inspect
 import threading
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 
 import pytest
 from psycopg import errors
@@ -185,17 +185,45 @@ def test_by_default_a_year_gets_at_most_one_snapshot_a_month(books: Books) -> No
     assert books.publish(cadence=TotalsCadence.PER_DEPOSIT, year=2026) == 3
 
 
-def test_a_deposit_holding_two_years_is_counted_in_each(books: Books) -> None:
+def test_a_deposit_across_the_year_end_is_counted_in_the_year_it_is_dated(books: Books) -> None:
+    """Fix-round-3 item 3: a deposit's money is counted in the month (and year) the deposit
+    is dated, never split by the gifts' own dates. Gifts of 31 December and 1 January paid
+    out together on 4 January are all January 2027's."""
     books.clock.set(datetime(2026, 12, 31, 16, tzinfo=UTC))
     december = [books.gift(n) for n in range(3)]
     books.clock.set(datetime(2027, 1, 1, 16, tzinfo=UTC))
     january = [books.gift(n) for n in range(3, 6)]
-    both = books.payout([*december, *january])
-    assert books.publish(year=2026) == 1
+    both = books.payout([*december, *january], arrival=date(2027, 1, 4))
+    assert books.publish(year=2026) is None  # nothing deposited in 2026
     assert books.publish(year=2027) == 1
-    assert sorted(counted(books)) == [(str(both), 2026, 1), (str(both), 2027, 1)]
-    assert figures(books, 2026)[(None, None, None)] == 3_000
-    assert figures(books, 2027)[(None, None, None)] == 3_000
+    assert sorted(counted(books)) == [(str(both), 2027, 1)]
+    shown = figures(books, 2027)
+    assert shown[(None, None, None)] == 6_000
+    fund = str(books.funds[0])
+    assert shown[(fund, 1, 1)] == 6_000  # January: the deposit's month
+    assert shown[(fund, 1, 2)] == 0
+
+
+def test_a_years_snapshot_records_only_the_deposits_dated_in_it(books: Books) -> None:
+    """The 2026 snapshot counts (and records as counted) the 2026 deposit only; the 2027
+    deposit waits for 2027's."""
+    early = books.payout([books.gift(n) for n in range(3)], arrival=date(2026, 12, 30))
+    late = books.payout([books.gift(n) for n in range(3, 6)], arrival=date(2027, 1, 4))
+    assert books.publish(year=2026) == 1
+    assert sorted(counted(books)) == [(str(early), 2026, 1)]
+    assert books.publish(year=2027) == 1
+    assert sorted(counted(books)) == sorted([(str(early), 2026, 1), (str(late), 2027, 1)])
+
+
+def test_two_deposits_of_one_window_are_each_in_their_own_month(books: Books) -> None:
+    """One window, two deposits: one dated 30 November holding December gifts' money is
+    November's; one dated 1 December is December's."""
+    books.payout([books.gift(n) for n in range(3)], arrival=date(2026, 11, 30))
+    books.payout([books.gift(n) for n in range(3, 6)], arrival=date(2026, 12, 1))
+    assert books.publish() == 1
+    shown = figures(books)
+    fund = str(books.funds[0])
+    assert (shown[(fund, 4, 11)], shown[(fund, 4, 12)]) == (3_000, 3_000)
 
 
 def test_refunds_on_a_deposit_are_counted_with_it(books: Books) -> None:

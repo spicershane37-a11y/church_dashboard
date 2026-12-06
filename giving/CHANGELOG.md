@@ -173,6 +173,30 @@ Nothing has been released yet.
   officer who loses a race to close a fund gets plain words; a test that sometimes failed
   now counts database connections exactly.
 
+### Changed in the third fix round
+
+- **Money that arrives for a gift we had not recorded as paid stops that gift.** If the
+  processor takes money that names one of our gifts but cannot be recorded as that gift
+  (for example a charge we were told never arrived), the money is recorded for a person to
+  look at, the officers are told, and that gift and its date are never charged again: the
+  database itself refuses another try.
+- **A giver can move a repeating gift to another day** in Manage My Giving. The new day
+  never brings a second gift in the same month (or week, or two weeks) and never comes
+  sooner than the date shown: if a gift was already taken this time, the new day starts next
+  time. The page shows the exact date of the next gift before the giver agrees, and the
+  permission they agree to names it.
+- **Each month's total is the money in the deposits dated in that month.** A deposit is no
+  longer split across two months, so a month-end deposit can no longer be subtracted from
+  the totals to find what one or two people gave. The totals page and the church's data
+  download say "deposited in". A giver's own year-end statement is still by the date of
+  each gift.
+- Only the giving steward can say what happened to a payment that is no gift (for example a
+  giver who paid twice), with a reason that is recorded first; officers and the bookkeeper
+  see only that a deposit has something to explain. Once explained, the deposit matches and
+  its gifts are counted.
+- The security model explains how sign-in links are kept out of logs and other sites, and
+  what risk remains.
+
 ### Being phased out
 
 Nothing yet.

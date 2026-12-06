@@ -338,6 +338,8 @@ class _Run:
             gift = deps.ledger.get_gift(conn, gift_id)
             if gift.status is not GiftStatus.FAILED or gift.next_attempt_on is None:
                 return
+            if deps.ledger.money_held(conn, gift_id):
+                return  # money for it arrived: a person decides, the giver is not told "skipped"
             place = self._place()
             cancel_gift(
                 deps, conn, gift_id, GiftEventReason.RETRY_EXPIRED, zone=self.zone, at=place.at
@@ -513,6 +515,8 @@ class _Run:
             s = repo.lock_schedule(conn, present(listed.schedule_id))
             gift = deps.ledger.get_gift(conn, gift_id)
             place = self._place()
+            if deps.ledger.money_held(conn, gift_id):
+                return None  # money for it arrived: set aside for a person (fix-round-3)
             if waiting:
                 if gift.status is not GiftStatus.CREATED:
                     return None

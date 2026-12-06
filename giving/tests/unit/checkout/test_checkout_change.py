@@ -117,6 +117,74 @@ def test_new_dates_follow_the_start_date(world: World) -> None:
         text_of(world, schedule_id, replace(change, anchor_day_1=3))
 
 
+@pytest.mark.parametrize(
+    ("start", "day", "fits"),
+    [
+        (date(2027, 2, 28), 31, True),  # the 31st, starting on February's last day
+        (date(2027, 2, 28), 29, True),
+        (date(2027, 2, 28), 28, True),
+        (date(2027, 2, 28), 27, False),
+        (date(2027, 2, 27), 31, False),  # not the month's last day
+        (date(2027, 1, 30), 31, False),  # January has a 31st
+    ],
+)
+def test_a_monthly_day_past_a_short_months_end_starts_on_its_last_day(
+    world: World, start: date, day: int, fits: bool
+) -> None:
+    """Fix-round-3 item 2: a giver moving to the 31st may start in February."""
+    schedule_id = active_schedule(world)
+    change = change_for(
+        world, schedule_id, cadence=Cadence.MONTHLY, start_date=start, anchor_day_1=day
+    )
+    if fits:
+        assert f"every month on the {day}" in text_of(world, schedule_id, change)
+    else:
+        with pytest.raises(InvalidInput, match="not the days"):
+            text_of(world, schedule_id, change)
+
+
+def test_a_day_past_a_months_end_is_only_for_a_monthly_gift(world: World) -> None:
+    schedule_id = active_schedule(world)
+    for extra in ({"anchor_day_2": 31}, {"anchor_weekday": 7}):
+        change = change_for(
+            world, schedule_id, cadence=Cadence.MONTHLY, start_date=date(2027, 2, 28),
+            anchor_day_1=31, **extra,
+        )  # fmt: skip
+        with pytest.raises(InvalidInput, match="not the days"):
+            text_of(world, schedule_id, change)
+    change = change_for(
+        world, schedule_id, cadence=Cadence.WEEKLY, start_date=date(2027, 2, 28),
+        anchor_day_1=31,
+    )  # fmt: skip
+    with pytest.raises(InvalidInput, match="not the days"):
+        text_of(world, schedule_id, change)
+
+
+@pytest.mark.parametrize(
+    ("start", "days", "fits"),
+    [
+        (date(2027, 2, 28), (16, 31), True),  # the 31st on February's last day
+        (date(2027, 2, 28), (14, 29), True),
+        (date(2027, 2, 28), (15, 31), False),  # not 15 days apart
+        (date(2027, 2, 27), (16, 31), False),
+        (date(2027, 2, 28), (13, 28), True),  # the days the start gives
+    ],
+)
+def test_twice_a_month_days_past_a_short_months_end(
+    world: World, start: date, days: tuple[int, int], fits: bool
+) -> None:
+    schedule_id = active_schedule(world)
+    change = change_for(
+        world, schedule_id, cadence=Cadence.SEMIMONTHLY, start_date=start,
+        anchor_day_1=days[0], anchor_day_2=days[1],
+    )  # fmt: skip
+    if fits:
+        assert "twice a month" in text_of(world, schedule_id, change)
+    else:
+        with pytest.raises(InvalidInput, match="not the days"):
+            text_of(world, schedule_id, change)
+
+
 @pytest.mark.parametrize("start", [TODAY - timedelta(days=1), TODAY + timedelta(days=367), None])
 def test_new_dates_start_from_today_within_a_year(world: World, start: date | None) -> None:
     schedule_id = active_schedule(world)

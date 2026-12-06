@@ -226,6 +226,7 @@ AUDIT_ACTIONS: Final[Mapping[str, AuditActionSpec]] = {
     "view_totals": _spec("authz", *_PERIOD_KEYS, "fund_id", "shown", "hidden", "snapshot_id"),
     "view_deposits": _spec("authz", *_PERIOD_KEYS, "payout_id", "provider_account_id"),
     "view_deposit_lines": _spec("authz", "payout_id", "shown_fields"),
+    "explain_unmatched_payment": _spec("authz", "payout_id", "line_id", "resolution"),
     "sign_off_month": _spec("web", "month", "signoff_id", "signoffs_so_far"),
     "view_rate_state": _spec("authz"),
     "record_rate_decision": _spec("web", "state", "expected_card_pct_bp", "on", "applied_on"),

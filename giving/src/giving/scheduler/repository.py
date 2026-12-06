@@ -302,6 +302,28 @@ def last_gift_date(conn: Conn, schedule_id: ScheduleId) -> date | None:
     return found
 
 
+def last_charged_date(conn: Conn, schedule_id: ScheduleId) -> date | None:
+    """The latest due date of this schedule's gifts that took, may take or may have taken
+    money: succeeded, processing, waiting on the processor (pending) or unknown, any gift with
+    an attempt still open or held (``requires_action``) or that succeeded, and any gift money
+    arrived for as an unmatched payment (fix-round-3 items 1 and 2). A gift that failed or was
+    cancelled with nothing in flight is not a charge."""
+    row = _only_row(
+        conn.execute(
+            "select max(g.due_date) from gifts g where g.schedule_id = %s"
+            " and (g.status in ('succeeded', 'processing', 'pending', 'unknown')"
+            "      or exists (select 1 from gift_attempts a where a.gift_id = g.id"
+            "                 and a.status in ('started', 'unknown', 'processing',"
+            "                                  'requires_action', 'succeeded'))"
+            "      or exists (select 1 from unmatched_payments u"
+            "                 where u.claimed_gift_id = g.id))",
+            (schedule_id,),
+        )
+    )
+    found: date | None = row[0]
+    return found
+
+
 def retries_due(conn: Conn, run_date: date) -> list[GiftId]:
     """Scheduled gifts that failed and are due to be tried again."""
     rows = conn.execute(

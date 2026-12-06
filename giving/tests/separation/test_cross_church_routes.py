@@ -76,10 +76,16 @@ ROUTES: dict[tuple[str, str], RouteSpec] = {
     ),
     ("GET", "/c/{slug}/manage/schedules/{schedule}/change"): RouteSpec(),
     ("POST", "/c/{slug}/manage/schedules/{schedule}/change/review"): RouteSpec(
-        form={"amount": "1.00", "method": "{method}", "cover_fee": ""}
+        form={"amount": "1.00", "method": "{method}", "cover_fee": "", "day": "15"}
     ),
     ("POST", "/c/{slug}/manage/schedules/{schedule}/change/confirm"): RouteSpec(
-        form={"amount": "1.00", "method": "{method}", "cover_fee": "", "shown": "00" * 32}
+        form={
+            "amount": "1.00",
+            "method": "{method}",
+            "cover_fee": "",
+            "day": "15",
+            "shown": "00" * 32,
+        }
     ),
     ("GET", "/c/{slug}/manage/statements/{statement}"): RouteSpec(),
     ("POST", "/c/{slug}/manage/statements/{statement}/resend"): RouteSpec(),
@@ -131,6 +137,9 @@ ROUTES: dict[tuple[str, str], RouteSpec] = {
     ("GET", "/c/{slug}/church/deposits"): RouteSpec(),
     ("GET", "/c/{slug}/church/deposits/{payout}"): RouteSpec(),
     ("POST", "/c/{slug}/church/deposits/{payout}/lines"): RouteSpec(form=REASON),
+    ("POST", "/c/{slug}/church/deposits/{payout}/lines/{line}/explain"): RouteSpec(
+        form={**REASON, "resolution": "not_a_gift"}
+    ),
     ("GET", "/c/{slug}/church/explain"): RouteSpec(),
     ("POST", "/c/{slug}/church/explain/{what}/{item}"): RouteSpec(
         words={"what": ("line", "change")}, form={"code": "other", "note": "a note"}
