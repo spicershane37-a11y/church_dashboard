@@ -1,0 +1,213 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Church screens about people and the record of who did what.
+
+* **People and roles** (``.../church/people``, ``MANAGE_USERS`` with a fresh code): invite a
+  person (``AuthApi.invite_user``, audited ``manage_users``) with a first role; grant and
+  remove roles through ``RolesApi`` (whose database functions write ``role.granted``,
+  ``role.removed`` and ``role.grant_cancelled`` themselves). A steward role takes effect 24
+  hours after another officer grants it, every officer is emailed, and any officer may cancel
+  it before then (decision 16): the pending grant is shown with a cancel button. Reset a lost
+  authenticator (``reset_authenticator``, which audits) and disable a person for good
+  (``disable_user``, audited here).
+* **The steward's look-up** (``.../church/look-up``): one giver's name and email through
+  ``Guard.look_up_giver``, steward only, with a reason and a fresh code; the look is written
+  to the record and committed **before** the name is opened (decision 15).
+* **The record** (``.../church/audit``): ``Guard.view_audit_log``, a page at a time, giver ids
+  hidden from those who may not see them; the download (``.../church/audit/export``) through
+  ``Guard.export_audit_log``, with a reason; both logged before anything is read.
+"""
+
+from __future__ import annotations
+
+from typing import Final
+
+from fastapi import APIRouter, Request
+from fastapi.responses import PlainTextResponse, Response
+
+from giving.authz import with_reason
+from giving.contracts.audit import SubjectRef
+from giving.contracts.authz import Action, ResourceKind, Role
+from giving.core.errors import Conflict, InvalidInput, NotFound, PermissionDenied
+from giving.core.ids import GiverId, UserId, parse_id
+from giving.web import reads, wording
+from giving.web.context import Church, church_tx, page, see_other, web_of
+from giving.web.routes.officer import REASONS, CheckedForm, allow, reason_of, user
+
+router = APIRouter()
+GRANTABLE: Final = tuple(role.value for role in Role if role is not Role.GIVER)
+
+
+def _people_page(
+    request: Request, church: Church, *, problem: str | None = None, notice: str | None = None
+) -> Response:
+    return page(
+        request,
+        "church_people.html",
+        title="People and roles",
+        church_name=church.tenant.display_name,
+        base=church.base,
+        people=reads.people(church.conn, at=church.at),
+        roles=GRANTABLE,
+        me=str(user(church).user_id),
+        problem=problem,
+        notice=notice or (wording.SAVED if request.query_params.get("done") else None),
+        status_code=200 if problem is None else 400,
+    )
+
+
+@router.get("/c/{slug}/church/people")
+def people(request: Request, slug: str) -> Response:
+    with church_tx(request, slug) as church:
+        allow(request, church, Action.MANAGE_USERS, ResourceKind.USER)
+        return _people_page(request, church)
+
+
+def _person(raw: str) -> UserId:
+    try:
+        return UserId(parse_id(raw))
+    except InvalidInput:
+        raise NotFound("no such person") from None
+
+
+def _role(raw: str) -> Role:
+    if raw not in GRANTABLE:
+        raise InvalidInput("not a church role")
+    return Role(raw)
+
+
+def _record(request: Request, church: Church, user_id: UserId, change: str) -> None:
+    services = web_of(request).services
+    services.audit(
+        church.conn,
+        actor=user(church),
+        action="manage_users",
+        subject=SubjectRef(kind="user", id=str(user_id)),
+        data={"user_id": str(user_id), "change": change},
+        occurred_at=church.at,
+        vault=services.vault,
+    )
+
+
+@router.post("/c/{slug}/church/people")
+def invite(request: Request, slug: str, form: CheckedForm) -> Response:
+    """A new person, with a first role. They then ask for a sign-in link themselves."""
+    services = web_of(request).services
+    with church_tx(request, slug) as church:
+        allow(request, church, Action.MANAGE_USERS, ResourceKind.USER)
+        try:
+            role = _role(form.get("role"))
+            with church.conn.transaction():
+                user_id = services.auth.invite_user(
+                    church.conn, name=form.get("name"), email=form.get("email"),
+                    vault=services.vault, at=church.at,
+                )  # fmt: skip
+                services.roles.grant_role(church.conn, user_id, role, by=user(church), at=church.at)
+                _record(request, church, user_id, "invited")
+        except (InvalidInput, Conflict, PermissionDenied):
+            return _people_page(request, church, problem=wording.REFUSED_CHANGE)
+        return see_other(church.base + "/church/people?done=1")
+
+
+@router.post("/c/{slug}/church/people/{person}/{what}")
+def change_person(
+    request: Request, slug: str, person: str, what: str, form: CheckedForm
+) -> Response:
+    """``grant``, ``remove`` (also cancels a grant not yet in effect), ``reset`` (a lost
+    authenticator) or ``disable`` (for good)."""
+    services = web_of(request).services
+    with church_tx(request, slug) as church:
+        if what not in {"grant", "remove", "reset", "disable"}:
+            raise NotFound("no such change")
+        allow(request, church, Action.MANAGE_USERS, ResourceKind.USER, ref=person)
+        user_id = _person(person)
+        actor = user(church)
+        try:
+            with church.conn.transaction():
+                if what == "grant":
+                    services.roles.grant_role(
+                        church.conn, user_id, _role(form.get("role")), by=actor, at=church.at
+                    )
+                elif what == "remove":
+                    services.roles.remove_role(
+                        church.conn, user_id, _role(form.get("role")), by=actor, at=church.at
+                    )
+                elif what == "reset":
+                    services.auth.reset_authenticator(church.conn, user_id, by=actor, at=church.at)
+                else:
+                    services.auth.disable_user(church.conn, user_id, at=church.at)
+                    _record(request, church, user_id, "disabled")
+        except NotFound:
+            return _people_page(request, church, problem=wording.WRONG_PERSON)
+        except (InvalidInput, Conflict, PermissionDenied):
+            return _people_page(request, church, problem=wording.REFUSED_CHANGE)
+        return see_other(church.base + "/church/people?done=1")
+
+
+# --- The steward's look-up -------------------------------------------------------------------
+
+
+@router.get("/c/{slug}/church/look-up")
+def look_up_form(request: Request, slug: str) -> Response:
+    with church_tx(request, slug) as church:
+        user(church)
+        return page(
+            request, "church_look_up.html", title="Open one giver's record",
+            church_name=church.tenant.display_name, base=church.base, reasons=REASONS,
+        )  # fmt: skip
+
+
+@router.post("/c/{slug}/church/look-up")
+def look_up(request: Request, slug: str, form: CheckedForm) -> Response:
+    services = web_of(request).services
+    with church_tx(request, slug) as church:
+        principal = user(church)
+        try:
+            giver_id = GiverId(parse_id(form.get("giver")))
+        except InvalidInput:
+            raise NotFound("no such giver") from None
+        code, note = reason_of(form)
+        identity = services.guard.look_up_giver(
+            church.conn, with_reason(principal, code, note), giver_id,
+            services.tenancy.get_policy(church.conn), at=church.at,
+        )  # fmt: skip
+        return page(
+            request, "church_look_up.html", title="One giver's record",
+            church_name=church.tenant.display_name, base=church.base, reasons=REASONS,
+            identity=identity, giver_id=str(giver_id),
+        )  # fmt: skip
+
+
+# --- The record of who did what --------------------------------------------------------------
+
+
+@router.get("/c/{slug}/church/audit")
+def audit_log(request: Request, slug: str) -> Response:
+    services = web_of(request).services
+    with church_tx(request, slug) as church:
+        principal = user(church)
+        asked = request.query_params.get("after", "0")
+        after = int(asked) if asked.isdigit() else 0
+        entries = services.guard.view_audit_log(
+            church.conn, principal, services.tenancy.get_policy(church.conn), at=church.at,
+            after_seq=after, limit=50,
+        )  # fmt: skip
+        return page(
+            request, "church_audit.html", title="The record of who did what",
+            church_name=church.tenant.display_name, base=church.base, entries=entries,
+            after=after, reasons=REASONS,
+        )  # fmt: skip
+
+
+@router.post("/c/{slug}/church/audit/export")
+def audit_export(request: Request, slug: str, form: CheckedForm) -> Response:
+    services = web_of(request).services
+    with church_tx(request, slug) as church:
+        code, note = reason_of(form)
+        lines = services.guard.export_audit_log(
+            church.conn, with_reason(user(church), code, note),
+            services.tenancy.get_policy(church.conn), at=church.at,
+        )  # fmt: skip
+        return PlainTextResponse(
+            "".join(line if line.endswith("\n") else line + "\n" for line in lines),
+            headers={"content-disposition": 'attachment; filename="record.txt"'},
+        )

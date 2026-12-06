@@ -1,0 +1,310 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Church screens: home, the set-up checklist, settings and policy, the off switch, the
+church's status, its processor account and its funds (PLAN part 2; contract-gaps 60).
+
+Everything here is behind ``MANAGE_SETTINGS`` (officers, fresh code) except home, which only
+shows the menu. The changes go through P01's ``ChurchAdmin``, which decides and audits each
+one itself (``settings.update``, ``switch.church``, ``church.status``, ``processor.connect``);
+funds through the ledger after ``authz.decide`` allows ``MANAGE_FUNDS``, audited here
+(``manage_funds``). Activating the processor account probes the key with **no transaction
+open** (R5): that route ends its own transaction before calling
+``ChurchAdmin.activate_processor``.
+
+A policy change that widens who sees names or lowers the small-group threshold needs a second
+officer (``authz.check_policy_change``); this build shows that it was refused and why (the
+two-officer step is not built: hand-back note).
+"""
+
+from __future__ import annotations
+
+from dataclasses import replace
+from typing import TYPE_CHECKING, Final
+
+from fastapi import APIRouter, Request
+from fastapi.responses import Response
+
+from giving.contracts.audit import SubjectRef
+from giving.contracts.authz import Action, ChurchPolicy, ResourceKind
+from giving.contracts.settings import ChurchProfile, Limits
+from giving.contracts.states import ProcessorName, ProviderMode, TenantStatus
+from giving.core.errors import Conflict, InvalidInput, NotFound, PermissionDenied
+from giving.core.ids import FundId, ProviderAccountId, parse_id
+from giving.tenancy import SWITCH_OFF_WORDING
+from giving.web import reads, wording
+from giving.web.context import Church, church_tx, page, see_other, web_of
+from giving.web.money import parse_amount
+from giving.web.routes.officer import CheckedForm, allow, user
+
+if TYPE_CHECKING:
+    from giving.web.forms import Form
+
+router = APIRouter()
+STEP_UP: Final = "step_up_required"
+
+
+@router.get("/c/{slug}/church")
+def home(request: Request, slug: str) -> Response:
+    with church_tx(request, slug) as church:
+        principal = user(church)
+        return page(
+            request,
+            "church_home.html",
+            title="Church giving",
+            church_name=church.tenant.display_name,
+            base=church.base,
+            roles=sorted(r.value for r in principal.roles),
+        )
+
+
+def _checklist(request: Request, church: Church) -> list[tuple[str, bool]]:
+    services = web_of(request).services
+    settings = services.tenancy.get_settings(church.conn)
+    accounts = reads.processor_accounts(church.conn)
+    people = reads.people(church.conn, at=church.at)
+    return [
+        ("The church's details are complete", settings.profile.is_complete()),
+        ("A payment account is connected and checked", any(a.status == "active" for a in accounts)),
+        (
+            "At least one officer has signed in",
+            any(p.status == "active" and "officer" in p.roles for p in people),
+        ),
+        ("The church is open for giving", church.tenant.status is TenantStatus.ACTIVE),
+        ("Giving is switched on", settings.giving_enabled),
+    ]
+
+
+def _settings_page(
+    request: Request, church: Church, *, problem: str | None = None, notice: str | None = None
+) -> Response:
+    services = web_of(request).services
+    settings = services.tenancy.get_settings(church.conn)
+    return page(
+        request,
+        "church_settings.html",
+        title="Settings and set-up",
+        church_name=church.tenant.display_name,
+        base=church.base,
+        checklist=_checklist(request, church),
+        settings=settings,
+        status=church.tenant.status.value,
+        accounts=reads.processor_accounts(church.conn),
+        funds=services.ledger.list_funds(church.conn, include_archived=True),
+        switch_wording=SWITCH_OFF_WORDING,
+        problem=problem,
+        notice=notice or (wording.SAVED if request.query_params.get("done") else None),
+        status_code=200 if problem is None else 400,
+    )
+
+
+@router.get("/c/{slug}/church/settings")
+def settings_page(request: Request, slug: str) -> Response:
+    with church_tx(request, slug) as church:
+        allow(request, church, Action.MANAGE_SETTINGS, ResourceKind.SETTINGS)
+        return _settings_page(request, church)
+
+
+def _saved(church: Church) -> Response:
+    return see_other(church.base + "/church/settings?done=1")
+
+
+def _profile(form: Form) -> ChurchProfile:
+    def text(name: str) -> str | None:
+        return form.get(name) or None
+
+    lines = tuple(line.strip() for line in form.raw("address").splitlines() if line.strip())
+    return ChurchProfile(
+        legal_name=text("legal_name"),
+        address_lines=lines,
+        phone=text("phone"),
+        contact_email=text("contact_email"),
+        tax_id=text("tax_id"),
+        website=text("website"),
+        display_name=text("display_name"),
+    )
+
+
+def _policy(current: ChurchPolicy, form: Form) -> ChurchPolicy:
+    try:
+        threshold = int(form.get("threshold"))
+        signoffs = int(form.get("signoffs"))
+    except ValueError as exc:
+        raise InvalidInput("whole numbers") from exc
+    return replace(
+        current,
+        small_group_threshold=threshold,
+        signoffs_required=signoffs,
+        reviewer_enabled=form.get("reviewer") == "yes",
+    )
+
+
+@router.post("/c/{slug}/church/settings/{part}")
+def change_settings(request: Request, slug: str, part: str, form: CheckedForm) -> Response:
+    """``profile``, ``limits`` or ``policy``, through ``ChurchAdmin.change_settings``."""
+    admin = web_of(request).services.church_admin
+    tenancy = web_of(request).services.tenancy
+    with church_tx(request, slug) as church:
+        actor = user(church)
+        try:
+            if part == "profile":
+                admin.change_settings(church.conn, actor, at=church.at, profile=_profile(form))
+            elif part == "limits":
+                limits = Limits(
+                    min_gift_cents=parse_amount(form.get("min")),
+                    max_gift_cents=parse_amount(form.get("max")),
+                    daily_run_ceiling_cents=parse_amount(form.get("ceiling")),
+                )
+                admin.change_settings(church.conn, actor, at=church.at, limits=limits)
+            elif part == "policy":
+                policy = _policy(tenancy.get_policy(church.conn), form)
+                admin.change_settings(church.conn, actor, at=church.at, policy=policy)
+            else:
+                raise NotFound("no such settings")
+        except InvalidInput:
+            return _settings_page(request, church, problem=wording.REFUSED_CHANGE)
+        except PermissionDenied as exc:
+            if str(exc) == STEP_UP:
+                raise
+            return _settings_page(request, church, problem=wording.NEEDS_SECOND_OFFICER)
+        return _saved(church)
+
+
+@router.post("/c/{slug}/church/switches")
+def switches(request: Request, slug: str, form: CheckedForm) -> Response:
+    """The church's own off switch and "pause all repeating gifts" (S21)."""
+    admin = web_of(request).services.church_admin
+    with church_tx(request, slug) as church:
+        admin.set_church_switches(
+            church.conn,
+            user(church),
+            at=church.at,
+            giving_enabled=form.get("giving") == "on",
+            recurring_paused=form.get("recurring") == "paused",
+        )
+        return _saved(church)
+
+
+@router.post("/c/{slug}/church/status")
+def status(request: Request, slug: str, form: CheckedForm) -> Response:
+    """Open the church for giving, or step back to setting up (contract-gaps 60)."""
+    admin = web_of(request).services.church_admin
+    with church_tx(request, slug) as church:
+        target = TenantStatus.ACTIVE if form.get("status") == "active" else TenantStatus.PENDING
+        try:
+            admin.set_church_status(church.conn, user(church), target, at=church.at)
+        except Conflict:
+            return _settings_page(request, church, problem=wording.REFUSED_CHANGE)
+        return _saved(church)
+
+
+@router.post("/c/{slug}/church/processor")
+def add_processor(request: Request, slug: str, form: CheckedForm) -> Response:
+    """Step 1: the restricted key, sealed by the providers package; the address to register."""
+    admin = web_of(request).services.church_admin
+    with church_tx(request, slug) as church:
+        try:
+            processor = ProcessorName(form.get("processor") or "stripe")
+            mode = ProviderMode(form.get("mode") or "test")
+            added = admin.add_processor(
+                church.conn, user(church), processor=processor, mode=mode,
+                api_key=form.get("key"), at=church.at,
+            )  # fmt: skip
+        except (ValueError, InvalidInput):
+            return _settings_page(request, church, problem=wording.REFUSED_CHANGE)
+        address = web_of(request).settings.public_base_url + added.webhook_path
+        return _settings_page(
+            request, church, notice=f"Saved. Register this address with the processor: {address}"
+        )
+
+
+def _account(raw: str) -> ProviderAccountId:
+    try:
+        return ProviderAccountId(parse_id(raw))
+    except InvalidInput:
+        raise NotFound("no such account") from None
+
+
+@router.post("/c/{slug}/church/processor/{account}/secret")
+def processor_secret(request: Request, slug: str, account: str, form: CheckedForm) -> Response:
+    """Step 2: the signing secret the processor showed for the registered address."""
+    admin = web_of(request).services.church_admin
+    with church_tx(request, slug) as church:
+        try:
+            admin.set_processor_webhook_secret(
+                church.conn, user(church), _account(account), webhook_secret=form.get("secret"),
+                at=church.at,
+            )  # fmt: skip
+        except (InvalidInput, Conflict):
+            return _settings_page(request, church, problem=wording.REFUSED_CHANGE)
+        return _saved(church)
+
+
+@router.post("/c/{slug}/church/processor/{account}/activate")
+def processor_activate(request: Request, slug: str, account: str, form: CheckedForm) -> Response:
+    """Step 3: probe the key (no transaction open, R5) and use it only if it is safe."""
+    del form
+    web = web_of(request)
+    account_id = _account(account)
+    with church_tx(request, slug) as church:
+        actor = user(church)
+        tenant = church.tenant
+    connected = web.services.church_admin.activate_processor(
+        web.services.pool, tenant.id, actor, account_id, at=web.now()
+    )
+    with church_tx(request, slug) as church:
+        if not connected.active:
+            return _settings_page(
+                request,
+                church,
+                problem="That key can do more than take gifts, so it was not used. Please make"
+                " a restricted key that can only take gifts.",
+            )
+        return _saved(church)
+
+
+@router.post("/c/{slug}/church/funds")
+def add_fund(request: Request, slug: str, form: CheckedForm) -> Response:
+    services = web_of(request).services
+    with church_tx(request, slug) as church:
+        allow(request, church, Action.MANAGE_FUNDS, ResourceKind.FUND)
+        try:
+            fund_id = services.ledger.create_fund(
+                church.conn, name=form.get("name"), description=None, at=church.at
+            )
+        except (InvalidInput, Conflict):
+            return _settings_page(request, church, problem=wording.REFUSED_CHANGE)
+        _fund_audit(request, church, fund_id, "created")
+        return _saved(church)
+
+
+@router.post("/c/{slug}/church/funds/{fund}/archive")
+def archive_fund(request: Request, slug: str, fund: str, form: CheckedForm) -> Response:
+    del form
+    services = web_of(request).services
+    with church_tx(request, slug) as church:
+        allow(request, church, Action.MANAGE_FUNDS, ResourceKind.FUND, ref=fund)
+        try:
+            fund_id = FundId(parse_id(fund))
+            services.ledger.archive_fund(church.conn, fund_id, at=church.at)
+        except InvalidInput:
+            raise NotFound("no such fund") from None
+        except Conflict:
+            return _settings_page(
+                request,
+                church,
+                problem="This fund still has repeating gifts, so it cannot be closed yet.",
+            )
+        _fund_audit(request, church, fund_id, "archived")
+        return _saved(church)
+
+
+def _fund_audit(request: Request, church: Church, fund_id: FundId, change: str) -> None:
+    services = web_of(request).services
+    services.audit(
+        church.conn,
+        actor=user(church),
+        action="manage_funds",
+        subject=SubjectRef(kind="fund", id=str(fund_id)),
+        data={"fund_id": str(fund_id), "change": change},
+        occurred_at=church.at,
+        vault=services.vault,
+    )

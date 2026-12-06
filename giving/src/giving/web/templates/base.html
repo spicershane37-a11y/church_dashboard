@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{ title }}{% if church_name is defined %} - {{ church_name }}{% endif %}</title>
+<link rel="stylesheet" href="/static/site.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to the main part of the page</a>
+<header>
+<p class="draft">{{ draft_line }}</p>
+{% if church_name is defined %}<p>{{ church_name }}</p>{% endif %}
+</header>
+<main id="main">
+<h1>{{ title }}</h1>
+{% if notice is defined and notice %}<p class="notice" role="status">{{ notice }}</p>{% endif %}
+{% if problem is defined and problem %}<p class="problem" role="alert">{{ problem }}</p>{% endif %}
+{% block content %}{% endblock %}
+</main>
+</body>
+</html>

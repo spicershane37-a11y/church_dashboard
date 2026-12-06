@@ -1,0 +1,20 @@
+{% extends "base.html" %}
+{% block content %}
+<p>You are signed in. Your roles: {{ roles | join(", ") if roles else "none yet" }}.</p>
+<p>Nobody here sees what any one person gives. Totals hide any group smaller than the church's chosen size. Only the giving steward can open one giver's record, and every look is written down.</p>
+<ul>
+<li><a href="{{ base }}/church/totals">Totals by fund</a></li>
+<li><a href="{{ base }}/church/deposits">Deposits</a></li>
+<li><a href="{{ base }}/church/sign-off">Sign off a month</a></li>
+<li><a href="{{ base }}/church/rate">The nonprofit card rate</a></li>
+<li><a href="{{ base }}/church/stuck">Items that need a person</a></li>
+<li><a href="{{ base }}/church/look-up">Steward: open one giver's record</a></li>
+<li><a href="{{ base }}/church/people">People and roles</a></li>
+<li><a href="{{ base }}/church/audit">The record of who did what</a></li>
+<li><a href="{{ base }}/church/settings">Settings and set-up checklist</a></li>
+</ul>
+<form method="post" action="{{ base }}/sign-out">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<button type="submit" class="quiet">Sign out</button>
+</form>
+{% endblock %}

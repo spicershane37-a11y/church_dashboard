@@ -1,0 +1,8 @@
+<label for="reason">Why</label>
+<select id="reason" name="reason" required>
+{% for value, label in reasons %}
+<option value="{{ value }}">{{ label }}</option>
+{% endfor %}
+</select>
+<label for="note">In your own words (needed for Other)</label>
+<textarea id="note" name="note" rows="3"></textarea>

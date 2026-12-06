@@ -1,0 +1,45 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* Large type, high contrast, plain layout. No script anywhere. */
+html { font-size: 125%; }
+body {
+  margin: 0;
+  background: #ffffff;
+  color: #111111;
+  font-family: Georgia, "Times New Roman", serif;
+  line-height: 1.6;
+}
+main, header, footer { max-width: 44rem; margin: 0 auto; padding: 1rem; }
+a { color: #0b3d91; text-decoration: underline; }
+a:focus, button:focus, input:focus, select:focus, textarea:focus {
+  outline: 4px solid #b35900;
+  outline-offset: 2px;
+}
+.skip { position: absolute; left: -10000px; }
+.skip:focus { position: static; }
+.draft {
+  border: 3px solid #8a0000;
+  color: #8a0000;
+  padding: 0.5rem;
+  font-weight: bold;
+}
+.notice { border-left: 6px solid #0b3d91; padding: 0.5rem 1rem; background: #eef3fb; }
+.problem { border-left: 6px solid #8a0000; padding: 0.5rem 1rem; background: #fbeeee; }
+label { display: block; font-weight: bold; margin-top: 1rem; }
+input, select, textarea, button { font-size: 1rem; padding: 0.5rem; }
+input[type="radio"], input[type="checkbox"] { width: 1.5rem; height: 1.5rem; }
+fieldset { margin-top: 1rem; border: 2px solid #444444; }
+legend { font-weight: bold; }
+.choice { display: flex; gap: 0.5rem; align-items: center; font-weight: normal; }
+button {
+  margin-top: 1.5rem;
+  background: #0b3d91;
+  color: #ffffff;
+  border: 0;
+  padding: 0.75rem 1.5rem;
+  cursor: pointer;
+}
+button.quiet { background: #444444; }
+table { border-collapse: collapse; width: 100%; }
+th, td { border: 1px solid #444444; padding: 0.4rem; text-align: left; }
+pre { white-space: pre-wrap; border: 2px solid #444444; padding: 1rem; }
+form.inline { display: inline; }

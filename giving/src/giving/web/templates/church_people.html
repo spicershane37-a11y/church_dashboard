@@ -1,0 +1,64 @@
+{% extends "base.html" %}
+{% block content %}
+<p>A steward role starts 24 hours after another officer grants it. Every officer is emailed, and any officer can cancel it before then.</p>
+<table>
+<caption>People</caption>
+<thead><tr><th scope="col">Person</th><th scope="col">Status</th><th scope="col">Roles</th><th scope="col">Starting later</th><th scope="col">Change</th></tr></thead>
+<tbody>
+{% for p in people %}
+<tr>
+<td>{{ p.id }}{% if p.id == me %} (you){% endif %}</td>
+<td>{{ p.status }}</td>
+<td>{{ p.roles | join(", ") }}</td>
+<td>{% for role, when in p.pending %}{{ role }} from {{ when.date() | day }}
+<form class="inline" method="post" action="{{ base }}/church/people/{{ p.id }}/remove">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<input type="hidden" name="role" value="{{ role }}">
+<button type="submit" class="quiet">Cancel</button>
+</form>
+{% endfor %}</td>
+<td>
+{% if p.status != "disabled" %}
+<form method="post" action="{{ base }}/church/people/{{ p.id }}/grant">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<label for="grant-{{ p.id }}">Give a role</label>
+<select id="grant-{{ p.id }}" name="role">{% for role in roles %}<option value="{{ role }}">{{ role }}</option>{% endfor %}</select>
+<button type="submit" class="quiet">Give</button>
+</form>
+{% for role in p.roles %}
+<form class="inline" method="post" action="{{ base }}/church/people/{{ p.id }}/remove">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<input type="hidden" name="role" value="{{ role }}">
+<button type="submit" class="quiet">Take away {{ role }}</button>
+</form>
+{% endfor %}
+{% if p.id != me %}
+<form class="inline" method="post" action="{{ base }}/church/people/{{ p.id }}/reset">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<button type="submit" class="quiet">Lost authenticator: reset</button>
+</form>
+<form class="inline" method="post" action="{{ base }}/church/people/{{ p.id }}/disable">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<button type="submit" class="quiet">Remove this person for good</button>
+</form>
+{% endif %}
+{% endif %}
+</td>
+</tr>
+{% endfor %}
+</tbody>
+</table>
+<h2>Invite a person</h2>
+<form method="post" action="{{ base }}/church/people">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<label for="name">Name</label>
+<input id="name" name="name" required>
+<label for="email">Email address</label>
+<input id="email" name="email" type="email" required>
+<label for="role">First role</label>
+<select id="role" name="role">{% for role in roles %}<option value="{{ role }}">{{ role }}</option>{% endfor %}</select>
+<button type="submit">Invite</button>
+</form>
+<p>They then ask for a sign-in link on the church sign-in page.</p>
+<p><a href="{{ base }}/church">Back</a></p>
+{% endblock %}

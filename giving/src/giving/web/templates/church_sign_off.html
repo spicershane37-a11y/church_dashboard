@@ -1,0 +1,11 @@
+{% extends "base.html" %}
+{% block content %}
+<p>Sign off a month once every deposit of that month matches the books to the cent. The church decides how many people must sign.</p>
+<form method="post" action="{{ base }}/church/sign-off">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<label for="month">Month</label>
+<input id="month" name="month" type="month" required>
+<button type="submit">Sign off this month</button>
+</form>
+<p><a href="{{ base }}/church">Back</a></p>
+{% endblock %}

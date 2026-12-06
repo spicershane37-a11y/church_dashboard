@@ -1,0 +1,20 @@
+{% extends "base.html" %}
+{% block content %}
+<p>These totals come from the latest published figures for {{ view.year }}. A figure from fewer than {{ threshold }} givers is hidden, so nobody can be picked out.</p>
+{% if view.snapshot_seq is none %}
+<p>No figures have been published for {{ view.year }} yet.</p>
+{% else %}
+<p>Published {{ view.published_at.date() | day }}.</p>
+<table>
+<caption>Totals for {{ view.year }}</caption>
+<thead><tr><th scope="col">Fund</th><th scope="col">Period</th><th scope="col">Total</th></tr></thead>
+<tbody>
+{% for fund, period, cell in rows %}
+<tr><td>{{ fund }}</td><td>{{ period }}</td><td>{% if cell.hidden %}Hidden (small group){% else %}{{ cell.net_cents | money }}{% endif %}</td></tr>
+{% endfor %}
+</tbody>
+</table>
+{% endif %}
+<p><a href="{{ base }}/church/totals?year={{ view.year - 1 }}">The year before</a></p>
+<p><a href="{{ base }}/church">Back</a></p>
+{% endblock %}

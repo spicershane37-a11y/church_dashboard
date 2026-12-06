@@ -1,0 +1,16 @@
+{% extends "base.html" %}
+{% block content %}
+{% if identity is defined %}
+<p>This look has been written in the church's record.</p>
+<p>Giver number {{ giver_id }}: {{ identity.name }}, {{ identity.email }}.</p>
+{% endif %}
+<p>Only the giving steward may open one giver's record, with a reason, after confirming a fresh code. Every look is written down.</p>
+<form method="post" action="{{ base }}/church/look-up">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<label for="giver">Giver number</label>
+<input id="giver" name="giver" required autocomplete="off">
+{% include "reason.html" %}
+<button type="submit">Open the record</button>
+</form>
+<p><a href="{{ base }}/church">Back</a></p>
+{% endblock %}

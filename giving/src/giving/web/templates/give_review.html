@@ -1,0 +1,27 @@
+{% extends "base.html" %}
+{% block content %}
+<p>You are giving <strong>{{ review.request.amount_cents | money }}</strong> to the <strong>{{ review.fund_name }}</strong>, {{ frequency | lower }}{% if review.request.start_date %}, starting {{ review.request.start_date | day }}{% endif %}, by {{ method | lower }}.</p>
+{% if review.fee_cents %}
+<p>You chose to add about {{ review.fee_cents | money }} to help with processing costs. The total is {{ total | money }}. All of it goes to the church.</p>
+{% endif %}
+{% if review.text %}
+<h2>Your permission</h2>
+<p>Please read this. It is what you agree to when you press the button below.</p>
+<pre>{{ review.text }}</pre>
+{% endif %}
+<form method="post" action="{{ base }}/give/start">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+{% for name, value in values.items() %}
+<input type="hidden" name="{{ name }}" value="{{ value }}">
+{% endfor %}
+<input type="hidden" name="shown" value="{{ shown }}">
+<button type="submit">{% if review.text %}I agree. Continue to the payment page{% else %}Continue to the payment page{% endif %}</button>
+</form>
+<form method="post" action="{{ base }}/give/edit">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+{% for name, value in values.items() %}
+<input type="hidden" name="{{ name }}" value="{{ value }}">
+{% endfor %}
+<button type="submit" class="quiet">Change something</button>
+</form>
+{% endblock %}

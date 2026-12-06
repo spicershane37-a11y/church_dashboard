@@ -1,0 +1,8 @@
+<label>What it is
+<select name="code" required>
+{% for value, label in codes %}
+<option value="{{ value }}">{{ label }}</option>
+{% endfor %}
+</select></label>
+<label>In your own words
+<textarea name="note" rows="2" required></textarea></label>

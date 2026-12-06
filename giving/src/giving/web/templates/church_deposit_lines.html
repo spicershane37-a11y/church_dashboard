@@ -1,0 +1,14 @@
+{% extends "base.html" %}
+{% block content %}
+<p>This look has been written in the church's record.</p>
+<table>
+<caption>Lines of this deposit</caption>
+<thead><tr><th scope="col">Kind</th><th scope="col">Amount</th><th scope="col">Fee</th><th scope="col">Giver number</th><th scope="col">Explained</th></tr></thead>
+<tbody>
+{% for line in lines %}
+<tr><td>{{ line.category.value }}</td><td>{{ line.gross_cents | money }}</td><td>{{ line.fee_cents | money }}</td><td>{{ line.giver_id or "" }}</td><td>{{ "Yes" if line.acknowledged else "" }}</td></tr>
+{% endfor %}
+</tbody>
+</table>
+<p><a href="{{ base }}/church/deposits">Back</a></p>
+{% endblock %}

@@ -1,0 +1,71 @@
+{% extends "base.html" %}
+{% block content %}
+<h2>Your repeating gifts</h2>
+{% if schedules %}
+<table>
+<caption>Repeating gifts</caption>
+<thead><tr><th scope="col">Fund</th><th scope="col">Amount</th><th scope="col">How often</th><th scope="col">Next gift</th><th scope="col">Paid by</th><th scope="col">Status</th><th scope="col">Change</th></tr></thead>
+<tbody>
+{% for s in schedules %}
+<tr>
+<td>{{ funds.get(s.fund_id, "") }}</td>
+<td>{{ (s.amount_cents + s.fee_cover_cents) | money }}</td>
+<td>{{ frequency[s.cadence] }}</td>
+<td>{% if s.next_due_date and s.status == "active" %}{{ s.next_due_date | day }}{% endif %}</td>
+<td>{{ methods.get(s.payment_method_id or "", "") }}</td>
+<td>{{ schedule_status[s.status] }}</td>
+<td>
+{% if s.status in ("active", "paused") %}
+<a href="{{ base }}/manage/schedules/{{ s.id }}/change">Change amount or payment</a>
+<form class="inline" method="post" action="{{ base }}/manage/schedules/{{ s.id }}/{{ 'pause' if s.status == 'active' else 'resume' }}">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<button type="submit" class="quiet">{{ "Pause" if s.status == "active" else "Start again" }}</button>
+</form>
+<form class="inline" method="post" action="{{ base }}/manage/schedules/{{ s.id }}/cancel">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<button type="submit" class="quiet">Stop this gift</button>
+</form>
+{% endif %}
+</td>
+</tr>
+{% endfor %}
+</tbody>
+</table>
+{% else %}
+<p>You have no repeating gifts.</p>
+{% endif %}
+<h2>Your gifts</h2>
+{% if gifts %}
+<table>
+<caption>Gifts</caption>
+<thead><tr><th scope="col">Date</th><th scope="col">Fund</th><th scope="col">Amount</th><th scope="col">Status</th></tr></thead>
+<tbody>
+{% for g in gifts %}
+<tr>
+<td>{{ (g.effective_date or g.created_at.date()) | day }}</td>
+<td>{{ funds.get(g.fund_id | string, "") }}</td>
+<td>{{ g.total_cents | money }}</td>
+<td>{{ gift_status[g.status.value] }}</td>
+</tr>
+{% endfor %}
+</tbody>
+</table>
+{% else %}
+<p>You have no gifts yet.</p>
+{% endif %}
+<h2>Your statements</h2>
+{% if statements %}
+<ul>
+{% for st in statements %}
+<li><a href="{{ base }}/manage/statements/{{ st.id }}">Statement for {{ st.year }}</a></li>
+{% endfor %}
+</ul>
+{% else %}
+<p>No statements yet. A statement for each year is ready in January.</p>
+{% endif %}
+<p><a href="{{ base }}/give">Give again</a></p>
+<form method="post" action="{{ base }}/sign-out">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<button type="submit" class="quiet">Sign out</button>
+</form>
+{% endblock %}

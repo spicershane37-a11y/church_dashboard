@@ -1,0 +1,22 @@
+{% extends "base.html" %}
+{% block content %}
+{% if enrol_uri is defined %}
+<h2>Set up your authenticator app</h2>
+<p>In your authenticator app, choose to add an account by typing a key, and type the key below. Keep it private. It is shown only now.</p>
+<pre>{{ enrol_uri }}</pre>
+{% endif %}
+<form method="post" action="{{ action }}">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<input type="hidden" name="next" value="{{ after }}">
+<label for="code">The six numbers your authenticator app shows now</label>
+<input id="code" name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" required>
+<button type="submit">Confirm</button>
+</form>
+{% if not step_up and enrol_uri is not defined %}
+<form method="post" action="{{ base }}/church/enrol">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<p>First time signing in?</p>
+<button type="submit" class="quiet">Set up my authenticator app</button>
+</form>
+{% endif %}
+{% endblock %}

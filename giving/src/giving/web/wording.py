@@ -1,0 +1,98 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""The words of the web pages that are not in a template: error pages, refusals and notices.
+
+**Every word here is a DRAFT** (BUILD.md: no church-approved wording in this build); every
+page also shows ``checkout.wording.DRAFT_LINE``. Plain, short sentences for an older
+congregation; no em dashes (a test checks this module and every template). No sentence may
+name a person, an amount or anything about one giver: these words reach pages anyone can
+see.
+"""
+
+from __future__ import annotations
+
+from typing import Final
+
+NOT_FOUND_TITLE: Final = "Page not found"
+NOT_FOUND: Final = (
+    "We could not find that page. If you were signed in, your sign-in may have ended."
+    " Please use the newest link in your email, or ask for a new one."
+)
+NOT_ALLOWED_TITLE: Final = "Not allowed"
+NOT_ALLOWED: Final = "You do not have permission to do that."
+FORM_REFUSED_TITLE: Final = "Please try again"
+FORM_REFUSED: Final = (
+    "This form has expired or did not come from this site. Please go back, reload the page"
+    " and try again."
+)
+BAD_REQUEST_TITLE: Final = "Something was not right"
+BAD_REQUEST: Final = "We could not use what was sent. Please go back and try again."
+CONFLICT_TITLE: Final = "Something changed"
+CONFLICT: Final = (
+    "That could not be done because something changed in the meantime. Please go back,"
+    " reload the page and try again."
+)
+TOO_MANY_TITLE: Final = "Please wait a little"
+TOO_MANY: Final = "There have been too many tries. Please wait an hour and try again."
+BROKEN_TITLE: Final = "Something went wrong"
+BROKEN: Final = (
+    "Something went wrong on our side. Nothing was charged because of this page."
+    " Please try again later."
+)
+SWITCHED_OFF_TITLE: Final = "Not available right now"
+SWITCHED_OFF: Final = (
+    "Online giving is not available right now. No gift was made. Please try again later,"
+    " or give in person."
+)
+
+LINK_SENT: Final = (
+    "If that email address is one we know, a sign-in link is on its way. It works once and"
+    " for 15 minutes. Please check your email."
+)
+PROCESSOR_UNREACHABLE: Final = (
+    "The payment page could not be opened. Nothing was taken. Please try again later."
+)
+CODE_REFUSED: Final = (
+    "That code did not work. Please type the six numbers your authenticator app shows now."
+    " After five wrong codes, sign-in is locked for 15 minutes."
+)
+SIGN_IN_ENDED: Final = "Your sign-in has ended. Please ask for a new link."
+STEP_UP_NEEDED: Final = "To do this, please type the six numbers your authenticator app shows now."
+SAVED: Final = "Saved."
+DONE: Final = "Done."
+NEEDS_SECOND_OFFICER: Final = (
+    "This change needs a second officer to agree. Please ask another officer to make it with you."
+)
+REFUSED_CHANGE: Final = "That change was not accepted. Please check what you typed."
+REASON_NEEDED: Final = (
+    "Please choose a reason. If you choose Other, please write at least ten letters saying why."
+)
+MONTH_NOT_READY: Final = (
+    "That month cannot be signed yet. Every deposit of the month must match first, and the"
+    " deposits must have been checked after the month ended."
+)
+WRONG_PERSON: Final = "That person was not found in this church."
+
+GIFT_FREQUENCY: Final[dict[str, str]] = {
+    "once": "One time",
+    "weekly": "Every week",
+    "biweekly": "Every two weeks",
+    "semimonthly": "Twice a month",
+    "monthly": "Every month",
+}
+GIFT_STATUS: Final[dict[str, str]] = {
+    "created": "Not started",
+    "pending": "Waiting for you to finish",
+    "processing": "On its way",
+    "succeeded": "Received",
+    "failed": "Not received",
+    "unknown": "Being checked",
+    "cancelled": "Cancelled",
+}
+SCHEDULE_STATUS: Final[dict[str, str]] = {
+    "pending_setup": "Being set up",
+    "active": "Active",
+    "paused": "Paused",
+    "cancelled": "Stopped",
+    "blocked": "Stopped: the payment method no longer works",
+}
+METHOD_KIND: Final[dict[str, str]] = {"bank": "Bank account", "card": "Card"}

@@ -1,0 +1,182 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""The FastAPI app factory.
+
+``create_app(services, settings)`` builds the app on services wired by
+``web.wiring.build_services`` (the one composition root). ``create_app_from_env(env)`` is the
+program's entry point: it reads the settings, opens the pool sized for the read log
+(``pool_size_for``: two connections per request handled at once, decision 15), builds the key
+vault and the services, and returns the app (``uvicorn 'giving.web.app:main' --factory``).
+
+**Every error is one plain page** (``ERROR_PAGES``), the same words whoever asks, never the
+error's message and never a stack trace:
+
+* ``NotFound`` and every unknown address: 404 "not found". A church that does not exist, a
+  record of another church or another giver, and a private page without a session of this
+  church all give the same page (S3; contract "never reveal existence").
+* ``PermissionDenied``: 403, except ``step_up_required``, which sends a church user to
+  confirm a fresh authenticator code (S13).
+* ``FormRefused`` 403, ``TooMany`` 429, ``SwitchedOff`` 503, ``Conflict`` 409,
+  ``InvalidInput`` 400; anything else 500 (``web.middleware``).
+"""
+
+from __future__ import annotations
+
+import io
+import os
+from collections.abc import Callable, Coroutine, Mapping
+from typing import TYPE_CHECKING, Any, Final
+
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import HTMLResponse, Response
+from starlette.exceptions import HTTPException
+
+from giving.core.clock import SystemClock
+from giving.core.errors import (
+    Conflict,
+    InvalidInput,
+    NotFound,
+    PermissionDenied,
+    SwitchedOff,
+)
+from giving.db.pool import make_pool, pool_size_for
+from giving.vault import LocalKeyVault
+from giving.web import wording
+from giving.web.context import TEMPLATES, Web, see_other
+from giving.web.errors import FormRefused, TooMany
+from giving.web.middleware import SafeEdges
+from giving.web.routes import church, giving, hooks, manage, money, people, signin, site
+from giving.web.settings import load_web_settings
+from giving.web.wiring import build_services
+
+if TYPE_CHECKING:
+    from giving.web.settings import WebSettings
+    from giving.web.wiring import Services
+
+STEP_UP: Final = "step_up_required"
+
+ERROR_PAGES: Final[dict[int, tuple[str, str]]] = {
+    400: (wording.BAD_REQUEST_TITLE, wording.BAD_REQUEST),
+    403: (wording.NOT_ALLOWED_TITLE, wording.NOT_ALLOWED),
+    404: (wording.NOT_FOUND_TITLE, wording.NOT_FOUND),
+    405: (wording.NOT_FOUND_TITLE, wording.NOT_FOUND),
+    409: (wording.CONFLICT_TITLE, wording.CONFLICT),
+    413: (wording.BAD_REQUEST_TITLE, wording.BAD_REQUEST),
+    429: (wording.TOO_MANY_TITLE, wording.TOO_MANY),
+    500: (wording.BROKEN_TITLE, wording.BROKEN),
+    503: (wording.SWITCHED_OFF_TITLE, wording.SWITCHED_OFF),
+}
+_FORM_REFUSED: Final = (wording.FORM_REFUSED_TITLE, wording.FORM_REFUSED)
+
+
+def plain_page(status: int, words: tuple[str, str] | None = None) -> bytes:
+    """A complete page that needs nothing from the request (no form, no cookie)."""
+    title, text = words or ERROR_PAGES.get(status, ERROR_PAGES[500])
+    styles = '<link rel="stylesheet" href="/static/site.css">'
+    return (
+        '<!doctype html>\n<html lang="en"><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">'
+        f'<title>{title}</title>{styles}</head><body><main id="main">'
+        f"<h1>{title}</h1><p>{text}</p></main></body></html>\n"
+    ).encode()
+
+
+def _plain(status: int, words: tuple[str, str] | None = None) -> HTMLResponse:
+    return HTMLResponse(plain_page(status, words), status_code=status)
+
+
+def _step_up_target(request: Request) -> str | None:
+    """Where a church user confirms a fresh code: the church's step-up page, coming back to
+    the page asked for (a GET) or to the church's home (after a form)."""
+    slug = request.path_params.get("slug")
+    if not isinstance(slug, str):
+        return None
+    base = f"/c/{slug}/church"
+    back = request.url.path if request.method == "GET" else base
+    return f"{base}/step-up?next={back}"
+
+
+Handler = Callable[[Request, Exception], Coroutine[Any, Any, Response]]
+
+
+def _handlers() -> dict[int | type[Exception], Handler]:
+    async def denied(request: Request, exc: Exception) -> Response:
+        target = _step_up_target(request)
+        if str(exc) == STEP_UP and target is not None:
+            return see_other(target)
+        return _plain(403)
+
+    def by_status(status: int, words: tuple[str, str] | None = None) -> Handler:
+        async def handle(request: Request, exc: Exception) -> Response:
+            del request, exc
+            return _plain(status, words)
+
+        return handle
+
+    async def http(request: Request, exc: Exception) -> Response:
+        del request
+        status = exc.status_code if isinstance(exc, HTTPException) else 500
+        return _plain(status if status in ERROR_PAGES else 400)
+
+    return {
+        NotFound: by_status(404),
+        PermissionDenied: denied,
+        FormRefused: by_status(403, _FORM_REFUSED),
+        TooMany: by_status(429),
+        SwitchedOff: by_status(503),
+        Conflict: by_status(409),
+        InvalidInput: by_status(400),
+        HTTPException: http,
+        RequestValidationError: by_status(400),
+    }
+
+
+def create_app(services: Services, settings: WebSettings) -> FastAPI:
+    """The app on ``services`` (module docstring). No documentation pages, no OpenAPI."""
+    app = FastAPI(
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+        exception_handlers=_handlers(),
+    )
+    app.state.web = Web.build(services, settings)
+    for router in (site.router, hooks.router, giving.router, manage.router, signin.router,
+                   church.router, money.router, people.router):  # fmt: skip
+        app.include_router(router)
+    app.add_middleware(SafeEdges, fallback=plain_page)
+    return app
+
+
+def create_app_from_env(env: Mapping[str, str]) -> FastAPI:
+    """Settings from ``env``, the pool, the vault, the services, the app."""
+    config, settings = load_web_settings(env)
+    pool = make_pool(
+        config.database_url,
+        min_size=config.pool_min_size,
+        max_size=max(
+            config.pool_max_size, pool_size_for(settings.web_threads, settings.job_workers)
+        ),
+    )
+    services = build_services(
+        pool=pool,
+        clock=SystemClock(),
+        vault=LocalKeyVault.from_spec(settings.master_keys),
+        public_base_url=settings.public_base_url,
+        outbox_stream=_Nowhere(),
+    )
+    return create_app(services, settings)
+
+
+class _Nowhere(io.StringIO):
+    """The web process sends no email (the job runner's delivery does, with its own console
+    stream); its outbox only queues. Anything written here is dropped, never logged."""
+
+    def write(self, text: str) -> int:
+        return len(text)
+
+
+def main() -> FastAPI:  # pragma: no cover - the process entry point, run by uvicorn
+    return create_app_from_env(os.environ)
+
+
+__all__ = ["TEMPLATES", "create_app", "create_app_from_env", "plain_page"]
