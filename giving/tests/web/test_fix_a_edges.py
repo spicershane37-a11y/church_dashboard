@@ -251,7 +251,10 @@ def test_a_privacy_change_left_to_wait_is_applied_by_the_job_after_7_days(site: 
     page = site.post(f"{site.base}/church/settings/policy", form)
     assert wording.PROPOSED_WAITS in html.unescape(page.text)
     ((seq,),) = site.rows("select seq from policy_proposals where status = 'pending'")
-    with pytest.raises(Conflict), site.tx() as conn:  # nobody approves a waiting change
+    with (
+        pytest.raises(Conflict, match="waits its 7 days"),
+        site.tx() as conn,
+    ):  # nobody approves a waiting change
         site.stack.church_admin.approve_policy(conn, approver, int(seq), at=site.now())
     apply_changes(services_of(site.stack), site.church.tenant_id, site.now())
     assert site.rows("select policy->>'reviewer_enabled' from tenant_settings") == [("false",)]
@@ -331,3 +334,45 @@ def test_with_no_contact_address_the_officers_are_told_and_it_is_recorded(site: 
     assert keys == [f"officer_alert:change_cancelled:x:{site.now().date().isoformat()}:"
                     f"{site.church.officer}"]  # fmt: skip
     assert site.rows("select last_error_code from stuck_items") == [("no_contact",)]
+
+
+def test_the_same_alert_again_reaches_the_contact_address_once(site: Site) -> None:
+    _alert(site)
+    _alert(site)
+    assert len([k for k in _told(site) if k.endswith(":contact")]) == 1
+
+
+def test_an_officer_brought_in_by_the_proposer_cannot_approve_a_privacy_change(
+    site: Site,
+) -> None:
+    site.person(63, Role.OFFICER, settle=ELIGIBLE)  # so the change waits for a second officer
+    fresh = site.person(65, Role.OFFICER)  # brought in by the proposer: not eligible
+    site.sign_in_officer()
+    site.step_up()
+    page = site.post(f"{site.base}/church/settings/policy",
+                     {"threshold": "3", "signoffs": "1", "reviewer": "yes"})  # fmt: skip
+    assert wording.PROPOSED in html.unescape(page.text)
+    ((seq,),) = site.rows("select seq from policy_proposals where status = 'pending'")
+    fresh.fresh_code()
+    refused = fresh.post(f"{site.base}/church/settings/proposals/{seq}/approve")
+    assert wording.NOT_ELIGIBLE in html.unescape(refused.text)
+    # The job leaves a proposal that waits for a second officer alone.
+    site.later(WEEK)
+    apply_changes(services_of(site.stack), site.church.tenant_id, site.now())
+    assert site.rows("select policy->>'reviewer_enabled' from tenant_settings") == [("false",)]
+
+
+def test_a_refund_seen_of_a_payment_that_named_no_gift_is_recorded(
+    site: Site, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The refunded unmatched payment named no gift: recorded, and nothing to take off the
+    people's list (fix A item 4)."""
+    import giving.reconcile.service as service
+
+    monkeypatch.setattr(service.repository, "refunds_seen",
+                        lambda conn, lines, at: [("pi_FAKE_nogift", None)])  # fmt: skip
+    with site.tx() as conn:
+        site.stack.reconciler._refunds_seen(
+            conn, site.church.tenant_id, UUID(int=1), [], at=site.now()
+        )
+    assert site.audited("unmatched.refund_seen")[0][1:3] == ("payment", "pi_FAKE_nogift")
