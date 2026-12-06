@@ -314,4 +314,18 @@ email; no command closes a church; no screen deletes a pending processor account
 - `/ready` (web) deliberately stays "can serve"; `health` carries the jobs (item 5).
 - The full check result is at the end of this note.
 
-CHECK-RESULT
+## Check result
+
+`bash scripts/check.sh` in full, on commit `d0ecdc1` (the last code commit; only this note
+changed after it), in a fresh `git archive` copy against a newly initialised PostgreSQL 16
+cluster (port 5622, data under `/tmp/hfb-pg`): ruff, format and `mypy --strict` clean; bandit
+clean (three marks added in `ops/backup.py` for its `pg_dump`/`pg_restore` calls, reason beside
+them); pip-audit "No known vulnerabilities found"; **5637 passed in 23 min 41 s**; coverage
+**100%** line and branch overall (16920 statements, 3908 branches) and 100% for `core/` and
+`db/` on their own. Log: `/tmp/hfb-scratch/final-check.log`.
+
+An earlier full run on `e8046b4` failed at 99.96% coverage (the switch-sentence branches, the
+pretend payout cadence, a late webhook secret in the practice registry, and the provider
+accounts' fake-in-live check made unreachable by the live-key refusal). `d0ecdc1` adds the tests
+and removes that unreachable check (the database's `provider_accounts_fake_is_test_only` still
+refuses it).
