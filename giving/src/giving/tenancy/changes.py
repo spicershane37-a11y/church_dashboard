@@ -93,7 +93,6 @@ _DROP: Final = "select church_change_drop(%s, %s, %s)"
 _LIVE: Final = "select mode = 'live' from provider_accounts where id = %s"
 _DB_DUE: Final = "select coalesce(church_change_due_at(%s) <= db_now(), false)"
 _NOW: Final = "select db_now()"
-_LAPSE: Final = "select church_changes_lapse(%s)"
 _REPAUSE = frozenset({"active"})
 _BLOCKABLE = frozenset({PaymentMethodStatus.ACTIVE, PaymentMethodStatus.PENDING_VERIFICATION})
 _OPEN = frozenset({"pending", "approved"})
@@ -192,7 +191,6 @@ class ChangeApplier:
         due_now: list[ChangeRow] = []
         with tenant_tx(self._pool, tenant_id) as conn:
             policies = tuple(self._admin.apply_waiting_policies(conn, at=at))
-            conn.execute(_LAPSE, (at,))
             open_changes = [c for c in integrity_changes.all_changes(conn) if c.status in _OPEN]
             if open_changes and not self._record_verifies(conn, tenant_id, at):
                 return AppliedChanges(policies, unproven=tuple(c.id for c in open_changes))

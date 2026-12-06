@@ -40,6 +40,7 @@ from giving.ops.compose import Services, open_services
 from giving.ops.health import check_health
 from giving.ops.jobs import JOBS, Churches, JobReport, JobRunner, error_code
 from giving.ops.settings import Settings, load_settings, open_mail_file
+from giving.ops.upgrade import upgrade_integrity
 from giving.vault.keycheck import check_master_keys
 from giving.vault.keys import current_version
 from giving.web.serve import run_server, serve_config
@@ -122,6 +123,10 @@ def _parser() -> argparse.ArgumentParser:
     p = sub.add_parser("rotate-index-key", help="new blind-index key, every index recomputed")
     p.add_argument("slug")
     p = sub.add_parser("rewrap-keys", help="re-wrap a church's keys under the newest master key")
+    p.add_argument("slug")
+    p = sub.add_parser(
+        "upgrade-integrity", help="once after migration 0013, program stopped: MAC today's rows"
+    )
     p.add_argument("slug")
     p = sub.add_parser("verify-audit", help="walk a church's audit chain (all churches if none)")
     p.add_argument("slug", nargs="?")
@@ -406,6 +411,20 @@ def _rotate_index(s: Services, args: argparse.Namespace, out: TextIO) -> int:
     return EXIT_OK
 
 
+def _upgrade_integrity(s: Services, args: argparse.Namespace, out: TextIO) -> int:
+    tid = commands.church_by_slug(s, args.slug).id
+    done = upgrade_integrity(s, tid)
+    for table, count in sorted(done.sealed.items()):
+        _say(f"given a MAC: {table}: {count}", file=out)
+    for ref in done.refused:
+        _say(f"REFUSED, its older MAC does not check: {ref}", file=out)
+    _say(
+        "rows trusted as they stand now; sessions and sign-in links end (people sign in again)",
+        file=out,
+    )
+    return EXIT_PROBLEMS if done.refused else EXIT_OK
+
+
 def _rewrap(s: Services, args: argparse.Namespace, out: TextIO) -> int:
     tid = commands.church_by_slug(s, args.slug).id
     _say(f"keys re-wrapped: {commands.rewrap_keys(s, tid)}", file=out)
@@ -672,6 +691,7 @@ _COMMANDS: Final[Mapping[str, Callable[[Services, argparse.Namespace, TextIO], i
     "rotate-key": _rotate_key,
     "rotate-index-key": _rotate_index,
     "rewrap-keys": _rewrap,
+    "upgrade-integrity": _upgrade_integrity,
     "verify-audit": _verify_audit,
     "list-users": _list_users,
     "reset-authenticator": _reset_authenticator,

@@ -248,18 +248,16 @@ def test_a_new_key_for_the_same_account_is_used_at_once(site: Site) -> None:
 
 @pytest.mark.parametrize("what", ["unsafe", "another_account"])
 def test_the_change_is_dropped_if_the_key_changed_meanwhile(site: Site, what: str) -> None:
-    eligible = site.person(63, Role.OFFICER, settle=ELIGIBLE).user_id
+    eligible = site.person(63, Role.OFFICER, settle=ELIGIBLE)
     site.sign_in_officer()
     site.step_up()
     old = str(site.church.account_id)
     new, _ = _new_key(site)
     change = _change_id(site)
-    with site.tx() as conn:  # the eligible officer approves (the database checks it)
-        conn.execute(
-            "select church_change_decide(%s, 'approved', %s, 'user', %s, %s)",
-            (change, eligible, str(eligible), site.now()),
-        )
-    _run_job(site)  # the job queues the approval's alert the direct call never queued
+    # The eligible officer approves on the screen (fix-integrity: an approval the database
+    # function was called for directly carries no MAC and is set aside, not applied).
+    eligible.fresh_code()
+    eligible.post(f"{site.base}/church/changes/{change}/approve")
     site.run_mail()
     fake = site.stack.fakes.get(site.church.tenant_id, ProviderAccountId(UUID(new)))
     if what == "unsafe":

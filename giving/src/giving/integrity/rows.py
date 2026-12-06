@@ -179,17 +179,16 @@ def change_proposed(
     contact_email: str | None,
     subject_user: UUID | None,
     removal: str | None,
-    expires_at: datetime,
     recipients: str,
 ) -> Bound:
     """A proposal: what it changes to (account and its processor id, the address, the
     officer and how), how it is decided, who proposed it and in which session, when, and who
-    had to be told then. ``effective_at`` is the database's own estimate; the job counts
-    the wait itself (``tenancy.changes``)."""
+    had to be told then. ``effective_at`` and ``expires_at`` are the database's own
+    estimates, moved by an approval; the job counts the wait itself (``tenancy.changes``)."""
     return Bound(
         RowPurpose.CHANGE_PROPOSED, "church_changes", change_id,
         (kind, mode, proposed_by, proposed_session, proposed_at, account_id, account_ref,
-         from_account_id, contact_email, subject_user, removal, expires_at, recipients),
+         from_account_id, contact_email, subject_user, removal, recipients),
     )  # fmt: skip
 
 

@@ -179,15 +179,22 @@ def use_test_clock(admin_url: str) -> None:
         return
     conn = admin_connect(admin_url)
     conn.execute("create schema if not exists test_support")
-    conn.execute("create table if not exists test_support.clock (at timestamptz)")
+    conn.execute(
+        "create table if not exists test_support.clock"
+        " (at timestamptz, shift interval not null default interval '0')"
+    )
     conn.execute("delete from test_support.clock")
     conn.execute("insert into test_support.clock (at) values (null)")
     conn.execute("grant usage on schema test_support to public")
     conn.execute("grant select on test_support.clock to public")
+    # A fixed time while a fake clock is in use; otherwise the database's own clock moved by
+    # ``shift`` (the real-clock tier, ``tests.fixtures.real_clock``: both clocks tick on
+    # their own, read at their own moments, as on a server).
     conn.execute(
         "create or replace function public.db_now() returns timestamptz"
         " language sql volatile as"
-        " $$ select coalesce((select at from test_support.clock limit 1), clock_timestamp()) $$"
+        " $$ select coalesce((select at from test_support.clock limit 1),"
+        " clock_timestamp() + (select shift from test_support.clock limit 1)) $$"
     )
     _SYNCED[admin_url] = conn
     if _LAST_FAKE_TIME:
@@ -203,10 +210,18 @@ def stop_test_clock(admin_url: str) -> None:
 
 def push_fake_time(instant: datetime | None) -> None:
     """Write ``instant`` as every synced test database's ``db_now()`` (``None``: the server's
-    own clock again)."""
+    own clock again, unshifted)."""
     _LAST_FAKE_TIME[:] = [] if instant is None else [instant]
     for conn in _SYNCED.values():
-        conn.execute("update test_support.clock set at = %s", (instant,))
+        conn.execute("update test_support.clock set at = %s, shift = interval '0'", (instant,))
+
+
+def push_shift(shift: timedelta) -> None:
+    """The real-clock tier: every synced test database's ``db_now()`` is its own clock plus
+    ``shift`` (no fixed time)."""
+    _LAST_FAKE_TIME[:] = []
+    for conn in _SYNCED.values():
+        conn.execute("update test_support.clock set at = null, shift = %s", (shift,))
 
 
 _fake_init, _fake_advance, _fake_set = FakeClock.__init__, FakeClock.advance, FakeClock.set

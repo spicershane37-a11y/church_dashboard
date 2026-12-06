@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""CONFIRM-2 X5 (HIGH) and X6 (MEDIUM).
+"""Fixed in the integrity round (fix-integrity.md); was ``defect_*.py``.
+
+CONFIRM-2 X5 (HIGH) and X6 (MEDIUM).
 
 X5. ``role_grant`` (migration 0012) requires a new officer's start to be at least 24 hours
 after ``greatest(p_at, db_now())``, but the program sets it to exactly ``at + 24 hours``,
@@ -54,12 +56,14 @@ def test_a_cut_of_entries_the_database_wrote_is_seen(site: Site, superuser: Any)
     site.step_up()
     propose_new_account(site)
     change, _, _ = open_change(site)
-    officer = str(site.church.officer)
-    with site.tx() as conn:
-        conn.execute(
-            "select church_change_decide(%s, 'cancelled', %s, 'user', %s, %s)",
-            (change, officer, officer, site.now()),
-        )
+    # The officer's cancel, on the screen (the review called the database function directly,
+    # as the program then did; an entry written that way now has no MAC and is refused by
+    # itself: ``test_an_entry_written_round_the_program_is_seen``).
+    cancelled = site.post(f"{site.base}/church/changes/{change}/cancel")
+    assert cancelled.status_code in {200, 303}, cancelled.text
+    assert site.rows("select status from church_changes where id = %s", change) == [
+        ("cancelled",)
+    ]
     tenant = site.church.tenant_id
     with superuser.transaction():
         superuser.execute("set local session_replication_role = replica")
@@ -76,3 +80,21 @@ def test_a_cut_of_entries_the_database_wrote_is_seen(site: Site, superuser: Any)
     with site.tx() as conn:
         result = verify_chain(conn, tenant_id=tenant, vault=site.stack.vault)
     assert not result.ok, "the officer's cancel was cut from the record and the record is 'ok'"
+
+
+def test_an_entry_written_round_the_program_is_seen(site: Site) -> None:
+    """The same cancel by calling the database's function directly (the program's login, no
+    master key): its entry carries no MAC, and the record no longer verifies (fix-integrity
+    item 8)."""
+    site.sign_in_officer()
+    site.step_up()
+    propose_new_account(site)
+    change, _, _ = open_change(site)
+    officer = str(site.church.officer)
+    with site.tx() as conn:
+        conn.execute(
+            "select church_change_decide(%s, 'cancelled', %s, 'user', %s, %s)",
+            (change, officer, officer, site.now()),
+        )
+        result = verify_chain(conn, tenant_id=site.church.tenant_id, vault=site.stack.vault)
+    assert (result.ok, str(result.problem)) == (False, "mac_missing")

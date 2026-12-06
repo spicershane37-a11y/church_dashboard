@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""CONFIRM-2 X1 (HIGH) and X2 (BLOCKER): the program's database login alone (no master key,
+"""Fixed in the integrity round (fix-integrity.md); was ``defect_*.py``.
+
+CONFIRM-2 X1 (HIGH) and X2 (BLOCKER): the program's database login alone (no master key,
 no officer, no mailbox of the church) still acts as an officer, and moves a church's gifts
 to an account of its own with nobody at the church told before it happens.
 

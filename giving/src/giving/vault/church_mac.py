@@ -1,5 +1,9 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Keyed MACs under a church's own ``audit`` data key, for evidence the database alone must
+"""The keyed MACs of migration 0012, kept only so ``giving upgrade-integrity`` can check them
+before it gives the rows the MACs of migration 0013 (``vault.integrity.row_mac``, which binds
+each row's key and every field; fix-integrity item 1). Nothing new is made with these.
+
+Keyed MACs under a church's own ``audit`` data key, for evidence the database alone must
 not be able to forge (CONFIRM N3, N4, N12; migration 0012).
 
 The audit key (``vault.keys.audit_key``) is a church data key wrapped by the master key: it
@@ -28,7 +32,7 @@ from typing import TYPE_CHECKING, Final
 
 from giving.contracts.states import DataKeyKind
 from giving.core.ids import TenantId
-from giving.vault.keys import KeyRing, NoDataKey, audit_key
+from giving.vault.keys import KeyRing, NoDataKey
 
 if TYPE_CHECKING:
     from giving.contracts.vault import KeyVault
@@ -58,20 +62,6 @@ def _message(purpose: MacPurpose, values: tuple[object, ...]) -> bytes:
 def _mac(key: bytes, purpose: MacPurpose, values: tuple[object, ...]) -> bytes:
     derived = hmac.new(key, _DOMAIN, hashlib.sha256).digest()
     return hmac.new(derived, _message(purpose, values), hashlib.sha256).digest()
-
-
-def church_mac(
-    conn: Conn,
-    tenant_id: TenantId,
-    purpose: MacPurpose,
-    *values: object,
-    vault: KeyVault,
-    at: datetime,
-) -> tuple[int, bytes]:
-    """The MAC of ``values`` for ``purpose`` under the church's current audit key, and that
-    key's version (made the first time it is needed)."""
-    version, key = audit_key(conn, tenant_id, vault=vault, at=at)
-    return version, _mac(key, purpose, (tenant_id, *values))
 
 
 def church_mac_checks(

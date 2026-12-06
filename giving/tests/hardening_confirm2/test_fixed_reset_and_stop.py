@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""CONFIRM-2 X3 (HIGH) and X4 (HIGH): one officer takes the other out of an account change
+"""Fixed in the integrity round (fix-integrity.md); was ``defect_*.py``.
+
+CONFIRM-2 X3 (HIGH) and X4 (HIGH): one officer takes the other out of an account change
 at once, and anyone can make every stop link of a church answer "too many tries".
 
 X3. Removing or disabling another officer now waits 24 hours with everyone told (N2). But
@@ -41,7 +43,10 @@ def test_resetting_the_other_officer_does_not_leave_them_out(site: Site) -> None
     site.sign_in_officer()
     site.step_up()
     reset = site.post(f"{site.base}/church/people/{second.user_id}/reset")
-    assert reset.status_code == 303, reset.text
+    # Fixed (fix-integrity item 4): a reset of another officer is now a change that waits 24
+    # hours, everyone told, so the page answers with that (200), not a redirect.
+    assert reset.status_code == 200, reset.text
+    assert "Resetting an officer" in reset.text
     told_of_reset = alerts(site, "authenticator_reset")
     propose_new_account(site)
     _, mode, _ = open_change(site)

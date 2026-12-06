@@ -305,9 +305,10 @@ class Outbox:
         send_after: datetime,
         template_version: str | None = None,
     ) -> OutboxEmailId | None:
-        """Write one queued row (under ``template_version``, the kind's own unless given): the address and parameters sealed to this row, and the row's
-        MAC over its kind, wording version, key, exact address and parameters
-        (``giving.integrity.rows.outbox``): the sender sends nothing else (CONFIRM-2 X2)."""
+        """Write one queued row (under ``template_version``, the kind's own unless given): the
+        address and parameters sealed to this row, and the row's MAC over its kind, wording
+        version, key, exact address and parameters (``giving.integrity.rows.outbox``): the
+        sender sends nothing else (CONFIRM-2 X2)."""
         outbox_id = OutboxEmailId(uuid.uuid4())
         version = template_version or TEMPLATE_VERSIONS[kind]
         bound = integrity_rows.outbox(

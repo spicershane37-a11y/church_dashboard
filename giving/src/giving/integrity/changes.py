@@ -105,8 +105,7 @@ def proposal(row: ChangeRow) -> rows.Bound:
         proposed_session=row.proposed_session, proposed_at=row.proposed_at,
         account_id=row.account_id, account_ref=row.account_ref,
         from_account_id=row.from_account_id, contact_email=row.contact_email,
-        subject_user=row.subject_user, removal=row.removal, expires_at=row.expires_at,
-        recipients=row.recipients or "",
+        subject_user=row.subject_user, removal=row.removal, recipients=row.recipients or "",
     )  # fmt: skip
 
 

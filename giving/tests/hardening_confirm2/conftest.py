@@ -2,9 +2,9 @@
 """Fixtures for the second confirming review (``docs/build-notes/hardening/CONFIRM-2.md``).
 
 The same fixtures as the first confirming review (``tests/hardening_confirm/conftest.py``).
-Files named ``defect_*.py`` show a real defect and are **not collected** (run one by hand:
-``pytest tests/hardening_confirm2/defect_x.py``); they fail while the defect stands.
-``test_*.py`` hold attacks that were tried and held."""
+The review's ``defect_*.py`` files are now ``test_fixed_*.py`` (fix-integrity): each attack
+of the review, run as it was written, now held. Where the program's answer to the first step
+changed by design, the test says so beside it."""
 
 from __future__ import annotations
 
