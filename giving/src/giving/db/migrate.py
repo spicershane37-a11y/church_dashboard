@@ -24,7 +24,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import psycopg
-from psycopg import Connection
+from psycopg import Connection, sql
 from psycopg.rows import TupleRow
 
 from giving.core.clock import Clock
@@ -133,7 +133,9 @@ def migrate(
                     continue
                 try:
                     with conn.transaction():
-                        conn.execute("select set_config('lock_timeout', %s, true)", (lock_timeout,))
+                        conn.execute(
+                            sql.SQL("set local lock_timeout = {}").format(sql.Literal(lock_timeout))
+                        )
                         conn.execute(migration.sql)
                         conn.execute(
                             "insert into schema_migrations (version, name, sha256, applied_at)"

@@ -24,7 +24,7 @@ from giving.core.clock import FakeClock
 from giving.core.ids import AttemptId, FundId, GiftId, GiverId, TenantId, UserId
 from giving.db.pool import Conn, Pool
 from giving.db.tx import tenant_tx
-from giving.integrity.users import seal_user_status
+from giving.integrity.users import seal_contact, seal_user_status
 from giving.notify import Delivery, NotifyDeps, Outbox, Statements
 from giving.vault import audit_key
 from tests.fixtures import factories as f
@@ -138,7 +138,7 @@ class Env:
         seal_user_status(conn, self.tid, user_id, status, vault=VAULT, at=now)
         if officer:
             waits = conn.execute("select church_had_officer()").fetchone() == (True,)
-            f.grant_role_row(conn, user_id, "officer", self.clock)
+            f.grant_role_row(conn, user_id, "officer", self.clock, vault=VAULT)
             if waits:  # migration 0009: a second officer takes effect a day later
                 self.clock.advance(timedelta(days=1, minutes=1))
         return user_id
@@ -190,6 +190,12 @@ def build_env(pool: Pool, clock: FakeClock) -> Env:
     # use it (migration 0012). Made here, as the church's first entry would.
     with tenant_tx(pool, church.tenant_id) as conn:
         audit_key(conn, church.tenant_id, vault=VAULT, at=clock.now())
+        # As ``create-church`` does: the contact address's MAC (fix-integrity item 2).
+        ((contact,),) = conn.execute(
+            "select profile ->> 'contact_email' from tenant_settings"
+        ).fetchall()
+        seal_contact(conn, church.tenant_id, contact, set_by_change=None, vault=VAULT,
+                     at=clock.now())  # fmt: skip
     sealer = FakeSealer()
     givers = FakeGivers()
     ledger = FakeLedger()

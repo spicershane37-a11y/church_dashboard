@@ -153,3 +153,24 @@ def test_wrong_used_and_late_tokens_get_the_same_page(site: Site) -> None:
     wrong_link = f"{site.base}/stop/" + "D" * 43
     wrong = reader.post(wrong_link, data={"csrf": csrf_of(reader.get(wrong_link))}).text
     assert first == used == wrong
+
+
+def test_an_officer_does_not_reset_their_own_authenticator_by_a_change(site: Site) -> None:
+    """Their own lost authenticator is reset by another officer (or, for a church's only
+    officer, the operator), never by a change they propose themselves."""
+    with pytest.raises(PermissionDenied, match="another officer"), site.tx() as conn:
+        site.stack.church_admin.reset_officer(
+            conn, site.church.officer_principal(), site.church.officer, at=site.now()
+        )
+
+
+def test_a_change_is_proposed_only_in_a_signed_in_session(site: Site) -> None:
+    """A principal not found in a session (no ``session_id``) proposes nothing: a proposal's
+    MAC binds the session it was made in (fix-integrity item 2)."""
+    from dataclasses import replace
+
+    sessionless = replace(site.church.officer_principal(), session_id=None)
+    with pytest.raises(PermissionDenied, match="signed-in session"), site.tx() as conn:
+        site.stack.church_admin.propose_contact(
+            conn, sessionless, "board-new@example.test", at=site.now()
+        )

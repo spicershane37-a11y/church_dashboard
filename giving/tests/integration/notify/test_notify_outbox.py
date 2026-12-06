@@ -17,6 +17,7 @@ from giving.contracts.vault import SealPurpose, place
 from giving.core.errors import InvalidInput, NotFound, PermissionDenied
 from giving.core.ids import UserId
 from giving.db.tx import service_tx
+from giving.integrity.users import seal_contact
 from giving.notify import Outbox
 from giving.notify import repository as repo
 from giving.notify.templates import TEMPLATE_VERSIONS
@@ -325,7 +326,15 @@ def test_with_no_active_officer_the_contact_address_gets_it_and_it_is_recorded(e
 
 def test_with_no_officer_and_no_contact_address_the_failure_is_recorded(env: Env) -> None:
     env.tenancy.profile = replace(env.tenancy.profile, contact_email=None)
+    # The integrity round: the address the program trusts is the church's row, with its MAC;
+    # here the church has none, as the program would have written it (a church made before
+    # it had one; the owner, past the guard, stands in for that).
+    with f.owner_tx(env.tid) as owner:
+        owner.execute(
+            "update tenant_settings set profile = jsonb_set(profile, '{contact_email}', 'null')"
+        )
     with env.tx() as conn:
+        seal_contact(conn, env.tid, None, set_by_change=None, vault=VAULT, at=env.clock.now())
         made = env.outbox(conn, kind=T.OPERATOR_ACCESS_NOTICE,
                           recipient=Recipient(RecipientKind.OFFICERS), params={"audit_seq": 1},
                           vault=VAULT, at=env.clock.now())  # fmt: skip

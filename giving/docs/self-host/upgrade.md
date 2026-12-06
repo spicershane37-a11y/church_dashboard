@@ -41,3 +41,20 @@ timer before step 4, and start them only on the new code. Then:
 - set `GIVING_OPERATOR_EMAIL` (`configure.md`) before the next `create-church`;
 - accounts already in use keep taking gifts (the migration lists them); every later change of
   account goes through the new rules (`runbooks/change-the-account.md`).
+
+## Upgrading to migration 0013 (the integrity round, DRAFT)
+
+Migration 0013 is **not** safe while the previous release runs: stop the web process and the
+timer before step 4, and start them only on the new code. Before starting them, for every
+church (`status` lists them), with the master keys in the environment:
+
+    .venv/bin/python -m giving upgrade-integrity SLUG
+
+It gives the rows that exist now their keyed MACs (it trusts the database as it stands at that
+moment: run it straight after `migrate`), seals every older value again bound to its row, and
+writes `operator.access` to the church's record. It prints what it sealed; a row whose older
+MAC does not check is named as `REFUSED` and the command exits 1: do not start the program for
+that church until you know why (`runbooks/something-looks-wrong.md`). Sessions and sign-in
+links made before the upgrade stop working: everyone signs in again. Run again, it seals
+nothing.
+

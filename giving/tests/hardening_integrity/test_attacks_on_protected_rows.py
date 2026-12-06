@@ -218,6 +218,36 @@ def test_a_contact_address_written_by_the_owner_is_never_sent_to(site: Site, own
     _refused(site, "contact")
 
 
+def test_a_first_contact_address_given_on_the_screens_is_trusted(
+    site: Site, superuser: Any
+) -> None:
+    """A church with no contact address (as one made before it had to have one): the first
+    one, given by an officer on the settings page, gets its MAC there and is sent to."""
+    superuser.execute("set session_replication_role = replica")
+    superuser.execute(
+        "update tenant_settings set profile = jsonb_set(profile, '{contact_email}', 'null'),"
+        " contact_mac = null where tenant_id = %s",
+        (site.church.tenant_id,),
+    )
+    superuser.execute("set session_replication_role = origin")
+    site.sign_in_officer()
+    site.step_up()
+    with site.tx() as conn:
+        p = site.stack.tenancy.get_profile(conn)
+    form = {
+        "legal_name": p.legal_name or "", "display_name": p.display_name or "",
+        "address": "\n".join(p.address_lines or ()), "phone": p.phone or "",
+        "contact_email": "office-first@example.test", "tax_id": p.tax_id or "",
+        "website": p.website or "",
+    }  # fmt: skip
+    assert site.post(f"{site.base}/church/settings/profile", form).status_code in {200, 303}
+    _alert_everyone(site)
+    assert site.rows(
+        "select count(*) from outbox_emails where dedupe_key like %s",
+        "officer_alert:policy_changed:%:contact",
+    ) == [(1,)]
+
+
 def test_an_older_contact_address_put_back_by_the_owner_is_never_sent_to(
     site: Site, superuser: Any
 ) -> None:
@@ -361,6 +391,10 @@ def test_a_damaged_change_never_silences_the_contact_address(site: Site, owner: 
     propose_new_account(site)
     change, _, _ = open_change(site)
     site.post(f"{site.base}/church/changes/{change}/cancel")
+    with site.tx() as conn:  # another change, honest, waiting
+        waiting = site.stack.church_admin.propose_contact(
+            conn, site.church.officer_principal(), "board-new@example.test", at=site.now()
+        ).id
     as_church(owner, site)
     owner.execute(
         "update church_changes set status = 'applied',"
@@ -377,6 +411,12 @@ def test_a_damaged_change_never_silences_the_contact_address(site: Site, owner: 
     with pytest.raises(StepFailed, match="integrity_failed"):
         check_integrity(services_of(site.stack), site.church.tenant_id, site.now())
     _refused(site, "change.applied")
+    # While a change in the church's record fails its check, no other change takes effect
+    # (who must be told cannot be worked out from rows that may have been changed).
+    site.run_mail()
+    site.later(timedelta(days=8))
+    run_job(site)
+    assert site.rows("select status from church_changes where id = %s", waiting) == [("pending",)]
 
 
 # --- Alerts and their delivery -----------------------------------------------------------------
@@ -396,6 +436,46 @@ def test_an_email_row_written_round_the_program_is_never_sent(site: Site) -> Non
         "select status, last_error_code from outbox_emails where dedupe_key like %s", "%.copy"
     ) == [("cancelled", "integrity_failed")]
     _refused(site, "outbox")
+
+
+def test_a_change_alert_marked_sent_or_copied_by_the_database_login_is_sent_again(
+    site: Site,
+) -> None:
+    """The program's login marks the contact address's alert of a change as sent (it never
+    was) and copies another alert row beside it. The job counts neither: the copy is set
+    aside, and the contact address's alert is queued again under a new key, the same day."""
+    site.sign_in_officer()
+    site.step_up()
+    propose_new_account(site)
+    change, _, _ = open_change(site)
+    prefix = f"officer_alert:account_change_proposed:{change}:%"
+    with site.tx() as conn:
+        conn.execute(
+            "update outbox_emails set status = 'sent', sent_at = %s"
+            " where dedupe_key like %s and dedupe_key like '%%:contact'",
+            (site.now(), prefix),
+        )
+        conn.execute(
+            "insert into outbox_emails (tenant_id, kind, template_version, recipient_sealed,"
+            " params_sealed, dedupe_key, created_at, send_after, row_mac)"
+            " select tenant_id, kind, template_version, recipient_sealed, params_sealed,"
+            " dedupe_key || '.r7', created_at, send_after, row_mac from outbox_emails"
+            " where dedupe_key like %s and dedupe_key not like '%%:contact' limit 1",
+            (prefix,),
+        )
+    run_job(site)
+    assert site.rows(
+        "select status from outbox_emails where dedupe_key like %s and dedupe_key like %s",
+        prefix, "%:contact.r2",
+    ) == [("queued",)]  # fmt: skip
+    _refused(site, "outbox")
+    site.run_mail()  # the sender refuses the copy too
+    assert site.rows(
+        "select status, last_error_code from outbox_emails where dedupe_key like %s",
+        "%.r7",
+    ) == [("cancelled", "integrity_failed")]  # fmt: skip
+    run_job(site)  # and it is not looked at again
+    assert site.rows("select status from church_changes where id = %s", change) == [("pending",)]
 
 
 def test_a_delivery_row_the_sender_did_not_write_proves_nothing(site: Site) -> None:

@@ -100,3 +100,44 @@ def test_a_value_sealed_before_0013_opens_only_where_it_was_found(
 
     assert opens(site.church.officer)
     assert not opens(other)  # the same bytes, said to be another user's
+
+
+@pytest.mark.parametrize("kind", ["contact_email", "processor_account"])
+def test_a_change_cancelled_after_the_job_looked_is_not_applied(
+    site: Site, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    """Item 3: the transaction that applies a change checks it all again; one cancelled
+    between the job's look and that transaction is held, not applied."""
+    from uuid import UUID
+
+    from giving.tenancy.changes import ChangeApplier
+
+    site.sign_in_officer()
+    site.step_up()
+    if kind == "processor_account":
+        target = propose_new_account(site)
+        change, _, _ = open_change(site)
+    else:
+        with site.tx() as conn:
+            change = str(
+                site.stack.church_admin.propose_contact(
+                    conn, site.church.officer_principal(), "board-new@example.test",
+                    at=site.now(),
+                ).id
+            )  # fmt: skip
+    site.run_mail()
+    site.later(timedelta(days=8))
+    original = ChangeApplier._one
+
+    def cancelled_first(self: ChangeApplier, *args: Any, **kwargs: Any) -> Any:
+        with site.tx() as conn:
+            site.stack.church_admin.cancel_change(
+                conn, site.church.officer_principal(), UUID(change), at=site.now()
+            )
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(ChangeApplier, "_one", cancelled_first)
+    run_job(site)
+    assert site.rows("select status from church_changes where id = %s", change) == [("cancelled",)]
+    if kind == "processor_account":
+        assert _status(site, target) == "pending"

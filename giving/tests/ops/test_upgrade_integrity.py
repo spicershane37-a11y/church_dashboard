@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import io
 import secrets
+from datetime import timedelta
 from typing import Any
 
 import psycopg
@@ -28,9 +29,11 @@ from giving.vault import open_sealed
 from giving.vault.church_mac import MacPurpose, _mac
 from giving.vault.keys import load_key
 from tests.conftest import TestDatabase
+from tests.fixtures.factories import user_email
 from tests.fixtures.real_stack import ready_church
 from tests.hardening_confirm.conftest import open_change, propose_new_account, stop_links
 from tests.hardening_confirm.conftest import site as site
+from tests.hardening_integrity.conftest import run_job, second_officer
 from tests.ops.conftest import Ops
 from tests.ops.conftest import ops as ops
 from tests.web.support import Site, services_of
@@ -172,6 +175,37 @@ def test_an_older_churchs_rows_are_given_their_macs_and_its_values_bound(
     assert again.refused == []
 
 
+def test_a_change_that_took_effect_and_unused_links_are_trusted_as_they_stand(
+    site: Site, test_db: TestDatabase
+) -> None:
+    """A contact change approved by a second officer that took effect, an unused sign-in
+    link: the sweep checks them; the step gives each of the change's steps its MAC."""
+    second = second_officer(site)
+    with site.tx() as conn:
+        change = site.stack.church_admin.propose_contact(
+            conn, site.church.officer_principal(), "board-new@example.test", at=site.now()
+        )
+    second.fresh_code()
+    second.post(f"{site.base}/church/changes/{change.id}/approve")
+    run_job(site)
+    site.run_mail()
+    site.later(timedelta(days=7, hours=1))
+    run_job(site)
+    assert site.rows("select status, approved_by is not null from church_changes"
+                     " where id = %s", change.id) == [("applied", True)]  # fmt: skip
+    slug = int(site.church.slug.rsplit("-", 1)[1])
+    site.post(f"{site.base}/church/sign-in", {"email": user_email(slug)})
+    assert site.last_link()  # sent, and not used
+    assert site.rows("select count(*) from login_tokens where used_at is null") != [(0,)]
+    assert _failing(site) == 0
+    with psycopg.Connection.connect(test_db.admin_url, autocommit=True) as admin:
+        _as_before_0013(site, admin)
+    assert _failing(site) > 0
+    done = upgrade_integrity(services_of(site.stack), site.church.tenant_id)
+    assert done.refused == []
+    assert _failing(site) == 0
+
+
 def test_a_row_whose_older_mac_does_not_check_stays_refused(
     site: Site, test_db: TestDatabase
 ) -> None:
@@ -179,15 +213,33 @@ def test_a_row_whose_older_mac_does_not_check_stays_refused(
         _as_before_0013(site, admin)
         admin.execute("set session_replication_role = replica")
         admin.execute("update account_activations set mac = %s", (bytes(32),))
+        admin.execute(  # a delivery record whose older MAC does not check
+            "update outbox_deliveries set mac = %s where outbox_id ="
+            " (select outbox_id from outbox_deliveries where tenant_id = %s limit 1)",
+            (bytes(32), site.church.tenant_id),
+        )
+        admin.execute(  # an email row whose sealed address no longer opens
+            "update outbox_emails set recipient_sealed = %s where id ="
+            " (select id from outbox_emails where tenant_id = %s limit 1)",
+            (b"\x00", site.church.tenant_id),
+        )
         admin.execute("set session_replication_role = origin")
     done = upgrade_integrity(services_of(site.stack), site.church.tenant_id)
-    assert [ref.split(".")[0] for ref in done.refused] == ["account_activations"]
+    assert sorted({ref.split(".")[0] for ref in done.refused}) == [
+        "account_activations",
+        "outbox_deliveries",
+        "outbox_emails",
+    ]
 
 
 def test_the_command_says_what_it_did(ops: Ops) -> None:
     church = ready_church(ops.services)  # type: ignore[arg-type]
+    with psycopg.Connection.connect(ops.db.admin_url, autocommit=True) as admin:
+        admin.execute("update users set row_mac = null where tenant_id = %s",
+                      (church.tenant_id,))  # fmt: skip
     out = io.StringIO()
     code = main(["upgrade-integrity", church.slug], env=ops.env(), out=out, clock=ops.clock)
+    assert "given a MAC: users: 1" in out.getvalue()
     assert (code, out.getvalue().splitlines()[-1]) == (
         0,
         "rows trusted as they stand now; sessions and sign-in links end (people sign in again)",

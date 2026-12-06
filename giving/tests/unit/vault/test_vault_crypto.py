@@ -212,3 +212,15 @@ def test_a_value_sealed_before_the_row_binding_opens_with_what_it_was_made_with(
     assert Sealed.decode(old.encode()) == old
     assert open_with_key(key, old, tenant_id=tenant, purpose=SealPurpose.BANK_NAME,
                          bind=ROW) == b"FAKE Bank"  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    ("table", "column", "row"),
+    [("Givers", "identity_sealed", "x"), ("givers", "identity sealed", "x"),
+     ("givers", "identity_sealed", ""), ("givers", "identity_sealed", "x" * 201)],
+)  # fmt: skip
+def test_a_place_is_named_plainly(table: str, column: str, row: str) -> None:
+    """A sealed value's place: lower-case table and column names, a row key of 1 to 200
+    characters (fix-integrity item 1)."""
+    with pytest.raises(InvalidInput):
+        RowBinding(table, column, row)

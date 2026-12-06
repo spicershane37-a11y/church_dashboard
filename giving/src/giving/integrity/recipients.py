@@ -62,10 +62,6 @@ class Told:
     officers: frozenset[UUID]
     contacts: tuple[tuple[str, str], ...]
 
-    def keys(self) -> list[str]:
-        """Every recipient key: each officer's id, then ``contact`` (and ``contactp``)."""
-        return [str(o) for o in sorted(self.officers, key=str)] + [k for k, _ in self.contacts]
-
 
 def _check(
     conn: Conn,
@@ -103,10 +99,10 @@ def trusted_changes(
 
 
 def officers_now(
-    conn: Conn, tenant_id: TenantId, *, vault: KeyVault, changes: list[ChangeRow] | None = None
+    conn: Conn, tenant_id: TenantId, *, vault: KeyVault, changes: list[ChangeRow]
 ) -> frozenset[UUID]:
-    """Every officer who must be told of a change now (module docstring). Without
-    ``changes``, the changes whose every step checks (``trusted_changes``, not strict)."""
+    """Every officer who must be told of a change now (module docstring); ``changes``: the
+    trusted changes (``trusted_changes``)."""
     ((now,),) = conn.execute(_NOW).fetchall()
     officers: set[UUID] = set()
     for user_id, granted_at, granted_by, effective_at, role_mac, status, user_mac in conn.execute(
@@ -118,8 +114,6 @@ def officers_now(
         _check(conn, tenant_id, rows.user(user_id, status=str(status)), user_mac, vault)
         if status != "disabled":
             officers.add(user_id)
-    if changes is None:
-        changes = trusted_changes(conn, tenant_id, vault=vault, strict=False)
     for change in changes:
         if (
             change.kind in _REMOVALS
@@ -137,7 +131,8 @@ def contact_now(
 ) -> str | None:
     """The church's contact address, if its MAC checks and names the newest contact change
     that took effect (``None``: the church has none, and that too is what the program
-    wrote). Without ``changes``, as ``officers_now``."""
+    wrote). Without ``changes``, the changes whose every step checks (``trusted_changes``,
+    not strict)."""
     ((address, set_by, stored),) = conn.execute(_CONTACT).fetchall()
     bound = rows.contact(tenant_id, address=address, set_by_change=set_by)
     _check(conn, tenant_id, bound, stored, vault)
@@ -165,9 +160,7 @@ def required(conn: Conn, tenant_id: TenantId, change: ChangeRow, *, vault: KeyVa
     then_officers, then_contact = change.told_then
     officers = then_officers | officers_now(conn, tenant_id, vault=vault, changes=changes)
     contact = contact_now(conn, tenant_id, vault=vault, changes=changes)
-    contacts: list[tuple[str, str]] = []
-    if contact is not None:
-        contacts.append((CONTACT, contact))
+    contacts = [] if contact is None else [(CONTACT, contact)]
     if then_contact is not None and then_contact != contact:
         contacts.append((CONTACT_THEN if contact is not None else CONTACT, then_contact))
     return Told(frozenset(officers), tuple(contacts))

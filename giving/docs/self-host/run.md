@@ -45,6 +45,7 @@ plain lines of ids, codes and counts, never a person's name, an email address or
 | `serve [--host H] [--port P] [--forwarded-allow-ips A]` | run the web process (no access log; above) |
 | `setup-database` | make the roles and the database, harden it, migrate (once; `install.md`) |
 | `migrate` | apply new migrations (every upgrade) |
+| `upgrade-integrity SLUG` | once per church after migration 0013: the rows as they stand get their keyed MACs and older sealed values are bound to their row (`upgrade.md`) |
 | `create-church SLUG --name N --time-zone Z --contact-email C` | a new church, `pending`, with its first keys and its contact address, which may not be yours (`GIVING_OPERATOR_EMAIL`) |
 | `invite-officer SLUG --name N --email E` | invite an officer only to a church with **no** officer account at all, none active and none invited (its first, or after every officer left): refused otherwise, since officers invite officers. A church's first officer ever starts at once; after that the operator's officer starts 72 hours later, and the contact address is emailed a link that cancels it (`runbooks/officer-changing.md`). It prints who was emailed |
 | `backup --file FILE` | a complete, checked backup with the backup login (`backup-restore.md`) |

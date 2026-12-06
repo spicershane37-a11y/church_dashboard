@@ -490,12 +490,12 @@ class AuthService:
     def _user_row(
         self, conn: Conn, tenant_id: TenantId, user_id: UserId, at: datetime
     ) -> repo.UserRow | None:
-        """The user, if their row's MAC checks (their status is what the program wrote)."""
+        """The user, if their row's MAC checks (their status is what the program wrote). A
+        session or link names its user by a foreign key, so the row is there."""
         user = repo.user_by_id(conn, tenant_id, user_id)
-        if user is None:
-            return None
-        bound = integrity_rows.user(user.id, status=user.status.value)
-        return user if self._row_ok(conn, tenant_id, bound, user.row_mac, at) else None
+        bound = integrity_rows.user(user_id, status=user.status.value if user else "")
+        ok = user is not None and self._row_ok(conn, tenant_id, bound, user.row_mac, at)
+        return user if ok else None
 
     def _seal_user(
         self, conn: Conn, tenant_id: TenantId, user_id: UserId, status: UserStatus, at: datetime
