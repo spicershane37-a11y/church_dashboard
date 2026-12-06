@@ -261,11 +261,12 @@ def _change_profile(request: Request, church: Church, profile: ChurchProfile) ->
         admin.change_settings(church.conn, actor, at=church.at, profile=profile)
         return _saved(church)
     new = profile.contact_email
-    if new is None:
-        raise InvalidInput("the contact address cannot be removed")
-    admin.change_settings(
-        church.conn, actor, at=church.at, profile=replace(profile, contact_email=old)
-    )
+    with church.conn.transaction():  # the right is checked first; a refusal undoes the save
+        admin.change_settings(
+            church.conn, actor, at=church.at, profile=replace(profile, contact_email=old)
+        )
+        if new is None:
+            raise InvalidInput("the contact address cannot be removed")
     try:
         with church.conn.transaction():
             admin.propose_contact(church.conn, actor, new, at=church.at)
@@ -584,15 +585,16 @@ def archive_fund(request: Request, slug: str, fund: str, form: CheckedForm) -> R
             raise NotFound("no such fund") from None
         # Decision 34: asked first so the officer gets words, not an error page; the ledger
         # refuses it too (LedgerApi.archive_fund), under its lock.
+        # The answer tells the officer whether anyone gives to the fund every month, so each
+        # refusal is written to the record (hardening fix A item 9, review R3 F10).
         if services.ledger.fund_has_live_schedules(church.conn, fund_id):
-            return _settings_page(
-                request,
-                church,
-                problem=wording.FUND_STILL_GIVEN_TO,
-            )
+            _fund_audit(request, church, fund_id, "close_refused")
+            return _settings_page(request, church, problem=wording.FUND_STILL_GIVEN_TO)
         try:
-            services.ledger.archive_fund(church.conn, fund_id, at=church.at)
+            with church.conn.transaction():
+                services.ledger.archive_fund(church.conn, fund_id, at=church.at)
         except Conflict:  # a repeating gift was set up on it meanwhile (fix-round-2 C7)
+            _fund_audit(request, church, fund_id, "close_refused")
             return _settings_page(request, church, problem=wording.FUND_STILL_GIVEN_TO)
         _fund_audit(request, church, fund_id, "archived")
         return _saved(church)

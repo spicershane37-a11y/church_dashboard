@@ -7,6 +7,7 @@
 ``verify_chain``  recompute a church's chain (``verify_rows`` for rows in hand); also lists
                   entries dated away from when the database recorded them
 ``chain_head``    the latest entry, for every officer email and the weekly digest (P11)
+``seal_entry``    the keyed MAC of one entry (fix A item 7); ``verify_chain(vault=...)`` checks them
 ``export_lines``  the church's download; ``verify_export`` checks one
 ``read_rows``     entries for the log screen; ``entry_for`` redacts one for its viewer
 
@@ -17,12 +18,14 @@ Who may read or download the log is decided by ``authz.decide``; the guarded flo
 from giving.audit.actions import ACTION_DATA_KEYS
 from giving.audit.export import export_lines, verify_export
 from giving.audit.log import DENIED_SUBJECT, AuditEntry, AuditRow, entry_for, iter_rows, read_rows
+from giving.audit.macs import EntrySealer, MacChecker, seal_entry
 from giving.audit.verify import (
     TIME_ALLOWANCE,
     ChainHead,
     Problem,
     Verification,
     chain_head,
+    last_digest_head,
     verify_chain,
     verify_rows,
 )
@@ -37,6 +40,8 @@ __all__ = [
     "AuditRow",
     "AuditWriter",
     "ChainHead",
+    "EntrySealer",
+    "MacChecker",
     "Problem",
     "Verification",
     "audit",
@@ -44,7 +49,9 @@ __all__ = [
     "entry_for",
     "export_lines",
     "iter_rows",
+    "last_digest_head",
     "read_rows",
+    "seal_entry",
     "verify_chain",
     "verify_export",
     "verify_rows",

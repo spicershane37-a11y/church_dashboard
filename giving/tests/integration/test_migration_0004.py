@@ -179,7 +179,7 @@ def test_the_jobs_skip_a_church_never_active_even_after_a_rename(
             "update tenants set display_name = 'Test Renamed', updated_at = %s where id = %s",
             (clock.now(), renamed),
         )
-    quick = ready_church(stack)  # made and activated at the same instant
+    quick = ready_church(stack, established=False)  # made and activated at the same instant
     with tenant_tx(stack.pool, quick.tenant_id) as conn:
         stack.church_admin.set_church_status(
             conn, quick.officer_principal(), TenantStatus.PENDING, at=clock.now()

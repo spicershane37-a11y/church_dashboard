@@ -113,9 +113,15 @@ def decided(
         )
 
 
+def own_rows(conn: Conn) -> list[AuditRow]:
+    """The church's entries, less those of connecting its first processor account
+    (``change.*``, migration 0009), which the set-up writes."""
+    return [r for r in read_rows(conn) if not r.action.startswith("change.")]
+
+
 def entries(app_pool: Pool, tid: TenantId) -> list[tuple[str, str, str]]:
     with tenant_tx(app_pool, tid) as conn:
-        return [(r.action, r.subject_kind, r.subject_id) for r in read_rows(conn)]
+        return [(r.action, r.subject_kind, r.subject_id) for r in own_rows(conn)]
 
 
 def refusals(rows: list[AuditRow]) -> list[tuple[str, str]]:
@@ -256,7 +262,7 @@ def test_the_viewing_is_logged_first_and_others_are_refused_with_a_trace(
     logged = entries(app_pool, tid)
     assert logged[0] == ("access.denied", "deposit", str(pid))
     with tenant_tx(app_pool, tid) as conn:
-        assert refusals(read_rows(conn))[0] == ("view_deposits", "not_permitted")
+        assert refusals(own_rows(conn))[0] == ("view_deposits", "not_permitted")
     assert logged[1][0:2] == ("view_deposits", "payout")  # a missing payout: still logged
     assert len(logged) == 2  # a malformed id is refused before anything
 
@@ -288,7 +294,7 @@ def test_only_the_steward_sees_the_lines_with_a_reason_and_it_is_logged_first(
             conn, refused[0], str(pid), policy=widened, at=clock.now()
         )
     with tenant_tx(app_pool, tid) as conn:
-        rows = read_rows(conn)
+        rows = own_rows(conn)
     assert reconcile.asked == [pid]
     first = rows[0]
     assert (first.action, first.subject_kind, first.data) == (
@@ -337,7 +343,7 @@ def test_only_the_steward_explains_a_payment_with_a_reason_and_it_is_logged_firs
     with pytest.raises(PermissionDenied):
         explain(refused[0], widened)
     with tenant_tx(app_pool, tid) as conn:
-        rows = read_rows(conn)
+        rows = own_rows(conn)
     assert (rows[0].action, rows[0].subject_kind, json.loads(rows[0].data)) == (
         "explain_unmatched_payment",
         "payout",

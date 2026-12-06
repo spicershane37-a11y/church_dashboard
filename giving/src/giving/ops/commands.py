@@ -185,7 +185,7 @@ def verify_audit(s: Services, tenant_id: TenantId) -> Verification:
     with tenant_tx(s.pool, tenant_id) as conn:
         _record(s, conn, tenant_id, "verify_audit", ["audit_log"])
     with tenant_tx(s.pool, tenant_id) as conn:
-        return verify_chain(conn, tenant_id=tenant_id)
+        return verify_chain(conn, tenant_id=tenant_id, vault=s.vault)
 
 
 def record_checks(s: Services, tenant_id: TenantId) -> None:

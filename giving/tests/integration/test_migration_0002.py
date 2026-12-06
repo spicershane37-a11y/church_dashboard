@@ -113,19 +113,22 @@ def test_every_role_change_is_logged_in_the_same_statement(
     tid = church.tenant_id
     with tenant_tx(app_pool, tid) as conn:
         alice, bob = insert_user(conn, tid, clock), insert_user(conn, tid, clock)
+        carol = insert_user(conn, tid, clock)
         grant_role_row(conn, alice, "officer", clock)
-        grant_role_row(conn, bob, "officer", clock)
-        effective = clock.now() + timedelta(days=1)
+        # Since migration 0009 a second officer comes from an officer, a day later; a
+        # steward from an officer of a week who did not bring them in.
+        now = clock.now()
+        conn.execute(
+            "select role_grant(%s, 'officer', %s, 'user', %s, %s, %s)",
+            (bob, alice, str(alice), now + timedelta(days=1), now),
+        )
+        week = now + timedelta(days=8)
         conn.execute(
             "select role_grant(%s, 'steward', %s, 'user', %s, %s, %s)",
-            (bob, alice, str(alice), effective, clock.now()),
+            (carol, alice, str(alice), week + timedelta(days=1), week),
         )
-        conn.execute(
-            "select role_remove(%s, 'steward', 'user', %s, %s)", (bob, str(alice), clock.now())
-        )
-        conn.execute(
-            "select role_remove(%s, 'officer', 'user', %s, %s)", (bob, str(alice), clock.now())
-        )
+        conn.execute("select role_remove(%s, 'steward', 'user', %s, %s)", (carol, str(alice), week))
+        conn.execute("select role_remove(%s, 'officer', 'user', %s, %s)", (bob, str(alice), week))
         log = seq_and_action(conn)
     assert [action for _, action, _ in log] == [
         "role.granted",
@@ -145,7 +148,7 @@ def test_a_steward_waits_a_day_and_comes_from_another_active_officer(
     with tenant_tx(app_pool, tid) as conn:
         alice, bob = insert_user(conn, tid, clock), insert_user(conn, tid, clock)
         grant_role_row(conn, alice, "officer", clock)
-    now = clock.now()
+    now = clock.now() + timedelta(days=8)  # migration 0009: the granter an officer of a week
     for by, effective, error in (
         (alice, now, errors.CheckViolation),  # not a day later
         (bob, now + timedelta(days=1), errors.InsufficientPrivilege),  # not an officer
@@ -170,12 +173,16 @@ def test_the_last_active_officer_stays(app_pool: Pool, clock: FakeClock) -> None
     with tenant_tx(app_pool, tid) as conn:
         alice, bob = insert_user(conn, tid, clock), insert_user(conn, tid, clock)
         grant_role_row(conn, alice, "officer", clock)
-        grant_role_row(conn, bob, "officer", clock)
+        conn.execute(  # migration 0009: a second officer comes from an officer, a day later
+            "select role_grant(%s, 'officer', %s, 'user', %s, %s, %s)",
+            (bob, alice, str(alice), clock.now() + timedelta(days=1), clock.now()),
+        )
         conn.execute("update users set status = 'disabled' where id = %s", (bob,))
+    later = clock.now() + timedelta(days=2)
     with pytest.raises(P0001, match="one active officer"), tenant_tx(app_pool, tid) as conn:
-        conn.execute("select role_remove(%s, 'officer', 'system', 'x', %s)", (alice, clock.now()))
+        conn.execute("select role_remove(%s, 'officer', 'system', 'x', %s)", (alice, later))
     with pytest.raises(errors.NoDataFound), tenant_tx(app_pool, tid) as conn:
-        conn.execute("select role_remove(%s, 'leader', 'system', 'x', %s)", (alice, clock.now()))
+        conn.execute("select role_remove(%s, 'leader', 'system', 'x', %s)", (alice, later))
 
 
 def test_roles_are_changed_only_in_a_churchs_transaction(app_pool: Pool, clock: FakeClock) -> None:
@@ -230,9 +237,16 @@ def test_a_church_needs_its_keys_and_an_active_officer_to_be_active(
         conn.execute("update users set status = 'disabled'")  # every officer disabled
     with pytest.raises(P0001, match="active officer"), tenant_tx(app_pool, tid) as conn:
         conn.execute("select set_tenant_status(%s, 'active', %s)", (tid, clock.now()))
+    # A new officer: with none active, only the operator adds one, 72 hours later (0009).
     with tenant_tx(app_pool, tid) as conn:
-        prepare_for_activation(conn, tid, clock)
-        conn.execute("select set_tenant_status(%s, 'active', %s)", (tid, clock.now()))
+        later = clock.now() + timedelta(hours=72)
+        conn.execute(
+            "select role_grant(%s, 'officer', null, 'operator', 'ops-cli', %s, %s)",
+            (insert_user(conn, tid, clock), later, clock.now()),
+        )
+    with tenant_tx(app_pool, tid) as conn:
+        prepare_for_activation(conn, tid, clock, officer=False)
+        conn.execute("select set_tenant_status(%s, 'active', %s)", (tid, later))
 
 
 def test_a_church_moves_itself_only_between_pending_and_active(

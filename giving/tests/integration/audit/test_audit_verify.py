@@ -30,11 +30,14 @@ from giving.core.clock import FakeClock
 from giving.core.errors import InvalidInput
 from giving.db import tenant_tx
 from giving.db.pool import Pool
+from giving.vault import LocalKeyVault
 from tests.conftest import TestDatabase
 from tests.fixtures.factories import Church, make_church
-from tests.integration.audit.fakes import NOTE, FakeSeal, FakeVault, church_user
+from tests.integration.audit.fakes import NOTE, FakeSeal, church_user
 
-VAULT = FakeVault()
+# A real vault: ``giving.audit.audit`` makes the church's ``audit`` key and MACs each entry
+# (hardening fix A item 7), so it wraps and unwraps that one key.
+VAULT = LocalKeyVault.from_spec(LocalKeyVault.generate_spec())
 
 
 def chain_of_four(app_pool: Pool, clock: FakeClock) -> Church:

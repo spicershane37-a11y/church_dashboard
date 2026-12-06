@@ -19,8 +19,12 @@ import hashlib
 import hmac
 import itertools
 import json
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
+
+import psycopg
 
 from giving.contracts.authz import ChurchPolicy
 from giving.contracts.ledger import idempotency_key_for
@@ -230,6 +234,28 @@ def account_for(conn: Conn, tenant_id: TenantId, clock: FakeClock) -> ProviderAc
     assert made is not None
     activate_first_account(conn, ProviderAccountId(made[0]), now)
     return ProviderAccountId(made[0])
+
+
+def agreed_policy(tenant_id: TenantId, policy: ChurchPolicy) -> None:
+    """Set a church's privacy policy as if two eligible officers had agreed it (a test
+    set-up). Since migration 0009 the program's login writes the policy only through
+    ``policy_set`` (changes one officer may make) and ``policy_decide`` (an eligible second
+    officer's approval), so this stands in for that approval as the database's owner."""
+    with owner_tx(tenant_id) as owner:
+        owner.execute("update tenant_settings set policy = %s", (json.dumps(policy.to_json()),))
+
+
+@contextmanager
+def owner_tx(tenant_id: TenantId) -> Iterator[Conn]:
+    """A transaction of the session database's owner in one church (row security still
+    applies to the owner: FORCE). For tests of a rule the program's login can no longer reach
+    at all (migration 0009's activation guard), and for set-ups that stand in for an
+    agreement of two officers."""
+    from tests.conftest import SESSION_DB
+
+    with psycopg.Connection.connect(SESSION_DB["owner_url"]) as owner, owner.transaction():
+        owner.execute("select set_config('app.tenant_id', %s, true)", (str(tenant_id),))
+        yield owner
 
 
 def activate_first_account(conn: Conn, account_id: ProviderAccountId, at: datetime) -> None:
@@ -557,10 +583,24 @@ def grant_role_row(
 ) -> None:
     """A ``user_roles`` row as the program now writes one: through ``role_grant`` (migration
     0002, decision 16), which writes the audit entry too. A steward waits a day unless
-    ``effective_now`` back-dates the grant by a day so it is effective now (tests only)."""
+    ``effective_now`` back-dates the grant by a day so it is effective now (tests only).
+
+    An officer after the church's first (migration 0009) is granted by an active officer
+    (``by``, or the church's first active one) and takes effect a day later: the caller
+    moves the clock (``OFFICER_GRANT_DELAY``) before it counts."""
     now = clock.now()
     granted = now - timedelta(days=1) if role == "steward" and effective_now else now
     effective = granted + timedelta(days=1) if role == "steward" else granted
+    if role == "officer" and conn.execute("select church_had_officer()").fetchone() == (True,):
+        effective = now + timedelta(days=1)
+        if by is None:
+            found = conn.execute(
+                "select r.user_id from user_roles r join users u on u.id = r.user_id"
+                " where r.role = 'officer' and r.effective_at <= %s and u.status = 'active'"
+                " order by r.effective_at limit 1",
+                (now,),
+            ).fetchone()
+            by = None if found is None else UserId(found[0])
     conn.execute(
         "select role_grant(%s, %s, %s, 'system', 'tests', %s, %s)",
         (user_id, role, by, effective, granted),
@@ -587,12 +627,12 @@ def append_audit_row(
 
 
 def prepare_for_activation(
-    conn: Conn, tenant_id: TenantId, clock: FakeClock, *, keys: bool = True
-) -> UserId:
+    conn: Conn, tenant_id: TenantId, clock: FakeClock, *, keys: bool = True, officer: bool = True
+) -> UserId | None:
     """What migration 0002 needs before a church may become active, besides its account and
     profile: both data keys (fake wrapped bytes, unless the church already has keys or
-    ``keys=False`` because the test made real ones) and an active officer. Returns the
-    officer."""
+    ``keys=False`` because the test made real ones) and an active officer (unless
+    ``officer=False``: the church has one). Returns the officer made."""
     now = clock.now()
     has_keys = conn.execute("select 1 from tenant_keys limit 1").fetchone()
     if keys and has_keys is None:
@@ -602,6 +642,8 @@ def prepare_for_activation(
             " (%s, 'index', 1, 'local-test', 1, %s, %s)",
             (tenant_id, b"FAKE-wrapped", now, tenant_id, b"FAKE-wrapped", now),
         )
+    if not officer:
+        return None
     user_id = insert_user(conn, tenant_id, clock)
     grant_role_row(conn, user_id, "officer", clock)
     return user_id

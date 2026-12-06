@@ -31,6 +31,7 @@ from giving.contracts.authz import Action, Role
 from giving.contracts.fake_provider import ChargeScript, EventOrder, Scenario
 from giving.contracts.provider import MethodKind
 from tests.e2e.support import World, make_world
+from tests.fixtures.factories import agreed_policy
 from tests.fixtures.real_stack import RealStack
 from tests.separation.blindness import (
     Walk,
@@ -123,6 +124,9 @@ def ids_of(world: World) -> dict[str, list[str]]:
         "schedule": [NOWHERE],
         "kind": ["giver"],
         "token": ["A" * 43],
+        "person": [NOWHERE],  # hardening fix A: the operator's officer, cancelled by link
+        "proof": ["0" * 64],
+        "change": [NOWHERE],
     }
 
 
@@ -137,7 +141,7 @@ def walk_everyone(world: World) -> list[Walk]:
             role: policy.widen.get(role, frozenset()) | {Action.EXPORT_CHURCH_DATA}
             for role in (Role.OFFICER, Role.BOOKKEEPER, Role.LEADER)
         }
-        site.stack.tenancy.update_settings(conn, at=site.now(), policy=replace(policy, widen=widen))
+    agreed_policy(site.church.tenant_id, replace(policy, widen=widen))
     site.sign_in_officer()
     site.step_up()
     ids = ids_of(world)

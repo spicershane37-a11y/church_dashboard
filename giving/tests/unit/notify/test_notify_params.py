@@ -39,6 +39,7 @@ GOOD: dict[TemplateKind, dict[str, Any]] = {
     T.GIFT_SKIPPED: {"schedule_id": ID, "day": "2026-12-01"},
     T.STATEMENT_RESEND: {"statement_id": ID, "audit_seq": 3},
     T.AUDIT_DIGEST: {"week": "2026-W49", "head_seq": 0, "head_hash": "0" * 64},
+    T.SCHEDULE_PAUSED: {"schedule_id": ID, "day": "2026-12-01"},
 }
 
 

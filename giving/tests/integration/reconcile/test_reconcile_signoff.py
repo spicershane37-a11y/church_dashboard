@@ -89,9 +89,9 @@ def test_a_month_with_an_unchecked_or_mismatched_payout_cannot_be_signed(world: 
 def test_two_people_sign_when_the_church_asks_for_two(world: World) -> None:
     church = world.church()
     with tenant_tx(world.pool, church.tenant_id) as conn:
-        conn.execute(
-            "update tenant_settings set policy = %s",
-            (Jsonb(ChurchPolicy(signoffs_required=2).to_json()),),
+        conn.execute(  # migration 0009: only through policy_set (a change one officer may make)
+            "select policy_set(%s, %s)",
+            (Jsonb(ChurchPolicy(signoffs_required=2).to_json()), world.clock.now()),
         )
     first, second = world.officer(church), world.officer(church)
     world.settle(church)

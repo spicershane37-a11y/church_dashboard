@@ -23,7 +23,7 @@ import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, TextIO
 
-from giving.audit import AuditWriter
+from giving.audit import AuditWriter, seal_entry
 from giving.auth import AuthService, DbRateLimiter
 from giving.authz import Deposits, Guard, Roles, Totals, decide
 from giving.checkout import CheckoutService, HttpsReturnUrls, PgCheckoutReads
@@ -134,7 +134,7 @@ def build_services(
     """Wire every package exactly as the wiring map does. ``fakes`` is for tests (the
     processor is ``FakeProvider``); the program passes none, so only real accounts work."""
     quiet_processor_library()
-    audit = AuditWriter(seal=seal)
+    audit = AuditWriter(seal=seal, mac=seal_entry)
     tenancy = Tenancy(first_keys=first_church_keys(vault))
     givers = Givers()
     ledger = Ledger(seal=seal, open_sealed=open_sealed)

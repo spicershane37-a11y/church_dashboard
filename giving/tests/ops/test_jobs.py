@@ -185,7 +185,7 @@ def test_jobs_that_could_touch_money_skip_a_church_never_active_and_mail_does_no
     assert set(seen["all"]) == {active.tenant_id, pending}
     names = {job.name: job.churches for job in JOBS}
     assert {n for n, c in names.items() if c is Churches.ALL} == {
-        "sign_in_queue", "outbox", "purge", "audit_chain"
+        "sign_in_queue", "outbox", "purge", "audit_chain", "apply_changes"
     }  # fmt: skip
     assert {n for n, c in names.items() if c is Churches.CHARGING} == {"daily_run", "reprobe"}
 

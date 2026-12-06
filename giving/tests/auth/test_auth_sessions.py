@@ -22,7 +22,7 @@ from giving.contracts.states import SubjectKind
 from giving.core.errors import Conflict, InvalidInput, NotFound, PermissionDenied
 from giving.db.tx import tenant_tx
 from tests.auth.conftest import Kit
-from tests.fixtures.factories import grant_role_row, insert_user, make_church
+from tests.fixtures.factories import grant_role_row, make_church
 
 
 def test_only_the_hash_of_a_session_token_is_stored(kit: Kit) -> None:
@@ -141,14 +141,14 @@ def test_roles_are_read_on_every_request(kit: Kit) -> None:
     assert principal is not None
     assert principal.roles == {Role.OFFICER, Role.BOOKKEEPER}
     with tenant_tx(kit.pool, church.tenant_id) as conn:
-        other = insert_user(conn, church.tenant_id, kit.clock)
-        grant_role_row(conn, other, "officer", kit.clock)
+        # (Removing the role, not the officer: a second officer would wait a day, fix A.)
         conn.execute(
-            "select role_remove(%s, 'officer', 'system', 'tests', %s)", (user.user_id, kit.now())
+            "select role_remove(%s, 'bookkeeper', 'system', 'tests', %s)",
+            (user.user_id, kit.now()),
         )
     principal = kit.principal(church, user.session.token)
     assert principal is not None
-    assert principal.roles == {Role.BOOKKEEPER}
+    assert principal.roles == {Role.OFFICER}
 
 
 def test_sign_out_everywhere_ends_every_session_of_that_person_only(kit: Kit) -> None:
@@ -308,6 +308,7 @@ def test_a_role_counts_only_from_when_it_takes_effect(kit: Kit) -> None:
     """Decision 16: a steward grant waits a day before ``principal_for`` shows it."""
     church = kit.church()
     officer = kit.signed_in_user(church)
+    kit.clock.advance(timedelta(days=8))  # fix A: a steward's granter is an officer of a week
     user = kit.signed_in_user(church, roles=("bookkeeper",))
     with tenant_tx(kit.pool, church.tenant_id) as conn:
         grant_role_row(

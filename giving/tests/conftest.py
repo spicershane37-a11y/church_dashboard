@@ -139,6 +139,10 @@ def empty_database(admin_url: str, role_passwords: tuple[str, str]) -> Iterator[
             drop_database(admin, name)
 
 
+SESSION_DB: dict[str, str] = {}
+"""The session database's owner URL, for the few set-ups that stand in for a step the
+program's own login may no longer take alone (``tests.fixtures.factories.agreed_policy``)."""
+
 FAKE_CLOCK_ALLOWANCE = "100 years"
 """Migration 0009 refuses an audit entry dated more than ``audit_future_allowance()`` (5
 minutes) after the database's own clock. The tests' clocks are fake and run years ahead of
@@ -182,6 +186,7 @@ def test_db(admin_url: str, role_passwords: tuple[str, str]) -> Iterator[TestDat
     try:
         migrate(db.owner_url, FakeClock(EPOCH))
         relax_audit_clock(db.admin_url)
+        SESSION_DB["owner_url"] = db.owner_url
         yield db
     finally:
         with admin_connect(admin_url) as admin:

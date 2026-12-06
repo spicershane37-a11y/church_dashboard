@@ -15,6 +15,7 @@ from psycopg import errors, sql
 from giving.contracts.ledger import GIFT_TRANSITIONS, GiftStatus
 from giving.contracts.provider import ALL_MONEY_ROUTES, Capabilities, KeyKind
 from giving.core.clock import FakeClock
+from giving.core.ids import TenantId
 from giving.db import tenant_tx
 from giving.db.pool import Conn, Pool
 from tests.conftest import TestDatabase
@@ -31,6 +32,7 @@ from tests.fixtures.factories import (
     insert_user,
     make_church,
     move_gift,
+    owner_tx,
     populate_church,
     succeed_gift,
 )
@@ -347,14 +349,19 @@ def _account(
     *,
     with_secret: bool = True,
 ) -> None:
+    """An active account written straight in, to prove the CHECKs. Since migration 0009 only
+    the owner (through ``church_change_apply``) may make an account active, so the CHECKs
+    are proved as the owner; ``conn`` (the program's own transaction) is not used."""
+    del conn
     now = clock.now()
-    conn.execute(
-        "insert into provider_accounts (tenant_id, processor, mode, key_sealed,"
-        " webhook_secret_sealed, capabilities, capabilities_probed_at, status, created_at,"
-        " updated_at) values (%s, 'stripe', %s, %s, %s, %s, %s, 'active', %s, %s)",
-        (tid, mode, fake_sealed(), fake_sealed() if with_secret else None, json.dumps(caps), now,
-         now, now),
-    )  # fmt: skip
+    with owner_tx(TenantId(tid)) as owner:  # type: ignore[arg-type]
+        owner.execute(
+            "insert into provider_accounts (tenant_id, processor, mode, key_sealed,"
+            " webhook_secret_sealed, capabilities, capabilities_probed_at, status, created_at,"
+            " updated_at) values (%s, 'stripe', %s, %s, %s, %s, %s, 'active', %s, %s)",
+            (tid, mode, fake_sealed(), fake_sealed() if with_secret else None, json.dumps(caps),
+             now, now, now),
+        )  # fmt: skip
 
 
 @pytest.mark.parametrize(

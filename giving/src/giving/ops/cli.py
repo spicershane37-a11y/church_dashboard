@@ -245,7 +245,12 @@ def _verify_audit(s: Services, args: argparse.Namespace, out: TextIO) -> int:
         result = commands.verify_audit(s, record.id)
         state = "ok" if result.ok else f"BROKEN at {result.bad_seq} ({result.problem})"
         broken += not result.ok
-        _say(f"{record.slug}: {state}, {result.checked} entries checked", file=out)
+        sealed = result.sealed_through or 0
+        _say(
+            f"{record.slug}: {state}, {result.checked} entries checked,"
+            f" keyed MACs right through entry {sealed}",
+            file=out,
+        )
     return EXIT_PROBLEMS if broken else EXIT_OK
 
 

@@ -7,6 +7,7 @@ import json
 import threading
 import time
 from collections.abc import Iterator
+from dataclasses import replace
 from datetime import datetime, timedelta
 
 import psycopg
@@ -40,6 +41,7 @@ from tests.fixtures.factories import (
     fake_sealed,
     make_church,
     next_church_number,
+    owner_tx,
     populate_church,
     prepare_for_activation,
 )
@@ -441,10 +443,12 @@ def test_each_setting_changes_alone(app_pool: Pool, clock: FakeClock) -> None:
     church = make_church(app_pool, clock)
     later = clock.advance(timedelta(hours=1))
     new = {
-        "profile": church_profile(42),
-        "policy": ChurchPolicy(
-            widen={Role.LEADER: frozenset({Action.VIEW_DEPOSITS})}, reviewer_enabled=True
+        # Hardening fix A: the contact address once set, and a change that needs a second
+        # officer (turning the reviewer on), go only through the confirmed-change rules.
+        "profile": replace(
+            church_profile(42), contact_email=church_profile(church.number).contact_email
         ),
+        "policy": ChurchPolicy(widen={Role.LEADER: frozenset({Action.VIEW_DEPOSITS})}),
         "features": Features(card=False, cover_fee=False),
         "fee_rates": FeeRates(bank=FeeRate(BasisPoints(80), Cents(0), Cents(400))),
         "limits": Limits(Cents(1_000), Cents(500_000), Cents(2_000_000)),
@@ -507,19 +511,23 @@ def test_a_bad_setting_is_refused_and_nothing_changes(app_pool: Pool, clock: Fak
 
 def test_a_setting_stored_badly_is_refused_when_read(app_pool: Pool, clock: FakeClock) -> None:
     church = make_church(app_pool, clock)
-    with tenant_tx(app_pool, church.tenant_id) as conn:
-        conn.execute(
+    # Stored by the owner: since migration 0009 the program's login cannot write the policy.
+    with owner_tx(church.tenant_id) as owner:
+        owner.execute(
             "update tenant_settings set policy = %s",
             (json.dumps({**ChurchPolicy().to_json(), "extra": True}),),
         )
+    with tenant_tx(app_pool, church.tenant_id) as conn:
         with pytest.raises(InvalidInput):
             T.get_settings(conn)
         with pytest.raises(InvalidInput):
             T.get_policy(conn)
-        conn.execute(
+    with owner_tx(church.tenant_id) as owner:
+        owner.execute(
             "update tenant_settings set policy = %s, features = %s",
             (json.dumps(ChurchPolicy().to_json()), json.dumps({"version": 1})),
         )
+    with tenant_tx(app_pool, church.tenant_id) as conn:
         with pytest.raises(InvalidInput):
             T.get_settings(conn)
         with pytest.raises(InvalidInput):
@@ -569,7 +577,9 @@ def test_a_church_cannot_be_activated_with_an_unsafe_key(app_pool: Pool, clock: 
     for caps in unsafe:
         with tenant_tx(app_pool, tenant_id) as conn:
             add_account(conn, tenant_id, clock, caps)
-        with pytest.raises(errors.CheckViolation), tenant_tx(app_pool, tenant_id) as conn:
+        with pytest.raises(errors.InsufficientPrivilege), tenant_tx(app_pool, tenant_id) as conn:
+            conn.execute("update provider_accounts set status = 'active'")  # migration 0009
+        with pytest.raises(errors.CheckViolation), owner_tx(tenant_id) as conn:
             conn.execute("update provider_accounts set status = 'active'")
     for scope in ("church", "operator"):
         with pytest.raises(Conflict, match="verified, safe processor account"):

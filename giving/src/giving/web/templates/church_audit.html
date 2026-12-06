@@ -1,6 +1,15 @@
 {% extends "base.html" %}
 {% block content %}
 <p>Every look at a record and every change is written here. Nobody can change or remove an entry. Looking at this page is written here too.</p>
+<h2>Check the record against your email</h2>
+{% if head %}
+<p>The newest entry is number {{ head.seq }}, code {{ head.short_hash }}.</p>
+{% endif %}
+{% if digest_head %}
+<p>The last weekly email said entry number {{ digest_head.seq }} had code {{ digest_head.short_hash }}. If your copy of that email shows a different number or code, the record has been changed: call the other officers.</p>
+{% else %}
+<p>No weekly email about the record has been sent yet.</p>
+{% endif %}
 <table>
 <caption>Entries after number {{ after }}</caption>
 <thead><tr><th scope="col">Number</th><th scope="col">When</th><th scope="col">Who</th><th scope="col">What</th><th scope="col">About</th><th scope="col">Reason</th></tr></thead>

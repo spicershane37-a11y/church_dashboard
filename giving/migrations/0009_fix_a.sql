@@ -112,8 +112,10 @@ create table audit_macs (
   seq bigint not null check (seq > 0),
   key_version integer not null check (key_version > 0),
   mac bytea not null check (length(mac) = 32),
-  primary key (tenant_id, seq),
-  foreign key (tenant_id, seq) references audit_log (tenant_id, seq)
+  -- No foreign key to audit_log: the log's own append-only triggers must stay the first to
+  -- refuse a change to it (a key would answer a truncate first). verify-audit checks that
+  -- every MAC names an entry.
+  primary key (tenant_id, seq)
 );
 create index audit_macs_tenant_id on audit_macs (tenant_id);
 comment on table audit_macs is

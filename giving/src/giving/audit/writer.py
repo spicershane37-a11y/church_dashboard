@@ -37,6 +37,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Final
 
 from giving.audit.actions import ACTION_DATA_KEYS
+from giving.audit.macs import EntrySealer, seal_entry
 from giving.contracts.audit import (
     JsonValue,
     SubjectRef,
@@ -94,10 +95,13 @@ def _check(
 
 
 class AuditWriter:
-    """``contracts.audit.AuditFunction``, sealing reason notes with ``seal`` (P02's)."""
+    """``contracts.audit.AuditFunction``, sealing reason notes with ``seal`` (P02's). With
+    ``mac`` (``audit.macs.seal_entry`` in production, hardening fix A item 7) each entry also
+    gets its keyed MAC in the same transaction."""
 
-    def __init__(self, *, seal: SealFunction) -> None:
+    def __init__(self, *, seal: SealFunction, mac: EntrySealer | None = None) -> None:
         self._seal = seal
+        self._mac = mac
 
     def __call__(
         self,
@@ -152,9 +156,14 @@ class AuditWriter:
         )
         if audit_hash(prev_hash, payload) != digest:
             raise AuditChainError("the database's audit hash is not the contract's")
+        if self._mac is not None:
+            self._mac(
+                conn, tenant_id=tenant_id, seq=int(seq), entry_hash=digest, vault=vault,
+                at=occurred_at,
+            )  # fmt: skip
         return int(seq)
 
 
-audit = AuditWriter(seal=vault_seal)
+audit = AuditWriter(seal=vault_seal, mac=seal_entry)
 """``giving.audit.audit``: the writer every package calls (``contracts.audit.AuditFunction``),
 sealing with ``giving.vault.seal``."""

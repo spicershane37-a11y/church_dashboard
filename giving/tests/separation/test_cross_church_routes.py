@@ -135,6 +135,12 @@ ROUTES: dict[tuple[str, str], RouteSpec] = {
     ("POST", "/c/{slug}/church/funds/{fund}/archive"): RouteSpec(),
     ("GET", "/c/{slug}/church/totals"): RouteSpec(),
     ("GET", "/c/{slug}/church/deposits"): RouteSpec(),
+    ("GET", "/c/{slug}/church/unmatched"): RouteSpec(),  # hardening fix A item 4
+    ("POST", "/c/{slug}/church/changes/{change}/{what}"): RouteSpec(  # fix A item 1, 2
+        words={"what": ("approve", "cancel")}
+    ),
+    ("GET", "/c/{slug}/church/invite/{person}/{proof}"): RouteSpec(public=True),  # fix A 3
+    ("POST", "/c/{slug}/church/invite/{person}/{proof}"): RouteSpec(public=True),
     ("GET", "/c/{slug}/church/deposits/{payout}"): RouteSpec(),
     ("POST", "/c/{slug}/church/deposits/{payout}/lines"): RouteSpec(form=REASON),
     ("POST", "/c/{slug}/church/deposits/{payout}/lines/{line}/explain"): RouteSpec(

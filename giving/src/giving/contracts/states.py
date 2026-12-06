@@ -129,6 +129,7 @@ class DataKeyKind(StrEnum):
 
     SEAL = "seal"  # AES-256-GCM key for sealed values
     INDEX = "index"  # HMAC-SHA256 key for blind indexes
+    AUDIT = "audit"  # HMAC-SHA256 key for the audit entries' MACs (hardening fix A item 7)
 
 
 class SignInRequestStatus(StrEnum):

@@ -65,11 +65,21 @@ def test_the_churchs_details_are_changed_and_checked(officer: Site) -> None:
         "tax_id": "",
         "website": "",
     }
+    with officer.tx() as conn:
+        contact = officer.stack.tenancy.get_profile(conn).contact_email
     answer = officer.post(f"{officer.base}/church/settings/profile", form)
-    assert answer.status_code == 303
+    # A new contact address is proposed, not made (hardening fix A); the rest is saved.
+    assert answer.status_code == 200
+    assert wording.CONTACT_PROPOSED in html.unescape(answer.text)
     text = settings_of(officer)
     assert "Test Church 900 Inc" in text
     assert "1 Test Street\nTestville, FL 00000" in text
+    with officer.tx() as conn:
+        assert officer.stack.tenancy.get_profile(conn).contact_email == contact
+    removed = officer.post(f"{officer.base}/church/settings/profile", {**form, "contact_email": ""})
+    assert removed.status_code == 400  # the contact address is not removed, nothing saved
+    form = {**form, "contact_email": str(contact)}
+    assert officer.post(f"{officer.base}/church/settings/profile", form).status_code == 303
     bad = officer.post(f"{officer.base}/church/settings/profile", {**form, "phone": "call me"})
     assert bad.status_code == 400
     assert wording.REFUSED_CHANGE in bad.text
@@ -89,7 +99,8 @@ def test_privacy_choices_that_hide_more_are_saved(officer: Site) -> None:
     rows = officer.rows("select policy->>'small_group_threshold' from tenant_settings")
     assert rows == [("5",)]
     reviewers = officer.post(f"{officer.base}/church/settings/policy", {**form, "reviewer": "yes"})
-    assert wording.PROPOSED in html.unescape(reviewers.text)  # a second officer must approve
+    # a second officer must approve; with none eligible, a 7-day wait (hardening fix A)
+    assert wording.PROPOSED_WAITS in html.unescape(reviewers.text)
     assert officer.rows("select policy->>'reviewer_enabled' from tenant_settings") == [("false",)]
 
 
@@ -103,7 +114,7 @@ def test_privacy_choices_that_show_more_need_a_second_officer(officer: Site) -> 
         {"threshold": "3", "signoffs": "1", "reviewer": ""},
     )
     assert page.status_code == 200
-    assert wording.PROPOSED in html.unescape(page.text)  # proposed, not made
+    assert wording.PROPOSED_WAITS in html.unescape(page.text)  # proposed, not made
     rows = officer.rows("select policy->>'small_group_threshold' from tenant_settings")
     assert rows == [("5",)]
 
@@ -176,9 +187,11 @@ def test_stepping_back_and_opening_the_church_again(officer: Site) -> None:
 
 def test_a_church_that_is_not_ready_cannot_open(officer: Site) -> None:
     officer.post(f"{officer.base}/church/status", {"status": "pending"})
+    with officer.tx() as conn:
+        contact = str(officer.stack.tenancy.get_profile(conn).contact_email)
     officer.post(
         f"{officer.base}/church/settings/profile",
-        {"legal_name": "Test Church Inc", "address": "", "phone": "", "contact_email": ""},
+        {"legal_name": "Test Church Inc", "address": "", "phone": "", "contact_email": contact},
     )
     page = officer.post(f"{officer.base}/church/status", {"status": "active"})
     assert page.status_code == 400
@@ -210,6 +223,16 @@ def test_the_payment_accounts_three_steps(officer: Site) -> None:
     )
     assert again.status_code == 400  # set once
     assert "Check the key and use this account" in settings_of(officer)
+    # A new key for the processor account the church already uses is used at once (hardening
+    # fix A; a different account waits for the change rules, tests/web/test_account_change.py).
+    tenant = officer.church.tenant_id
+    old_ref = officer.stack.fakes.get(tenant, officer.church.account_id).account_ref
+    officer.stack.fakes.provider(
+        tenant,
+        ProviderAccountId(UUID(account)),
+        webhook_secret="whsec_FAKE901",
+        account_ref=old_ref,
+    )
     used = officer.post(f"{officer.base}/church/processor/{account}/activate")
     assert used.status_code == 303
     assert officer.rows("select status from provider_accounts where id = %s", account) == [
@@ -271,6 +294,10 @@ def test_a_fund_with_repeating_gifts_cannot_be_closed(officer: Site) -> None:
     page = officer.post(f"{officer.base}/church/funds/{officer.fund_id}/archive")
     assert page.status_code == 400
     assert "still has repeating gifts" in page.text
+    # The answer says someone gives to the fund, so asking is written down (fix A item 9).
+    assert officer.rows(
+        "select data::jsonb->>'change' from audit_log where action = 'manage_funds'"
+    ) == [("close_refused",)]
 
 
 def test_the_losing_side_of_the_archive_race_gets_the_same_words(
@@ -286,6 +313,10 @@ def test_the_losing_side_of_the_archive_race_gets_the_same_words(
     page = officer.post(f"{officer.base}/church/funds/{officer.fund_id}/archive")
     assert page.status_code == 400
     assert "still has repeating gifts" in page.text
+    # The answer says someone gives to the fund, so asking is written down (fix A item 9).
+    assert officer.rows(
+        "select data::jsonb->>'change' from audit_log where action = 'manage_funds'"
+    ) == [("close_refused",)]
     assert officer.rows("select status from funds where id = %s", officer.fund_id) == [("active",)]
 
 

@@ -152,13 +152,17 @@ def test_the_audit_chain_of_one_church_or_all(ops: Ops, monkeypatch: pytest.Monk
     assert code == EXIT_OK
     assert f"{one.slug}: ok," in text
     assert f"{other.slug}: ok," in text
+    assert "keyed MACs right through entry 0" not in text  # the program MACs what it writes
     code, text = run(ops, "verify-audit", one.slug)
     assert code == EXIT_OK
     assert other.slug not in text
-    broken = Verification(checked=2, head=None, problem=Problem.LINK, bad_seq=3)
-    monkeypatch.setattr(commands, "verify_chain", lambda conn, tenant_id: broken)
+    broken = Verification(checked=2, head=None, problem=Problem.LINK, bad_seq=3, sealed_through=1)
+    monkeypatch.setattr(commands, "verify_chain", lambda conn, tenant_id, vault: broken)
     code, text = run(ops, "verify-audit", one.slug)
-    assert (code, text) == (EXIT_PROBLEMS, f"{one.slug}: BROKEN at 3 (link), 2 entries checked\n")
+    assert (code, text) == (
+        EXIT_PROBLEMS,
+        f"{one.slug}: BROKEN at 3 (link), 2 entries checked, keyed MACs right through entry 1\n",
+    )
 
 
 def test_the_operator_resets_a_churchs_only_officer(ops: Ops) -> None:

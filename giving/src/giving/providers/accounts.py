@@ -365,11 +365,11 @@ _PROPOSE: Final = "select church_change_propose(%s, %s, %s, %s, %s, %s, null, %s
 _APPLY: Final = "select church_change_apply(%s, %s)"
 _IMMEDIATE: Final = (
     "select case"
-    " when not exists (select 1 from provider_accounts where activated_at is not null)"
-    "   then 'first'"
+    " when not exists (select 1 from provider_accounts o where o.tenant_id = a.tenant_id"
+    "   and o.activated_at is not null) then 'first'"
     " when a.account_ref is not null and a.account_ref = church_current_account_ref()"
     "   then 'same_account' end"
-    " from provider_accounts a where a.id = %s"
+    " from provider_accounts a where a.tenant_id = app_tenant_id() and a.id = %s"
 )
 
 

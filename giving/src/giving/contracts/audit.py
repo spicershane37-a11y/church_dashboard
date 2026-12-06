@@ -42,6 +42,7 @@ and ``audit_hash`` agree. The verifier walks a church's rows in ``seq`` order an
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import re
 from collections.abc import Mapping
@@ -167,6 +168,20 @@ def audit_hash(prev_hash: bytes, payload: bytes) -> bytes:
     if len(prev_hash) != 32:
         raise InvalidInput("prev_hash must be 32 bytes")
     return hashlib.sha256(HASH_DOMAIN + prev_hash + payload).digest()
+
+
+MAC_DOMAIN: Final = b"giving-audit-mac-v1"
+
+
+def audit_mac(key: bytes, *, tenant_id: TenantId, seq: int, entry_hash: bytes) -> bytes:
+    """HMAC-SHA256, under the church's ``audit`` data key, of one entry's place and hash
+    (hardening fix A item 7). The hash chains back to the first entry, so a right MAC on an
+    entry vouches for every entry up to it; someone with the database but not the key vault
+    cannot rebuild the chain with MACs that check."""
+    if len(entry_hash) != 32:
+        raise InvalidInput("an entry hash is 32 bytes")
+    message = b"|".join((MAC_DOMAIN, str(tenant_id).encode(), str(seq).encode(), entry_hash))
+    return hmac.new(key, message, hashlib.sha256).digest()
 
 
 class AuditFunction(Protocol):

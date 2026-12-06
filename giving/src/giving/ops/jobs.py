@@ -252,7 +252,7 @@ def verify_audit_chain(s: Services, tenant_id: TenantId, now: datetime) -> None:
     """Re-check the church's whole audit chain. A break is alerted at once
     (``self_check_failed``): it may mean someone changed the record behind the program."""
     with tenant_tx(s.pool, tenant_id) as conn:
-        result = verify_chain(conn, tenant_id=tenant_id)
+        result = verify_chain(conn, tenant_id=tenant_id, vault=s.vault)
         if result.ok:
             return
         _alert(s, conn, AlertCode.SELF_CHECK_FAILED, str(tenant_id), now)

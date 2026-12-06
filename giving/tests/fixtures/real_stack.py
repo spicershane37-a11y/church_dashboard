@@ -27,7 +27,7 @@ from dataclasses import dataclass
 from datetime import timedelta
 from typing import TYPE_CHECKING
 
-from giving.audit import AuditWriter
+from giving.audit import AuditWriter, seal_entry
 from giving.auth import AuthService, DbRateLimiter, totp
 from giving.authz import Deposits, Guard, Roles, Totals, decide
 from giving.checkout import CheckoutService, HttpsReturnUrls, PgCheckoutReads
@@ -115,7 +115,7 @@ class RealStack:
 
 def build_real_stack(pool: Pool, clock: FakeClock) -> RealStack:
     vault = LocalKeyVault.from_spec(LocalKeyVault.generate_spec())
-    audit = AuditWriter(seal=seal)
+    audit = AuditWriter(seal=seal, mac=seal_entry)
     tenancy, givers = Tenancy(first_keys=first_church_keys(vault)), Givers()
     ledger = Ledger(seal=seal, open_sealed=open_sealed)
     fakes = FakeProviderRegistry(clock)
@@ -200,7 +200,9 @@ class ReadyChurch:
         )
 
 
-def ready_church(stack: RealStack, *, time_zone: str = "America/New_York") -> ReadyChurch:
+def ready_church(
+    stack: RealStack, *, time_zone: str = "America/New_York", established: bool = True
+) -> ReadyChurch:
     """An active church with giving on, made through the real packages (module docstring).
     The officer's name and address are ``user_name(n)`` / ``user_email(n)`` for the
     church's number ``n``."""
@@ -208,8 +210,8 @@ def ready_church(stack: RealStack, *, time_zone: str = "America/New_York") -> Re
     slug = f"test-church-{n:03d}"
     # The church and its first officer are made ESTABLISHED days before "now" (hardening fix
     # A: an officer may grant a steward, or approve another officer's change, only once an
-    # officer for a week); everything else happens now.
-    past = clock.now() - ESTABLISHED
+    # officer for a week); everything else happens now. ``established=False``: all now.
+    past = clock.now() - (ESTABLISHED if established else timedelta(0))
     with service_tx(stack.pool) as conn:
         tenant_id = stack.tenancy.create_church(
             conn,
@@ -258,4 +260,7 @@ def ready_church(stack: RealStack, *, time_zone: str = "America/New_York") -> Re
     with tenant_tx(stack.pool, tenant_id) as conn:
         stack.church_admin.set_church_status(conn, actor, TenantStatus.ACTIVE, at=clock.now())
         stack.church_admin.set_church_switches(conn, actor, at=clock.now(), giving_enabled=True)
+    # Connecting the first account told every officer and the contact address (fix A); those
+    # set-up emails go out now, so a test's own counts start from nothing waiting.
+    stack.delivery.deliver_due(stack.pool, tenant_id)
     return ReadyChurch(tenant_id=tenant_id, slug=slug, account_id=added.account_id, officer=officer)
