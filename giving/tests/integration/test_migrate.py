@@ -114,12 +114,15 @@ def test_a_table_held_by_another_session_stops_a_migration_soon_not_never(
     waits ``lock_timeout``, is rolled back, and says why."""
     directory = copy_migrations(tmp_path)
     migrate(empty_database.owner_url, FakeClock(EPOCH), directory)
-    (directory / "0014_scratch.sql").write_text("alter table funds add column scratch int;\n")
+    scratch = len(list(MIGRATIONS_DIR.glob("*.sql"))) + 1  # the next number after the real ones
+    (directory / f"{scratch:04d}_scratch.sql").write_text(
+        "alter table funds add column scratch int;\n"
+    )
     with psycopg.Connection.connect(empty_database.admin_url) as holder:
         holder.execute("lock table funds in access share mode")  # an open transaction
         with pytest.raises(MigrationError, match="another session holds"):
             migrate(empty_database.owner_url, FakeClock(EPOCH), directory, lock_timeout="1s")
-    assert 14 not in migrate(empty_database.owner_url, FakeClock(EPOCH), MIGRATIONS_DIR)
+    assert scratch not in migrate(empty_database.owner_url, FakeClock(EPOCH), MIGRATIONS_DIR)
 
 
 def test_the_runner_refuses_to_run_as_a_superuser(empty_database: TestDatabase) -> None:

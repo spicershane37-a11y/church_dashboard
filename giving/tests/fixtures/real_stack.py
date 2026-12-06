@@ -123,8 +123,12 @@ class RealStack:
     deposits: Deposits
 
 
-def build_real_stack(pool: Pool, clock: FakeClock) -> RealStack:
-    vault = LocalKeyVault.from_spec(LocalKeyVault.generate_spec())
+def build_real_stack(
+    pool: Pool, clock: FakeClock, *, vault: LocalKeyVault | None = None
+) -> RealStack:
+    """The stack on ``pool``, under a new master key unless ``vault`` is given (a database
+    whose churches were made under that key: the upgrade tier)."""
+    vault = vault or LocalKeyVault.from_spec(LocalKeyVault.generate_spec())
     audit = AuditWriter(seal=seal, mac=seal_entry)
     tenancy, givers = Tenancy(first_keys=first_church_keys(vault)), Givers()
     ledger = Ledger(

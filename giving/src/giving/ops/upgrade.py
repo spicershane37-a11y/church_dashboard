@@ -80,6 +80,10 @@ _STOPS: Final = (
     " where row_mac is null and used_at is null"
 )
 _ANCHOR: Final = "select seq, entry_hash, mac_count, key_version, mac, row_mac from audit_anchors"
+_END_SESSIONS: Final = (
+    "update sessions set revoked_at = %s where row_mac is null and revoked_at is null"
+)
+_END_LINKS: Final = "update login_tokens set used_at = %s where row_mac is null and used_at is null"
 
 
 @dataclass
@@ -104,6 +108,10 @@ def upgrade_integrity(s: Services, tenant_id: TenantId) -> Upgraded:
         _outbox(conn, tenant_id, s.outbox, s.vault, at, done)
         _evidence(conn, tenant_id, s.vault, at, done)
         _contact(conn, tenant_id, s.vault, at, done)
+        # Sessions and sign-in links made before carry no MAC: they end here, so that nobody
+        # is alerted about rows that were never meant to be used again.
+        conn.execute(_END_SESSIONS, (at,))
+        conn.execute(_END_LINKS, (at,))
         s.audit(
             conn,
             actor=Principal(kind=PrincipalKind.OPERATOR, tenant_id=tenant_id, label="operator"),
