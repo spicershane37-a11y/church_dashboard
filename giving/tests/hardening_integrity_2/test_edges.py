@@ -118,6 +118,11 @@ def test_verify_audit_names_a_signed_list_that_is_not_the_digests(site: Site) ->
     )
     assert check.manifest == signed.fingerprint
     assert check.manifest_problem == "the signed list differs from the digest's"
+    prefix = signed.fingerprint.split(":")[1]
+    for expected in ((signed.version, prefix), (signed.version - 1, "0" * 16)):
+        # the digest's own list, or an older digest's: nothing to say
+        check = commands.verify_audit(services_of(site.stack), tid, expect_manifest=expected)
+        assert check.manifest_problem is None
 
 
 def test_a_damaged_policy_with_no_one_to_report_to_is_still_the_locked_policy(

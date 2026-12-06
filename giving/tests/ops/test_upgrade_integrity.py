@@ -249,8 +249,13 @@ def test_a_change_that_took_effect_and_unused_links_are_trusted_as_they_stand(
 def test_a_row_whose_older_mac_does_not_check_stays_refused(
     site: Site, test_db: TestDatabase
 ) -> None:
+    ((policy_by, policy_mac),) = site.rows("select policy_set_by, policy_mac from tenant_settings")
     with psycopg.Connection.connect(test_db.admin_url, autocommit=True) as admin:
         _as_before_0013(site, admin)
+        admin.execute(  # a policy whose MAC the program wrote stays as it is
+            "update tenant_settings set policy_set_by = %s, policy_mac = %s where tenant_id = %s",
+            (policy_by, policy_mac, site.church.tenant_id),
+        )
         admin.execute("set session_replication_role = replica")
         admin.execute("update account_activations set mac = %s", (bytes(32),))
         admin.execute(  # a delivery record whose older MAC does not check
@@ -265,6 +270,7 @@ def test_a_row_whose_older_mac_does_not_check_stays_refused(
         )
         admin.execute("set session_replication_role = origin")
     done = upgrade_integrity(services_of(site.stack), site.church.tenant_id)
+    assert "tenant_settings.policy" not in done.sealed
     assert sorted({ref.split(".")[0] for ref in done.refused}) == [
         "account_activations",
         "outbox_deliveries",
