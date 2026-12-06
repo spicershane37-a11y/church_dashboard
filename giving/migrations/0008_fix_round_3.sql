@@ -42,6 +42,9 @@ create or replace function gift_attempts_guard() returns trigger
         into gift from public.gifts g
         where g.tenant_id = new.tenant_id and g.id = new.gift_id
         for update;
+      if gift.status not in ('created', 'pending', 'failed') then
+        raise exception 'a % gift takes no new attempt', gift.status using errcode = 'P0001';
+      end if;
       -- Fix-round-3 item 1 (R3): once money that names this gift is recorded as an
       -- unmatched payment, the gift and its schedule's due date are never tried again.
       if exists (
@@ -54,9 +57,6 @@ create or replace function gift_attempts_guard() returns trigger
       ) then
         raise exception 'money for this gift has already arrived: a person must decide'
           using errcode = 'P0001';
-      end if;
-      if gift.status not in ('created', 'pending', 'failed') then
-        raise exception 'a % gift takes no new attempt', gift.status using errcode = 'P0001';
       end if;
       if new.amount_cents <> gift.total_cents
          or new.provider_account_id is distinct from gift.provider_account_id then
