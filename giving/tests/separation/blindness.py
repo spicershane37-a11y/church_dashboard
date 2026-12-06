@@ -77,6 +77,7 @@ CHANGE_POSTS: frozenset[str] = frozenset(
         "/c/{slug}/church/invite/{person}/{proof}",  # hardening fix A
         "/c/{slug}/manage/claims/{claim}/{answer}",  # R3 F6 (join of fixes A and B)
         "/c/{slug}/claim/{claim}/{answer}/{mac}",  # R3 F6
+        "/c/{slug}/stop/{token}",  # migration 0012: the stop link (shows no amount)
         "/c/{slug}/church/settle/{attempt}",
         "/c/{slug}/manage/statements/{statement}/resend",
         "/c/{slug}/church/look-up/{giver}/statements/{statement}/resend",

@@ -15,6 +15,7 @@ was told. Now:
 from __future__ import annotations
 
 import io
+from datetime import timedelta
 
 import psycopg
 import pytest
@@ -52,7 +53,7 @@ def test_a_second_operator_officer_before_the_first_signs_in_is_refused(ops: Ops
             ((user,),) = conn.execute("select id from users").fetchall()
             conn.execute(
                 "select role_grant(%s, 'officer', null, 'operator', 'ops-cli', %s, %s)",
-                (user, ops.clock.now(), ops.clock.now()),
+                (user, ops.clock.now() + timedelta(hours=73), ops.clock.now()),
             )
 
 

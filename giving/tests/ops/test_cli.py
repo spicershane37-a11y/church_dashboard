@@ -90,13 +90,15 @@ def test_migrate_needs_the_owner_login_and_applies_nothing_twice(ops: Ops) -> No
 def test_a_church_is_created_and_its_first_officer_invited(ops: Ops) -> None:
     n = next_church_number()
     slug = f"test-church-{n:03d}"
+    contact = ("--contact-email", "board-fake@example.test")
     code, text = run(
         ops, "create-church", slug, "--name", church_name(n),
-        "--time-zone", "America/Chicago",
+        "--time-zone", "America/Chicago", *contact,
+        GIVING_OPERATOR_EMAIL="operator-fake@example.test",
     )  # fmt: skip
     assert code == EXIT_OK
     tid = commands.church_by_slug(ops.services, slug).id
-    assert text == f"church: {tid}\nslug: {slug}\nstatus: pending\n"
+    assert text.startswith(f"church: {tid}\nslug: {slug}\nstatus: pending\ncontact address: set")
     code, text = run(
         ops, "invite-officer", slug, "--name", user_name(n),
         "--email", user_email(n),
@@ -111,7 +113,11 @@ def test_a_church_is_created_and_its_first_officer_invited(ops: Ops) -> None:
         ("operator.access", "operator", "invite_officer"),
     ]
     assert run(ops, "create-church", slug, "--name", church_name(n),
-               "--time-zone", "America/Chicago")[0] == EXIT_REFUSED  # fmt: skip
+               "--time-zone", "America/Chicago", *contact,
+               GIVING_OPERATOR_EMAIL="operator-fake@example.test")[0] == EXIT_REFUSED  # fmt: skip
+    # Without the operator's own address the command refuses to run (CONFIRM N6).
+    assert run(ops, "create-church", "other-church", "--name", church_name(n),
+               "--time-zone", "America/Chicago", *contact)[0] == EXIT_USAGE  # fmt: skip
 
 
 def test_an_unknown_church_is_refused(ops: Ops) -> None:
@@ -130,7 +136,8 @@ def test_a_seal_key_rotation_reseals_everything_and_can_be_resumed(ops: Ops) -> 
     )
     commands_run = [d["command"] for a, _, d in _entries(ops, church.tenant_id)
                     if a == "operator.access"]  # fmt: skip
-    assert commands_run == ["rotate_seal_key"]  # a resume opens no new key
+    # A resume opens no new key, but reads and re-seals every value: recorded (CONFIRM N10).
+    assert commands_run == ["rotate_seal_key", "rotate_seal_key_resume"]
 
 
 def test_values_no_resealer_covers_are_listed(ops: Ops) -> None:
@@ -168,11 +175,11 @@ def test_the_audit_chain_of_one_church_or_all(ops: Ops, monkeypatch: pytest.Monk
     assert code == EXIT_OK
     assert other.slug not in text
     broken = Verification(checked=2, head=None, problem=Problem.LINK, bad_seq=3, sealed_through=1)
-    monkeypatch.setattr(commands, "verify_chain", lambda conn, tenant_id, vault: broken)
+    monkeypatch.setattr(commands, "verify_chain", lambda conn, **kw: broken)
     code, text = run(ops, "verify-audit", one.slug)
-    assert (code, text) == (
-        EXIT_PROBLEMS,
-        f"{one.slug}: BROKEN at 3 (link), 2 entries checked, keyed MACs right through entry 1\n",
+    assert code == EXIT_PROBLEMS
+    assert text.startswith(
+        f"{one.slug}: BROKEN at 3 (link), 2 entries checked, keyed MACs right through entry 1\n"
     )
 
 
@@ -484,6 +491,11 @@ def test_setup_database_makes_the_read_only_backup_login(
             ).fetchone()
             assert row == (False, True, False, False)
             assert conn.execute("select count(*) from schema_migrations").fetchone() != (0,)
+            # Read only by default (CONFIRM N7), and no right to write either way.
+            with pytest.raises(psycopg.errors.ReadOnlySqlTransaction):
+                conn.execute("delete from schema_migrations")
+            conn.rollback()
+            conn.execute("set transaction read write")
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
                 conn.execute("delete from schema_migrations")
             conn.rollback()

@@ -158,6 +158,10 @@ ROUTES: dict[tuple[str, str], RouteSpec] = {
     ("POST", "/c/{slug}/claim/{claim}/{answer}/{mac}"): RouteSpec(
         public=True, words={"answer": ("confirm", "not-mine")}
     ),
+    # Migration 0012 (CONFIRM N1, N2): the stop link, no session; one church's token stops
+    # nothing at another, and the answer is the same whatever the token.
+    ("GET", "/c/{slug}/stop/{token}"): RouteSpec(public=True),
+    ("POST", "/c/{slug}/stop/{token}"): RouteSpec(public=True),
     ("GET", "/c/{slug}/church/deposits/{payout}"): RouteSpec(),
     ("POST", "/c/{slug}/church/deposits/{payout}/lines"): RouteSpec(form=REASON),
     ("POST", "/c/{slug}/church/deposits/{payout}/lines/{line}/explain"): RouteSpec(
@@ -344,6 +348,7 @@ def _normalised(answer: tuple[int, str, dict[str, str]]) -> tuple[int, str, dict
     body = re.sub(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", "<id>", body)
     body = re.sub(r'name="csrf" value="[^"]+"', 'name="csrf" value=""', body)
     body = re.sub(r'name="token" value="[^"]+"', 'name="token" value=""', body)
+    body = re.sub(r"/stop/[^\"]+\"", '/stop/<token>"', body)  # the stop page echoes its address
     headers = {k: v for k, v in headers.items() if k not in {"content-length", "location"}}
     return status, body, headers
 

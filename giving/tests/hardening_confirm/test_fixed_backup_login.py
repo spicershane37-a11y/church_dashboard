@@ -47,6 +47,9 @@ def backup_conn(
 ) -> Iterator[psycopg.Connection[tuple[object, ...]]]:
     password = secrets.token_hex(12)
     with admin_connect(admin_url) as admin:
+        # The role's settings outlive a database: start from none, so they are proved made.
+        if admin.execute("select 1 from pg_roles where rolname = %s", (BACKUP_ROLE,)).fetchone():
+            admin.execute(f"alter role {BACKUP_ROLE} reset all")
         ensure_backup_role(admin, password=password)
     with admin_connect(test_db.admin_url) as admin:
         grant_backup_reads(admin)

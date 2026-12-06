@@ -46,6 +46,7 @@ from tests.fixtures.factories import (
     church_profile,
     fake_sealed,
     make_church,
+    owner_tx,
     populate_church,
     prepare_for_activation,
     restricted_key,
@@ -585,9 +586,11 @@ def test_activation_without_an_officer_or_keys_gives_the_plain_reason(
     with tenant_tx(app_pool, church.tenant_id) as conn:
         if missing == "officer":
             prepare_for_activation(conn, church.tenant_id, clock)
-            conn.execute("update users set status = 'disabled'")
         else:
             prepare_for_activation(conn, church.tenant_id, clock, keys=False)
+    if missing == "officer":
+        with owner_tx(church.tenant_id) as owner:  # past migration 0012's guard, as the owner
+            owner.execute("update users set status = 'disabled'")
     with (
         pytest.raises(Conflict, match="its data keys and at least one active officer"),
         tenant_tx(app_pool, church.tenant_id) as conn,

@@ -280,6 +280,10 @@ _NOT_HELD = (
 )
 _NOT_OPEN = "does not open this database's keys; nothing was done (check GIVING_MASTER_KEYS)"
 _RACE = "was just recorded with another key; nothing was done"
+_NEW = (
+    "is new to this database: check it against the password manager's copy, then run"
+    " 'python -m giving confirm-master-key {version}'; nothing was done"
+)
 
 
 def _check(
@@ -531,6 +535,15 @@ TRIGGERS: dict[str, tuple[Site, Trigger]] = {
         (KC, "check_master_keys", f'f"master key version {{info.kek_version}} {_NOT_OPEN}"'),
         lambda w: _check(
             w, LocalKeyVault({1: secrets.token_bytes(32)}), stored=[{}], churches=True
+        ),
+    ),
+    "key-check-new-version-unconfirmed": (  # CONFIRM N13
+        (KC, "check_master_keys", f'f"master key version {{version}} {_NEW}"'),
+        lambda w: _check(
+            w,
+            LocalKeyVault({1: MASTER, 777778: secrets.token_bytes(32)}),
+            stored=[{1: LocalKeyVault({1: MASTER}).key_check(1)}],
+            churches=True,
         ),
     ),
     "key-check-recorded-by-another": (

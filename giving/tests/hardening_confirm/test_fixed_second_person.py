@@ -150,7 +150,10 @@ def test_eligibility_is_symmetric_and_transitive_within_90_days(site: Site) -> N
     for x, y in ((c.user_id, maker), (maker, c.user_id), (b.user_id, maker),
                  (maker, b.user_id), (c.user_id, b.user_id)):  # fmt: skip
         assert not eligible(x, y), (x, y)
-    site.later(timedelta(days=82))  # every link is now more than 90 days old
+    site.later(timedelta(days=30))  # 40 days on: still linked (the window is 90 days)
+    assert not eligible(c.user_id, maker)
+    assert not eligible(b.user_id, maker)
+    site.later(timedelta(days=52))  # every link is now more than 90 days old
     assert eligible(c.user_id, maker)
     assert eligible(maker, c.user_id)
 

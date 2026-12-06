@@ -31,6 +31,7 @@ from tests.fixtures.factories import (
     insert_schedule,
     insert_user,
     make_church,
+    owner_tx,
     prepare_for_activation,
 )
 
@@ -123,12 +124,16 @@ def test_every_role_change_is_logged_in_the_same_statement(
             (bob, alice, str(alice), now + timedelta(days=1), now),
         )
         week = now + timedelta(days=8)
+        clock.set(week)  # by the database's clock too (migration 0012)
         conn.execute(
             "select role_grant(%s, 'steward', %s, 'user', %s, %s, %s)",
             (carol, alice, str(alice), week + timedelta(days=1), week),
         )
         conn.execute("select role_remove(%s, 'steward', 'user', %s, %s)", (carol, str(alice), week))
-        conn.execute("select role_remove(%s, 'officer', 'user', %s, %s)", (bob, str(alice), week))
+        # Since migration 0012 an officer in effect leaves only by a change (here: their own).
+        conn.execute(
+            "select officer_self_removal(%s, 'remove_role', 'user', %s, %s)", (bob, str(bob), week)
+        )
         log = seq_and_action(conn)
     assert [action for _, action, _ in log] == [
         "role.granted",
@@ -136,6 +141,7 @@ def test_every_role_change_is_logged_in_the_same_statement(
         "role.granted",
         "role.grant_cancelled",  # removed before it took effect
         "role.removed",
+        "change.applied",
     ]
     assert '"effective_at"' in log[2][2]
 
@@ -149,6 +155,7 @@ def test_a_steward_waits_a_day_and_comes_from_another_active_officer(
         alice, bob = insert_user(conn, tid, clock), insert_user(conn, tid, clock)
         grant_role_row(conn, alice, "officer", clock)
     now = clock.now() + timedelta(days=8)  # migration 0009: the granter an officer of a week
+    clock.set(now)  # by the database's clock too (migration 0012)
     for by, effective, error in (
         (alice, now, errors.CheckViolation),  # not a day later
         (bob, now + timedelta(days=1), errors.InsufficientPrivilege),  # not an officer
@@ -158,8 +165,8 @@ def test_a_steward_waits_a_day_and_comes_from_another_active_officer(
                 "select role_grant(%s, 'steward', %s, 'user', 'x', %s, %s)",
                 (bob, by, effective, now),
             )
-    with tenant_tx(app_pool, tid) as conn:
-        conn.execute("update users set status = 'disabled' where id = %s", (alice,))
+    with owner_tx(tid) as owner:  # alice leaves (only by a change since 0012: the owner here)
+        owner.execute("update users set status = 'disabled' where id = %s", (alice,))
     with pytest.raises(errors.InsufficientPrivilege), tenant_tx(app_pool, tid) as conn:
         conn.execute(
             "select role_grant(%s, 'steward', %s, 'user', 'x', %s, %s)",
@@ -177,9 +184,17 @@ def test_the_last_active_officer_stays(app_pool: Pool, clock: FakeClock) -> None
             "select role_grant(%s, 'officer', %s, 'user', %s, %s, %s)",
             (bob, alice, str(alice), clock.now() + timedelta(days=1), clock.now()),
         )
-        conn.execute("update users set status = 'disabled' where id = %s", (bob,))
+    with owner_tx(tid) as owner:
+        owner.execute("update users set status = 'disabled' where id = %s", (bob,))
     later = clock.now() + timedelta(days=2)
+    clock.set(later)
+    # Since migration 0012 an officer in effect leaves only by a change: never the last one.
     with pytest.raises(P0001, match="one active officer"), tenant_tx(app_pool, tid) as conn:
+        conn.execute(
+            "select officer_self_removal(%s, 'remove_role', 'user', %s, %s)",
+            (alice, str(alice), later),
+        )
+    with pytest.raises(errors.InsufficientPrivilege), tenant_tx(app_pool, tid) as conn:
         conn.execute("select role_remove(%s, 'officer', 'system', 'x', %s)", (alice, later))
     with pytest.raises(errors.NoDataFound), tenant_tx(app_pool, tid) as conn:
         conn.execute("select role_remove(%s, 'leader', 'system', 'x', %s)", (alice, later))
@@ -234,7 +249,8 @@ def test_a_church_needs_its_keys_and_an_active_officer_to_be_active(
             " wrapped_key, created_at) values (%s, 'index', 1, 'k', 1, %s, %s)",
             (tid, b"FAKE", clock.now()),
         )
-        conn.execute("update users set status = 'disabled'")  # every officer disabled
+    with owner_tx(tid) as owner:  # every officer disabled (the owner, past the 0012 guard)
+        owner.execute("update users set status = 'disabled'")
     with pytest.raises(P0001, match="active officer"), tenant_tx(app_pool, tid) as conn:
         conn.execute("select set_tenant_status(%s, 'active', %s)", (tid, clock.now()))
     # A new officer: with none active, only the operator adds one, 72 hours later (0009).
