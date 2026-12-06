@@ -284,15 +284,15 @@ def archive_fund(request: Request, slug: str, fund: str, form: CheckedForm) -> R
         allow(request, church, Action.MANAGE_FUNDS, ResourceKind.FUND, ref=fund)
         try:
             fund_id = FundId(parse_id(fund))
-            services.ledger.archive_fund(church.conn, fund_id, at=church.at)
         except InvalidInput:
             raise NotFound("no such fund") from None
-        except Conflict:
+        if reads.fund_has_live_schedules(church.conn, fund_id):  # decision 34
             return _settings_page(
                 request,
                 church,
                 problem="This fund still has repeating gifts, so it cannot be closed yet.",
             )
+        services.ledger.archive_fund(church.conn, fund_id, at=church.at)
         _fund_audit(request, church, fund_id, "archived")
         return _saved(church)
 

@@ -14,7 +14,10 @@ the screen it serves, and none returning a name, an email or any sealed value.
   dispute or return line is never listed here: it is one giver's money (decision 13);
 * ``people``: the church's users with their roles (the roles screen; ``AuthApi`` has no list
   and their names are sealed, so the screen shows ids);
-* ``processor_accounts``: status only (the set-up checklist).
+* ``processor_accounts``: status only (the set-up checklist);
+* ``fund_has_live_schedules``: decision 34 says a fund with live repeating gifts cannot be
+  closed, and ``LedgerApi.archive_fund`` does not refuse it yet (shared problem 2): the fund
+  screen asks first, the safer side.
 
 Each should move to its owner's API (P06, P08, P09, P04) in a later change.
 """
@@ -28,7 +31,7 @@ from typing import TYPE_CHECKING, Final
 from giving.contracts.provider import PayoutLineCategory
 
 if TYPE_CHECKING:
-    from giving.core.ids import GiverId
+    from giving.core.ids import FundId, GiverId
     from giving.db.pool import Conn
 
 NOT_A_GIFT: Final = (
@@ -173,3 +176,12 @@ def processor_accounts(conn: Conn) -> list[AccountView]:
         " from provider_accounts order by created_at, id"
     ).fetchall()
     return [AccountView(str(r[0]), str(r[1]), str(r[2]), str(r[3]), bool(r[4])) for r in rows]
+
+
+def fund_has_live_schedules(conn: Conn, fund_id: FundId) -> bool:
+    row = conn.execute(
+        "select exists (select 1 from schedules where fund_id = %s"
+        " and status in ('pending_setup', 'active', 'paused'))",
+        (fund_id,),
+    ).fetchone()
+    return bool(row and row[0])

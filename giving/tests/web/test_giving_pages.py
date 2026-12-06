@@ -184,11 +184,12 @@ def test_starting_gifts_is_limited_per_address(site: Site) -> None:
     assert wording.TOO_MANY in refused.text
     other = browser(site.app, ("198.51.100.7", 50000))
     page = other.get(f"{site.base}/give")
-    from tests.web.support import csrf_of  # noqa: PLC0415
+    from tests.web.support import csrf_of
 
-    assert other.post(
-        f"{site.base}/give/start", data={**form, "csrf": csrf_of(page)}
-    ).status_code == 303
+    assert (
+        other.post(f"{site.base}/give/start", data={**form, "csrf": csrf_of(page)}).status_code
+        == 303
+    )
 
 
 def test_the_return_page_is_limited_per_address(site: Site) -> None:

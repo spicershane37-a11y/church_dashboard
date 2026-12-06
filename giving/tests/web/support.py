@@ -21,6 +21,8 @@ from httpx import Response
 from starlette.exceptions import StarletteDeprecationWarning
 
 from giving.auth import totp
+from giving.contracts.authz import STEWARD_GRANT_DELAY, Principal, PrincipalKind, Role
+from giving.contracts.provider import MethodKind
 from giving.contracts.vault import Sealed, SealPurpose
 from giving.core.ids import FundId, TenantId, UserId
 from giving.db import tenant_tx
@@ -28,7 +30,7 @@ from giving.vault import open_sealed
 from giving.web.app import create_app
 from giving.web.settings import WebSettings
 from giving.web.wiring import Services
-from tests.fixtures.factories import giver_email, giver_name
+from tests.fixtures.factories import giver_email, giver_name, user_email, user_name
 from tests.fixtures.real_stack import BASE_URL, ReadyChurch, RealStack, ready_church
 
 with warnings.catch_warnings():
@@ -123,6 +125,32 @@ class Site:
     def give(self, n: int = 1, **changes: str) -> Response:
         return self.post(f"{self.base}/give/start", self.reviewed(n, **changes))
 
+    def fake(self) -> Any:
+        return self.stack.fakes.get(self.church.tenant_id, self.church.account_id)
+
+    def paid_gift(self, n: int = 1, **changes: str) -> str:
+        """Giver ``n`` gives on our pages, pays on the processor's, and comes back."""
+        answer = self.give(n, **changes)
+        found = re.search(r"(cs_[A-Za-z0-9_]+)", answer.headers["location"])
+        assert found is not None, answer.text
+        self.fake().complete_checkout(found.group(1), method_kind=MethodKind.CARD)
+        ((gift_id,),) = self.rows(
+            "select id::text from gifts where checkout_ref = %s", found.group(1)
+        )
+        assert "Thank you" in self.client.get(f"{self.base}/give/return/{gift_id}").text
+        return str(gift_id)
+
+    def payout(self) -> str:
+        """The processor pays out what it holds; the church's payouts are pulled."""
+        ref = str(self.fake().add_payout())
+        self.stack.reconciler.pull_payouts(
+            self.church.tenant_id, since=self.now().date() - timedelta(days=40)
+        )
+        ((payout_id,),) = self.rows(
+            "select id::text from payouts where processor_payout_ref = %s", ref
+        )
+        return str(payout_id)
+
     # --- Signing in --------------------------------------------------------------------
 
     def run_mail(self) -> str:
@@ -180,6 +208,50 @@ class Site:
         answer = self.post(
             f"{self.base}/church/step-up",
             {"code": self.officer_code(user_id), "next": f"{self.base}/church"},
+        )
+        assert answer.status_code == 303, answer.text
+
+    def person(self, n: int, *roles: Role) -> Site:
+        """Church user ``n`` (``user_email(n)``) holding ``roles``, signed in (link, set-up
+        of their authenticator, first code) in a browser of their own. A steward is granted by
+        the church's officer and the clock moved past the 24 hours it waits (decision 16)."""
+        operator = Principal(kind=PrincipalKind.OPERATOR, tenant_id=self.church.tenant_id,
+                             label="operator")  # fmt: skip
+        with self.tx() as conn:
+            user_id = self.stack.auth.invite_user(
+                conn, name=user_name(n), email=user_email(n), vault=self.stack.vault, at=self.now()
+            )
+            for role in roles:
+                by = self.church.officer_principal() if role is Role.STEWARD else operator
+                self.stack.roles.grant_role(conn, user_id, role, by=by, at=self.now())
+        if Role.STEWARD in roles:
+            self.later(STEWARD_GRANT_DELAY + timedelta(minutes=1))
+        other = Site(
+            stack=self.stack, church=self.church, fund_id=self.fund_id, app=self.app,
+            client=browser(self.app, (f"203.0.113.{100 + n % 100}", 1)),
+        )  # fmt: skip
+        other.post(f"{self.base}/church/sign-in", {"email": user_email(n)})
+        other.use_link(other.last_link())
+        enrolled = other.post(f"{self.base}/church/enrol")
+        uri = enrolled.text.split("<pre>", 1)[1].split("</pre>", 1)[0].replace("&amp;", "&")
+        other.secret = parse_qs(urlparse(uri).query)["secret"][0]
+        other.later(timedelta(seconds=31))
+        confirmed = other.post(f"{self.base}/church/code", {"code": other.code()})
+        assert confirmed.status_code == 303, confirmed.text
+        other.user_id = user_id
+        return other
+
+    secret: str = ""
+    user_id: UserId | None = None
+
+    def code(self) -> str:
+        return totp.code_for(self.secret, totp.step_at(self.now()))
+
+    def fresh_code(self) -> None:
+        """A step-up with this person's own authenticator."""
+        self.later(timedelta(seconds=31))
+        answer = self.post(
+            f"{self.base}/church/step-up", {"code": self.code(), "next": f"{self.base}/church"}
         )
         assert answer.status_code == 303, answer.text
 
