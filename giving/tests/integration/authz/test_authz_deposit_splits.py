@@ -190,6 +190,16 @@ def test_a_payout_not_paid_or_with_money_the_ledger_does_not_hold_is_never_decid
     assert books.decide() == 1
     assert set(books.splits()) == {in_transit}
     assert unknown not in books.splits()
+    # Hidden by hand (an operator), it is read back with only the entries the ledger holds,
+    # and nothing else changes.
+    with tenant_tx(books.pool, books.tenant_id) as conn:
+        conn.execute(
+            "insert into deposit_splits (tenant_id, payout_id, split, threshold, decided_at)"
+            " values (%s, %s, 'hidden', 3, %s)",
+            (books.tenant_id, unknown, books.clock.now()),
+        )
+    assert books.decide() == 0
+    assert books.splits()[unknown] == ("hidden", 3)
 
 
 def test_corrections_are_folded_or_shown_apart_as_their_givers_allow(books: Books) -> None:
