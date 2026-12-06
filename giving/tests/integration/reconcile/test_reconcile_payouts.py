@@ -639,7 +639,7 @@ def test_an_account_that_cannot_be_read_is_counted_and_set_aside(world: World) -
     church = world.church()
     church.processor.unreachable = True
     assert world.reconciler.pull_payouts(church.tenant_id, since=SINCE) == 0
-    subject = f"account:{church.account_id}"
+    subject = str(church.account_id)
     assert world.outbox.alerts() == [("deposit_mismatch", str(church.account_id))]
     church.processor.unreachable = False
     world.factory.unopenable.add(church.account_id)
@@ -649,7 +649,7 @@ def test_an_account_that_cannot_be_read_is_counted_and_set_aside(world: World) -
     account = str(church.account_id)
     assert world.outbox.alerts() == [("deposit_mismatch", account), ("item_set_aside", account)]
     with tenant_tx(world.pool, church.tenant_id) as conn:
-        assert stuck_items.is_set_aside(conn, kind=StuckKind.PAYOUT, subject_id=subject)
+        assert stuck_items.is_set_aside(conn, kind=StuckKind.PAYOUT_ACCOUNT, subject_id=subject)
         tries = conn.execute("select tries from stuck_items where subject_id = %s", (subject,))
         assert tries.fetchone() == (SET_ASIDE_AFTER_TRIES,)  # skipped once set aside
 

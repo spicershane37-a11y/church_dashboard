@@ -18,7 +18,10 @@ from giving.db.pool import Pool
 from tests.conftest import TestDatabase, admin_connect
 from tests.fixtures.factories import insert_fund, make_church, populate_church
 
-GLOBAL_TABLES = {"tenants", "service_switches", "schema_migrations", "rate_buckets_global"}
+GLOBAL_TABLES = {
+    "tenants", "service_switches", "schema_migrations", "rate_buckets_global",
+    "job_state",  # migration 0004
+}  # fmt: skip
 
 CHURCH_TABLES = {
     "tenant_settings", "tenant_keys", "provider_accounts", "funds", "givers",
@@ -97,7 +100,7 @@ def test_the_tenant_setting_function_fails_closed(owner_conn: psycopg.Connection
 
 def test_global_tables_are_visible_only_to_service_tx(test_db: TestDatabase) -> None:
     with psycopg.Connection.connect(test_db.owner_url) as conn:
-        for table in ("tenants", "service_switches"):
+        for table in ("tenants", "service_switches", "job_state"):
             row = conn.execute(
                 "select relrowsecurity, relforcerowsecurity from pg_class where oid = %s::regclass",
                 (f"public.{table}",),
@@ -171,8 +174,9 @@ def test_a_church_transaction_sees_only_its_own_church_row_and_the_switches(
     church, other = make_church(app_pool, clock), make_church(app_pool, clock)
     with tenant_tx(app_pool, church.tenant_id) as conn:
         assert [r[0] for r in conn.execute("select id from tenants")] == [church.tenant_id]
-        assert count(conn, "service_switches") == 2
+        assert count(conn, "service_switches") == 3  # 0004 adds outgoing_mail
         assert count(conn, "schema_migrations") == 0
+        assert count(conn, "job_state") == 0  # service scope only (migration 0004)
         renamed = conn.execute(
             "update tenants set display_name = 'Test Renamed', updated_at = updated_at"
         ).rowcount
@@ -187,7 +191,7 @@ def test_a_church_transaction_sees_only_its_own_church_row_and_the_switches(
         )
     with service_tx(app_pool) as conn:
         assert count(conn, "tenants") >= 2
-        assert count(conn, "service_switches") == 2
+        assert count(conn, "service_switches") == 3  # 0004 adds outgoing_mail
         assert count(conn, "schema_migrations") >= 1
 
 

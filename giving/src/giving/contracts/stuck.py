@@ -40,6 +40,9 @@ class StuckKind(StrEnum):
     STATEMENT = "statement"  # P11: a statement
     SIGN_IN_REQUEST = "sign_in_request"  # P09: a queued request
     EVENTS_CATCH_UP = "events_catch_up"  # P07 catch-up of one processor account (integration)
+    PAYOUT_ACCOUNT = "payout_account"  # P08 a processor account whose payouts cannot be
+    #                                    listed (its id; migration 0004, was PAYOUT "account:")
+    OPS_JOB = "ops_job"  # I1 an operations job that failed for this church (the job's name)
 
 
 @dataclass(frozen=True, slots=True)

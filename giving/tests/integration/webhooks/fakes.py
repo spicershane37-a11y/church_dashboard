@@ -116,6 +116,8 @@ class FakeProcessor:
         self.listing_fails = False
         self.cursor_expired = False
         self.wrong_object: ProviderObject | None = None
+        self.cancels: list[str] = []
+        self.cancel_fails = False
         self.on_fetch: Callable[[], None] | None = None  # runs while the processor "answers"
 
     # Setting state and emitting events.
@@ -219,6 +221,20 @@ class FakeProcessor:
         payment = self._object(ref_).payment
         if payment is None:
             raise ObjectGone("not a payment")
+        return payment
+
+    def cancel_payment(self, ref_: str) -> PaymentState:
+        """As Stripe (and ``FakeProvider``): a failed or waiting payment becomes canceled; a
+        canceled, succeeded or processing one is returned as it is. ``cancel_fails``: the
+        processor does not answer (nothing is canceled)."""
+        self.cancels.append(ref_)
+        if self.down or self.cancel_fails:
+            raise ProviderUnavailable("down")
+        payment = self.fetch_payment(ref_)
+        self.fetches.pop()
+        if payment.status in {PaymentStatus.FAILED, PaymentStatus.REQUIRES_ACTION}:
+            payment = replace(payment, status=PaymentStatus.CANCELED)
+            self.put(replace(self._object(ref_), payment=payment))
         return payment
 
     def fetch_payment_method(self, ref_: str) -> PaymentMethodState:

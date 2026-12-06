@@ -58,6 +58,7 @@ def test_the_processor_interface_has_no_method_that_can_move_money() -> None:
         "fetch_checkout",
         "charge_saved",
         "fetch_payment",
+        "cancel_payment",  # lead decision after I1-ops: moves no money, ends a payment
         "find_payment_for_attempt",
         "verify_webhook",
         "fetch_event_object",

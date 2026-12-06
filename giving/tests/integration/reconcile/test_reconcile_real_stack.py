@@ -29,6 +29,7 @@ from giving.contracts.provider import (
 )
 from giving.contracts.reasons import GiftEventReason, LineAcknowledgement
 from giving.contracts.settings import FeeRate
+from giving.contracts.stuck import StuckKind
 from giving.contracts.vault import Sealed, SealPurpose
 from giving.core.ids import new_uuid
 from giving.core.money import BasisPoints, Cents
@@ -182,9 +183,14 @@ def test_alerts_and_the_audit_entry_go_through_the_real_outbox_and_writer(
             _with_status(fake_of(stack, church), ref, PayoutStatus.FAILED),
             at=stack.clock.now(),
         )
-        p08._failed(conn, f"account:{church.account_id}", "provider_error", at=stack.clock.now())
+        p08._failed(
+            conn, (StuckKind.PAYOUT_ACCOUNT, str(church.account_id)), "provider_error",
+            at=stack.clock.now(),
+        )  # fmt: skip
         for _ in range(5):
-            p08._failed(conn, "po_FAKE_stuck", "signed_month", at=stack.clock.now())
+            p08._failed(
+                conn, (StuckKind.PAYOUT, "po_FAKE_stuck"), "signed_month", at=stack.clock.now()
+            )
         p08.record_rate_decision(
             conn,
             entered_card_rate=FeeRate(BasisPoints(220), Cents(30)),

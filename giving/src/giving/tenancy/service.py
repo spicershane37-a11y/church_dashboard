@@ -172,12 +172,14 @@ class Tenancy:
         at: datetime,
         giving_enabled: bool | None = None,
         recurring_paused: bool | None = None,
+        mail_paused: bool | None = None,
     ) -> TenantSettings:
         check_instant(at)
         values: dict[str, object] = {}
         for name, value in (
             ("giving_enabled", giving_enabled),
             ("recurring_paused", recurring_paused),
+            ("mail_paused", mail_paused),
         ):
             if value is not None:
                 if not isinstance(value, bool):
@@ -365,6 +367,7 @@ def _settings(row: tuple[Any, ...]) -> TenantSettings:
         giving_enabled,
         recurring_paused,
         updated_at,
+        mail_paused,
     ) = row
     return TenantSettings(
         tenant_id=TenantId(tenant_id),
@@ -377,4 +380,5 @@ def _settings(row: tuple[Any, ...]) -> TenantSettings:
         giving_enabled=giving_enabled,
         recurring_paused=recurring_paused,
         updated_at=updated_at,
+        mail_paused=mail_paused,
     )

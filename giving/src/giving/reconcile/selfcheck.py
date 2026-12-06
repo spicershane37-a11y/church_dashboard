@@ -19,6 +19,9 @@ database already enforces, so that a row changed behind the program's back is st
 * ``adjustment_on_unsucceeded_gift``: a correction of a gift that never succeeded.
 * ``gift_status_not_latest_event``, ``gift_events_broken``: a gift whose status is not its
   latest event, or whose events skip a number or do not follow one another.
+* ``gift_disagrees_with_attempt``: a succeeded gift with no succeeded attempt, or a gift that
+  did not succeed although one of its attempts took the money (integration-seams 6.2: a
+  payment that needed the giver and later succeeded once left its attempt behind).
 * ``matched_payout_does_not_add_up``: a payout marked matched whose lines no longer add up.
 * ``counted_twice``: a gift or adjustment that explains more than one payout line.
 * ``line_link_wrong``: a charge line linked to a gift of another payment or another total,
@@ -66,6 +69,7 @@ class FindingCode(StrEnum):
     ADJUSTMENT_ON_UNSUCCEEDED_GIFT = "adjustment_on_unsucceeded_gift"
     GIFT_STATUS_NOT_LATEST_EVENT = "gift_status_not_latest_event"
     GIFT_EVENTS_BROKEN = "gift_events_broken"
+    GIFT_DISAGREES_WITH_ATTEMPT = "gift_disagrees_with_attempt"
     MATCHED_PAYOUT_DOES_NOT_ADD_UP = "matched_payout_does_not_add_up"
     COUNTED_TWICE = "counted_twice"
     LINE_LINK_WRONG = "line_link_wrong"
@@ -161,6 +165,13 @@ def ledger_findings(conn: Conn, *, now: datetime) -> list[Finding]:
         "  from gift_events e window w as (partition by e.gift_id order by e.seq)"
         ") s where s.seq <> s.expected_seq"
         "   or s.from_status is distinct from s.previous_to order by gift_id",
+    )
+    found += _found(
+        conn,
+        FindingCode.GIFT_DISAGREES_WITH_ATTEMPT,
+        "select g.id from gifts g"
+        " where (g.status = 'succeeded') <> exists (select 1 from gift_attempts a"
+        "   where a.gift_id = g.id and a.status = 'succeeded') order by g.id",
     )
     found += _found(
         conn,

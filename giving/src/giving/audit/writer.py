@@ -18,8 +18,8 @@ What it refuses, before anything reaches the database:
   not list; ``data`` that ``canonical_json`` refuses (free text, names, emails, floats);
 * an action ``decide`` only allows with a reason (``REASON_REQUIRED``) logged without one;
   the reason ``other`` without the person's own words (the database refuses that too). A
-  **refusal** (subject kind ``denied``, written by ``authz`` when ``decide`` said no,
-  review F14) is the one entry that may lack a reason: it records that someone tried, often
+  **refusal** is its own action, ``access.denied`` (written by ``authz`` when ``decide``
+  said no, review F14), which needs no reason: it records that someone tried, often
   precisely without one.
 
 The person's own words (``actor.reason_note``) are sealed under the church's key with
@@ -37,7 +37,6 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Final
 
 from giving.audit.actions import ACTION_DATA_KEYS
-from giving.audit.log import DENIED_SUBJECT
 from giving.contracts.audit import (
     JsonValue,
     SubjectRef,
@@ -87,11 +86,7 @@ def _check(
     extra = set(data) - allowed
     if extra:
         raise InvalidInput(f"audit data keys not allowed for this action: {sorted(extra)}")
-    if (
-        action in _REASON_REQUIRED_NAMES
-        and actor.reason_code is None
-        and subject.kind != DENIED_SUBJECT
-    ):
+    if action in _REASON_REQUIRED_NAMES and actor.reason_code is None:
         raise InvalidInput("this action is logged only with the reason for it")
     if actor.reason_code in REASON_NOTE_REQUIRED and not (actor.reason_note or "").strip():
         raise InvalidInput("this reason needs the person's own words")

@@ -243,7 +243,8 @@ AUDIT_ACTIONS: Final[Mapping[str, AuditActionSpec]] = {
     "acknowledge_deposit_line": _spec("reconcile", "payout_id", "line_id", "ack_code"),
     # Events that are not a person asking ``decide`` for something.
     "settings.update": _spec("tenancy", "changed"),
-    "switch.church": _spec("tenancy", "giving_enabled", "recurring_paused"),
+    # Written by ``tenancy`` for an officer, and by ``ops`` for the operator's command.
+    "switch.church": _spec("tenancy", "giving_enabled", "recurring_paused", "mail_paused"),
     "church.status": _spec("tenancy", "from_status", "to_status"),
     "processor.connect": _spec("tenancy", "usable", "provider_account_id"),
     "switch.global": _spec("ops", "switch", "is_off", "reason"),
@@ -262,6 +263,11 @@ AUDIT_ACTIONS: Final[Mapping[str, AuditActionSpec]] = {
     "payout.reopened": _spec("reconcile", "payout_id", "month", "from_status", "to_status"),
     "payout.status_change_acknowledged": _spec("reconcile", "payout_id", "change_id", "ack_code"),
     "audit.head_sent": _spec("notify", "head_seq"),
+    # A refusal of an audited action (review F14; integration-seams 7, P10 shared problem 3):
+    # the subject is the thing asked for, ``action`` the refused action's value and
+    # ``deny_reason`` the ``DenyReason``. Before migration 0004 a refusal was written under
+    # the refused action's own name with subject kind ``denied`` (``audit.log.DENIED_SUBJECT``).
+    "access.denied": _spec("authz", "action", "deny_reason"),
 }
 """Every action any package writes to the audit log, and the ``data`` keys each may carry
 (decision 39). **This is the only list**: P10's writer refuses an action not named here or a

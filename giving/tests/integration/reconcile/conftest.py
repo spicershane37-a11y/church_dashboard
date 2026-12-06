@@ -61,12 +61,13 @@ from giving.reconcile import Reconciler
 from tests.fixtures.factories import (
     account_for,
     fake_ref,
+    insert_attempt,
     insert_fund,
     insert_gift,
     insert_giver,
     insert_user,
     make_church,
-    succeed_gift,
+    move_gift,
 )
 
 
@@ -258,10 +259,18 @@ class World:
                 self.clock,
                 amount_cents=total,
             )
-            succeed_gift(conn, gift_id, self.clock)
+            # Through an attempt that took the money, as the ledger records it (the self-check
+            # flags a succeeded gift without one: migration 0004).
+            attempt = insert_attempt(conn, church.tenant_id, gift_id, self.clock)
+            move_gift(conn, gift_id, "succeeded", self.clock, attempt_id=attempt)
             row = conn.execute("select payment_ref from gifts where id = %s", (gift_id,))
             found = row.fetchone()
-        assert found is not None
+            assert found is not None
+            conn.execute(
+                "update gift_attempts set status = 'succeeded', finished_at = %s,"
+                " payment_ref = %s where id = %s",
+                (self.clock.now(), found[0], attempt),
+            )
         payment_ref = str(found[0])
         church.processor.payments[payment_ref] = card_payment(payment_ref, total, self.clock)
         return gift_id, payment_ref

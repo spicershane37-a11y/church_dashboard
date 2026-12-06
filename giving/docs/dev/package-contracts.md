@@ -336,7 +336,13 @@ register the webhook endpoint for `checkout.session.*`, `payment_intent.*`, `cha
 probes with no transaction open, R5) → `set_church_status(active)` (needs an active officer)
 → `set_church_switches(giving_enabled=True)`.
 
-Jobs (I1), per church from `churches_for_jobs` (a church still `pending` that was never active
+The program builds this graph in one place, `giving.ops.compose.build_services` (I1-ops,
+`build-notes/i1-ops.md`); `real_stack.py` stays the test copy and
+`tests/ops/test_settings_and_compose.py` keeps the two equal. `WebhookService(scheduler=)`
+and `AuthService(vault=)` are required (migration 0004 follow-ups).
+
+Jobs (I1; built as `giving.ops.jobs.JOBS`, whose cadences and church lists are the
+authority), per church from `churches_for_jobs` (a church still `pending` that was never active
 is skipped by every job that could touch money: lead decision at the integration) or, for the
 two that only send what is queued, `churches_for_mail` (every church: a new church's first
 officer needs a sign-in link):

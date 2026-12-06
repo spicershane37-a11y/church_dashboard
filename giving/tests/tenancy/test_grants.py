@@ -27,6 +27,7 @@ EXPECTED: dict[str, tuple[set[str], str | set[str]]] = {
             "giving_enabled",
             "recurring_paused",
             "updated_at",
+            "mail_paused",  # migration 0004
         },
     ),
     "tenant_keys": ({S, INS}, {"retired_at", "wrapped_key", "kek_id", "kek_version"}),
@@ -102,6 +103,8 @@ EXPECTED: dict[str, tuple[set[str], str | set[str]]] = {
     "totals_snapshot_cells": ({S, INS}, set()),
     # migration 0003
     "payout_pulls": ({S, INS}, set()),
+    # migration 0004 (service scope only)
+    "job_state": ({S, INS, U}, ALL_COLUMNS),
 }
 
 APPEND_ONLY = {

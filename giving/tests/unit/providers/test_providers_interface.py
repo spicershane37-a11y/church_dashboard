@@ -161,7 +161,8 @@ def test_no_module_but_the_probe_names_a_money_moving_path() -> None:
         "/v1/charges/ch_FAKE1/refunds",
         "/v1/accounts/acct_FAKE1/external_accounts",
         "/v1/payment_methods/pm_FAKE1",
-        "/v1/payment_intents/pi_FAKE1/cancel",
+        "/v1/payment_intents/pi_FAKE1/capture",
+        "/v1/payment_intents/pi_FAKE1/confirm",
         "/v1/checkout/sessions/cs_FAKE1/expire",
     ],
 )
@@ -180,7 +181,7 @@ MARK = re.compile(r"# VERIFY-WITH-STRIPE: (\d+)\b")
 
 def test_every_item_to_verify_with_stripe_is_marked_where_the_code_relies_on_it() -> None:
     items = {int(n) for n in re.findall(r"^\| (\d+) \|", DOC.read_text(), re.MULTILINE)}
-    assert items == set(range(1, 26))
+    assert items == set(range(1, 27))
     marked = {int(n) for path in PROVIDERS.glob("*.py") for n in MARK.findall(path.read_text())}
     assert marked == items
 

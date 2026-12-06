@@ -37,6 +37,13 @@ KNOWN_VARIABLES: frozenset[str] = frozenset(
         "GIVING_OWNER_DATABASE_URL",
         "GIVING_POOL_MIN_SIZE",
         "GIVING_POOL_MAX_SIZE",
+        # Read by giving.ops.settings (I1): the key vault's master keys, the public address and
+        # the file the console mail sender writes to.
+        "GIVING_MASTER_KEYS",
+        "GIVING_PUBLIC_BASE_URL",
+        "GIVING_MAIL_FILE",
+        # Read only by the operator's one-off ``setup-database`` command: a superuser login.
+        "GIVING_ADMIN_DATABASE_URL",
         # Read only by the test suite (tests/conftest.py), never by the program.
         "GIVING_TEST_DATABASE_URL",
         # Read only by scripts/dev-postgres.sh and the test harness.

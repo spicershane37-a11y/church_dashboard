@@ -16,7 +16,7 @@ from giving.contracts.authz import POLICY_FLOOR, Action, ChurchPolicy, Role
 from giving.contracts.ledger import Cadence
 from giving.contracts.reasons import SwitchReason
 from giving.contracts.settings import ChurchProfile, Features, FeeRate, FeeRates, Limits
-from giving.contracts.states import TenantStatus
+from giving.contracts.states import GlobalSwitch, TenantStatus
 from giving.contracts.tenancy import Switches
 from giving.core.errors import InvalidInput
 from giving.core.money import BasisPoints, Cents
@@ -273,13 +273,22 @@ def test_an_unknown_value_is_invalid_input() -> None:
 
 
 def test_the_global_switches_fail_closed_when_a_row_is_missing() -> None:
-    assert switches_from_rows([]) == Switches(all_giving_off=True, recurring_runs_off=True)
-    assert switches_from_rows([("all_giving", False)]) == Switches(False, True)
-    assert switches_from_rows([("recurring_runs", False)]) == Switches(True, False)
-    rows = [("all_giving", False), ("recurring_runs", False), ("something_else", True)]
+    assert switches_from_rows([]) == Switches(
+        all_giving_off=True, recurring_runs_off=True, outgoing_mail_off=True
+    )
+    mail_on = ("outgoing_mail", False)
+    assert switches_from_rows([("all_giving", False), mail_on]) == Switches(False, True)
+    assert switches_from_rows([("recurring_runs", False), mail_on]) == Switches(True, False)
+    rows = [("all_giving", False), ("recurring_runs", False), ("something_else", True), mail_on]
     assert switches_from_rows(rows) == Switches(False, False)
-    assert switches_from_rows([("all_giving", True), ("recurring_runs", False)]) == Switches(
-        True, False
+    assert switches_from_rows(
+        [("all_giving", True), ("recurring_runs", False), mail_on]
+    ) == Switches(True, False)
+    # Migration 0004's mail switch fails closed like the others.
+    both_on = [("all_giving", False), ("recurring_runs", False)]
+    assert switches_from_rows(both_on) == Switches(False, False, outgoing_mail_off=True)
+    assert switches_from_rows([*both_on, ("outgoing_mail", True)]).is_off(
+        GlobalSwitch.OUTGOING_MAIL
     )
 
 

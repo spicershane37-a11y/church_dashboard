@@ -30,7 +30,7 @@ from giving.contracts.provider import CardBrand, FailureCode, Funding, MethodKin
 from giving.core.errors import InvalidInput
 
 if TYPE_CHECKING:
-    from giving.contracts.provider import Capabilities, CheckoutResult
+    from giving.contracts.provider import Capabilities, CheckoutResult, PaymentState
     from giving.core.money import Cents
 
 
@@ -78,6 +78,7 @@ class Fault(StrEnum):
     LIST_EVENTS_CURSOR_EXPIRED = "list_events_cursor_expired"  # CursorExpired
     BANK_UNVERIFIED = "bank_unverified"  # the next bank method saved awaits micro-deposits:
     #   PaymentMethodState.verified False, CheckoutResult.method_ready False
+    CANCEL_FAILS = "cancel_fails"  # cancel_payment: ProviderError, nothing canceled
 
 
 FAKE_BEHAVES_LIKE_STRIPE: Final = (
@@ -193,6 +194,13 @@ class FakeProviderControl(Protocol):
 
     def set_capabilities(self, capabilities: Capabilities) -> None:
         """What ``probe_capabilities`` reports next (to test refusing an unsafe key)."""
+        ...
+
+    def confirm_later(self, payment_ref: str) -> PaymentState:
+        """Someone confirms a payment that failed or needed the giver and was never canceled
+        (the giver authenticating late, or trying again on the page): it succeeds and takes
+        the money, as Stripe allows until a payment is canceled. Refused (``Conflict``) for a
+        canceled, succeeded or processing payment."""
         ...
 
     @property

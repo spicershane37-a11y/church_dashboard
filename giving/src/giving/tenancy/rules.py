@@ -168,12 +168,13 @@ def fee_rate_changes(before: FeeRates, after: FeeRates) -> list[str]:
 
 
 def switches_from_rows(rows: Iterable[tuple[str, bool]]) -> Switches:
-    """The two global switches from ``service_switches`` rows. A switch whose row is missing
+    """The global switches from ``service_switches`` rows. A switch whose row is missing
     or unknown counts as **off**: the service fails closed."""
     found = dict(rows)
     return Switches(
         all_giving_off=found.get(GlobalSwitch.ALL_GIVING.value, True) is not False,
         recurring_runs_off=found.get(GlobalSwitch.RECURRING_RUNS.value, True) is not False,
+        outgoing_mail_off=found.get(GlobalSwitch.OUTGOING_MAIL.value, True) is not False,
     )
 
 

@@ -156,6 +156,8 @@ class LockName(StrEnum):
     SIGN_IN_QUEUE = "giving.sign_in_queue"  # P09: one sign-in queue worker (session)
     CUSTOMER = "giving.customer"  # P05: one processor customer per giver (xact; key
     #                               ``lock_text_for_ref`` with the giver id; decision 5)
+    OPS_JOB = "giving.ops.job"  # I1: one runner of each operations job across all churches
+    #                             (session; key ``lock_text_for_job``)
 
 
 ADVISORY_TRY_LOCK: Final = "select pg_try_advisory_lock(hashtextextended(%s, 0))"
@@ -178,6 +180,14 @@ def lock_text(name: LockName, tenant_id: TenantId) -> str:
     if name in {LockName.AUDIT_LOG, LockName.PAYOUTS}:
         raise InvalidInput("that lock belongs to the database's own triggers")
     return f"{name.value}:{tenant_id}"
+
+
+def lock_text_for_job(job: str) -> str:
+    """The key of the lock one operations job holds while it runs (``LockName.OPS_JOB``),
+    across every church: ``giving.ops.job:<job>``."""
+    if not job or not job.replace("_", "").isalnum() or not job.islower():
+        raise InvalidInput("a job's name is lower-case words joined by _")
+    return f"{LockName.OPS_JOB.value}:{job}"
 
 
 def lock_text_for_ref(name: LockName, tenant_id: TenantId, ref: str) -> str:

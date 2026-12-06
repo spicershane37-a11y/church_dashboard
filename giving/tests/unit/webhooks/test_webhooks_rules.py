@@ -225,6 +225,7 @@ def _applier() -> EventApplier:
         tenancy=None,  # type: ignore[arg-type]
         enqueue_email=None,  # type: ignore[arg-type]
         vault=None,  # type: ignore[arg-type]
+        scheduler=None,  # type: ignore[arg-type]
     )
 
 
@@ -304,6 +305,7 @@ def test_the_not_ready_grace_must_be_above_zero(grace: timedelta) -> None:
             tenancy=None,  # type: ignore[arg-type]
             enqueue_email=None,  # type: ignore[arg-type]
             vault=None,  # type: ignore[arg-type]
+            scheduler=None,  # type: ignore[arg-type]
             not_ready_grace=grace,
         )
 

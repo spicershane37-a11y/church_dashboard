@@ -1,0 +1,76 @@
+# Run
+
+## The command line
+
+Every operator action is a command: `.venv/bin/python -m giving <command>`. Each prints
+plain lines of ids, codes and counts, never a person's name, an email address or a secret.
+
+| Command | What it does |
+|---|---|
+| `setup-database` | make the roles and the database, harden it, migrate (once; `install.md`) |
+| `migrate` | apply new migrations (every upgrade) |
+| `create-church SLUG --name N --time-zone Z` | a new church, `pending`, with its first keys |
+| `invite-officer SLUG --name N --email E` | invite an officer (the first, or another) |
+| `reset-authenticator SLUG USER_ID` | reset a church's **only** officer who lost their authenticator (decision 23); the church's contact address is told |
+| `rotate-key SLUG [--resume]` | new seal key, then re-seal everything; `--resume` carries on after an interruption (`keys.md`) |
+| `rotate-index-key SLUG` | new blind-index key, every index recomputed |
+| `rewrap-keys SLUG` | re-wrap a church's keys under the newest master key |
+| `verify-audit [SLUG]` | walk one church's audit chain, or every church's |
+| `run-scheduler [SLUG]` | today's recurring gifts now (each church's own today, never another day) |
+| `run-job JOB [SLUG]` | run one job now, for every church or one |
+| `run-due` | run every job that is due (put this on a timer) |
+| `jobs` | the job table and each job's last success |
+| `checks` | each church's self-check, everything set aside, overdue jobs, the oldest item waiting |
+| `status` | every off switch, service-wide and per church |
+| `switch global NAME off/on --reason R` | a service-wide off switch (`off-switches.md`) |
+| `switch church SLUG NAME off/on` | one church's off switch |
+| `health` | what the readiness page shows |
+
+Exit codes: `0` done and nothing wrong; `1` done but something needs a person (a job failed
+for a church, a check found a problem, a broken chain, the job was already running); `2`
+the command or a setting is wrong, nothing done; `3` refused (no such church, a rule said
+no), nothing changed.
+
+Every command that touches a church writes `operator.access` (or `switch.church`,
+`switch.global`, `role.granted`) to **that church's** audit log, which its officers can read
+and download.
+
+## The jobs
+
+Put `run-due` on a timer every minute. It runs each job only when it is due, in this order,
+and never runs a job that another runner is already running.
+
+| Job | Every | Churches | What it does |
+|---|---|---|---|
+| `sign_in_queue` | minute | all | seal and queue the sign-in links people asked for |
+| `outbox` | 5 minutes | all | send the emails that are due |
+| `resolver` | 10 minutes | ever active | settle charges whose result is unknown |
+| `events_catch_up` | hour | ever active | read processor events that never arrived |
+| `abandoned_pages` | hour | ever active | close checkout pages never finished |
+| `daily_run` | hour | active | charge today's recurring gifts, in each church's own time zone |
+| `payouts` | day | ever active | pull and match the processor's payouts (40 days back) |
+| `self_check` | day | ever active | check the books against themselves and the processor |
+| `reprobe` | day | active | check every processor key still cannot move money |
+| `purge` | day | all | delete expired links, sessions and rate counters |
+| `totals` | day | ever active | publish the totals snapshot of the year in progress |
+| `audit_chain` | day | all | re-check each church's audit chain |
+| `audit_digests` | day | ever active | queue the weekly digest and monthly summary with the chain head |
+| `statements_reissue` | day | ever active | re-issue any statement a correction changed |
+| `statements_year` | day | ever active | in January, make last year's statements once every gift has settled |
+
+*Churches:* **active** are churches taking gifts; **ever active** adds suspended and closed
+churches and any that stepped back to pending (money may still be in flight; they are never
+charged); **all** adds a new church that has never been active, which still needs its first
+officer's sign-in link. The two mail jobs stop for a church while mail is switched off.
+
+**One church never blocks the others.** If a job fails for one church, the others still
+run. The failure is counted for that church; after five failures in a row it is *set aside*
+and the church's officers get one alert. The job's run ends `failed`, `run-due` exits `1`,
+and `checks` lists it every day until it is fixed. The next success clears it.
+
+## Health
+
+`health` (and the web layer's readiness page) shows whether the database answers, whether
+its migrations are exactly the program's, each job's last success (a job is *overdue* when
+it has not succeeded within two of its cadences), and the oldest item still waiting. Watch
+`checks` every day; a non-zero exit from `run-due` or `checks` is worth a look the same day.

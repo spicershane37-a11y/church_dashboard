@@ -36,9 +36,11 @@ GIVER_DATA_KEYS: Final = frozenset(
 withheld from anyone who may not see giver ids."""
 HIDDEN: Final = "hidden"
 DENIED_SUBJECT: Final = "denied"
-"""The subject kind of a refusal (review F14): ``authz`` logs that someone asked ``decide``
-for an audited action and was refused, with subject id ``<deny reason>:<resource kind>:<our
-id>``. The id part is withheld like any other subject when it is a giver's."""
+"""The subject kind of a refusal written **before migration 0004** (review F14): under the
+refused action's own name, with subject id ``<deny reason>:<resource kind>:<our id>``. The id
+part is withheld like any other subject when it is a giver's. Refusals are now
+``access.denied`` entries whose subject is the thing asked for (``contracts.audit``), withheld
+by its kind like any other; such old rows stay in a chain for good, so they are still read."""
 
 _SELECT_AFTER = (
     "select tenant_id, seq, occurred_at, actor_kind, actor_id, action, subject_kind,"

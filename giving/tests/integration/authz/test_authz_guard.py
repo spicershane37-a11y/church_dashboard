@@ -12,7 +12,7 @@ from datetime import UTC, datetime
 
 import pytest
 
-from giving.audit import AuditWriter, read_rows, verify_export
+from giving.audit import AuditRow, AuditWriter, read_rows, verify_export
 from giving.authz import Guard, with_reason
 from giving.authz.guard import raise_for
 from giving.contracts.audit import SubjectRef
@@ -56,8 +56,18 @@ def guard(app_pool: Pool, givers: FakeGivers | None = None) -> Guard:
 
 
 def entries(app_pool: Pool, tid: TenantId) -> list[tuple[str, str, str, str | None]]:
+    """``(action, subject kind, subject id, reason code)``; a refusal's action is written
+    ``access.denied:<refused action>:<deny reason>`` from its data (migration 0004)."""
     with tenant_tx(app_pool, tid) as conn:
-        return [(r.action, r.subject_kind, r.subject_id, r.reason_code) for r in read_rows(conn)]
+        return [(_action(r), r.subject_kind, r.subject_id, r.reason_code) for r in read_rows(conn)]
+
+
+def _action(row: AuditRow) -> str:
+    if row.action != "access.denied":
+        return row.action
+    data = json.loads(row.data)
+    assert set(data) == {"action", "deny_reason"}
+    return f"access.denied:{data['action']}:{data['deny_reason']}"
 
 
 # --- Changes ------------------------------------------------------------------------------
@@ -133,7 +143,9 @@ def test_another_churchs_record_is_not_found_and_an_insiders_refusal_is_logged(
             conn, church_user(tid, Role.LEADER), Action.MANAGE_FUNDS, ResourceKind.FUND, POLICY,
             at=clock.now(), ref="f-2",
         )  # fmt: skip
-    assert entries(app_pool, tid) == [("manage_funds", "denied", "not_permitted:fund:f-2", None)]
+    assert entries(app_pool, tid) == [
+        ("access.denied:manage_funds:not_permitted", "fund", "f-2", None)
+    ]
 
 
 def test_an_allowing_decision_raises_nothing() -> None:
@@ -241,9 +253,9 @@ def test_no_look_up_without_the_role_a_reason_and_a_fresh_code_and_each_try_is_l
         if logged is None
         else [
             (
-                "look_up_giver",
-                "denied",
-                f"{logged}:giver_record:{GIVER}",
+                f"access.denied:look_up_giver:{logged}",
+                "giver_record",
+                str(GIVER),
                 # "other" with no words is logged as no reason (the log never holds the
                 # code without its sealed words)
                 None
@@ -267,7 +279,7 @@ def test_a_role_widened_to_look_up_still_never_opens_a_name(
         guard(app_pool, givers).look_up_giver(conn, leader, GIVER, policy, at=clock.now())
     assert givers.opened == []
     assert entries(app_pool, tid) == [
-        ("look_up_giver", "denied", f"not_permitted:giver_record:{GIVER}", "board_review")
+        ("access.denied:look_up_giver:not_permitted", "giver_record", str(GIVER), "board_review")
     ]
 
 
@@ -349,7 +361,7 @@ def test_the_log_screen_hides_giver_ids_from_officers_and_logs_the_viewing_first
     assert [e[:2] for e in entries(app_pool, tid)] == [
         ("look_up_giver", "giver"),
         ("view_audit_log", "audit_log"),
-        ("view_audit_log", "denied"),
+        ("access.denied:view_audit_log:not_permitted", "audit_log"),
     ]
 
 
@@ -381,8 +393,8 @@ def test_the_church_can_download_its_log_with_a_reason_and_check_it(
     assert json.loads(json.loads(first[-1])["data"]) == {"head_hash": None, "head_seq": None}
     assert str(GIVER) in "".join(second)  # decision 19: the export keeps giver ids
     assert [e[:2] for e in entries(app_pool, tid)][-2:] == [
-        ("export_audit_log", "denied"),
-        ("export_audit_log", "denied"),
+        ("access.denied:export_audit_log:reason_required", "audit_log"),
+        ("access.denied:export_audit_log:not_permitted", "audit_log"),
     ]
 
 

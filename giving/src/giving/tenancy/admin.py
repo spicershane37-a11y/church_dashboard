@@ -197,19 +197,26 @@ class ChurchAdmin:
         at: datetime,
         giving_enabled: bool | None = None,
         recurring_paused: bool | None = None,
+        mail_paused: bool | None = None,
     ) -> TenantSettings:
-        """The church's own off switch and its "pause all recurring" switch (the screen shows
-        ``SWITCH_OFF_WORDING``)."""
+        """The church's own off switch, its "pause all recurring" switch and its "send no
+        mail" switch (the screen shows ``SWITCH_OFF_WORDING``)."""
         tenant_id = self._allow(conn, actor, Action.OPERATE_SWITCHES, ResourceKind.SWITCH)
         data: dict[str, JsonValue] = {}
         if giving_enabled is not None:
             data["giving_enabled"] = giving_enabled
         if recurring_paused is not None:
             data["recurring_paused"] = recurring_paused
+        if mail_paused is not None:
+            data["mail_paused"] = mail_paused
         if not data:
             return self._tenancy.get_settings(conn)
         settings = self._tenancy.set_church_switches(
-            conn, at=at, giving_enabled=giving_enabled, recurring_paused=recurring_paused
+            conn,
+            at=at,
+            giving_enabled=giving_enabled,
+            recurring_paused=recurring_paused,
+            mail_paused=mail_paused,
         )
         self._record(conn, actor, "switch.church", "switch", tenant_id, at, **data)
         return settings

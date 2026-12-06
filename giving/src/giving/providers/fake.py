@@ -145,6 +145,9 @@ _BANK_ONLY: Final = frozenset(
     }
 )
 _CARD_ONLY: Final = frozenset({Scenario.REQUIRES_ACTION, Scenario.SUCCEEDS_THEN_INQUIRY})
+_NOT_FINAL: Final = frozenset({PaymentStatus.FAILED, PaymentStatus.REQUIRES_ACTION})
+"""A payment that failed or needs the giver can still be confirmed and succeed, as at Stripe,
+until it is canceled (``cancel_payment``, ``confirm_later``)."""
 _BANK_FAILURES: Final = frozenset({Scenario.BANK_FAILS, Scenario.BANK_FAILS_BEFORE_SUCCESS})
 _FETCHES: Final = frozenset(
     {"fetch_checkout", "fetch_payment", "fetch_payment_method", "fetch_event_object"}
@@ -727,6 +730,26 @@ class FakeProvider:
     def fetch_payment(self, ref: str) -> PaymentState:
         self._enter_fetch("fetch_payment")
         return self._payment(ref).state()
+
+    def cancel_payment(self, ref: str) -> PaymentState:
+        """A failed or waiting payment becomes ``canceled`` (and says so in an event); a
+        canceled one stays so; a succeeded or processing one is returned as it is."""
+        self._enter("cancel_payment")
+        if self._take(Fault.CANCEL_FAILS):
+            raise ProviderError("the processor could not cancel the payment")
+        payment = self._payment(ref)
+        if payment.status in _NOT_FINAL:
+            payment.status = PaymentStatus.CANCELED
+            self._emit("payment_intent.canceled", "payment_intent", payment.ref)
+        return payment.state()
+
+    def confirm_later(self, payment_ref: str) -> PaymentState:
+        payment = self._payment(payment_ref)
+        if payment.status not in _NOT_FINAL:
+            raise Conflict(f"a {payment.status.value} payment cannot be confirmed again")
+        payment.failure_code = payment.processor_code = None
+        self._succeed(payment)
+        return payment.state()
 
     def find_payment_for_attempt(
         self, attempt_reference: str, *, customer_ref: str | None, created_after: datetime

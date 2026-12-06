@@ -427,3 +427,14 @@ def test_an_outgoing_email_never_shows_its_address_or_body_in_repr() -> None:
 def test_bad_emails_are_refused(changes: dict[str, object]) -> None:
     with pytest.raises(InvalidInput):
         email(**changes)
+
+
+def test_an_operations_job_lock_is_named_by_the_job() -> None:
+    """``lock_text_for_job`` (I1): one lock per job, across churches; names only."""
+    from giving.contracts.scheduler import LockName, lock_text_for_job
+    from giving.core.errors import InvalidInput
+
+    assert lock_text_for_job("daily_run") == f"{LockName.OPS_JOB.value}:daily_run"
+    for bad in ("", "Daily", "daily run", "daily-run"):
+        with pytest.raises(InvalidInput):
+            lock_text_for_job(bad)

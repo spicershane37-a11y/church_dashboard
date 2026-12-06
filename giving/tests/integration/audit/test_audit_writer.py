@@ -182,28 +182,31 @@ def test_the_database_refuses_a_backdated_entry_and_stamps_its_own_time(
 def test_only_a_refusal_is_logged_without_the_reason_its_action_needs(
     app_pool: Pool, clock: FakeClock
 ) -> None:
-    """Review F14: a refusal (subject ``denied``) records an attempt, often one made without a
-    reason; any other entry of a reason-only action still needs one, and ``other`` always
-    needs its words."""
+    """Review F14: a refusal (``access.denied``, migration 0004) records an attempt, often one
+    made without a reason; any entry of a reason-only action still needs one, whatever its
+    subject (the old ``denied`` subject no longer excuses it), and ``other`` always needs its
+    words."""
     church = make_church(app_pool, clock)
     no_reason = church_user(church.tenant_id, Role.STEWARD)
     other_no_words = replace(no_reason, reason_code=AccessReason.OTHER)
     writer = AuditWriter(seal=FakeSeal())
     denied = SubjectRef(kind=DENIED_SUBJECT, id="reason_required:giver_record:g-1")
-    plain = SubjectRef(kind="giver", id="g-1")
+    plain = SubjectRef(kind="giver_record", id="g-1")
+    refusal = {"action": "look_up_giver", "deny_reason": "reason_required"}
     with tenant_tx(app_pool, church.tenant_id) as conn:
         writer(
-            conn, actor=no_reason, action="look_up_giver", subject=denied, data={},
+            conn, actor=no_reason, action="access.denied", subject=plain, data=refusal,
             occurred_at=clock.now(), vault=VAULT,
         )  # fmt: skip
-        for actor, subject in (
-            (no_reason, plain),
-            (other_no_words, plain),
-            (other_no_words, denied),
+        for actor, action, subject, data in (
+            (no_reason, "look_up_giver", plain, {}),
+            (no_reason, "look_up_giver", denied, {}),
+            (other_no_words, "look_up_giver", plain, {}),
+            (other_no_words, "access.denied", plain, refusal),
         ):
             with pytest.raises(InvalidInput):
                 writer(
-                    conn, actor=actor, action="look_up_giver", subject=subject, data={},
+                    conn, actor=actor, action=action, subject=subject, data=data,
                     occurred_at=clock.now(), vault=VAULT,
                 )  # fmt: skip
         assert count(conn) == 1

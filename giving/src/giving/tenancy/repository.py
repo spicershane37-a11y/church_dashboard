@@ -33,11 +33,12 @@ SETTINGS_COLUMNS: Final = (
     "giving_enabled",
     "recurring_paused",
     "updated_at",
+    "mail_paused",  # migration 0004
 )
 _SETTINGS_LIST: Final = sql.SQL(", ").join(map(sql.Identifier, SETTINGS_COLUMNS))
 UPDATABLE_SETTINGS: Final = frozenset(
     {"time_zone", "profile", "policy", "features", "fee_rates", "limits"}
-    | {"giving_enabled", "recurring_paused"}
+    | {"giving_enabled", "recurring_paused", "mail_paused"}
 )
 
 type Row = tuple[Any, ...]
@@ -69,9 +70,10 @@ def tenant_by_id(conn: Conn, tenant_id: TenantId) -> Row | None:
 
 def church_ids_for_jobs(conn: Conn, *, charging: bool) -> list[Any]:
     """``charging``: ``active`` churches. Otherwise every church except a ``pending`` one
-    that has never moved (``updated_at = created_at``: only ``set_tenant_status`` moves
-    ``updated_at``, so such a church was never active and can have no money in flight)."""
-    where = "status = 'active'" if charging else "status <> 'pending' or updated_at <> created_at"
+    that was never active (``activated_at``, stamped once by ``set_tenant_status`` the first
+    time a church becomes active, migration 0004): such a church can have no money in
+    flight."""
+    where = "status = 'active'" if charging else "status <> 'pending' or activated_at is not null"
     rows = conn.execute(
         sql.SQL("select id from tenants where {} order by created_at, id").format(sql.SQL(where))
     ).fetchall()

@@ -180,8 +180,13 @@ def test_only_those_the_church_allows_see_totals_and_each_refusal_is_logged(
     with pytest.raises(InvalidInput), tenant_tx(app_pool, tid) as conn:
         t.view_totals(conn, church_user(tid, Role.LEADER), year=1999, policy=POLICY, at=clock.now())
     with tenant_tx(app_pool, tid) as conn:
-        assert [(r.action, r.subject_id) for r in read_rows(conn)] == [
-            ("view_totals", "not_permitted:totals:2026")
+        assert [(r.action, r.subject_kind, r.subject_id, r.data) for r in read_rows(conn)] == [
+            (
+                "access.denied",
+                "totals",
+                "2026",
+                '{"action":"view_totals","deny_reason":"not_permitted"}',
+            )
         ]
 
 
