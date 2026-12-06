@@ -22,7 +22,7 @@ from giving.auth.tokens import token_mac
 from giving.contracts.authz import Role
 from giving.ops.jobs import StepFailed, check_integrity
 from tests.fixtures.factories import restricted_key, user_email
-from tests.hardening_confirm.conftest import open_change, propose_new_account
+from tests.hardening_confirm.conftest import open_change, propose_new_account, superuser
 from tests.hardening_integrity.conftest import (
     as_church,
     events,
@@ -33,7 +33,7 @@ from tests.hardening_integrity.conftest import (
 )
 from tests.web.support import Site, browser, csrf_of, services_of
 
-__all__ = ["owner"]
+__all__ = ["owner", "superuser"]
 
 pytestmark = pytest.mark.db
 
@@ -41,6 +41,20 @@ pytestmark = pytest.mark.db
 def _refused(site: Site, purpose: str) -> None:
     assert purpose in {p for _, p in events(site)}, events(site)
     assert integrity_alerts(site) > 0
+
+
+def _alert_everyone(site: Site) -> None:
+    """An alert to every officer and the contact address, about nothing in particular."""
+    from giving.contracts.email import Recipient, RecipientKind, TemplateKind
+
+    with site.tx() as conn:
+        site.stack.outbox(
+            conn, kind=TemplateKind.OFFICER_ALERT,
+            recipient=Recipient(RecipientKind.OFFICERS_AND_CONTACT),
+            params={"alert": "policy_changed", "subject_id": str(site.church.tenant_id),
+                    "day": site.now().date().isoformat()},
+            vault=site.stack.vault, at=site.now(),
+        )  # fmt: skip
 
 
 def _signed_in(site: Site) -> bool:
@@ -204,6 +218,40 @@ def test_a_contact_address_written_by_the_owner_is_never_sent_to(site: Site, own
     _refused(site, "contact")
 
 
+def test_an_older_contact_address_put_back_by_the_owner_is_never_sent_to(
+    site: Site, superuser: Any
+) -> None:
+    """The superuser keeps the contact row (address, MAC and all) and puts it back after a contact
+    change took effect: its MAC still checks, but it does not name the newest contact change
+    that took effect, so it is refused and never sent to."""
+    ((profile, set_by, mac),) = site.rows(
+        "select profile::text, contact_change, contact_mac from tenant_settings"
+    )
+    with site.tx() as conn:
+        site.stack.church_admin.propose_contact(
+            conn, site.church.officer_principal(), "board-new@example.test", at=site.now()
+        )
+    site.run_mail()
+    site.later(timedelta(days=7, hours=1))
+    run_job(site)
+    assert site.rows("select profile ->> 'contact_email' from tenant_settings") == [
+        ("board-new@example.test",)
+    ]
+    superuser.execute("set session_replication_role = replica")  # past the settings guard
+    superuser.execute(
+        "update tenant_settings set profile = %s::jsonb, contact_change = %s, contact_mac = %s"
+        " where tenant_id = %s",
+        (profile, set_by, mac, site.church.tenant_id),
+    )
+    superuser.execute("set session_replication_role = origin")
+    _alert_everyone(site)
+    assert site.rows(
+        "select count(*) from outbox_emails where dedupe_key like %s",
+        "officer_alert:policy_changed:%:contact",
+    ) == [(0,)]
+    _refused(site, "contact")
+
+
 # --- Changes and their steps -------------------------------------------------------------------
 
 
@@ -228,6 +276,36 @@ def test_a_change_row_with_a_copied_proposal_mac_is_set_aside(site: Site, owner:
     run_job(site)
     assert site.rows("select status from provider_accounts where id = %s", first) == [("pending",)]
     _refused(site, "change.proposed")
+
+
+def test_an_officer_taken_out_of_the_database_after_a_proposal_is_still_waited_for(
+    site: Site, superuser: Any
+) -> None:
+    """Deleting a row leaves no MAC to fail. The superuser deletes an officer's role row after a
+    change was proposed, and spoils their address: they were bound into the proposal as
+    someone who must be told, so the change waits for proof they were (it never comes)."""
+    other = site.person(68, Role.OFFICER)  # an officer of a day: the change waits 7 days
+    site.sign_in_officer()
+    site.step_up()
+    account = propose_new_account(site)
+    _, mode, _ = open_change(site)
+    assert mode == "wait"
+    superuser.execute("set session_replication_role = replica")
+    superuser.execute(
+        "delete from user_roles where user_id = %s and role = 'officer'", (other.user_id,)
+    )
+    superuser.execute(
+        "update users set identity_sealed = '\\x00'::bytea where id = %s", (other.user_id,)
+    )
+    superuser.execute("set session_replication_role = origin")
+    site.run_mail()
+    site.later(timedelta(days=8))
+    run_job(site)
+    site.later(timedelta(days=8))
+    run_job(site)
+    assert site.rows("select status from provider_accounts where id = %s", account) == [
+        ("pending",)
+    ]
 
 
 def test_a_cancelled_change_put_back_by_the_owner_stays_closed(site: Site, owner: Any) -> None:
@@ -272,6 +350,33 @@ def test_an_approval_written_by_the_owner_is_set_aside(site: Site, owner: Any) -
     ]
     assert site.rows("select status from church_changes where id = %s", change) == [("cancelled",)]
     _refused(site, "change.approved")
+
+
+def test_a_damaged_change_never_silences_the_contact_address(site: Site, owner: Any) -> None:
+    """The owner makes a closed change claim a step it never took. The job and the sweep set
+    it aside; every other alert still reaches the contact address (who is told never depends
+    on a row someone could damage to silence it)."""
+    site.sign_in_officer()
+    site.step_up()
+    propose_new_account(site)
+    change, _, _ = open_change(site)
+    site.post(f"{site.base}/church/changes/{change}/cancel")
+    as_church(owner, site)
+    owner.execute(
+        "update church_changes set status = 'applied',"
+        " applied_at = proposed_at + interval '9 days', cancelled_at = null,"
+        " effective_at = coalesce(effective_at, proposed_at + interval '8 days'),"
+        " cancelled_by = null, stopped_by = null where id = %s",
+        (change,),
+    )
+    _alert_everyone(site)
+    assert site.rows(
+        "select count(*) from outbox_emails where dedupe_key like %s",
+        "officer_alert:policy_changed:%:contact",
+    ) == [(1,)]
+    with pytest.raises(StepFailed, match="integrity_failed"):
+        check_integrity(services_of(site.stack), site.church.tenant_id, site.now())
+    _refused(site, "change.applied")
 
 
 # --- Alerts and their delivery -----------------------------------------------------------------
