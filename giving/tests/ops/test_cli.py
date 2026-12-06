@@ -1,0 +1,360 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""The operator's command line (``ops.cli``, ``ops.commands``): each command does its work,
+writes ``operator.access`` to the church's own log, prints plain ids and counts (never a
+name, an address or a secret), and ends with the documented exit code."""
+
+from __future__ import annotations
+
+import io
+import json
+import secrets
+from contextlib import ExitStack
+from pathlib import Path
+from typing import Any
+from urllib.parse import quote
+
+import pytest
+from psycopg.conninfo import conninfo_to_dict
+
+from giving.audit.verify import Problem, Verification
+from giving.contracts.stuck import StuckKind
+from giving.core.clock import Clock
+from giving.db import service_tx, tenant_tx
+from giving.db.bootstrap import drop_database
+from giving.db.stuck import stuck_items
+from giving.ops import cli, commands
+from giving.ops.cli import EXIT_OK, EXIT_PROBLEMS, EXIT_REFUSED, EXIT_USAGE, main
+from giving.ops.compose import Services
+from giving.ops.health import Health
+from giving.ops.settings import Settings
+from tests.conftest import admin_connect
+from tests.fixtures.factories import church_name, next_church_number, user_email, user_name
+from tests.fixtures.real_stack import ReadyChurch, ready_church
+from tests.ops.conftest import Ops
+
+pytestmark = pytest.mark.db
+
+
+def run(ops: Ops, *argv: str, **env: str) -> tuple[int, str]:
+    out = io.StringIO()
+
+    def connector(settings: Settings, clock: Clock, stack: ExitStack) -> Services:
+        return ops.services
+
+    code = main(list(argv), env=ops.env(**env), out=out, clock=ops.clock, connector=connector)
+    return code, out.getvalue()
+
+
+def _church(ops: Ops) -> ReadyChurch:
+    return ready_church(ops.services)  # type: ignore[arg-type]
+
+
+def _entries(ops: Ops, tid: object) -> list[tuple[str, str, dict[str, Any]]]:
+    with tenant_tx(ops.services.pool, tid) as conn:  # type: ignore[arg-type]
+        rows = conn.execute("select action, actor_kind, data from audit_log order by seq")
+        return [(a, k, json.loads(d)) for a, k, d in rows.fetchall()]
+
+
+def test_help_and_bad_commands(ops: Ops) -> None:
+    assert run(ops, "--help")[0] == EXIT_OK
+    assert run(ops, "no-such-command")[0] == EXIT_USAGE
+    assert run(ops, "switch", "global", "mail", "off")[0] == EXIT_USAGE  # no reason
+
+
+def test_bad_settings_stop_every_command_before_it_starts(ops: Ops) -> None:
+    code, text = run(ops, "status", GIVING_MASTER_KEYS="")
+    assert code == EXIT_USAGE
+    assert text == "error: GIVING_MASTER_KEYS is required\n"
+
+
+def test_migrate_needs_the_owner_login_and_applies_nothing_twice(ops: Ops) -> None:
+    assert run(ops, "migrate") == (EXIT_OK, "applied: none\n")
+    env = {k: v for k, v in ops.env().items() if k != "GIVING_OWNER_DATABASE_URL"}
+    out = io.StringIO()
+    assert main(["migrate"], env=env, out=out, clock=ops.clock) == EXIT_USAGE
+    assert "GIVING_OWNER_DATABASE_URL is required" in out.getvalue()
+
+
+def test_a_church_is_created_and_its_first_officer_invited(ops: Ops) -> None:
+    n = next_church_number()
+    slug = f"test-church-{n:03d}"
+    code, text = run(
+        ops, "create-church", slug, "--name", church_name(n),
+        "--time-zone", "America/Chicago",
+    )  # fmt: skip
+    assert code == EXIT_OK
+    tid = commands.church_by_slug(ops.services, slug).id
+    assert text == f"church: {tid}\nslug: {slug}\nstatus: pending\n"
+    code, text = run(
+        ops, "invite-officer", slug, "--name", user_name(n),
+        "--email", user_email(n),
+    )  # fmt: skip
+    assert code == EXIT_OK
+    assert user_email(n) not in text
+    assert user_name(n) not in text
+    actions = [(a, k, d.get("command")) for a, k, d in _entries(ops, tid)]
+    assert actions == [
+        ("operator.access", "operator", "create_church"),
+        ("role.granted", "operator", None),
+        ("operator.access", "operator", "invite_officer"),
+    ]
+    assert run(ops, "create-church", slug, "--name", church_name(n),
+               "--time-zone", "America/Chicago")[0] == EXIT_REFUSED  # fmt: skip
+
+
+def test_an_unknown_church_is_refused(ops: Ops) -> None:
+    assert run(ops, "rotate-key", "no-such-church") == (
+        EXIT_REFUSED, "refused: no church has that address\n",
+    )  # fmt: skip
+
+
+def test_a_seal_key_rotation_reseals_everything_and_can_be_resumed(ops: Ops) -> None:
+    church = _church(ops)
+    code, text = run(ops, "rotate-key", church.slug)
+    assert code == EXIT_OK
+    assert text.endswith("seal key version: 2\nvalues left under older keys: 0\n")
+    assert run(ops, "rotate-key", church.slug, "--resume")[1].endswith(
+        "seal key version: 2\nvalues left under older keys: 0\n"
+    )
+    commands_run = [d["command"] for a, _, d in _entries(ops, church.tenant_id)
+                    if a == "operator.access"]  # fmt: skip
+    assert commands_run == ["rotate_seal_key"]  # a resume opens no new key
+
+
+def test_values_no_resealer_covers_are_listed(ops: Ops) -> None:
+    church = _church(ops)
+    services = ops.services.__class__(**{**vars(ops.services), "resealers": ()})
+
+    def connector(settings: Settings, clock: Clock, stack: ExitStack) -> Services:
+        return services
+
+    out = io.StringIO()
+    code = main(["rotate-key", church.slug], env=ops.env(), out=out, clock=ops.clock,
+                connector=connector)  # fmt: skip
+    assert code == EXIT_OK
+    assert "left under an older key: users.identity_sealed:" in out.getvalue()
+    assert "values left under older keys: 0" not in out.getvalue()
+
+
+def test_the_index_key_and_master_key_commands(ops: Ops) -> None:
+    church = _church(ops)
+    assert run(ops, "rotate-index-key", church.slug) == (EXIT_OK, "index key version: 2\n")
+    assert run(ops, "rewrap-keys", church.slug) == (EXIT_OK, "keys re-wrapped: 0\n")
+    commands_run = [d["command"] for a, _, d in _entries(ops, church.tenant_id)
+                    if a == "operator.access"]  # fmt: skip
+    assert commands_run == ["rotate_index_key", "rewrap_keys"]
+
+
+def test_the_audit_chain_of_one_church_or_all(ops: Ops, monkeypatch: pytest.MonkeyPatch) -> None:
+    one, other = _church(ops), _church(ops)
+    code, text = run(ops, "verify-audit")
+    assert code == EXIT_OK
+    assert f"{one.slug}: ok," in text
+    assert f"{other.slug}: ok," in text
+    code, text = run(ops, "verify-audit", one.slug)
+    assert code == EXIT_OK
+    assert other.slug not in text
+    broken = Verification(checked=2, head=None, problem=Problem.LINK, bad_seq=3)
+    monkeypatch.setattr(commands, "verify_chain", lambda conn, tenant_id: broken)
+    code, text = run(ops, "verify-audit", one.slug)
+    assert (code, text) == (EXIT_PROBLEMS, f"{one.slug}: BROKEN at 3 (link), 2 entries checked\n")
+
+
+def test_the_operator_resets_a_churchs_only_officer(ops: Ops) -> None:
+    church = _church(ops)
+    code, text = run(ops, "reset-authenticator", church.slug, str(church.officer))
+    assert code == EXIT_OK
+    assert "reset: done" in text
+    with tenant_tx(ops.services.pool, church.tenant_id) as conn:
+        status = conn.execute("select status from users where id = %s", (church.officer,))
+        assert status.fetchone() == ("invited",)
+
+
+def test_jobs_run_one_at_a_time_or_all_that_are_due(ops: Ops) -> None:
+    church = _church(ops)
+    code, text = run(ops, "run-scheduler", church.slug)
+    assert (code, text) == (EXIT_OK, "daily_run: ok, 1 churches, 0 failed, 0 skipped\n")
+    assert run(ops, "run-job", "resolver")[0] == EXIT_OK
+    code, text = run(ops, "run-due")
+    assert code == EXIT_OK
+    assert text.count(": ok,") == len(cli.JOBS) - 2  # daily_run and resolver ran just now
+    assert run(ops, "run-due") == (EXIT_OK, "nothing due\n")
+    code, text = run(ops, "jobs")
+    assert code == EXIT_OK
+    assert "OVERDUE" not in text
+    assert text.count("\n") == len(cli.JOBS)
+
+
+def test_a_failed_or_locked_job_exits_with_problems(
+    ops: Ops, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    church = _church(ops)
+    report = cli.JobReport(job="outbox", failed=[(church.tenant_id, "conflict")],
+                           service_failed="conflict")  # fmt: skip
+    monkeypatch.setattr(cli.JobRunner, "run", lambda self, name, only=None: report)
+    code, text = run(ops, "run-job", "outbox")
+    assert code == EXIT_PROBLEMS
+    assert f"failed: church {church.tenant_id}: conflict" in text
+    assert "failed: service step: conflict" in text
+    locked = cli.JobReport(job="outbox", locked=True)
+    monkeypatch.setattr(cli.JobRunner, "run", lambda self, name, only=None: locked)
+    assert run(ops, "run-job", "outbox") == (
+        EXIT_PROBLEMS, "outbox: another runner has this job; nothing done\n",
+    )  # fmt: skip
+
+
+def test_checks_report_what_waits_for_a_person(ops: Ops) -> None:
+    church = _church(ops)
+    run(ops, "run-due")
+    assert run(ops, "checks") == (EXIT_OK, f"{church.slug}: 0 findings [], 0 items set aside\n")
+    with tenant_tx(ops.services.pool, church.tenant_id) as conn:
+        for _ in range(5):
+            stuck_items.record_failure(conn, kind=StuckKind.PAYOUT, subject_id="po_FAKE1",
+                                       error_code="x", at=ops.clock.now())  # fmt: skip
+    ops.clock.advance(cli.JOBS[0].every * 3)
+    code, text = run(ops, "checks")
+    assert code == EXIT_PROBLEMS
+    assert f"{church.slug}: 1 findings ['item_set_aside'], 1 items set aside" in text
+    assert "job overdue: sign_in_queue" in text
+    assert f"oldest item waiting: since {ops.clock.now() - cli.JOBS[0].every * 3}" in text
+
+
+def test_status_health_and_the_switches(ops: Ops) -> None:
+    church = _church(ops)
+    assert run(ops, "status") == (
+        EXIT_OK,
+        "service: giving on, recurring on, mail on\n"
+        f"{church.slug} (active): giving on, recurring on, mail on\n",
+    )
+    code, text = run(ops, "switch", "global", "giving", "off", "--reason", "incident")
+    assert (code, text) == (EXIT_OK, "all_giving: OFF; recorded in 1 churches' logs\n")
+    code, text = run(ops, "switch", "church", church.slug, "mail", "off")
+    assert (code, text) == (EXIT_OK, f"{church.slug}: mail OFF; officers told\n")
+    run(ops, "switch", "church", church.slug, "recurring", "off")
+    run(ops, "switch", "church", church.slug, "giving", "off")
+    assert run(ops, "status")[1] == (
+        "service: giving OFF, recurring on, mail on\n"
+        f"{church.slug} (active): giving OFF, recurring OFF, mail OFF\n"
+    )
+    code, text = run(ops, "switch", "global", "giving", "on", "--reason", "resolved")
+    assert code == EXIT_OK
+    run(ops, "switch", "global", "recurring", "off", "--reason", "test")
+    run(ops, "switch", "global", "mail", "off", "--reason", "test")
+    assert run(ops, "status")[1].startswith("service: giving on, recurring OFF, mail OFF\n")
+    code, text = run(ops, "health")
+    assert code == EXIT_OK
+    assert text.startswith("ready: yes\ndatabase: ok\nmigrations: current\n")
+    assert "oldest item waiting: none" in text
+
+
+def test_a_global_switch_not_recorded_everywhere_exits_with_problems(
+    ops: Ops, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    church = _church(ops)
+    mail = cli.switches.GLOBAL_SWITCH[cli.switches.SwitchName.MAIL]
+    change = cli.switches.GlobalChange(switch=mail, off=True, failed=[church.tenant_id])
+    monkeypatch.setattr(cli.switches, "set_global", lambda *a, **k: change)
+    code, text = run(ops, "switch", "global", "mail", "off", "--reason", "test")
+    assert code == EXIT_PROBLEMS
+    assert f"NOT recorded: church {church.tenant_id}" in text
+
+
+def test_an_unready_program_says_so(ops: Ops, monkeypatch: pytest.MonkeyPatch) -> None:
+    down = Health(database=False, migrations_current=False)
+    monkeypatch.setattr(cli, "check_health", lambda s: down)
+    code, text = run(ops, "health")
+    assert code == EXIT_PROBLEMS
+    assert text.startswith("ready: NO\ndatabase: DOWN\nmigrations: NOT CURRENT\n")
+
+
+def test_the_program_connects_by_itself_and_mail_never_reaches_the_terminal(
+    ops: Ops, tmp_path: Path
+) -> None:
+    """The default connector: the real pool from the settings, emails to the mail file (or
+    nowhere), never to the operator's terminal."""
+    church = _church(ops)
+    switches_off = io.StringIO()
+    mail = tmp_path / "mail.txt"
+    env = ops.env(GIVING_MAIL_FILE=str(mail))
+    code = main(
+        ["switch", "church", church.slug, "giving", "off"], env=env, out=switches_off,
+        clock=ops.clock,
+    )  # fmt: skip
+    assert code == EXIT_OK
+    out = io.StringIO()
+    code = main(["run-job", "outbox", church.slug], env=ops.env(GIVING_MAIL_FILE=str(mail)),
+                out=out, clock=ops.clock)  # fmt: skip
+    assert code == EXIT_OK
+    assert "outbox email" in mail.read_text(encoding="utf-8")
+    assert "outbox email" not in out.getvalue()
+    assert main(["status"], env=ops.env(), out=io.StringIO(), clock=ops.clock) == EXIT_OK
+    with service_tx(ops.services.pool) as conn:
+        assert conn.execute("select count(*) from tenants").fetchone() == (1,)
+
+
+def test_a_config_error_after_connecting_is_a_usage_error(ops: Ops) -> None:
+    def connector(settings: Settings, clock: Clock, stack: ExitStack) -> Services:
+        raise cli.ConfigError("the pool cannot be sized so")
+
+    out = io.StringIO()
+    assert main(["status"], env=ops.env(), out=out, clock=ops.clock,
+                connector=connector) == EXIT_USAGE  # fmt: skip
+    assert out.getvalue() == "error: the pool cannot be sized so\n"
+
+
+def _setup_env(ops: Ops, admin_url: str, passwords: tuple[str, str], name: str) -> dict[str, str]:
+    parts = conninfo_to_dict(admin_url)
+    host = f"{parts['host']}:{parts['port']}"
+    admin = f"postgresql://{parts['user']}@{host}/{parts['dbname']}"
+    if parts.get("password"):
+        admin = (
+            f"postgresql://{parts['user']}:{quote(str(parts['password']))}@{host}/{parts['dbname']}"
+        )
+    return ops.env(
+        GIVING_DATABASE_URL=f"postgresql://giving_app:{passwords[1]}@{host}/{name}",
+        GIVING_OWNER_DATABASE_URL=f"postgresql://giving_owner:{passwords[0]}@{host}/{name}",
+        GIVING_ADMIN_DATABASE_URL=admin,
+    )
+
+
+def test_setup_database_makes_a_ready_database_once(
+    ops: Ops, admin_url: str, role_passwords: tuple[str, str]
+) -> None:
+    name = f"giving_test_{secrets.token_hex(6)}"
+    env = _setup_env(ops, admin_url, role_passwords, name)
+    try:
+        out = io.StringIO()
+        assert main(["setup-database"], env=env, out=out, clock=ops.clock) == EXIT_OK
+        assert out.getvalue() == "applied: 0001, 0002, 0003, 0004\n"
+        out = io.StringIO()
+        assert main(["setup-database"], env=env, out=out, clock=ops.clock) == EXIT_OK
+        assert out.getvalue() == "applied: none\n"
+        assert main(["health"], env=env, out=io.StringIO(), clock=ops.clock) == EXIT_OK
+    finally:
+        with admin_connect(admin_url) as admin:
+            drop_database(admin, name)
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ({"GIVING_ADMIN_DATABASE_URL": ""}, "GIVING_ADMIN_DATABASE_URL is required"),
+        ({"GIVING_OWNER_DATABASE_URL": None}, "GIVING_OWNER_DATABASE_URL is required"),
+        ({"GIVING_OWNER_DATABASE_URL": "postgresql://giving_owner:x@127.0.0.1/other"},
+         "the same database"),
+        ({"GIVING_DATABASE_URL": "postgresql://someone:x@127.0.0.1/giving_x"}, "must be"),
+        ({"GIVING_DATABASE_URL": "postgresql://giving_app@127.0.0.1/giving_x"}, "passwords"),
+    ],
+)  # fmt: skip
+def test_setup_database_refuses_logins_it_cannot_use(
+    ops: Ops, admin_url: str, change: dict[str, str | None], message: str
+) -> None:
+    env = _setup_env(ops, admin_url, ("p1", "p2"), "giving_x")
+    for key, value in change.items():
+        if value is None:
+            del env[key]
+        else:
+            env[key] = value
+    out = io.StringIO()
+    assert main(["setup-database"], env=env, out=out, clock=ops.clock) == EXIT_USAGE
+    assert message in out.getvalue()

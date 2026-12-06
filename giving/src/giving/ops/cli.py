@@ -1,0 +1,382 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""The operator's command line: ``python -m giving <command>`` (decision D22).
+
+Run ``python -m giving --help`` for the list. Every command reads its settings from the
+environment (``ops.settings``), checks them before doing anything, and prints plain
+``name: value`` lines: ids, codes and counts, never a giver's or a person's name, an email
+address, an amount tied to a person, or a secret.
+
+Exit codes:
+
+* ``0``: done, nothing wrong;
+* ``1``: done, but something needs a person (a job failed for a church, a check found a
+  problem, a chain is broken, another runner held the job);
+* ``2``: the command or the settings are wrong (nothing was done);
+* ``3``: refused (no such church, a rule said no); nothing was changed.
+"""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import os
+import sys
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import ExitStack
+from typing import TYPE_CHECKING, Final, TextIO
+
+from giving.contracts.reasons import SwitchReason
+from giving.contracts.states import DataKeyKind
+from giving.core.clock import SystemClock
+from giving.core.errors import ConfigError, GivingError
+from giving.core.ids import UserId, parse_id
+from giving.db import service_tx, tenant_tx
+from giving.db.stuck import stuck_items
+from giving.ops import commands, switches
+from giving.ops.compose import Services, open_services
+from giving.ops.health import check_health
+from giving.ops.jobs import JOBS, JobReport, JobRunner
+from giving.ops.settings import Settings, load_settings
+from giving.vault.keys import current_version
+
+if TYPE_CHECKING:
+    from giving.core.clock import Clock
+
+EXIT_OK: Final = 0
+EXIT_PROBLEMS: Final = 1
+EXIT_USAGE: Final = 2
+EXIT_REFUSED: Final = 3
+ADMIN_URL: Final = "GIVING_ADMIN_DATABASE_URL"
+
+type Connect = Callable[[Settings, "Clock", ExitStack], Services]
+
+
+def connect(settings: Settings, clock: Clock, stack: ExitStack) -> Services:
+    """The program's services (``open_services``), closed when ``stack`` closes. Emails go
+    to ``GIVING_MAIL_FILE`` or nowhere, never to the terminal (module docstring)."""
+    path = settings.mail_file or os.devnull
+    mail = stack.enter_context(open(path, "a", encoding="utf-8"))  # noqa: SIM115
+    services = open_services(settings, clock=clock, mail_stream=mail)
+    stack.callback(services.pool.close)
+    return services
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="giving", description="Operate the giving platform (no web login: D22)."
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("setup-database", help="once: roles, database, hardening, migrations")
+    sub.add_parser("migrate", help="apply pending database migrations (owner login)")
+    p = sub.add_parser("create-church", help="a new pending church with its first keys")
+    p.add_argument("slug")
+    p.add_argument("--name", required=True, help="the church's display name")
+    p.add_argument("--time-zone", required=True, help="an IANA zone, e.g. America/New_York")
+    p = sub.add_parser("invite-officer", help="invite a church's officer (first or another)")
+    p.add_argument("slug")
+    p.add_argument("--name", required=True)
+    p.add_argument("--email", required=True)
+    p = sub.add_parser("rotate-key", help="new seal key, then re-seal everything (resumable)")
+    p.add_argument("slug")
+    p.add_argument("--resume", action="store_true", help="only re-seal what is left")
+    p = sub.add_parser("rotate-index-key", help="new blind-index key, every index recomputed")
+    p.add_argument("slug")
+    p = sub.add_parser("rewrap-keys", help="re-wrap a church's keys under the newest master key")
+    p.add_argument("slug")
+    p = sub.add_parser("verify-audit", help="walk a church's audit chain (all churches if none)")
+    p.add_argument("slug", nargs="?")
+    p = sub.add_parser("reset-authenticator", help="reset a church's only officer (decision 23)")
+    p.add_argument("slug")
+    p.add_argument("user_id")
+    p = sub.add_parser("run-scheduler", help="today's recurring gifts (church time) now")
+    p.add_argument("slug", nargs="?")
+    p = sub.add_parser("run-job", help="run one job once now")
+    p.add_argument("job", choices=[job.name for job in JOBS])
+    p.add_argument("slug", nargs="?")
+    sub.add_parser("run-due", help="run every job that is due")
+    sub.add_parser("jobs", help="the job table and each job's last run")
+    sub.add_parser("checks", help="self-checks and everything waiting for a person")
+    sub.add_parser("status", help="every off switch")
+    sub.add_parser("health", help="what the readiness page shows")
+    p = sub.add_parser("switch", help="turn an off switch on or off (audited)")
+    where = p.add_subparsers(dest="scope", required=True)
+    g = where.add_parser("global", help="for every church")
+    g.add_argument("name", choices=[n.value for n in switches.SwitchName])
+    g.add_argument("state", choices=["off", "on"])
+    g.add_argument("--reason", required=True, choices=[r.value for r in SwitchReason])
+    c = where.add_parser("church", help="for one church")
+    c.add_argument("slug")
+    c.add_argument("name", choices=[n.value for n in switches.SwitchName])
+    c.add_argument("state", choices=["off", "on"])
+    return parser
+
+
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+    out: TextIO | None = None,
+    clock: Clock | None = None,
+    connector: Connect = connect,
+) -> int:
+    """Run one command; returns the exit code (module docstring)."""
+    out = out or sys.stdout
+    try:
+        args = _parser().parse_args(argv)
+    except SystemExit as exc:  # argparse has printed the usage
+        return EXIT_OK if exc.code == 0 else EXIT_USAGE
+    try:
+        settings = load_settings(os.environ if env is None else env)
+    except ConfigError as exc:
+        _say(f"error: {exc}", file=out)
+        return EXIT_USAGE
+    clock = clock or SystemClock()
+    try:
+        if args.command == "setup-database":
+            admin_url = (os.environ if env is None else env).get(ADMIN_URL)
+            if not admin_url:
+                raise ConfigError(f"{ADMIN_URL} is required to set up the database")
+            applied = commands.setup_database(settings, admin_url, clock)
+            _say(f"applied: {', '.join(f'{v:04d}' for v in applied) or 'none'}", file=out)
+            return EXIT_OK
+        if args.command == "migrate":
+            applied = commands.run_migrations(settings, clock)
+            _say(f"applied: {', '.join(f'{v:04d}' for v in applied) or 'none'}", file=out)
+            return EXIT_OK
+        with ExitStack() as stack:
+            services = connector(settings, clock, stack)
+            return _COMMANDS[args.command](services, args, out)
+    except ConfigError as exc:
+        _say(f"error: {exc}", file=out)
+        return EXIT_USAGE
+    except GivingError as exc:
+        _say(f"refused: {exc}", file=out)
+        return EXIT_REFUSED
+
+
+def _say(*lines: str, file: TextIO) -> None:
+    for line in lines:
+        file.write(line + "\n")
+
+
+def _create_church(s: Services, args: argparse.Namespace, out: TextIO) -> int:
+    tid = commands.create_church(
+        s, slug=args.slug, display_name=args.name, time_zone=args.time_zone
+    )
+    _say(f"church: {tid}\nslug: {args.slug}\nstatus: pending", file=out)
+    return EXIT_OK
+
+
+def _invite_officer(s: Services, args: argparse.Namespace, out: TextIO) -> int:
+    tid = commands.church_by_slug(s, args.slug).id
+    user_id = commands.invite_officer(s, tid, name=args.name, email=args.email)
+    _say(f"officer: {user_id}\nnext: they ask for a sign-in link on the church's page", file=out)
+    return EXIT_OK
+
+
+def _rotate_key(s: Services, args: argparse.Namespace, out: TextIO) -> int:
+    tid = commands.church_by_slug(s, args.slug).id
+    left = commands.rotate_seal_key(s, tid, resume=args.resume)
+    with tenant_tx(s.pool, tid) as conn:
+        current = current_version(conn, tid, DataKeyKind.SEAL)
+    behind = 0
+    for column in left:
+        if column.column.endswith("_key_version"):
+            continue  # an index column, not sealed
+        old = sum(count for version, count in column.by_version.items() if version != current)
+        behind += old
+        if old:
+            _say(f"left under an older key: {column.table}.{column.column}: {old}", file=out)
+    _say(f"seal key version: {current}\nvalues left under older keys: {behind}", file=out)
+    return EXIT_OK
+
+
+def _rotate_index(s: Services, args: argparse.Namespace, out: TextIO) -> int:
+    tid = commands.church_by_slug(s, args.slug).id
+    _say(f"index key version: {commands.rotate_index(s, tid)}", file=out)
+    return EXIT_OK
+
+
+def _rewrap(s: Services, args: argparse.Namespace, out: TextIO) -> int:
+    tid = commands.church_by_slug(s, args.slug).id
+    _say(f"keys re-wrapped: {commands.rewrap_keys(s, tid)}", file=out)
+    return EXIT_OK
+
+
+def _verify_audit(s: Services, args: argparse.Namespace, out: TextIO) -> int:
+    if args.slug:
+        records = [commands.church_by_slug(s, args.slug)]
+    else:
+        with service_tx(s.pool) as conn:
+            ids = s.tenancy.churches_for_mail(conn)
+            records = [r for r in (s.tenancy.tenant_by_id(conn, t) for t in ids) if r is not None]
+    broken = 0
+    for record in records:
+        result = commands.verify_audit(s, record.id)
+        state = "ok" if result.ok else f"BROKEN at {result.bad_seq} ({result.problem})"
+        broken += not result.ok
+        _say(f"{record.slug}: {state}, {result.checked} entries checked", file=out)
+    return EXIT_PROBLEMS if broken else EXIT_OK
+
+
+def _reset_authenticator(s: Services, args: argparse.Namespace, out: TextIO) -> int:
+    tid = commands.church_by_slug(s, args.slug).id
+    commands.reset_authenticator(s, tid, UserId(parse_id(args.user_id)))
+    _say("reset: done; the church's contact address and officers are told", file=out)
+    return EXIT_OK
+
+
+def _print_report(report: JobReport, out: TextIO) -> int:
+    if report.locked:
+        _say(f"{report.job}: another runner has this job; nothing done", file=out)
+        return EXIT_PROBLEMS
+    _say(
+        f"{report.job}: {'ok' if report.ok else 'FAILED'}, {report.visited} churches,"
+        f" {len(report.failed)} failed, {len(report.skipped)} skipped",
+        file=out,
+    )
+    for tenant_id, code in report.failed:
+        _say(f"  failed: church {tenant_id}: {code}", file=out)
+    if report.service_failed:
+        _say(f"  failed: service step: {report.service_failed}", file=out)
+    return EXIT_OK if report.ok else EXIT_PROBLEMS
+
+
+def _run_job(s: Services, name: str, slug: str | None, out: TextIO) -> int:
+    only = None if slug is None else commands.church_by_slug(s, slug).id
+    return _print_report(JobRunner(s).run(name, only=only), out)
+
+
+def _run_scheduler(s: Services, args: argparse.Namespace, out: TextIO) -> int:
+    return _run_job(s, "daily_run", args.slug, out)
+
+
+def _run_one(s: Services, args: argparse.Namespace, out: TextIO) -> int:
+    return _run_job(s, args.job, args.slug, out)
+
+
+def _run_due(s: Services, args: argparse.Namespace, out: TextIO) -> int:
+    reports = JobRunner(s).run_due()
+    codes = [_print_report(report, out) for report in reports]
+    if not reports:
+        _say("nothing due", file=out)
+    return max(codes, default=EXIT_OK)
+
+
+def _jobs(s: Services, args: argparse.Namespace, out: TextIO) -> int:
+    health = check_health(s)
+    for job, state in zip(JOBS, health.jobs, strict=True):
+        _say(
+            f"{job.name}: every {job.every}, {job.churches.value} churches;"
+            f" last ok {state.last_ok_at or 'never'}{' (OVERDUE)' if state.overdue else ''}",
+            file=out,
+        )
+    return EXIT_OK
+
+
+def _checks(s: Services, args: argparse.Namespace, out: TextIO) -> int:
+    problems = 0
+    with service_tx(s.pool) as conn:
+        churches = [
+            r
+            for r in (
+                s.tenancy.tenant_by_id(conn, t)
+                for t in s.tenancy.churches_for_jobs(conn, charging=False)
+            )
+            if r is not None
+        ]
+    for record in churches:
+        report = s.reconciler.run_self_check(record.id)
+        with tenant_tx(s.pool, record.id) as conn:
+            aside = stuck_items.set_aside_items(conn)
+        codes = sorted({f.code.value for f in report.findings})
+        _say(
+            f"{record.slug}: {len(report.findings)} findings {codes}, {len(aside)} items set aside",
+            file=out,
+        )
+        problems += bool(report.findings or aside)
+    health = check_health(s)
+    for name in health.overdue_jobs:
+        _say(f"job overdue: {name}", file=out)
+    if health.oldest_waiting_since is not None:
+        _say(
+            f"oldest item waiting: since {health.oldest_waiting_since}"
+            f" (church {health.oldest_waiting_church})",
+            file=out,
+        )
+    return EXIT_PROBLEMS if problems or health.overdue_jobs else EXIT_OK
+
+
+def _status(s: Services, args: argparse.Namespace, out: TextIO) -> int:
+    state = switches.status(s)
+    service = state.service
+    _say(
+        f"service: giving {'OFF' if service.all_giving_off else 'on'},"
+        f" recurring {'OFF' if service.recurring_runs_off else 'on'},"
+        f" mail {'OFF' if service.outgoing_mail_off else 'on'}",
+        file=out,
+    )
+    for church in state.churches:
+        _say(
+            f"{church.slug} ({church.status.value}):"
+            f" giving {'on' if church.giving_enabled else 'OFF'},"
+            f" recurring {'OFF' if church.recurring_paused else 'on'},"
+            f" mail {'OFF' if church.mail_paused else 'on'}",
+            file=out,
+        )
+    return EXIT_OK
+
+
+def _health(s: Services, args: argparse.Namespace, out: TextIO) -> int:
+    health = check_health(s)
+    _say(
+        f"ready: {'yes' if health.ready else 'NO'}\ndatabase: {'ok' if health.database else 'DOWN'}"
+        f"\nmigrations: {'current' if health.migrations_current else 'NOT CURRENT'}",
+        file=out,
+    )
+    _say(f"overdue jobs: {', '.join(health.overdue_jobs) or 'none'}", file=out)
+    _say(f"oldest item waiting: {health.oldest_waiting_since or 'none'}", file=out)
+    return EXIT_OK if health.ready else EXIT_PROBLEMS
+
+
+def _switch(s: Services, args: argparse.Namespace, out: TextIO) -> int:
+    name, off = switches.SwitchName(args.name), args.state == "off"
+    at = s.clock.now()
+    if args.scope == "global":
+        change = switches.set_global(s, name, off=off, reason=SwitchReason(args.reason), at=at)
+        _say(
+            f"{change.switch.value}: {'OFF' if off else 'on'};"
+            f" recorded in {len(change.audited)} churches' logs",
+            file=out,
+        )
+        for tenant_id in change.failed:
+            _say(f"  NOT recorded: church {tenant_id}", file=out)
+        return EXIT_PROBLEMS if change.failed else EXIT_OK
+    tid = commands.church_by_slug(s, args.slug).id
+    switches.set_church(s, tid, name, off=off, at=at)
+    _say(f"{args.slug}: {name.value} {'OFF' if off else 'on'}; officers told", file=out)
+    return EXIT_OK
+
+
+_COMMANDS: Final[Mapping[str, Callable[[Services, argparse.Namespace, TextIO], int]]] = {
+    "create-church": _create_church,
+    "invite-officer": _invite_officer,
+    "rotate-key": _rotate_key,
+    "rotate-index-key": _rotate_index,
+    "rewrap-keys": _rewrap,
+    "verify-audit": _verify_audit,
+    "reset-authenticator": _reset_authenticator,
+    "run-scheduler": _run_scheduler,
+    "run-job": _run_one,
+    "run-due": _run_due,
+    "jobs": _jobs,
+    "checks": _checks,
+    "status": _status,
+    "health": _health,
+    "switch": _switch,
+}
+
+
+def run() -> None:  # pragma: no cover - the process entry point; main() is what is tested
+    logging.basicConfig(level=logging.WARNING, stream=sys.stderr)
+    sys.exit(main())

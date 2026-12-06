@@ -192,6 +192,12 @@ def test_the_service_is_never_built_without_the_key_vault(kit: Kit) -> None:
             rate_limiter=stack.limiter, audit=stack.audit, stuck=stuck_items,
             vault=None,  # type: ignore[arg-type]
         )  # fmt: skip
+    built = AuthService(
+        givers=stack.givers, enqueue_email=stack.outbox, seal=kit.auth._seal,
+        open_sealed=kit.auth._open, blind_index=kit.auth._blind_index,
+        rate_limiter=stack.limiter, audit=stack.audit, stuck=stuck_items, vault=kit.vault,
+    )  # fmt: skip
+    assert built._vault is kit.vault
     with pytest.raises(TypeError):
         kit.auth.reset_authenticator(  # type: ignore[call-arg]
             None, user.user_id, by=_officer(church, officer), at=kit.now(), vault=kit.vault
