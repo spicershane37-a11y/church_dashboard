@@ -244,6 +244,10 @@ AUDIT_ACTIONS: Final[Mapping[str, AuditActionSpec]] = {
     "view_alerts": _spec("authz", "limit"),
     # Events that are not a person asking ``decide`` for something.
     "settings.update": _spec("tenancy", "changed"),
+    # The two-officer step for a sensitive policy change (build-notes/screens.md item 1).
+    "policy.proposed": _spec("tenancy", "policy", "base_hash", "expires_at", "changed"),
+    "policy.approved": _spec("tenancy", "proposal_seq"),
+    "policy.withdrawn": _spec("tenancy", "proposal_seq"),
     # Written by ``tenancy`` for an officer, and by ``ops`` for the operator's command.
     "switch.church": _spec("tenancy", "giving_enabled", "recurring_paused", "mail_paused"),
     "church.status": _spec("tenancy", "from_status", "to_status"),

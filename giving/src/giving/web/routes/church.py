@@ -10,9 +10,13 @@ funds through the ledger after ``authz.decide`` allows ``MANAGE_FUNDS``, audited
 open** (R5): that route ends its own transaction before calling
 ``ChurchAdmin.activate_processor``.
 
-A policy change that widens who sees names or lowers the small-group threshold needs a second
-officer (``authz.check_policy_change``); this build shows that it was refused and why (the
-two-officer step is not built: hand-back note).
+A policy change that widens who sees names, grants roles or exports, turns the reviewer on, or
+lowers the small-group threshold needs a second officer (``authz.check_policy_change``). Such
+a change is **proposed** (``ChurchAdmin.propose_policy``: written to the record, every officer
+alerted) and shown on the settings page until a different officer approves it with a fresh
+code, any officer withdraws it, or it lapses after ``PROPOSAL_LIFETIME``
+(build-notes/screens.md item 1). The officer who proposed it never sees an approve button,
+and ``ChurchAdmin.approve_policy`` refuses them anyway.
 """
 
 from __future__ import annotations
@@ -23,6 +27,7 @@ from typing import TYPE_CHECKING, Final
 from fastapi import APIRouter, Request
 from fastapi.responses import Response
 
+from giving.authz import describe_policy_change
 from giving.contracts.audit import SubjectRef
 from giving.contracts.authz import Action, ChurchPolicy, ResourceKind, Role
 from giving.contracts.settings import ChurchProfile, Limits
@@ -30,6 +35,7 @@ from giving.contracts.states import ProcessorName, ProviderMode, TenantStatus
 from giving.core.errors import Conflict, InvalidInput, NotFound, PermissionDenied
 from giving.core.ids import FundId, ProviderAccountId, parse_id
 from giving.tenancy import SWITCH_OFF_WORDING
+from giving.tenancy.admin import PROPOSER_CANNOT_APPROVE, PolicyProposal
 from giving.web import wording
 from giving.web.context import Church, church_tx, page, see_other, web_of
 from giving.web.money import parse_amount
@@ -78,9 +84,13 @@ def _settings_page(
 ) -> Response:
     services = web_of(request).services
     settings = services.tenancy.get_settings(church.conn)
+    pending = services.church_admin.pending_policy(church.conn, at=church.at)
     return page(
         request,
         "church_settings.html",
+        proposal=None if pending is None else _proposal_view(church, settings.policy, pending),
+        export_officer=Action.EXPORT_CHURCH_DATA in settings.policy.permissions(Role.OFFICER),
+        export_steward=Action.EXPORT_CHURCH_DATA in settings.policy.permissions(Role.STEWARD),
         title="Settings and set-up",
         church_name=church.tenant.display_name,
         base=church.base,
@@ -129,12 +139,55 @@ def _policy(current: ChurchPolicy, form: Form) -> ChurchPolicy:
         signoffs = int(form.get("signoffs"))
     except ValueError as exc:
         raise InvalidInput("whole numbers") from exc
+    widen = dict(current.widen)
+    for role, field in ((Role.OFFICER, "export_officer"), (Role.STEWARD, "export_steward")):
+        held = set(widen.get(role, frozenset()))
+        if form.get(field) == "yes":
+            held.add(Action.EXPORT_CHURCH_DATA)
+        else:
+            held.discard(Action.EXPORT_CHURCH_DATA)
+        widen[role] = frozenset(held)
     return replace(
         current,
+        widen={role: actions for role, actions in widen.items() if actions},
         small_group_threshold=threshold,
         signoffs_required=signoffs,
         reviewer_enabled=form.get("reviewer") == "yes",
     )
+
+
+def _describe(before: ChurchPolicy, after: ChurchPolicy) -> list[str]:
+    """A proposed change in plain words: each choice that differs, and each role newly
+    allowed something sensitive."""
+    lines = []
+    for name, words in wording.POLICY_WORDS.items():
+        was, now = getattr(before, name), getattr(after, name)
+        if was != now:
+            lines.append(f"{words}: from {_value(was)} to {_value(now)}")
+    for role, action in sorted(describe_policy_change(before, after).widened):
+        what = wording.ACTION_WORDS.get(action.value, action.value.replace("_", " "))
+        lines.append(f"{wording.ROLE_WORDS[role.value]} may {what}")
+    return lines
+
+
+def _value(value: object) -> str:
+    if isinstance(value, bool):
+        return "yes" if value else "no"
+    return str(value)
+
+
+def _proposal_view(
+    church: Church, current: ChurchPolicy, proposal: PolicyProposal
+) -> dict[str, object]:
+    principal = church.principal
+    mine = principal is not None and principal.user_id == proposal.proposed_by
+    return {
+        "seq": proposal.seq,
+        "lines": _describe(current, proposal.policy),
+        "mine": mine,
+        "proposed_on": proposal.proposed_at.date(),
+        "lapses_on": proposal.expires_at.date(),
+    }
 
 
 @router.post("/c/{slug}/church/settings/{part}")
@@ -155,17 +208,48 @@ def change_settings(request: Request, slug: str, part: str, form: CheckedForm) -
                 )
                 admin.change_settings(church.conn, actor, at=church.at, limits=limits)
             elif part == "policy":
-                policy = _policy(tenancy.get_policy(church.conn), form)
+                current = tenancy.get_policy(church.conn)
+                policy = _policy(current, form)
+                if describe_policy_change(current, policy).needs_second_officer:
+                    try:
+                        admin.propose_policy(church.conn, actor, policy, at=church.at)
+                    except Conflict:
+                        return _settings_page(request, church, problem=wording.PROPOSAL_WAITING)
+                    return _settings_page(request, church, notice=wording.PROPOSED)
                 admin.change_settings(church.conn, actor, at=church.at, policy=policy)
             else:
                 raise NotFound("no such settings")
         except InvalidInput:
             return _settings_page(request, church, problem=wording.REFUSED_CHANGE)
-        except PermissionDenied as exc:
-            if str(exc) == STEP_UP:
-                raise
-            return _settings_page(request, church, problem=wording.NEEDS_SECOND_OFFICER)
         return _saved(church)
+
+
+@router.post("/c/{slug}/church/settings/proposals/{seq}/{what}")
+def decide_proposal(
+    request: Request, slug: str, seq: str, what: str, form: CheckedForm
+) -> Response:
+    """A second officer approves a proposed policy change, or any officer withdraws it
+    (``ChurchAdmin.approve_policy``, ``withdraw_policy``; both need a fresh code)."""
+    del form
+    admin = web_of(request).services.church_admin
+    if what not in {"approve", "withdraw"} or not seq.isdigit():
+        raise NotFound("no such proposal")
+    with church_tx(request, slug) as church:
+        actor = user(church)
+        try:
+            if what == "approve":
+                admin.approve_policy(church.conn, actor, int(seq), at=church.at)
+                notice = wording.PROPOSAL_APPROVED
+            else:
+                admin.withdraw_policy(church.conn, actor, int(seq), at=church.at)
+                notice = wording.PROPOSAL_WITHDRAWN
+        except Conflict:
+            return _settings_page(request, church, problem=wording.PROPOSAL_REFUSED)
+        except PermissionDenied as exc:
+            if str(exc) != PROPOSER_CANNOT_APPROVE:
+                raise
+            return _settings_page(request, church, problem=wording.OWN_PROPOSAL)
+        return _settings_page(request, church, notice=notice)
 
 
 @router.get("/c/{slug}/church/switches")

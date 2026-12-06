@@ -5,6 +5,7 @@ switch, opening the church for giving, the payment account's three steps, and fu
 
 from __future__ import annotations
 
+import html
 from dataclasses import replace
 from uuid import UUID
 
@@ -88,7 +89,8 @@ def test_privacy_choices_that_hide_more_are_saved(officer: Site) -> None:
     rows = officer.rows("select policy->>'small_group_threshold' from tenant_settings")
     assert rows == [("5",)]
     reviewers = officer.post(f"{officer.base}/church/settings/policy", {**form, "reviewer": "yes"})
-    assert wording.NEEDS_SECOND_OFFICER in reviewers.text
+    assert wording.PROPOSED in html.unescape(reviewers.text)  # a second officer must approve
+    assert officer.rows("select policy->>'reviewer_enabled' from tenant_settings") == [("false",)]
 
 
 def test_privacy_choices_that_show_more_need_a_second_officer(officer: Site) -> None:
@@ -100,8 +102,8 @@ def test_privacy_choices_that_show_more_need_a_second_officer(officer: Site) -> 
         f"{officer.base}/church/settings/policy",
         {"threshold": "3", "signoffs": "1", "reviewer": ""},
     )
-    assert page.status_code == 400
-    assert wording.NEEDS_SECOND_OFFICER in page.text
+    assert page.status_code == 200
+    assert wording.PROPOSED in html.unescape(page.text)  # proposed, not made
     rows = officer.rows("select policy->>'small_group_threshold' from tenant_settings")
     assert rows == [("5",)]
 

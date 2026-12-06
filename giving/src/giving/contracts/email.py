@@ -161,6 +161,9 @@ class AlertCode(StrEnum):
     # Added at the integration.
     SCHEDULE_NOT_STARTED = "schedule_not_started"  # first gift paid, schedule not set up (R4)
     POLICY_CHANGED = "policy_changed"  # who may see what changed (review authz F11)
+    # Added by the remaining screens (build-notes/screens.md item 1).
+    POLICY_PROPOSED = "policy_proposed"  # an officer proposed a change a second must approve
+    POLICY_APPROVED = "policy_approved"  # a second officer approved it: it is in force
 
 
 class AlertState(StrEnum):

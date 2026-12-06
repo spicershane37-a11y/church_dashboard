@@ -30,11 +30,13 @@ the keys are those of ``contracts.audit.AUDIT_ACTIONS``.
 
 from __future__ import annotations
 
+import hashlib
+import json
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Final
 
-from giving.authz import check_policy_change
+from giving.authz import check_policy_change, describe_policy_change
 from giving.contracts.audit import AuditFunction, JsonValue, SubjectRef
 from giving.contracts.authz import (
     Action,
@@ -42,8 +44,10 @@ from giving.contracts.authz import (
     DecideFunction,
     DenyReason,
     Principal,
+    PrincipalKind,
     Resource,
     ResourceKind,
+    Role,
 )
 from giving.contracts.email import AlertCode, EnqueueEmail, Recipient, RecipientKind, TemplateKind
 from giving.contracts.provider import (
@@ -58,8 +62,8 @@ from giving.contracts.tenancy import ACTIVATION_ACTION, TenancyApi, TenantSettin
 from giving.contracts.vault import KeyVault
 from giving.contracts.webhooks import WEBHOOK_PATH
 from giving.core.clock import local_date
-from giving.core.errors import InvalidInput, NotFound, PermissionDenied
-from giving.core.ids import ProviderAccountId, TenantId
+from giving.core.errors import Conflict, InvalidInput, NotFound, PermissionDenied
+from giving.core.ids import ProviderAccountId, TenantId, UserId, parse_id
 from giving.db.pool import Conn, Pool
 from giving.db.tx import tenant_tx
 from giving.tenancy.rules import fee_rate_changes, known, policy_changes
@@ -71,6 +75,43 @@ SWITCH_OFF_WORDING: Final = (
 )
 """What the switch screen says beside the church's off switch and "pause all recurring"
 (decision 35). The operator's global switch has the same effect on every church."""
+
+
+PROPOSER_CANNOT_APPROVE: Final = "proposer_cannot_approve"
+"""The refusal (``PermissionDenied``) of an officer approving their own proposal."""
+
+PROPOSAL_LIFETIME: Final = timedelta(hours=72)
+"""How long a proposed policy change waits for a second officer before it lapses."""
+
+_PROPOSAL_ACTIONS: Final = ("policy.proposed", "policy.approved", "policy.withdrawn")
+_PROPOSAL_ROWS: Final = (
+    "select seq, actor_id, action, data, occurred_at from audit_log"
+    " where action = any(%s) order by seq"
+)
+_PROPOSAL_LOCK: Final = "select pg_advisory_xact_lock(hashtext('giving-policy-proposal:' || %s))"
+_SETTINGS_LOCK: Final = "select 1 from tenant_settings where tenant_id = %s for update"
+
+
+def policy_hash(policy: ChurchPolicy) -> str:
+    """The SHA-256 of a policy's stored JSON (sorted keys): what a proposal was made from."""
+    text = json.dumps(policy.to_json(), sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+@dataclass(frozen=True, slots=True)
+class PolicyProposal:
+    """A sensitive policy change one officer proposed and a second must approve
+    (``ChurchAdmin.propose_policy``). ``seq`` is its entry in the church's record: the
+    proposal lives in the record itself (append-only, hash-chained), not in a table of its
+    own. ``status``: ``pending``, ``approved``, ``withdrawn`` or ``lapsed``."""
+
+    seq: int
+    proposed_by: UserId
+    proposed_at: datetime
+    expires_at: datetime
+    policy: ChurchPolicy
+    base_hash: str
+    status: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -188,6 +229,152 @@ class ChurchAdmin:
                 at=at,
             )
         return settings
+
+    # --- The two-officer step for a sensitive policy change (screens.md item 1) ----------
+
+    def propose_policy(
+        self, conn: Conn, actor: Principal, policy: ChurchPolicy, *, at: datetime
+    ) -> PolicyProposal:
+        """One officer proposes a change that needs a second officer (``authz``'s
+        ``check_policy_change`` would refuse it alone: it widens who sees names, grants roles
+        or exports, turns the reviewer on, or lowers the small-group threshold). Nothing
+        changes yet. The proposal is written to the record (``policy.proposed``: the whole
+        new policy as codes, the hash of the policy it changes, when it lapses) and every
+        officer is alerted (``POLICY_PROPOSED``). Refused: a change that needs no second
+        officer (``InvalidInput``: make it directly), or while another proposal is
+        pending (``Conflict``)."""
+        tenant_id = self._allow(conn, actor, Action.MANAGE_SETTINGS, ResourceKind.SETTINGS)
+        conn.execute(_PROPOSAL_LOCK, (str(tenant_id),))
+        before = self._tenancy.get_policy(conn)
+        if not describe_policy_change(before, policy).needs_second_officer:
+            raise InvalidInput("this change needs no second officer: make it directly")
+        if self.pending_policy(conn, at=at) is not None:
+            raise Conflict("another proposed change is waiting for a second officer")
+        expires = at + PROPOSAL_LIFETIME
+        changed: list[JsonValue] = list(policy_changes(before, policy))
+        seq = self._audit(
+            conn,
+            actor=actor,
+            action="policy.proposed",
+            subject=SubjectRef("settings", str(tenant_id)),
+            data={
+                "policy": _json(policy.to_json()),
+                "base_hash": policy_hash(before),
+                "expires_at": expires.isoformat(),
+                "changed": changed,
+            },
+            occurred_at=at,
+            vault=self._vault,
+        )
+        self._policy_alert(conn, AlertCode.POLICY_PROPOSED, seq, at)
+        return PolicyProposal(
+            seq, _user(actor), at, expires, policy, policy_hash(before), "pending"
+        )
+
+    def policy_proposals(self, conn: Conn, *, at: datetime) -> list[PolicyProposal]:
+        """Every proposal, oldest first, with its status now (read from the record)."""
+        proposals: dict[int, PolicyProposal] = {}
+        decided: dict[int, str] = {}
+        rows = conn.execute(_PROPOSAL_ROWS, (list(_PROPOSAL_ACTIONS),)).fetchall()
+        for seq, actor_id, action, data, occurred_at in rows:
+            values = json.loads(data)
+            if action == "policy.proposed":
+                proposals[int(seq)] = PolicyProposal(
+                    seq=int(seq),
+                    proposed_by=UserId(parse_id(str(actor_id))),
+                    proposed_at=occurred_at,
+                    expires_at=datetime.fromisoformat(values["expires_at"]),
+                    policy=ChurchPolicy.from_json(values["policy"]),
+                    base_hash=str(values["base_hash"]),
+                    status="pending",
+                )
+            else:
+                decided[int(values["proposal_seq"])] = (
+                    "approved" if action == "policy.approved" else "withdrawn"
+                )
+        result = []
+        for seq, p in sorted(proposals.items()):
+            status = decided.get(seq) or ("lapsed" if at >= p.expires_at else "pending")
+            result.append(
+                PolicyProposal(
+                    p.seq,
+                    p.proposed_by,
+                    p.proposed_at,
+                    p.expires_at,
+                    p.policy,
+                    p.base_hash,
+                    status,
+                )
+            )
+        return result
+
+    def pending_policy(self, conn: Conn, *, at: datetime) -> PolicyProposal | None:
+        """The proposal waiting for a second officer now, if any."""
+        pending = [p for p in self.policy_proposals(conn, at=at) if p.status == "pending"]
+        return pending[-1] if pending else None
+
+    def approve_policy(
+        self, conn: Conn, approver: Principal, seq: int, *, at: datetime
+    ) -> TenantSettings:
+        """A **different** officer, with a fresh code, approves a pending proposal. Refused
+        (``PermissionDenied``) for the officer who proposed it; refused (``Conflict``) once
+        it lapsed, was withdrawn or approved, or when the policy changed since it was
+        proposed (it would no longer be the change the officers were told of). The change
+        then goes through ``check_policy_change`` with the proposer as the first officer and
+        the approver as the second, is stored and recorded (``settings.update``,
+        ``policy.approved``), and every officer is alerted (``POLICY_APPROVED``)."""
+        tenant_id = self._allow(conn, approver, Action.MANAGE_SETTINGS, ResourceKind.SETTINGS)
+        conn.execute(_PROPOSAL_LOCK, (str(tenant_id),))
+        conn.execute(_SETTINGS_LOCK, (tenant_id,))
+        proposal = self._pending(conn, seq, at)
+        if _user(approver) == proposal.proposed_by:
+            raise PermissionDenied(PROPOSER_CANNOT_APPROVE)
+        before = self._tenancy.get_policy(conn)
+        if policy_hash(before) != proposal.base_hash:
+            raise Conflict("the policy changed since this was proposed")
+        proposer = Principal(
+            kind=PrincipalKind.USER,
+            tenant_id=tenant_id,
+            user_id=proposal.proposed_by,
+            roles=frozenset({Role.OFFICER}),
+        )
+        check_policy_change(before, proposal.policy, by=proposer, second=approver)
+        settings = self._tenancy.update_settings(conn, at=at, policy=proposal.policy)
+        changed: list[JsonValue] = list(policy_changes(before, proposal.policy))
+        self._record(conn, approver, "settings.update", "settings", tenant_id, at, changed=changed)
+        self._record(conn, approver, "policy.approved", "settings", tenant_id, at, proposal_seq=seq)
+        self._policy_alert(conn, AlertCode.POLICY_APPROVED, seq, at)
+        return settings
+
+    def withdraw_policy(self, conn: Conn, actor: Principal, seq: int, *, at: datetime) -> None:
+        """Any officer (with a fresh code) withdraws a pending proposal; recorded."""
+        tenant_id = self._allow(conn, actor, Action.MANAGE_SETTINGS, ResourceKind.SETTINGS)
+        conn.execute(_PROPOSAL_LOCK, (str(tenant_id),))
+        self._pending(conn, seq, at)
+        self._record(conn, actor, "policy.withdrawn", "settings", tenant_id, at, proposal_seq=seq)
+
+    def _pending(self, conn: Conn, seq: int, at: datetime) -> PolicyProposal:
+        for proposal in self.policy_proposals(conn, at=at):
+            if proposal.seq == seq:
+                if proposal.status != "pending":
+                    raise Conflict(f"this proposal is {proposal.status}")
+                return proposal
+        raise NotFound("no such proposal")
+
+    def _policy_alert(self, conn: Conn, code: AlertCode, seq: int, at: datetime) -> None:
+        zone = self._tenancy.get_settings(conn).time_zone
+        self._enqueue_email(
+            conn,
+            kind=TemplateKind.OFFICER_ALERT,
+            recipient=Recipient(RecipientKind.OFFICERS),
+            params={
+                "alert": code.value,
+                "subject_id": f"policy-proposal-{seq}",
+                "day": local_date(at, zone).isoformat(),
+            },
+            vault=self._vault,
+            at=at,
+        )
 
     def set_church_switches(
         self,
@@ -374,3 +561,15 @@ class ChurchAdmin:
             occurred_at=at,
             vault=self._vault,
         )
+
+
+def _user(principal: Principal) -> UserId:
+    if principal.user_id is None:
+        raise PermissionDenied("only a church user proposes or approves a change")
+    return principal.user_id
+
+
+def _json(value: object) -> JsonValue:
+    """A policy's stored JSON as audit data (codes, whole numbers and booleans only)."""
+    loaded: JsonValue = json.loads(json.dumps(value))
+    return loaded

@@ -62,9 +62,47 @@ STATEMENT_RESENT: Final = (
     "A copy of the statement will be emailed shortly to the address the church has for the giver."
 )
 DONE: Final = "Done."
-NEEDS_SECOND_OFFICER: Final = (
-    "This change needs a second officer to agree. Please ask another officer to make it with you."
+PROPOSED: Final = (
+    "This change needs a second officer. It has been proposed, and every officer has been"
+    " emailed. A different officer must approve it on this page within 3 days, or it lapses."
+    " Nothing has changed yet."
 )
+PROPOSAL_WAITING: Final = (
+    "Another change is already waiting for a second officer. Approve or withdraw it first."
+)
+PROPOSAL_APPROVED: Final = "Approved. The change is now in force, and every officer was emailed."
+PROPOSAL_WITHDRAWN: Final = "The proposed change was withdrawn. Nothing changed."
+PROPOSAL_REFUSED: Final = (
+    "That proposal can no longer be approved: it lapsed, was already settled, or the privacy"
+    " choices changed since it was made. Nothing changed."
+)
+OWN_PROPOSAL: Final = (
+    "You proposed this change, so a different officer must approve it. Nothing changed."
+)
+POLICY_WORDS: Final[dict[str, str]] = {
+    "small_group_threshold": "Hide any total from fewer than this many givers",
+    "signoffs_required": "How many people sign off each month",
+    "reviewer_enabled": "Reviewers may see totals and the record of who did what",
+}
+"""The privacy choices in plain words, for describing a proposed change."""
+ROLE_WORDS: Final[dict[str, str]] = {
+    "officer": "Officers",
+    "steward": "The giving steward",
+    "bookkeeper": "The bookkeeper",
+    "leader": "Leaders",
+    "reviewer": "Reviewers",
+    "giver": "Givers",
+}
+ACTION_WORDS: Final[dict[str, str]] = {
+    "export_church_data": "download the church's data",
+    "look_up_giver": "open one giver's record",
+    "resend_statement": "email a giver a copy of a statement",
+    "view_deposit_lines": "see a deposit gift by gift",
+    "export_audit_log": "download the record of who did what",
+    "manage_users": "invite people and give roles",
+}
+"""How a proposal describes a role being allowed something new (the sensitive actions)."""
+
 REFUSED_CHANGE: Final = "That change was not accepted. Please check what you typed."
 REASON_NEEDED: Final = (
     "Please choose a reason. If you choose Other, please write at least ten letters saying why."

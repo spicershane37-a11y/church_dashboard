@@ -64,22 +64,28 @@ def _second_officer(by: Principal, second: Principal | None) -> bool:
     )
 
 
-def check_policy_change(
-    old: ChurchPolicy, new: ChurchPolicy, *, by: Principal, second: Principal | None = None
-) -> PolicyChange:
-    """Refuse a sensitive change made by one officer alone; describe every change (module
-    docstring)."""
+def describe_policy_change(old: ChurchPolicy, new: ChurchPolicy) -> PolicyChange:
+    """What a change does, refusing nothing (``check_policy_change`` refuses): whether it
+    needs a second officer, so a screen can offer the two-officer step first."""
     widened = frozenset(
         (role, action)
         for role in Role
         for action in SENSITIVE_ACTIONS & _holds(new, role)
         if action not in _holds(old, role)
     )
-    change = PolicyChange(
+    return PolicyChange(
         changed=old.to_json() != new.to_json(),
         widened=widened,
         threshold_lowered=new.small_group_threshold < old.small_group_threshold,
     )
+
+
+def check_policy_change(
+    old: ChurchPolicy, new: ChurchPolicy, *, by: Principal, second: Principal | None = None
+) -> PolicyChange:
+    """Refuse a sensitive change made by one officer alone; describe every change (module
+    docstring)."""
+    change = describe_policy_change(old, new)
     if change.needs_second_officer and not _second_officer(by, second):
         raise PermissionDenied("a second officer must agree to this change")
     return change

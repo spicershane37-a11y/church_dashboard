@@ -53,6 +53,30 @@
 </form>
 
 <h2>Privacy</h2>
+{% if proposal %}
+<section aria-labelledby="proposal-heading" class="notice">
+<h3 id="proposal-heading">A change waiting for a second officer</h3>
+<p>Proposed on {{ proposal.proposed_on | day }}. It lapses on {{ proposal.lapses_on | day }} unless a different officer approves it.</p>
+<ul>
+{% for line in proposal.lines %}
+<li>{{ line }}</li>
+{% endfor %}
+</ul>
+{% if proposal.mine %}
+<p>You proposed this change. A different officer must approve it.</p>
+{% else %}
+<form method="post" action="{{ base }}/church/settings/proposals/{{ proposal.seq }}/approve" class="inline">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<button type="submit">Approve this change</button>
+</form>
+{% endif %}
+<form method="post" action="{{ base }}/church/settings/proposals/{{ proposal.seq }}/withdraw" class="inline">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<button type="submit" class="quiet">Withdraw this change</button>
+</form>
+</section>
+{% endif %}
+<p>Changes that let more people see who gave, give roles or download data, turn on reviewers, or hide fewer totals need a second officer to approve them.</p>
 <form method="post" action="{{ base }}/church/settings/policy">
 <input type="hidden" name="csrf" value="{{ csrf }}">
 <label for="threshold">Hide any total from fewer than this many givers (at least 3)</label>
@@ -60,6 +84,8 @@
 <label for="signoffs">How many people sign off each month</label>
 <input id="signoffs" name="signoffs" inputmode="numeric" value="{{ settings.policy.signoffs_required }}">
 <label class="choice"><input type="checkbox" name="reviewer" value="yes"{% if settings.policy.reviewer_enabled %} checked{% endif %}> Reviewers may see totals and the record of who did what</label>
+<label class="choice"><input type="checkbox" name="export_officer" value="yes"{% if export_officer %} checked{% endif %}> Officers may download the church's data (totals only, never who gave)</label>
+<label class="choice"><input type="checkbox" name="export_steward" value="yes"{% if export_steward %} checked{% endif %}> The giving steward may download the church's data with each giver's gifts and name, giving a reason each time</label>
 <button type="submit">Save privacy choices</button>
 </form>
 

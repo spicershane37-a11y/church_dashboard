@@ -436,6 +436,17 @@ ALERT_WORDS: Final[Mapping[AlertCode, tuple[str, str]]] = {
         "Who may see what has changed",
         "An officer changed the church's privacy settings. Check that you expected it.",
     ),
+    AlertCode.POLICY_PROPOSED: (
+        "A privacy change waits for a second officer",
+        "An officer proposed a change to who may see what. A different officer must approve"
+        " it on the settings page within 3 days, or it lapses. If you did not expect it, any"
+        " officer can withdraw it there.",
+    ),
+    AlertCode.POLICY_APPROVED: (
+        "A privacy change was approved",
+        "A second officer approved a change to who may see what. It is now in force. Check"
+        " that you expected it.",
+    ),
 }
 """What each officer alert says (a test checks that none is missing)."""
 
