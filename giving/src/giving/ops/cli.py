@@ -38,13 +38,20 @@ from giving.db.stuck import stuck_items
 from giving.ops import backup, commands, switches
 from giving.ops.compose import Services, open_services
 from giving.ops.health import check_health
-from giving.ops.jobs import JOBS, JobReport, JobRunner
+from giving.ops.jobs import JOBS, Churches, JobReport, JobRunner, error_code
 from giving.ops.settings import MAIL_FILE, Settings, load_settings
 from giving.vault.keys import current_version
 from giving.web.serve import run_server, serve_config
 
 if TYPE_CHECKING:
     from giving.core.clock import Clock
+
+_CHURCH_WORDS: Final = {
+    Churches.CHARGING: "active",
+    Churches.EVER_ACTIVE: "ever active",
+    Churches.ALL: "all",
+}
+"""The words ``docs/self-host/run.md`` uses for each job's churches (R4 finding 10)."""
 
 EXIT_OK: Final = 0
 EXIT_PROBLEMS: Final = 1
@@ -377,7 +384,7 @@ def _jobs(s: Services, args: argparse.Namespace, out: TextIO) -> int:
     health = check_health(s)
     for job, state in zip(JOBS, health.jobs, strict=True):
         _say(
-            f"{job.name}: every {job.every}, {job.churches.value} churches;"
+            f"{job.name}: every {job.every}, {_CHURCH_WORDS[job.churches]} churches;"
             f" last ok {state.last_ok_at or 'never'}{' (OVERDUE)' if state.overdue else ''}",
             file=out,
         )
@@ -385,6 +392,8 @@ def _jobs(s: Services, args: argparse.Namespace, out: TextIO) -> int:
 
 
 def _checks(s: Services, args: argparse.Namespace, out: TextIO) -> int:
+    """Every church on its own (fix B item 5; R4 finding 9): one church's error is printed
+    as that church's line and the rest are still checked."""
     problems = 0
     with service_tx(s.pool) as conn:
         churches = [
@@ -396,9 +405,14 @@ def _checks(s: Services, args: argparse.Namespace, out: TextIO) -> int:
             if r is not None
         ]
     for record in churches:
-        report = s.reconciler.run_self_check(record.id)
-        with tenant_tx(s.pool, record.id) as conn:
-            aside = stuck_items.set_aside_items(conn)
+        try:
+            report = s.reconciler.run_self_check(record.id)
+            with tenant_tx(s.pool, record.id) as conn:
+                aside = stuck_items.set_aside_items(conn)
+        except Exception as exc:  # noqa: BLE001 - R2: one church never hides the others
+            _say(f"{record.slug}: ERROR {error_code(exc)} (the check could not run)", file=out)
+            problems += 1
+            continue
         codes = sorted({f.code.value for f in report.findings})
         _say(
             f"{record.slug}: {len(report.findings)} findings {codes}, {len(aside)} items set aside",
@@ -406,6 +420,8 @@ def _checks(s: Services, args: argparse.Namespace, out: TextIO) -> int:
         )
         problems += bool(report.findings or aside)
     health = check_health(s)
+    for name in health.failing_jobs:
+        _say(f"job failing: {name} (run-job {name} names each church)", file=out)
     for name in health.overdue_jobs:
         _say(f"job overdue: {name}", file=out)
     if health.oldest_waiting_since is not None:
@@ -414,7 +430,7 @@ def _checks(s: Services, args: argparse.Namespace, out: TextIO) -> int:
             f" (church {health.oldest_waiting_church})",
             file=out,
         )
-    return EXIT_PROBLEMS if problems or health.overdue_jobs else EXIT_OK
+    return EXIT_PROBLEMS if problems or health.overdue_jobs or health.failing_jobs else EXIT_OK
 
 
 def _status(s: Services, args: argparse.Namespace, out: TextIO) -> int:
@@ -438,12 +454,14 @@ def _status(s: Services, args: argparse.Namespace, out: TextIO) -> int:
 
 
 def _health(s: Services, args: argparse.Namespace, out: TextIO) -> int:
+    """``ready`` means the database, the migrations **and** the jobs (``ops.health``)."""
     health = check_health(s)
     _say(
         f"ready: {'yes' if health.ready else 'NO'}\ndatabase: {'ok' if health.database else 'DOWN'}"
         f"\nmigrations: {'current' if health.migrations_current else 'NOT CURRENT'}",
         file=out,
     )
+    _say(f"failing jobs: {', '.join(health.failing_jobs) or 'none'}", file=out)
     _say(f"overdue jobs: {', '.join(health.overdue_jobs) or 'none'}", file=out)
     _say(f"oldest item waiting: {health.oldest_waiting_since or 'none'}", file=out)
     return EXIT_OK if health.ready else EXIT_PROBLEMS

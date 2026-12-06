@@ -33,7 +33,13 @@ from giving.ops.health import Health
 from giving.ops.settings import Settings
 from giving.vault import LocalKeyVault
 from tests.conftest import admin_connect
-from tests.fixtures.factories import church_name, next_church_number, user_email, user_name
+from tests.fixtures.factories import (
+    church_name,
+    fake_sealed,
+    next_church_number,
+    user_email,
+    user_name,
+)
 from tests.fixtures.real_stack import ReadyChurch, ready_church
 from tests.ops.conftest import Ops
 
@@ -247,9 +253,14 @@ def test_status_health_and_the_switches(ops: Ops) -> None:
     run(ops, "switch", "global", "mail", "off", "--reason", "test")
     assert run(ops, "status")[1].startswith("service: giving on, recurring OFF, mail OFF\n")
     code, text = run(ops, "health")
+    assert code == EXIT_PROBLEMS  # no job has run yet: every one is overdue (fix B item 5)
+    assert text.startswith("ready: NO\ndatabase: ok\nmigrations: current\nfailing jobs: none\n")
+    assert "oldest item waiting: none" in text
+    assert run(ops, "run-due")[0] == EXIT_OK
+    code, text = run(ops, "health")
     assert code == EXIT_OK
     assert text.startswith("ready: yes\ndatabase: ok\nmigrations: current\n")
-    assert "oldest item waiting: none" in text
+    assert "overdue jobs: none\n" in text
 
 
 def test_a_global_switch_not_recorded_everywhere_exits_with_problems(
@@ -398,7 +409,9 @@ def test_setup_database_makes_a_ready_database_once(
         out = io.StringIO()
         assert main(["setup-database"], env=env, out=out, clock=ops.clock) == EXIT_OK
         assert out.getvalue().startswith("applied: none\n")
-        assert main(["health"], env=env, out=io.StringIO(), clock=ops.clock) == EXIT_OK
+        out = io.StringIO()
+        assert main(["health"], env=env, out=out, clock=ops.clock) == EXIT_PROBLEMS
+        assert out.getvalue().startswith("ready: NO\ndatabase: ok\nmigrations: current\n")
     finally:
         with admin_connect(admin_url) as admin:
             drop_database(admin, name)
@@ -466,3 +479,50 @@ def test_setup_database_refuses_logins_it_cannot_use(
     out = io.StringIO()
     assert main(["setup-database"], env=env, out=out, clock=ops.clock) == EXIT_USAGE
     assert message in out.getvalue()
+
+
+def test_checks_reports_a_church_whose_check_fails_and_checks_the_rest(
+    ops: Ops, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fix B item 5 (R4 finding 9): one church's error no longer stops ``checks`` with exit 2
+    and nothing listed. Removal proof (fix-B.md): without the ``try`` this exits 2."""
+    first, second = _church(ops), _church(ops)
+    real = ops.services.reconciler.run_self_check
+
+    def check(tenant_id: Any) -> Any:
+        if tenant_id == first.tenant_id:
+            raise cli.ConfigError("fake processor accounts are for tests only")
+        return real(tenant_id)
+
+    monkeypatch.setattr(ops.services.reconciler, "run_self_check", check)
+    code, text = run(ops, "checks")
+    assert code == EXIT_PROBLEMS
+    assert f"{first.slug}: ERROR config_error (the check could not run)" in text
+    assert f"{second.slug}: 0 findings [], 0 items set aside" in text
+
+
+def test_health_and_run_due_say_when_a_job_failed(ops: Ops) -> None:
+    """R4 findings 7 and 10: ``health`` says not ready, names the failing job, exits 1."""
+    church = _church(ops)
+    now = ops.clock.now()
+    with tenant_tx(ops.services.pool, church.tenant_id) as conn:
+        conn.execute(
+            "insert into provider_accounts (tenant_id, processor, mode, key_sealed,"
+            " webhook_secret_sealed, status, created_at, updated_at)"
+            " values (%s, 'stripe', 'test', %s, %s, 'disabled', %s, %s)",
+            (church.tenant_id, fake_sealed(), fake_sealed(), now, now),
+        )
+    code, text = run(ops, "run-job", "events_catch_up")
+    assert code == EXIT_PROBLEMS
+    assert text.startswith("events_catch_up: FAILED, 1 churches, 1 failed")
+    assert f"failed: church {church.tenant_id}: items_failed_1" in text
+    code, text = run(ops, "health")
+    assert code == EXIT_PROBLEMS
+    assert text.startswith("ready: NO\ndatabase: ok\nmigrations: current\n")
+    assert "failing jobs: events_catch_up\n" in text
+    code, text = run(ops, "checks")
+    assert code == EXIT_PROBLEMS
+    assert "job failing: events_catch_up (run-job events_catch_up names each church)" in text
+    code, text = run(ops, "jobs")
+    assert "daily_run: every 1:00:00, active churches;" in text
+    assert "payouts: every 1 day, 0:00:00, ever active churches;" in text

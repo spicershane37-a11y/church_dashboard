@@ -27,6 +27,16 @@ name), alerted to its officers once it is set aside after ``SET_ASIDE_AFTER_TRIE
 and in the report, which the command line turns into a non-zero exit; the self-check counts
 the set-aside items every day.
 
+**A job tells the truth about the items inside it (hardening fix B item 5; R4 finding 7).**
+Several packages isolate their own items (a processor account in the events catch-up, an
+email, a sign-in request, an unknown charge, a payout) and record each failure in
+``stuck_items`` without raising, so one bad item never blocks the rest (R2). The job used to
+report ``ok`` all the same. Now each job names the item kinds its step records
+(``Job.items``); if any of them failed for a church during that church's step, the church
+is reported as failed (code ``items_failed_<n>``), the run ends ``failed`` and ``run-due``
+exits 1. The item itself is already counted and alerted by its package, so no second
+``ops_job`` item is recorded for it.
+
 **One runner per job.** A job takes ``LockName.OPS_JOB`` (a session advisory lock on a
 connection held for the whole run). A second runner of the same job finds it taken and does
 nothing (``JobReport.locked``). Every job is safe to run twice: each package call is itself
@@ -89,6 +99,11 @@ class StepFailed(Exception):  # noqa: N818 - a step's answer, recorded like any 
         self.code = code
 
 
+class ItemsFailed(StepFailed):
+    """The step ran, but items it isolates failed during it (module docstring): reported as
+    a failure of the church, not recorded again as an ``ops_job`` item."""
+
+
 type Step = Callable[["Services", "TenantId", datetime], None]
 type ServiceStep = Callable[["Services", datetime], None]
 
@@ -105,6 +120,7 @@ class Job:
     about: str
     mail: bool = False
     service_step: ServiceStep | None = None  # once per run, in service scope
+    items: tuple[StuckKind, ...] = ()  # the stuck item kinds the step records (docstring)
 
 
 @dataclass
@@ -281,21 +297,25 @@ _MINUTE, _HOUR, _DAY = timedelta(minutes=1), timedelta(hours=1), timedelta(days=
 
 JOBS: Final[tuple[Job, ...]] = (
     Job("sign_in_queue", _MINUTE, Churches.ALL, sign_in_queue,
-        "seal and queue the sign-in links people asked for", mail=True),
+        "seal and queue the sign-in links people asked for", mail=True,
+        items=(StuckKind.SIGN_IN_REQUEST,)),
     Job("outbox", 5 * _MINUTE, Churches.ALL, deliver_outbox, "send the emails that are due",
-        mail=True),
+        mail=True, items=(StuckKind.OUTBOX_EMAIL,)),
     Job("resolver", 10 * _MINUTE, Churches.EVER_ACTIVE, resolve_unknown,
-        "settle charges whose result is unknown"),
+        "settle charges whose result is unknown", items=(StuckKind.UNKNOWN_ATTEMPT,)),
     Job("events_catch_up", _HOUR, Churches.EVER_ACTIVE, events_catch_up,
-        "read processor events that never arrived"),
+        "read processor events that never arrived",
+        items=(StuckKind.EVENTS_CATCH_UP, StuckKind.PROVIDER_EVENT)),
     Job("abandoned_pages", _HOUR, Churches.EVER_ACTIVE, expire_abandoned,
-        "close checkout pages that were never finished"),
+        "close checkout pages that were never finished", items=(StuckKind.CHECKOUT_EXPIRY,)),
     Job("held_payments", _HOUR, Churches.EVER_ACTIVE, held_payments,
         "ask again about held payments and retry their cancel (each once a day)"),
     Job("daily_run", _HOUR, Churches.CHARGING, daily_run,
-        "charge today's recurring gifts (church time; today only)"),
+        "charge today's recurring gifts (church time; today only)",
+        items=(StuckKind.SCHEDULED_GIFT,)),
     Job("payouts", _DAY, Churches.EVER_ACTIVE, pull_payouts,
-        "pull and match the processor's payouts"),
+        "pull and match the processor's payouts",
+        items=(StuckKind.PAYOUT, StuckKind.PAYOUT_ACCOUNT)),
     Job("self_check", _DAY, Churches.EVER_ACTIVE, self_check,
         "check the books against themselves and the processor"),
     Job("reprobe", _DAY, Churches.CHARGING, reprobe,
@@ -310,7 +330,7 @@ JOBS: Final[tuple[Job, ...]] = (
     Job("audit_digests", _DAY, Churches.EVER_ACTIVE, audit_digests,
         "queue the weekly digest and monthly summary with the chain head"),
     Job("statements_reissue", _DAY, Churches.EVER_ACTIVE, reissue_statements,
-        "re-issue statements a correction changed"),
+        "re-issue statements a correction changed", items=(StuckKind.STATEMENT,)),
     Job("statements_year", _DAY, Churches.EVER_ACTIVE, issue_statements,
         "make last year's statements in January, once every gift has settled"),
 )  # fmt: skip
@@ -423,14 +443,27 @@ class JobRunner:
                 raise Skipped("mail_switched_off")
             job.step(self._s, tenant_id, now)
             self._resolve(job, tenant_id, now)
+            self._items_failed(job, tenant_id, now)
         except Skipped as skip:
             report.skipped.append((tenant_id, skip.reason))
             return
+        except ItemsFailed as exc:  # counted and alerted by the item's own package
+            report.failed.append((tenant_id, exc.code))
+            log.warning("job %s: church %s failed (%s)", job.name, tenant_id, exc.code)
         except Exception as exc:  # noqa: BLE001 - R2: one church never blocks the next
             code = error_code(exc)
             report.failed.append((tenant_id, code))
             log.warning("job %s: church %s failed (%s)", job.name, tenant_id, code)
             self._record_failure(job, tenant_id, code, now)
+
+    def _items_failed(self, job: Job, tenant_id: TenantId, since: datetime) -> None:
+        """Raise ``ItemsFailed`` if any item of the job's kinds failed during its step."""
+        if not job.items:
+            return
+        with tenant_tx(self._s.pool, tenant_id) as conn:
+            failed = repo.items_failed_since(conn, job.items, since)
+        if failed:
+            raise ItemsFailed(f"items_failed_{failed}")
 
     def _mail_paused(self, tenant_id: TenantId) -> bool:
         with tenant_tx(self._s.pool, tenant_id) as conn:

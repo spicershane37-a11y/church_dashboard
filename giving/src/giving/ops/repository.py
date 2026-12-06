@@ -15,6 +15,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Final
 
 from giving.contracts.scheduler import ADVISORY_TRY_LOCK, ADVISORY_UNLOCK, lock_text_for_job
+from giving.contracts.stuck import StuckKind
 from giving.core.ids import ProviderAccountId
 
 if TYPE_CHECKING:
@@ -34,6 +35,19 @@ _STATES: Final = (
     "select job, running_since, last_started_at, last_finished_at, last_outcome, last_ok_at,"
     " churches_visited, churches_failed from job_state order by job"
 )
+
+
+_ITEMS_FAILED: Final = (
+    "select count(*) from stuck_items where kind = any(%s) and status <> 'resolved'"
+    " and last_failed_at >= %s"
+)
+
+
+def items_failed_since(conn: Conn, kinds: tuple[StuckKind, ...], since: datetime) -> int:
+    """How many of the church's items of ``kinds`` failed at or after ``since`` and are not
+    resolved (``ops.jobs``: a job's items that failed during its step)."""
+    row = conn.execute(_ITEMS_FAILED, ([k.value for k in kinds], since)).fetchone()
+    return int(row[0]) if row else 0
 
 
 @dataclass(frozen=True, slots=True)
