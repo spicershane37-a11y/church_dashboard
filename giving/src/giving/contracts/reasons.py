@@ -104,6 +104,9 @@ class UnmatchedResolution(StrEnum):
 
     REFUNDED_BY_CHURCH = "refunded_by_church"  # refunded in the processor's dashboard
     NOT_A_GIFT = "not_a_gift"  # not giving at all (for example a test by the church)
+    REFUND_SEEN = "refund_seen"  # the processor's own refund line, of its whole amount, was
+    #                              seen in a deposit: recorded by the program, no person
+    #                              (hardening fix A item 4; migration 0009)
     # "kept as new gift" is removed until a flow makes a real gift of it (decision 36).
 
 

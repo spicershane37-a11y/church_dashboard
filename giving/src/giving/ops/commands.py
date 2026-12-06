@@ -51,11 +51,12 @@ from giving.vault.rotation import ColumnStatus, reseal_all, rotate_index_key
 from giving.vault.rotation import rotate_seal_key as new_seal_key
 
 if TYPE_CHECKING:
+    from datetime import datetime
     from pathlib import Path
 
     from giving.contracts.tenancy import TenantRecord
     from giving.core.clock import Clock
-    from giving.core.ids import TenantId, UserId
+    from giving.core.ids import PayoutId, TenantId, UserId
     from giving.db.pool import Conn
     from giving.ops.compose import Services
     from giving.ops.settings import Settings
@@ -192,6 +193,16 @@ def record_checks(s: Services, tenant_id: TenantId) -> None:
     first (fix A item 3)."""
     with tenant_tx(s.pool, tenant_id) as conn:
         _record(s, conn, tenant_id, "checks", ["gifts", "payouts", "stuck_items"])
+
+
+def unmatched_payments(
+    s: Services, tenant_id: TenantId
+) -> list[tuple[datetime, str, PayoutId | None]]:
+    """The church's payments waiting for its steward (fix A item 4), recorded first."""
+    with tenant_tx(s.pool, tenant_id) as conn:
+        _record(s, conn, tenant_id, "unmatched", ["unmatched_payments", "payout_lines"])
+    with tenant_tx(s.pool, tenant_id) as conn:
+        return s.reconciler.payments_to_explain(conn)
 
 
 def reset_authenticator(s: Services, tenant_id: TenantId, user_id: UserId) -> None:

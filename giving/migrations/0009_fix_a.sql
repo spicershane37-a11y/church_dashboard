@@ -925,7 +925,22 @@ create function church_change_apply(p_id uuid, p_at timestamptz) returns bigint
   $$;
 
 -- =======================================================================================
--- 7. Email: a repeating gift paused because the church changed its processor account
+-- 7. An unmatched payment the processor shows refunded in full (fix A item 4; R3 F4)
+-- =======================================================================================
+
+-- When a deposit holds the processor's refund line for an unmatched payment, of its whole
+-- amount, the program records it resolved itself ('refund_seen'): the money went back to
+-- the payer by the processor's own record, so nobody need decide, and one giver's second
+-- payment can never block a church's sign-off. Only that resolution has no person.
+alter table unmatched_payments drop constraint unmatched_payments_resolution_code_check;
+alter table unmatched_payments add constraint unmatched_payments_resolution_code_check
+  check (resolution_code in ('refunded_by_church', 'not_a_gift', 'refund_seen'));
+alter table unmatched_payments drop constraint unmatched_payments_check2;
+alter table unmatched_payments add constraint unmatched_payments_resolved_by_a_person
+  check ((status = 'resolved' and resolution_code <> 'refund_seen') = (resolved_by is not null));
+
+-- =======================================================================================
+-- 8. Email: a repeating gift paused because the church changed its processor account
 -- =======================================================================================
 
 alter table outbox_emails drop constraint outbox_emails_kind_check;

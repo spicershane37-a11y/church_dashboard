@@ -278,6 +278,9 @@ AUDIT_ACTIONS: Final[Mapping[str, AuditActionSpec]] = {
     "payout.reopened": _spec("reconcile", "payout_id", "month", "from_status", "to_status"),
     "payout.status_change_acknowledged": _spec("reconcile", "payout_id", "change_id", "ack_code"),
     "audit.head_sent": _spec("notify", "head_seq"),
+    # Hardening fix A item 4: an unmatched payment the processor's own refund line in a
+    # deposit shows refunded in full, resolved by the program (the subject is the payment).
+    "unmatched.refund_seen": _spec("reconcile", "payout_id"),
     # A refusal of an audited action (review F14; integration-seams 7, P10 shared problem 3):
     # the subject is the thing asked for, ``action`` the refused action's value and
     # ``deny_reason`` the ``DenyReason``. Before migration 0004 a refusal was written under

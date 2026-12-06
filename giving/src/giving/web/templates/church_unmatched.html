@@ -1,0 +1,16 @@
+{% extends "base.html" %}
+{% block content %}
+<p>A payment here came in but belongs to no gift: most often a giver who paid twice. Until it is explained, the deposit that holds it cannot be matched and its month cannot be signed off.</p>
+<p>The giving steward explains each one from the deposit's lines: refunded to the giver in the processor's site, or not a gift. If you refund it in the processor's site, it is also settled by itself when the deposit that holds the refund arrives.</p>
+{% if payments %}
+<ul>
+{% for seen, reason, payout in payments %}
+<li>Seen on {{ seen.date() | day }} ({{ reason.replace("_", " ") }}).
+{% if payout %}<a href="{{ base }}/church/deposits/{{ payout }}">The deposit that holds it</a>{% else %}Not in a deposit yet.{% endif %}</li>
+{% endfor %}
+</ul>
+{% else %}
+<p>Nothing is waiting.</p>
+{% endif %}
+<p><a href="{{ base }}/church">Back</a></p>
+{% endblock %}

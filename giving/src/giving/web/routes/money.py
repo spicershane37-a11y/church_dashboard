@@ -57,6 +57,7 @@ RESOLUTIONS: Final = (
     (UnmatchedResolution.REFUNDED_BY_CHURCH.value, "Refunded to the giver in the processor's site"),
     (UnmatchedResolution.NOT_A_GIFT.value, "Not a gift (for example a test by the church)"),
 )
+_CHOICES: Final = {code: UnmatchedResolution(code) for code, _ in RESOLUTIONS}
 ACK_CODES: Final = (
     (LineAcknowledgement.PROCESSOR_RESERVE.value, "Money the processor held back or released"),
     (LineAcknowledgement.PROCESSOR_ADJUSTMENT.value, "The processor's own correction"),
@@ -135,6 +136,23 @@ def deposits(request: Request, slug: str) -> Response:
         )
 
 
+@router.get("/c/{slug}/church/unmatched")
+def unmatched(request: Request, slug: str) -> Response:
+    """Payments waiting for a decision (fix A item 4; R3 F4): a giver who paid twice, or a
+    payment that names no gift. When it was seen, why, and the deposit that holds it; no
+    amount, no giver. The steward explains each from that deposit's lines; a payment the
+    processor shows refunded in full is resolved by itself once its deposit arrives."""
+    with church_tx(request, slug) as church:
+        require(request, church, Action.VIEW_DEPOSITS, ResourceKind.DEPOSIT)
+        return _page(
+            request,
+            church,
+            "church_unmatched.html",
+            "Payments waiting for a decision",
+            payments=web_of(request).services.reconciler.payments_to_explain(church.conn),
+        )
+
+
 @router.get("/c/{slug}/church/deposits/{payout}")
 def deposit(request: Request, slug: str, payout: str) -> Response:
     services = web_of(request).services
@@ -184,9 +202,8 @@ def explain_payment(
             line_id = PayoutLineId(parse_id(line))
         except InvalidInput:
             raise NotFound("nothing to explain") from None
-        try:
-            resolution = UnmatchedResolution(form.get("resolution"))
-        except ValueError:
+        resolution = _CHOICES.get(form.get("resolution"))
+        if resolution is None:  # refund_seen is the program's own, never a person's choice
             return _page(
                 request, church, "church_problem.html", "A choice is needed",
                 problem="Please choose what happened to this payment.", status_code=400,

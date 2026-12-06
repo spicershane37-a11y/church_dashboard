@@ -414,6 +414,7 @@ class Reconciler:
         changed, gone = _store_lines(conn, tenant_id, payout_id, lines, at=at)
         if gone:
             problems.append(PayoutProblem.LINE_GONE)
+        self._refunds_seen(conn, tenant_id, payout_id, lines, at=at)
         acknowledged = frozenset(
             ref for ref, s in repository.lines_of(conn, payout_id).items() if s.acknowledged
         )
@@ -430,6 +431,33 @@ class Reconciler:
         )
         self._save_verdict(conn, payout_id, summary.status, verdict, previous=stored, at=at)
         return True
+
+    def _refunds_seen(
+        self,
+        conn: Conn,
+        tenant_id: TenantId,
+        payout_id: PayoutId,
+        lines: Sequence[PayoutLine],
+        *,
+        at: datetime,
+    ) -> None:
+        """Hardening fix A item 4 (R3 F4): a payment that was no gift's and that the
+        processor's own refund line in this deposit shows refunded in full is resolved by
+        the program (``refund_seen``), recorded (``unmatched.refund_seen``) and its gift, if
+        it named one, taken off the people's list. Its charge and refund lines then explain
+        each other, so one giver's second payment never blocks the month for good."""
+        for payment_ref, gift_id in repository.refunds_seen(conn, lines, at=at):
+            self._audit(
+                conn,
+                actor=Principal(kind=PrincipalKind.SYSTEM, tenant_id=tenant_id, label="reconcile"),
+                action="unmatched.refund_seen",
+                subject=SubjectRef("payment", payment_ref),
+                data={"payout_id": str(payout_id)},
+                occurred_at=at,
+                vault=self._vault,
+            )
+            if gift_id is not None:
+                stuck_items.resolve(conn, kind=StuckKind.MONEY_HELD, subject_id=str(gift_id), at=at)
 
     def _signed_payout(
         self,
@@ -690,6 +718,19 @@ class Reconciler:
             )
             for r in rows
         ]
+
+    def payments_to_explain(self, conn: Conn) -> list[tuple[datetime, str, PayoutId | None]]:
+        """Every payment still waiting for a decision (an open unmatched payment; fix A item
+        4): when it was seen, why it is no gift's (a code), and the deposit that holds it,
+        if one does yet. No amount and no giver: the officers' screen and the operator's
+        command list these, and only the steward explains one, from the deposit's lines."""
+        rows = conn.execute(
+            "select u.seen_at, u.reason_code,"
+            " (select l.payout_id from payout_lines l where l.payment_ref = u.payment_ref"
+            "  and l.category = 'charge' order by l.created_at limit 1)"
+            " from unmatched_payments u where u.status = 'open' order by u.seen_at, u.id"
+        ).fetchall()
+        return [(r[0], str(r[1]), None if r[2] is None else PayoutId(r[2])) for r in rows]
 
     def changes_to_explain(self, conn: Conn) -> list[ChangeToExplain]:
         rows = conn.execute(

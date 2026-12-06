@@ -111,6 +111,10 @@ def _parser() -> argparse.ArgumentParser:
     sub.add_parser("run-due", help="run every job that is due")
     sub.add_parser("jobs", help="the job table and each job's last run")
     sub.add_parser("checks", help="self-checks and everything waiting for a person")
+    p = sub.add_parser(
+        "unmatched", help="a church's payments waiting for its steward's decision (no amounts)"
+    )
+    p.add_argument("slug")
     sub.add_parser("status", help="every off switch")
     sub.add_parser("health", help="what the readiness page shows")
     p = sub.add_parser("switch", help="turn an off switch on or off (audited)")
@@ -334,6 +338,19 @@ def _checks(s: Services, args: argparse.Namespace, out: TextIO) -> int:
     return EXIT_PROBLEMS if problems or health.overdue_jobs else EXIT_OK
 
 
+def _unmatched(s: Services, args: argparse.Namespace, out: TextIO) -> int:
+    """Hardening fix A item 4: the payments a church's steward must explain, so the operator
+    can point the church to them. Recorded in the church's log; never an amount or a giver;
+    the operator decides nothing (only the steward does, or the processor's refund)."""
+    tid = commands.church_by_slug(s, args.slug).id
+    waiting = commands.unmatched_payments(s, tid)
+    for seen, reason, payout in waiting:
+        where = f"deposit {payout}" if payout else "not in a deposit yet"
+        _say(f"seen {seen:%Y-%m-%d}: {reason}; {where}", file=out)
+    _say(f"{args.slug}: {len(waiting)} payments waiting for the steward", file=out)
+    return EXIT_PROBLEMS if waiting else EXIT_OK
+
+
 def _status(s: Services, args: argparse.Namespace, out: TextIO) -> int:
     state = switches.status(s)
     service = state.service
@@ -398,6 +415,7 @@ _COMMANDS: Final[Mapping[str, Callable[[Services, argparse.Namespace, TextIO], i
     "run-due": _run_due,
     "jobs": _jobs,
     "checks": _checks,
+    "unmatched": _unmatched,
     "status": _status,
     "health": _health,
     "switch": _switch,

@@ -34,7 +34,7 @@ from giving.contracts.provider import (
     PayoutStatus,
     PayoutSummary,
 )
-from giving.contracts.reasons import LineAcknowledgement
+from giving.contracts.reasons import LineAcknowledgement, UnmatchedResolution
 from giving.contracts.reconcile import DepositLine
 from giving.contracts.settings import FeeRate
 from giving.contracts.states import RateState, ReconcileStatus, UnmatchedStatus
@@ -304,6 +304,30 @@ def line_by_ref(conn: Conn, line_ref: str) -> StoredLine | None:
     return None if row is None else _line(row)
 
 
+def refunds_seen(
+    conn: Conn, lines: Sequence[PayoutLine], *, at: datetime
+) -> list[tuple[str, GiftId | None]]:
+    """Hardening fix A item 4: every refund line of this payout that refunds the **whole**
+    amount of an **open** unmatched payment resolves it as ``refund_seen`` (the processor's
+    own record: the money went back to the payer). Returns each payment resolved and the gift
+    it named. The ledger otherwise writes ``unmatched_payments``; this one resolution is made
+    here, where the refund line is read, with no person (migration 0009 allows it only so)."""
+    resolved: list[tuple[str, GiftId | None]] = []
+    for line in lines:
+        if line.category is not PayoutLineCategory.REFUND or line.payment_ref is None:
+            continue
+        row = conn.execute(
+            "update unmatched_payments set status = 'resolved', resolution_code = %s,"
+            " resolved_at = greatest(%s, seen_at)"
+            " where payment_ref = %s and status = 'open' and amount_cents = %s"
+            " returning claimed_gift_id",
+            (UnmatchedResolution.REFUND_SEEN.value, at, line.payment_ref, -int(line.gross_cents)),
+        ).fetchone()
+        if row is not None:
+            resolved.append((line.payment_ref, None if row[0] is None else GiftId(row[0])))
+    return resolved
+
+
 def claimed_gift(conn: Conn, payment_ref: str) -> GiftId | None:
     """The gift an unmatched payment's own references named, if any (read only: the
     ledger writes ``unmatched_payments``)."""
@@ -437,10 +461,14 @@ class SqlLedgerView:
 
     def unmatched_payment(self, payment_ref: str) -> UnmatchedFacts | None:
         row = self._conn.execute(
-            "select status, amount_cents from unmatched_payments where payment_ref = %s",
+            "select status, amount_cents, resolution_code from unmatched_payments"
+            " where payment_ref = %s",
             (payment_ref,),
         ).fetchone()
-        return None if row is None else UnmatchedFacts(UnmatchedStatus(row[0]), Cents(int(row[1])))
+        if row is None:
+            return None
+        resolution = None if row[2] is None else UnmatchedResolution(row[2])
+        return UnmatchedFacts(UnmatchedStatus(row[0]), Cents(int(row[1])), resolution)
 
     def gift_explains_other_line(self, gift_id: GiftId, line_ref: str) -> bool:
         row = self._conn.execute(
@@ -462,6 +490,9 @@ class SqlLedgerView:
     def unmatched_charge_before(self, payment_ref: str, line_ref: str) -> bool:
         return self._earlier(_CHARGE_BEFORE, payment_ref, line_ref)
 
+    def unmatched_refund_before(self, payment_ref: str, line_ref: str) -> bool:
+        return self._earlier(_REFUND_BEFORE, payment_ref, line_ref)
+
     def payout(self, payout_ref: str) -> FailedPayoutFacts | None:
         found = payout_by_ref(self._conn, payout_ref)
         if found is None:
@@ -478,6 +509,12 @@ class SqlLedgerView:
 _CHARGE_BEFORE: Final = (
     "select 1 from payout_lines o left join payout_lines me on me.processor_ref = %s"
     " where o.category = 'charge' and o.payment_ref = %s and o.processor_ref <> %s"
+    " and (me.id is null"
+    "   or (o.created_at, o.processor_ref) < (me.created_at, me.processor_ref)) limit 1"
+)
+_REFUND_BEFORE: Final = (
+    "select 1 from payout_lines o left join payout_lines me on me.processor_ref = %s"
+    " where o.category = 'refund' and o.payment_ref = %s and o.processor_ref <> %s"
     " and (me.id is null"
     "   or (o.created_at, o.processor_ref) < (me.created_at, me.processor_ref)) limit 1"
 )
