@@ -223,7 +223,7 @@ def test_funds_are_added_and_closed(officer: Site) -> None:
     assert closed.status_code == 303
     assert "Missions" not in officer.client.get(f"{officer.base}/give").text
     changes = officer.rows(
-        "select data::jsonb->>'change' from audit_log where action = 'manage_funds'"
+        "select data::jsonb->>'change' from audit_log where action = 'manage_funds' order by seq"
     )
     assert changes == [("created",), ("archived",)]
     assert officer.post(f"{officer.base}/church/funds/nonsense/archive").status_code == 404

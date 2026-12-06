@@ -141,8 +141,11 @@ class Site:
         return str(gift_id)
 
     def payout(self) -> str:
-        """The processor pays out what it holds; the church's payouts are pulled."""
+        """The processor pays out what it holds, three days pass, and the church's payouts
+        are pulled. (Sign in after this: three days end any church user's session.)"""
         ref = str(self.fake().add_payout())
+        self.later(timedelta(days=3))
+        self.fake().advance()  # the payout is paid
         self.stack.reconciler.pull_payouts(
             self.church.tenant_id, since=self.now().date() - timedelta(days=40)
         )
