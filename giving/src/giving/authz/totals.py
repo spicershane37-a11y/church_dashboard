@@ -3,9 +3,12 @@
 (decision 12, ADR 0035; review authz F1, F3, F13, F15).
 
 **What is shown.** One standard breakdown per church and year: net cents by fund and
-calendar month in the church's zone, counted by the date each gift or correction was
-**recorded**, but only for money **paid out in a deposit already pulled** (fix-round-2 C1;
-``LedgerApi.paid_breakdown``). Screens never see live figures: they see the latest
+calendar month, only for money **paid out in a deposit already pulled** (fix-round-2 C1;
+``LedgerApi.paid_breakdown``), and **all of a deposit's money in the month the deposit is
+dated** (its arrival date; fix-round-3 item 3). A month's total means "the money that reached
+the bank in deposits dated in that month"; a deposit is never split across months or years,
+and a year's snapshots count only deposits dated in that year. (A giver's own year-end
+statement is still by the date of each gift, as the tax rules need.) Screens never see live figures: they see the latest
 **published snapshot** (``totals_snapshots``, ``totals_snapshot_cells``). There is no
 parameter for a date range, a tree, a root or a figure series: ``view_totals`` takes a year.
 
@@ -79,7 +82,7 @@ from __future__ import annotations
 import itertools
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from typing import TYPE_CHECKING, Final
 
 from giving.authz.decide import decide
@@ -258,7 +261,7 @@ _NEW_SNAPSHOT = (
 _COUNTED = "select payout_id from totals_payouts where year = %s order by payout_id"
 _CANDIDATES = (
     "select p.id from payouts p where p.processor_status = 'paid'"
-    " and p.reconcile_status = 'matched'"
+    " and p.reconcile_status = 'matched' and p.arrival_date >= %s and p.arrival_date < %s"
     " and not exists (select 1 from totals_payouts t where t.payout_id = p.id and t.year = %s)"
     " order by p.id"
 )
@@ -365,7 +368,10 @@ class Totals:
                 for fund, quarter, month, hidden, _ in conn.execute(_CELLS, (latest[0],))
             }
         counted = [PayoutId(p) for (p,) in conn.execute(_COUNTED, (year,))]
-        candidates = [PayoutId(p) for (p,) in conn.execute(_CANDIDATES, (year,))]
+        candidates = [
+            PayoutId(p)
+            for (p,) in conn.execute(_CANDIDATES, (date(year, 1, 1), date(year + 1, 1, 1), year))
+        ]
         if not candidates:
             return None
         paid = self._ledger.paid_breakdown(

@@ -843,17 +843,18 @@ class Ledger:
     def paid_breakdown(
         self, conn: Conn, *, year: int, zone: str, payout_ids: Sequence[PayoutId]
     ) -> Mapping[PayoutId, Sequence[BreakdownCell]]:
-        """``contracts.ledger.LedgerApi.paid_breakdown`` (fix-round-2 C1): the breakdown of
-        the money each payout holds, from its charge and correction lines."""
+        """``contracts.ledger.LedgerApi.paid_breakdown`` (fix-round-2 C1; fix-round-3 item
+        3): the breakdown of the money each payout holds, from its charge and correction
+        lines, all of it in the month its deposit is dated (its arrival date). ``zone`` is
+        not needed: an arrival date is already a calendar date."""
         _require_year(year)
-        local = clock_zone(zone)
+        del zone
         rows = conn.execute(
             sql.PAID_BREAKDOWN,
             {
                 "payouts": [str(p) for p in payout_ids],
-                "year_start": datetime(year, 1, 1, tzinfo=local),
-                "year_end": datetime(year + 1, 1, 1, tzinfo=local),
-                "zone": zone,
+                "year_start": date(year, 1, 1),
+                "year_end": date(year + 1, 1, 1),
             },
         ).fetchall()
         cells: dict[PayoutId, dict[tuple[FundId, int], tuple[int, set[GiverId]]]] = {}

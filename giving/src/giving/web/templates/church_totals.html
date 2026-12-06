@@ -1,13 +1,13 @@
 {% extends "base.html" %}
 {% block content %}
-<p>These totals come from the latest published figures for {{ view.year }}. They count only money already paid into the church's bank, and are brought up to date once a month unless the church chose after each deposit. A figure from fewer than {{ threshold }} givers is hidden, so nobody can be picked out.</p>
+<p>These totals come from the latest published figures for {{ view.year }}. They count only money already paid into the church's bank. Each month shows the money in the deposits dated in that month, so a gift made at the end of one month may be counted in the next, when its deposit arrived. The figures are brought up to date once a month unless the church chose after each deposit. A figure from fewer than {{ threshold }} givers is hidden, so nobody can be picked out. Each giver's own year-end statement still lists their gifts by the day they gave.</p>
 {% if view.snapshot_seq is none %}
 <p>No figures have been published for {{ view.year }} yet.</p>
 {% else %}
 <p>Published {{ view.published_at.date() | day }}.</p>
 <table>
-<caption>Totals for {{ view.year }}</caption>
-<thead><tr><th scope="col">Fund</th><th scope="col">Period</th><th scope="col">Total</th></tr></thead>
+<caption>Money deposited in {{ view.year }}</caption>
+<thead><tr><th scope="col">Fund</th><th scope="col">When deposited</th><th scope="col">Total</th></tr></thead>
 <tbody>
 {% for fund, period, cell in rows %}
 <tr><td>{{ fund }}</td><td>{{ period }}</td><td>{% if cell.hidden %}Hidden (small group){% else %}{{ cell.net_cents | money }}{% endif %}</td></tr>

@@ -352,11 +352,16 @@ def test_a_breakdown_needs_a_year_a_zone_and_a_window(world: World) -> None:
     assert list(empty) == []
 
 
-def _payout(world: World, conn: Conn, lines: list[tuple[str, GiftId | None, object]]) -> PayoutId:
+def _payout(
+    world: World,
+    conn: Conn,
+    lines: list[tuple[str, GiftId | None, object]],
+    arrival: date = date(2026, 12, 20),
+) -> PayoutId:
     """A pulled payout whose lines name gifts (``charge``) or corrections, as reconcile
     writes them."""
     payout = PayoutId(insert_payout(conn, world.tenant_id, world.clock,  # type: ignore[arg-type]
-                                    arrival=date(2026, 12, 20)))  # fmt: skip
+                                    arrival=arrival))  # fmt: skip
     for category, gift, adjustment in lines:
         conn.execute(
             "insert into payout_lines (tenant_id, payout_id, processor_ref, category,"
@@ -368,11 +373,12 @@ def _payout(world: World, conn: Conn, lines: list[tuple[str, GiftId | None, obje
     return payout
 
 
-def test_the_paid_breakdown_counts_only_what_each_payout_holds(world: World) -> None:
-    """Fix-round-2 C1 (``LedgerApi.paid_breakdown``): a gift by its charge line, a
-    correction by its own line, each dated as the breakdown dates it, payout by payout; a
-    gift on no payout, a payout of another year and a line that only names a gift without
-    being its charge count nothing."""
+def test_the_paid_breakdown_counts_each_deposit_in_its_own_month(world: World) -> None:
+    """Fix-round-2 C1 and fix-round-3 item 3 (``LedgerApi.paid_breakdown``): a gift by its
+    charge line, a correction by its own line, payout by payout, **all in the month the
+    deposit is dated**, never split by the gifts' own dates; a gift on no payout, a deposit
+    of another year and a line that only names a gift without being its charge count
+    nothing."""
     with world.tx() as conn:
         someone = insert_giver(conn, world.tenant_id, world.clock)
         me = world.giver_id
@@ -380,13 +386,14 @@ def test_the_paid_breakdown_counts_only_what_each_payout_holds(world: World) -> 
         second = give(world, conn, 2000, utc(3), giver=someone)
         late = give(world, conn, 50, utc(1, hour=4), giver=someone)  # 30 November locally
         give(world, conn, 700, utc(4))  # never paid out
-        next_year = give(world, conn, 6000, datetime(2027, 1, 1, 6, tzinfo=UTC))
+        december = give(world, conn, 6000, utc(30))  # deposited on 2 January
         refund(world, conn, first, 100, utc(5), "re_FAKE_p1")
         ((adjustment,),) = conn.execute("select id from adjustments").fetchall()
         one = _payout(world, conn, [("charge", first, None), ("charge", late, None),
                                      ("refund", None, adjustment)])  # fmt: skip
-        two = _payout(world, conn, [("charge", second, None), ("other", first, None)])
-        three = _payout(world, conn, [("charge", next_year, None)])
+        two = _payout(world, conn, [("charge", second, None), ("other", first, None)],
+                      arrival=date(2026, 11, 30))  # fmt: skip
+        three = _payout(world, conn, [("charge", december, None)], arrival=date(2027, 1, 2))
         found = world.ledger.paid_breakdown(conn, year=2026, zone=ZONE,
                                             payout_ids=[one, two, three])  # fmt: skip
         only_two = world.ledger.paid_breakdown(conn, year=2026, zone=ZONE, payout_ids=[two])
@@ -398,12 +405,12 @@ def test_the_paid_breakdown_counts_only_what_each_payout_holds(world: World) -> 
         return {(c.fund_id, c.month): (c.net_cents, c.giver_ids) for c in cells}  # type: ignore[attr-defined]
 
     assert set(found) == {one, two}
-    assert shown(found[one]) == {
-        (world.fund_id, 12): (1000 - 100, frozenset({me})),
-        (world.fund_id, 11): (50, frozenset({someone})),
-    }
-    assert shown(found[two]) == {(world.fund_id, 12): (2000, frozenset({someone}))}
+    # A November gift and a December refund in a December deposit: all December.
+    assert shown(found[one]) == {(world.fund_id, 12): (1000 + 50 - 100, frozenset({me, someone}))}
+    # A December gift (by the gift's date) in a deposit dated 30 November: November.
+    assert shown(found[two]) == {(world.fund_id, 11): (2000, frozenset({someone}))}
     assert set(only_two) == {two}
+    # A December 2026 gift deposited on 2 January 2027: January 2027, never 2026.
     assert set(in_2027) == {three}
     assert shown(in_2027[three]) == {(world.fund_id, 1): (6000, frozenset({me}))}
 

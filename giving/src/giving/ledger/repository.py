@@ -444,25 +444,26 @@ order by fund_id, month, giver_id
 # fund, month and giver.
 PAID_BREAKDOWN: Final = """
 with paid as (
-  select l.payout_id, g.fund_id, g.giver_id, e.occurred_at as at, g.total_cents as amount
+  select l.payout_id, g.fund_id, g.giver_id, g.total_cents as amount
   from payout_lines l
   join gifts g on g.tenant_id = l.tenant_id and g.id = l.gift_id
   join gift_events e on e.tenant_id = g.tenant_id and e.gift_id = g.id
                     and e.to_status = 'succeeded'
   where l.payout_id = any(%(payouts)s) and l.category = 'charge'
   union all
-  select l.payout_id, g.fund_id, g.giver_id, a.recorded_at as at, a.amount_cents as amount
+  select l.payout_id, g.fund_id, g.giver_id, a.amount_cents as amount
   from payout_lines l
   join adjustments a on a.tenant_id = l.tenant_id and a.id = l.adjustment_id
   join gifts g on g.tenant_id = a.tenant_id and g.id = a.gift_id
   where l.payout_id = any(%(payouts)s)
 )
-select payout_id, fund_id, extract(month from at at time zone %(zone)s)::integer as month,
-       giver_id, sum(amount)::bigint
+select paid.payout_id, paid.fund_id, extract(month from p.arrival_date)::integer as month,
+       paid.giver_id, sum(paid.amount)::bigint
 from paid
-where at >= %(year_start)s and at < %(year_end)s
-group by payout_id, fund_id, month, giver_id
-order by payout_id, fund_id, month, giver_id
+join payouts p on p.id = paid.payout_id
+where p.arrival_date >= %(year_start)s and p.arrival_date < %(year_end)s
+group by paid.payout_id, paid.fund_id, month, paid.giver_id
+order by paid.payout_id, paid.fund_id, month, paid.giver_id
 """
 
 # Gifts not yet settled that could still be dated in a year (decision 11). The money of an

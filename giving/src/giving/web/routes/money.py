@@ -74,11 +74,13 @@ def _page(request: Request, church: Church, template: str, title: str, **context
 
 
 def _period(quarter: int | None, month: int | None, year: int) -> str:
+    """When the money was deposited (fix-round-3 item 3: a month's total is the money in
+    deposits dated in that month)."""
     if month is not None:
-        return f"{MONTHS[month - 1]} {year}"
+        return f"Deposited in {MONTHS[month - 1]} {year}"
     if quarter is not None:
-        return f"Quarter {quarter} of {year}"
-    return f"The year {year}"
+        return f"Deposited in quarter {quarter} of {year}"
+    return f"Deposited in {year}"
 
 
 def _fund_names(request: Request, church: Church) -> dict[object, str]:

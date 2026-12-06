@@ -70,12 +70,13 @@ class Books:
         status: str = "paid",
         unknown_charge: bool = False,
         reconcile_status: str | None = None,
+        arrival: date = date(2026, 12, 1),
     ) -> PayoutId:
         """A pulled payout of ``gifts`` (1,000 each) and ``refunds`` (-300 each). Its books
         agree (``matched``) unless it holds a charge no gift explains (``mismatch``)."""
         state = reconcile_status or ("mismatch" if unknown_charge else "matched")
         with tenant_tx(self.pool, self.tenant_id) as conn:
-            made = insert_payout(conn, self.tenant_id, self.clock, arrival=date(2026, 12, 1),
+            made = insert_payout(conn, self.tenant_id, self.clock, arrival=arrival,
                                  reconcile_status=state)  # fmt: skip
             pid = PayoutId(made)  # type: ignore[arg-type]
             conn.execute("update payouts set processor_status = %s where id = %s", (status, pid))

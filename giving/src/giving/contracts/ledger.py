@@ -812,12 +812,14 @@ class LedgerApi(Protocol):
     ) -> Mapping[PayoutId, Sequence[BreakdownCell]]:
         """The standard breakdown's fund-month cells of ``year`` for the money **paid out**
         in each of ``payout_ids`` (fix-round-2 C1: totals count only what a pulled deposit
-        holds): each gift whose ``charge`` line is on the payout, by the local date
-        (``zone``) its move to ``succeeded`` was recorded, and each correction whose line is
-        on the payout, by the local date it was recorded; only those dated in ``year``. As
-        ``breakdown``: exact giver sets, a cell for every fund-month with anything in it
-        (even one netting to zero). A payout holding nothing of ``year`` maps to no cells
-        (it is left out of the mapping)."""
+        holds): each gift whose ``charge`` line is on the payout and each correction whose
+        line is on the payout, **all in the month of the payout's arrival date** (fix-round-3
+        item 3: a month's total is the money that reached the bank in deposits dated in that
+        month; a deposit's money is never split across months or years). Only payouts dated
+        in ``year``. As ``breakdown``: exact giver sets, a cell for every fund-month with
+        anything in it (even one netting to zero). A payout not dated in ``year`` (or holding
+        nothing) maps to no cells (it is left out of the mapping). ``zone`` is kept for the
+        callers and not needed (an arrival date is a calendar date)."""
         ...
 
     def unsettled_gifts_in_year(self, conn: Conn, *, year: int, zone: str) -> int:
