@@ -9,13 +9,14 @@ same flow against the real ``Reconciler`` is the test at the end."""
 
 from __future__ import annotations
 
+import json
 import uuid
 from dataclasses import dataclass, field
 from datetime import date
 
 import pytest
 
-from giving.audit import AuditWriter, read_rows
+from giving.audit import AuditRow, AuditWriter, read_rows
 from giving.authz import Deposits
 from giving.contracts.authz import ChurchPolicy, DepositFundRow, Role
 from giving.contracts.provider import PayoutLineCategory
@@ -103,6 +104,12 @@ def entries(app_pool: Pool, tid: TenantId) -> list[tuple[str, str, str]]:
         return [(r.action, r.subject_kind, r.subject_id) for r in read_rows(conn)]
 
 
+def refusals(rows: list[AuditRow]) -> list[tuple[str, str]]:
+    """Each refusal's ``(refused action, deny reason)`` (``access.denied``, migration 0004)."""
+    found = [json.loads(r.data) for r in rows if r.action == "access.denied"]
+    return [(d["action"], d["deny_reason"]) for d in found]
+
+
 def test_a_deposit_is_shown_by_fund_never_gift_by_gift(app_pool: Pool, clock: FakeClock) -> None:
     tid, pid, reconcile = payout(app_pool, clock)
     for who in (church_user(tid, Role.OFFICER), church_user(tid, Role.BOOKKEEPER)):
@@ -142,7 +149,9 @@ def test_the_viewing_is_logged_first_and_others_are_refused_with_a_trace(
                 conn, church_user(tid, Role.OFFICER), missing, policy=POLICY, at=clock.now()
             )
     logged = entries(app_pool, tid)
-    assert logged[0] == ("view_deposits", "denied", f"not_permitted:deposit:{pid}")
+    assert logged[0] == ("access.denied", "deposit", str(pid))
+    with tenant_tx(app_pool, tid) as conn:
+        assert refusals(read_rows(conn))[0] == ("view_deposits", "not_permitted")
     assert logged[1][0:2] == ("view_deposits", "payout")  # a missing payout: still logged
     assert len(logged) == 2  # a malformed id is refused before anything
 
@@ -182,7 +191,10 @@ def test_only_the_steward_sees_the_lines_with_a_reason_and_it_is_logged_first(
         "payout",
         f'{{"payout_id":"{pid}","shown_fields":["giver_id","individual_amount"]}}',
     )
-    assert [r.subject_id.split(":")[0] for r in rows[1:]] == [
+    assert {(r.action, r.subject_kind, r.subject_id) for r in rows[1:]} == {
+        ("access.denied", "deposit", str(pid))
+    }
+    assert [reason for _, reason in refusals(rows[1:])] == [
         "not_permitted",
         "reason_required",
         "step_up_required",

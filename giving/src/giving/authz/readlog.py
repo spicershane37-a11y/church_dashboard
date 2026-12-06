@@ -19,13 +19,13 @@ connections per such request.
 from __future__ import annotations
 
 import dataclasses
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from datetime import datetime
 from typing import TYPE_CHECKING, Final
 
 from psycopg import errors
 
-from giving.audit.log import DENIED_SUBJECT
 from giving.contracts.audit import AuditFunction, JsonValue, SubjectRef
 from giving.contracts.authz import AUDITED, Action, Decision, Principal, Resource
 from giving.contracts.reasons import REASON_NOTE_REQUIRED
@@ -38,6 +38,8 @@ if TYPE_CHECKING:
     from giving.db.pool import Conn, Pool
 
 LOCK_WAIT: Final = "5s"
+ACCESS_DENIED: Final = "access.denied"
+"""The action of every refusal entry (``contracts.audit.AUDIT_ACTIONS``)."""
 _SET_LOCK_WAIT: Final = f"set local lock_timeout = '{LOCK_WAIT}'"
 
 
@@ -68,18 +70,25 @@ class CommittedLog:
         at: datetime,
     ) -> int:
         """Append and commit the entry for the decided ``action``; return its ``seq``."""
+        with self._committed(tenant_id) as conn:
+            return self._audit(
+                conn,
+                actor=actor,
+                action=action.value,
+                subject=subject,
+                data=data,
+                occurred_at=at,
+                vault=self._vault,
+            )
+
+    @contextmanager
+    def _committed(self, tenant_id: TenantId) -> Iterator[Conn]:
+        """A ``tenant_tx`` of its own that waits at most ``LOCK_WAIT`` for the church's audit
+        lock (module docstring)."""
         try:
             with tenant_tx(self._pool, tenant_id) as conn:
                 conn.execute(_SET_LOCK_WAIT)
-                return self._audit(
-                    conn,
-                    actor=actor,
-                    action=action.value,
-                    subject=subject,
-                    data=data,
-                    occurred_at=at,
-                    vault=self._vault,
-                )
+                yield conn
         except errors.LockNotAvailable as exc:
             raise Conflict(
                 "a read that is logged first cannot run after this transaction wrote to the log"
@@ -111,14 +120,13 @@ class CommittedLog:
             # A reason that needs words and came without them is no reason: the attempt is
             # logged without it (the log never holds the code without its sealed words).
             principal = dataclasses.replace(principal, reason_code=None, reason_note=None)
-        self.write(
-            tenant_id,
-            actor=principal,
-            action=action,
-            subject=SubjectRef(
-                kind=DENIED_SUBJECT,
-                id=f"{decision.deny_reason.value}:{resource.kind.value}:{ref}",
-            ),
-            data={},
-            at=at,
-        )
+        with self._committed(tenant_id) as conn:
+            self._audit(
+                conn,
+                actor=principal,
+                action=ACCESS_DENIED,
+                subject=SubjectRef(kind=resource.kind.value, id=ref),
+                data={"action": action.value, "deny_reason": decision.deny_reason.value},
+                occurred_at=at,
+                vault=self._vault,
+            )

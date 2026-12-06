@@ -17,8 +17,9 @@ Two kinds of entry:
   look-up of a giver who does not exist still leaves its entry (review F14).
 
 **Every refusal of an audited action is logged** the same way, committed, before the error
-is raised (review F14, contract-gaps 52): action, the principal, the reason code if any, and
-the subject ``denied`` / ``<deny reason>:<resource kind>:<our id>``.
+is raised (review F14, contract-gaps 52): an ``access.denied`` entry naming the principal,
+the reason code if any, the thing asked for as its subject, and the refused action and the
+deny reason as its data (``contracts.audit.AUDIT_ACTIONS``).
 
 Errors: another church's or another giver's record is ``NotFound`` (so its existence is not
 revealed); every other denial is ``PermissionDenied`` whose message is the
