@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import io
 from dataclasses import dataclass
+from datetime import timedelta
 from typing import TYPE_CHECKING
 
 from giving.audit import AuditWriter
@@ -61,6 +62,8 @@ if TYPE_CHECKING:
     from giving.db.pool import Pool
 
 BASE_URL = "https://giving.example.test"
+ESTABLISHED = timedelta(days=8)
+"""How long before "now" ``ready_church`` makes the church and its first officer."""
 
 
 @dataclass(frozen=True)
@@ -203,21 +206,25 @@ def ready_church(stack: RealStack, *, time_zone: str = "America/New_York") -> Re
     church's number ``n``."""
     clock, n = stack.clock, next_church_number()
     slug = f"test-church-{n:03d}"
+    # The church and its first officer are made ESTABLISHED days before "now" (hardening fix
+    # A: an officer may grant a steward, or approve another officer's change, only once an
+    # officer for a week); everything else happens now.
+    past = clock.now() - ESTABLISHED
     with service_tx(stack.pool) as conn:
         tenant_id = stack.tenancy.create_church(
             conn,
             slug=slug,
             display_name=church_name(n),
             time_zone=time_zone,
-            at=clock.now(),
+            at=past,
             profile=church_profile(n),
         )
     operator = Principal(kind=PrincipalKind.OPERATOR, tenant_id=tenant_id, label="operator")
     with tenant_tx(stack.pool, tenant_id) as conn:
         officer = stack.auth.invite_user(
-            conn, name=user_name(n), email=user_email(n), vault=stack.vault, at=clock.now()
+            conn, name=user_name(n), email=user_email(n), vault=stack.vault, at=past
         )
-        stack.roles.grant_role(conn, officer, Role.OFFICER, by=operator, at=clock.now())
+        stack.roles.grant_role(conn, officer, Role.OFFICER, by=operator, at=past)
         # The first sign-in is not driven here (module docstring): the authenticator seed is
         # sealed as P09's enrolment seals it, and the row made active as its confirmation does.
         seed = seal(

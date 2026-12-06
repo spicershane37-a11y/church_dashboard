@@ -21,7 +21,13 @@ from httpx import Response
 from starlette.exceptions import StarletteDeprecationWarning
 
 from giving.auth import totp
-from giving.contracts.authz import STEWARD_GRANT_DELAY, Principal, PrincipalKind, Role
+from giving.contracts.authz import (
+    OFFICER_GRANT_DELAY,
+    STEWARD_GRANT_DELAY,
+    Principal,
+    PrincipalKind,
+    Role,
+)
 from giving.contracts.provider import MethodKind
 from giving.contracts.vault import Sealed, SealPurpose
 from giving.core.ids import FundId, TenantId, UserId
@@ -255,21 +261,33 @@ class Site:
         )
         assert answer.status_code == 303, answer.text
 
-    def person(self, n: int, *roles: Role) -> Site:
+    def person(
+        self, n: int, *roles: Role, by: Principal | None = None, settle: timedelta = timedelta(0)
+    ) -> Site:
         """Church user ``n`` (``user_email(n)``) holding ``roles``, signed in (link, set-up
-        of their authenticator, first code) in a browser of their own. A steward is granted by
-        the church's officer and the clock moved past the 24 hours it waits (decision 16)."""
+        of their authenticator, first code) in a browser of their own. A steward or an officer
+        is granted by the church's officer and the clock moved past the 24 hours it waits
+        (decision 16; hardening fix A item 2: only officers make officers, after a day; the
+        church's officer is one of more than a week, ``ready_church``). ``by``: who grants
+        those two roles (the church's officer if not given); ``settle``: how much longer to wait
+        before they sign in (fix A: an officer approves others' changes after 7 days, 30 if
+        the proposer brought them in)."""
         operator = Principal(kind=PrincipalKind.OPERATOR, tenant_id=self.church.tenant_id,
                              label="operator")  # fmt: skip
+        waits = {Role.STEWARD: STEWARD_GRANT_DELAY, Role.OFFICER: OFFICER_GRANT_DELAY}
         with self.tx() as conn:
             user_id = self.stack.auth.invite_user(
                 conn, name=user_name(n), email=user_email(n), vault=self.stack.vault, at=self.now()
             )
             for role in roles:
-                by = self.church.officer_principal() if role is Role.STEWARD else operator
-                self.stack.roles.grant_role(conn, user_id, role, by=by, at=self.now())
-        if Role.STEWARD in roles:
-            self.later(STEWARD_GRANT_DELAY + timedelta(minutes=1))
+                granter = by or self.church.officer_principal()
+                who = granter if role in waits else operator
+                self.stack.roles.grant_role(conn, user_id, role, by=who, at=self.now())
+        wait = max((waits[r] for r in roles if r in waits), default=None)
+        if wait is not None:
+            self.later(wait + timedelta(minutes=1))
+        if settle:
+            self.later(settle)
         other = Site(
             stack=self.stack, church=self.church, fund_id=self.fund_id, app=self.app,
             client=browser(self.app, (f"203.0.113.{100 + n % 100}", 1)),

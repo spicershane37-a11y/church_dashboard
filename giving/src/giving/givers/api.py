@@ -291,6 +291,19 @@ class Givers:
         except UniqueViolation:
             raise Conflict("that processor customer belongs to another giver") from None
 
+    def forget_processor_customers(self, conn: Conn, *, at: datetime) -> int:
+        """The church changed its processor account (hardening fix A item 1): every giver's
+        processor customer belongs to the old account, so each is forgotten and a new one is
+        made at the new account the next time the giver gives. Their saved methods are
+        blocked by the caller. Returns how many were forgotten."""
+        tenant_id = church_of(conn)
+        done = conn.execute(
+            "update givers set processor_customer_ref = null, updated_at = %s"
+            " where tenant_id = %s and processor_customer_ref is not null",
+            (at, tenant_id),
+        )
+        return done.rowcount
+
     def erase(self, conn: Conn, giver_id: GiverId, *, vault: KeyVault, at: datetime) -> None:
         tenant_id = church_of(conn)
         # The key lock before the row lock, as every P02 writer takes them: a re-seal holds

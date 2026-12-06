@@ -35,12 +35,15 @@ import json
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Final, cast
+from uuid import UUID
 
+from psycopg import errors as pg
 from psycopg.types.json import Jsonb
 
 from giving.authz import check_policy_change, describe_policy_change
 from giving.contracts.audit import AuditFunction, JsonValue, SubjectRef, canonical_json
 from giving.contracts.authz import (
+    NO_SECOND_OFFICER_WAIT,
     Action,
     ChurchPolicy,
     DecideFunction,
@@ -82,17 +85,47 @@ SWITCH_OFF_WORDING: Final = (
 PROPOSER_CANNOT_APPROVE: Final = "proposer_cannot_approve"
 """The refusal (``PermissionDenied``) of an officer approving their own proposal."""
 
+CONTACT_NEEDS_CHANGE: Final = "contact_address_needs_a_confirmed_change"
+"""The refusal (``PermissionDenied``) of a settings change that would change a contact
+address already set: use ``propose_contact``."""
+
+NOT_ELIGIBLE: Final = "not_eligible_to_approve"
+"""The refusal (``PermissionDenied``) of an officer who may not be the second person on this
+change: an officer for less than 7 days, or brought in by the proposer within 30 days
+(hardening fix A item 2)."""
+
 PROPOSAL_LIFETIME: Final = timedelta(hours=72)
 """How long a proposed policy change waits for a second officer before it lapses."""
 
 # Migration 0007 (fix-round-2 C4): proposals have their own table, written only through
 # these database functions, which write the policy.* entry in the same statement.
-_PROPOSE: Final = "select policy_propose(%s, %s, %s, %s, %s, %s, %s, %s)"
+_PROPOSE: Final = "select policy_propose(%s, %s, %s, %s, %s, %s, %s, %s, %s)"
 _DECIDE: Final = "select policy_decide(%s, %s, %s, %s, %s, %s)"
+_APPLY_POLICY: Final = "select policy_apply(%s, %s)"
 _PROPOSAL_ROWS: Final = (
-    "select seq, proposed_by, proposed_at, expires_at, policy, base_hash, status"
-    " from policy_proposals order by seq"
+    "select seq, proposed_by, proposed_at, expires_at, policy, base_hash, status, mode,"
+    " effective_at from policy_proposals order by seq"
 )
+_HAS_ELIGIBLE: Final = "select has_eligible_officer(%s, %s)"
+_ELIGIBLE: Final = "select officer_eligible(%s, %s, %s)"
+_CHANGE_PROPOSE: Final = "select church_change_propose(%s, %s, %s, %s, %s, %s, %s, %s)"
+_CHANGE_DECIDE: Final = "select church_change_decide(%s, %s, %s, %s, %s, %s)"
+_CHANGE_APPLY: Final = "select church_change_apply(%s, %s)"
+_CHANGE_ROWS: Final = (
+    "select id, seq, kind, mode, proposed_by, proposed_at, account_id,"
+    " case when status = 'pending' and mode = 'two_officer' and expires_at <= %s"
+    " then 'lapsed' else status end,"
+    " approved_by, effective_at, expires_at, payload ->> 'contact_email', account_ref"
+    " from church_changes order by proposed_at, seq"
+)
+_ACCOUNT_STATUS: Final = "select status, mode = 'live' from provider_accounts where id = %s"
+_LAST_CHANGE_MODE: Final = (
+    "select mode from church_changes where account_id = %s and status = 'applied'"
+    " order by applied_at desc limit 1"
+)
+WAIT_LIFETIME: Final = timedelta(days=14)
+"""How long a privacy change left to wait (no eligible second officer) stays open: its
+7 days, then a week for the job to apply it."""
 _ACTIVE_OFFICER: Final = "select is_active_officer(%s, %s)"
 _PROPOSAL_LOCK: Final = "select pg_advisory_xact_lock(hashtext('giving-policy-proposal:' || %s))"
 _SETTINGS_LOCK: Final = "select 1 from tenant_settings where tenant_id = %s for update"
@@ -118,6 +151,8 @@ class PolicyProposal:
     policy: ChurchPolicy
     base_hash: str
     status: str
+    mode: str = "two_officer"
+    effective_at: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -132,14 +167,48 @@ class ProcessorAdded:
 @dataclass(frozen=True, slots=True)
 class ProcessorConnected:
     """The outcome of ``activate_processor``: the account, what its key proved able to do,
-    and whether it is now the church's active account."""
+    and what happened (``state``): ``active`` (in use now: the church's first account, or a
+    new key for the account it already uses), ``proposed`` (a different account: it waits
+    for the change rules, ``ChurchChange``), or ``unusable`` (the key can do more than take
+    gifts, or is of the wrong mode)."""
 
     account_id: ProviderAccountId
     capabilities: Capabilities
+    state: str = "active"
 
     @property
     def active(self) -> bool:
-        return self.capabilities.is_usable()
+        return self.state == "active"
+
+
+@dataclass(frozen=True, slots=True)
+class ChurchChange:
+    """A change to where the church's money goes (``processor_account``) or to its contact
+    address (``contact_email``), as migration 0009's ``church_changes`` holds it.
+
+    ``mode``: ``first`` (the church's first account ever) and ``same_account`` (a new key for
+    the account it uses) take effect at once; ``two_officer`` waits for an eligible second
+    officer (then, for an account, 72 hours more); ``wait`` (no eligible second officer)
+    takes effect 7 days after it was proposed. ``status``: ``pending``, ``approved``,
+    ``cancelled``, ``applied`` or ``lapsed`` (not approved within 7 days)."""
+
+    id: UUID
+    seq: int
+    kind: str
+    mode: str
+    proposed_by: UserId | None
+    proposed_at: datetime
+    account_id: ProviderAccountId | None
+    status: str
+    approved_by: UserId | None
+    effective_at: datetime | None
+    expires_at: datetime
+    contact_email: str | None
+    account_ref: str | None = None
+
+    @property
+    def open(self) -> bool:
+        return self.status in {"pending", "approved"}
 
 
 class ChurchAdmin:
@@ -198,6 +267,11 @@ class ChurchAdmin:
         if time_zone is not None and time_zone != before.time_zone:
             changed.append("time_zone")
         if profile is not None and profile != before.profile:
+            old_contact = before.profile.contact_email
+            if old_contact is not None and profile.contact_email != old_contact:
+                # Fix A item 2: once set, the contact address changes only through
+                # propose_contact (a second officer or the 7-day wait, the old address told).
+                raise PermissionDenied(CONTACT_NEEDS_CHANGE)
             changed.append("profile")
         if policy is not None:
             check_policy_change(before.policy, policy, by=actor, second=second)
@@ -256,7 +330,12 @@ class ChurchAdmin:
             raise InvalidInput("this change needs no second officer: make it directly")
         if self.pending_policy(conn, at=at) is not None:
             raise Conflict("another proposed change is waiting for a second officer")
-        expires = at + PROPOSAL_LIFETIME
+        # Hardening fix A item 2: with no officer eligible to approve (an officer of at least
+        # 7 days whom the proposer did not bring in within 30 days), the change waits 7
+        # days instead, every officer and the contact address told; any officer withdraws.
+        waits = not _has_eligible(conn, _user(actor), at)
+        mode = "wait" if waits else "two_officer"
+        expires = at + (WAIT_LIFETIME if waits else PROPOSAL_LIFETIME)
         changed: list[JsonValue] = list(policy_changes(before, policy))
         data = canonical_json(
             {
@@ -269,12 +348,18 @@ class ChurchAdmin:
         ((seq,),) = conn.execute(
             _PROPOSE,
             (_user(actor), actor.kind.value, actor.actor_id, Jsonb(policy.to_json()),
-             policy_hash(before), expires, data, at),
+             policy_hash(before), expires, data, at, mode),
         ).fetchall()  # fmt: skip
-        self._policy_alert(conn, AlertCode.POLICY_PROPOSED, int(seq), at)
+        if waits:
+            self._policy_alert(
+                conn, AlertCode.POLICY_WAITING, int(seq), at, RecipientKind.OFFICERS_AND_CONTACT
+            )
+        else:
+            self._policy_alert(conn, AlertCode.POLICY_PROPOSED, int(seq), at)
         return PolicyProposal(
-            int(seq), _user(actor), at, expires, policy, policy_hash(before), "pending"
-        )
+            int(seq), _user(actor), at, expires, policy, policy_hash(before), "pending", mode,
+            at + NO_SECOND_OFFICER_WAIT if waits else None,
+        )  # fmt: skip
 
     def policy_proposals(self, conn: Conn, *, at: datetime) -> list[PolicyProposal]:
         """Every proposal, oldest first, with its status now (a pending one whose time has
@@ -288,11 +373,12 @@ class ChurchAdmin:
                 policy=ChurchPolicy.from_json(policy),
                 base_hash=str(base_hash),
                 status="lapsed" if status == "pending" and at >= expires_at else str(status),
+                mode=str(mode),
+                effective_at=effective_at,
             )
-            for seq, by, proposed_at, expires_at, policy, base_hash, status in conn.execute(
-                _PROPOSAL_ROWS
-            )
-        ]
+            for (seq, by, proposed_at, expires_at, policy, base_hash, status, mode,
+                 effective_at) in conn.execute(_PROPOSAL_ROWS)
+        ]  # fmt: skip
 
     def pending_policy(self, conn: Conn, *, at: datetime) -> PolicyProposal | None:
         """The proposal waiting for a second officer now, if any."""
@@ -330,13 +416,36 @@ class ChurchAdmin:
             roles=frozenset({Role.OFFICER}),
         )
         check_policy_change(before, proposal.policy, by=proposer, second=approver)
-        settings = self._tenancy.update_settings(conn, at=at, policy=proposal.policy)
+        if proposal.mode != "two_officer":
+            raise Conflict("this change waits its 7 days: it is not approved")
+        if not _eligible(conn, _user(approver), proposal.proposed_by, at):
+            raise PermissionDenied(NOT_ELIGIBLE)
         changed: list[JsonValue] = list(policy_changes(before, proposal.policy))
         self._record(conn, approver, "settings.update", "settings", tenant_id, at, changed=changed)
+        # Migration 0009: policy_decide applies the policy itself (R2 F2), and checks again
+        # that the approver is an eligible second officer (fix A item 2).
         conn.execute(_DECIDE, (seq, _user(approver), approver.kind.value, approver.actor_id,
                                "approved", at))  # fmt: skip
         self._policy_alert(conn, AlertCode.POLICY_APPROVED, seq, at)
-        return settings
+        return self._tenancy.get_settings(conn)
+
+    def apply_waiting_policies(self, conn: Conn, *, at: datetime) -> list[int]:
+        """The change-applying job: every privacy change left to wait (no eligible second
+        officer) whose 7 days have passed takes effect (``policy_apply``, which writes
+        ``policy.applied``); the officers are told (``POLICY_CHANGED``). A proposal whose
+        proposer is no longer an officer is left to lapse. Returns the applied numbers."""
+        applied: list[int] = []
+        for proposal in self.policy_proposals(conn, at=at):
+            if not (proposal.status == "pending" and proposal.mode == "wait"):
+                continue
+            if proposal.effective_at is None or proposal.effective_at > at:
+                continue
+            if not _active_officer(conn, proposal.proposed_by, at):
+                continue
+            conn.execute(_APPLY_POLICY, (proposal.seq, at))
+            self._policy_alert(conn, AlertCode.POLICY_CHANGED, proposal.seq, at)
+            applied.append(proposal.seq)
+        return applied
 
     def withdraw_policy(self, conn: Conn, actor: Principal, seq: int, *, at: datetime) -> None:
         """Any officer (with a fresh code) withdraws a pending proposal; recorded."""
@@ -354,20 +463,169 @@ class ChurchAdmin:
                 return proposal
         raise NotFound("no such proposal")
 
-    def _policy_alert(self, conn: Conn, code: AlertCode, seq: int, at: datetime) -> None:
+    def _policy_alert(
+        self,
+        conn: Conn,
+        code: AlertCode,
+        seq: int,
+        at: datetime,
+        to: RecipientKind = RecipientKind.OFFICERS,
+    ) -> None:
+        self._alert(conn, code, f"policy-proposal-{seq}", at, to)
+
+    def _alert(
+        self,
+        conn: Conn,
+        code: AlertCode,
+        subject_id: str,
+        at: datetime,
+        to: RecipientKind = RecipientKind.OFFICERS_AND_CONTACT,
+    ) -> None:
         zone = self._tenancy.get_settings(conn).time_zone
         self._enqueue_email(
             conn,
             kind=TemplateKind.OFFICER_ALERT,
-            recipient=Recipient(RecipientKind.OFFICERS),
+            recipient=Recipient(to),
             params={
                 "alert": code.value,
-                "subject_id": f"policy-proposal-{seq}",
+                "subject_id": subject_id,
                 "day": local_date(at, zone).isoformat(),
             },
             vault=self._vault,
             at=at,
         )
+
+    # --- Changes to where the money goes and to the contact address (fix A) --------------
+
+    def changes(self, conn: Conn, *, at: datetime) -> list[ChurchChange]:
+        """Every change of the church, oldest first, with its status now (a change still
+        waiting for its second officer past its time shows as ``lapsed``)."""
+        return [
+            ChurchChange(
+                id=UUID(str(cid)),
+                seq=int(seq),
+                kind=str(kind),
+                mode=str(mode),
+                proposed_by=None if by is None else UserId(by),
+                proposed_at=proposed_at,
+                account_id=None if account is None else ProviderAccountId(account),
+                status=str(status),
+                approved_by=None if approved is None else UserId(approved),
+                effective_at=effective_at,
+                expires_at=expires_at,
+                contact_email=contact,
+                account_ref=ref,
+            )
+            for (cid, seq, kind, mode, by, proposed_at, account, status, approved,
+                 effective_at, expires_at, contact, ref) in conn.execute(_CHANGE_ROWS, (at,))
+        ]  # fmt: skip
+
+    def open_changes(self, conn: Conn, *, at: datetime) -> list[ChurchChange]:
+        return [c for c in self.changes(conn, at=at) if c.open]
+
+    def propose_contact(
+        self, conn: Conn, actor: Principal, contact_email: str, *, at: datetime
+    ) -> ChurchChange:
+        """A new contact address for a church that has one (fix A item 2): proposed, and
+        every officer **and the current (old) address** told at once
+        (``CONTACT_CHANGE_PROPOSED``). It takes effect when an eligible second officer
+        approves it, or, with none, 7 days later; any officer may cancel it meanwhile.
+        ``contact_email`` is checked as the profile checks it."""
+        self._allow(conn, actor, Action.MANAGE_SETTINGS, ResourceKind.SETTINGS)
+        checked = ChurchProfile(contact_email=contact_email).contact_email
+        change_id = self._propose(conn, actor, "contact_email", None, checked, at)
+        self._alert(conn, AlertCode.CONTACT_CHANGE_PROPOSED, str(change_id), at)
+        return self._change(conn, change_id, at)
+
+    def approve_change(
+        self, conn: Conn, approver: Principal, change_id: UUID, *, at: datetime
+    ) -> ChurchChange:
+        """An eligible second officer, with a fresh code, approves a change (the database
+        checks eligibility again). A processor account then waits 72 hours
+        (``ACCOUNT_CHANGE_APPROVED``); a contact address changes at once
+        (``CONTACT_CHANGED``). Refused: the proposer, or an officer who is not eligible
+        (``PermissionDenied``); a change no longer open (``Conflict``)."""
+        change = self._change(conn, change_id, at)
+        action = (
+            Action.MANAGE_PROCESSOR
+            if change.kind == "processor_account"
+            else Action.MANAGE_SETTINGS
+        )
+        kind = (
+            ResourceKind.PROCESSOR_ACCOUNT
+            if change.kind == "processor_account"
+            else ResourceKind.SETTINGS
+        )
+        self._allow(conn, approver, action, kind)
+        if change.status != "pending" or change.mode != "two_officer":
+            raise Conflict(f"this change is {change.status}, decided by {change.mode}")
+        if _user(approver) == change.proposed_by:
+            raise PermissionDenied(PROPOSER_CANNOT_APPROVE)
+        if not _eligible(conn, _user(approver), change.proposed_by, at):
+            raise PermissionDenied(NOT_ELIGIBLE)
+        self._decide_change(conn, approver, change_id, "approved", at)
+        if change.kind == "processor_account":
+            self._alert(conn, AlertCode.ACCOUNT_CHANGE_APPROVED, str(change_id), at)
+        else:
+            conn.execute(_CHANGE_APPLY, (change_id, at))
+            self._alert(conn, AlertCode.CONTACT_CHANGED, str(change_id), at)
+        return self._change(conn, change_id, at)
+
+    def cancel_change(
+        self, conn: Conn, actor: Principal, change_id: UUID, *, at: datetime
+    ) -> ChurchChange:
+        """Any officer, with a fresh code, cancels an open change before it takes effect;
+        every officer and the contact address are told (``CHANGE_CANCELLED``)."""
+        self._allow(conn, actor, Action.MANAGE_SETTINGS, ResourceKind.SETTINGS)
+        change = self._change(conn, change_id, at)
+        if not change.open:
+            raise Conflict(f"this change is {change.status}")
+        self._decide_change(conn, actor, change_id, "cancelled", at)
+        self._alert(conn, AlertCode.CHANGE_CANCELLED, str(change_id), at)
+        return self._change(conn, change_id, at)
+
+    def _change(self, conn: Conn, change_id: UUID, at: datetime) -> ChurchChange:
+        for change in self.changes(conn, at=at):
+            if change.id == change_id:
+                return change
+        raise NotFound("no such change")
+
+    def _decide_change(
+        self, conn: Conn, actor: Principal, change_id: UUID, status: str, at: datetime
+    ) -> None:
+        try:
+            with conn.transaction():
+                conn.execute(
+                    _CHANGE_DECIDE,
+                    (change_id, status, _user(actor), actor.kind.value, actor.actor_id, at),
+                )
+        except pg.InsufficientPrivilege as exc:
+            raise PermissionDenied(NOT_ELIGIBLE) from exc
+        except pg.RaiseException as exc:
+            raise Conflict("this change is no longer open") from exc
+
+    def _propose(
+        self,
+        conn: Conn,
+        actor: Principal,
+        kind: str,
+        account_id: ProviderAccountId | None,
+        contact_email: str | None,
+        at: datetime,
+    ) -> UUID:
+        """Propose a change decided by a second officer, or, with no eligible one, by the
+        7-day wait. ``Conflict`` while another change of the same kind is open."""
+        mode = "two_officer" if _has_eligible(conn, _user(actor), at) else "wait"
+        try:
+            with conn.transaction():
+                ((change_id,),) = conn.execute(
+                    _CHANGE_PROPOSE,
+                    (kind, mode, _user(actor), actor.kind.value, actor.actor_id, account_id,
+                     contact_email, at),
+                ).fetchall()  # fmt: skip
+        except pg.UniqueViolation as exc:
+            raise Conflict("another change of this kind is waiting") from exc
+        return UUID(str(change_id))
 
     def set_church_switches(
         self,
@@ -490,8 +748,8 @@ class ChurchAdmin:
         probed = self._accounts.probe(pool, tenant_id, account_id)
         with tenant_tx(pool, tenant_id) as conn:
             self._allow(conn, actor, Action.MANAGE_PROCESSOR, ResourceKind.PROCESSOR_ACCOUNT)
-            capabilities = self._accounts.activate_probed(conn, probed, at=at)
-            outcome = ProcessorConnected(account_id, capabilities)
+            capabilities = self._accounts.activate_probed(conn, probed, at=at, by=actor)
+            outcome = self._after_probe(conn, actor, account_id, capabilities, at)
             self._record(
                 conn,
                 actor,
@@ -500,9 +758,37 @@ class ChurchAdmin:
                 account_id,
                 at,
                 provider_account_id=str(account_id),
-                usable=outcome.active,
+                usable=outcome.state != "unusable",
             )
         return outcome
+
+    def _after_probe(
+        self,
+        conn: Conn,
+        actor: Principal,
+        account_id: ProviderAccountId,
+        capabilities: Capabilities,
+        at: datetime,
+    ) -> ProcessorConnected:
+        """Hardening fix A item 1. The providers package made the account active only if it
+        may be at once (the church's first account, told to every officer and the contact
+        address; or a new key for the same processor account, an ordinary change). A
+        different usable account is **proposed**: every officer and the contact address are
+        told now that the account receiving the gifts is about to change; the old account
+        keeps receiving until the change takes effect (``tenancy.changes``)."""
+        ((status, live),) = conn.execute(_ACCOUNT_STATUS, (account_id,)).fetchall()
+        if status == "active":
+            ((mode,),) = conn.execute(_LAST_CHANGE_MODE, (account_id,)).fetchall()
+            code = (
+                AlertCode.ACCOUNT_CONNECTED if mode == "first" else AlertCode.ACCOUNT_KEY_REPLACED
+            )
+            self._alert(conn, code, str(account_id), at)
+            return ProcessorConnected(account_id, capabilities, "active")
+        if not (capabilities.is_usable() and capabilities.livemode == bool(live)):
+            return ProcessorConnected(account_id, capabilities, "unusable")
+        change_id = self._propose(conn, actor, "processor_account", account_id, None, at)
+        self._alert(conn, AlertCode.ACCOUNT_CHANGE_PROPOSED, str(change_id), at)
+        return ProcessorConnected(account_id, capabilities, "proposed")
 
     # --- Helpers -------------------------------------------------------------------------
 
@@ -565,6 +851,19 @@ def _user(principal: Principal) -> UserId:
 def _active_officer(conn: Conn, user_id: UserId, at: datetime) -> bool:
     ((active,),) = conn.execute(_ACTIVE_OFFICER, (user_id, at)).fetchall()
     return bool(active)
+
+
+def _has_eligible(conn: Conn, proposer: UserId, at: datetime) -> bool:
+    """Whether another officer of the church may be the second person on ``proposer``'s
+    change (migration 0009's ``officer_eligible``: an officer for at least 7 days, not
+    brought in by the proposer within 30 days)."""
+    ((found,),) = conn.execute(_HAS_ELIGIBLE, (proposer, at)).fetchall()
+    return bool(found)
+
+
+def _eligible(conn: Conn, candidate: UserId, proposer: UserId | None, at: datetime) -> bool:
+    ((ok,),) = conn.execute(_ELIGIBLE, (candidate, proposer, at)).fetchall()
+    return bool(ok)
 
 
 def _json(value: object) -> JsonValue:

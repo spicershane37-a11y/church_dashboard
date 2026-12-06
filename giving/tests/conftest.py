@@ -139,6 +139,37 @@ def empty_database(admin_url: str, role_passwords: tuple[str, str]) -> Iterator[
             drop_database(admin, name)
 
 
+FAKE_CLOCK_ALLOWANCE = "100 years"
+"""Migration 0009 refuses an audit entry dated more than ``audit_future_allowance()`` (5
+minutes) after the database's own clock. The tests' clocks are fake and run years ahead of
+it, so a test database widens the allowance (as its owner may: the function is the
+setting). ``strict_audit_clock`` puts the real one back for the tests of that rule."""
+
+
+def relax_audit_clock(admin_url: str) -> None:
+    """Widen the future allowance of one migrated test database (see above)."""
+    with admin_connect(admin_url) as admin:
+        set_audit_allowance(admin, FAKE_CLOCK_ALLOWANCE)
+
+
+def set_audit_allowance(conn: Conn, allowance: str) -> None:
+    conn.execute(
+        "create or replace function audit_future_allowance() returns interval"
+        f" language sql immutable parallel safe as $$ select interval '{allowance}' $$"
+    )
+
+
+@pytest.fixture
+def strict_audit_clock(test_db: TestDatabase) -> Iterator[None]:
+    """The production allowance (5 minutes) for one test, then the tests' own again."""
+    with admin_connect(test_db.admin_url) as admin:
+        set_audit_allowance(admin, "5 minutes")
+    try:
+        yield
+    finally:
+        relax_audit_clock(test_db.admin_url)
+
+
 @pytest.fixture(scope="session")
 def test_db(admin_url: str, role_passwords: tuple[str, str]) -> Iterator[TestDatabase]:
     """The session's database, with every migration applied."""
@@ -150,6 +181,7 @@ def test_db(admin_url: str, role_passwords: tuple[str, str]) -> Iterator[TestDat
         harden_database(admin)
     try:
         migrate(db.owner_url, FakeClock(EPOCH))
+        relax_audit_clock(db.admin_url)
         yield db
     finally:
         with admin_connect(admin_url) as admin:

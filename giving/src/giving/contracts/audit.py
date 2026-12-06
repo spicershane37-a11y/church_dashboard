@@ -249,6 +249,15 @@ AUDIT_ACTIONS: Final[Mapping[str, AuditActionSpec]] = {
     "policy.proposed": _spec("tenancy", "policy", "base_hash", "expires_at", "changed"),
     "policy.approved": _spec("tenancy", "proposal_seq"),
     "policy.withdrawn": _spec("tenancy", "proposal_seq"),
+    # Hardening fix A (migration 0009), written by the database functions themselves: a
+    # privacy change left to wait taking effect; a change to where the money goes or to the
+    # contact address, proposed, approved, cancelled (``reason`` when the program dropped
+    # it) and taking effect.
+    "policy.applied": _spec("db", "proposal_seq"),
+    "change.proposed": _spec("db", "change_id", "kind", "mode"),
+    "change.approved": _spec("db", "change_id", "kind"),
+    "change.cancelled": _spec("db", "change_id", "kind", "reason"),
+    "change.applied": _spec("db", "change_id", "kind", "mode"),
     # Written by ``tenancy`` for an officer, and by ``ops`` for the operator's command.
     "switch.church": _spec("tenancy", "giving_enabled", "recurring_paused", "mail_paused"),
     "church.status": _spec("tenancy", "from_status", "to_status"),

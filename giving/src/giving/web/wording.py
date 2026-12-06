@@ -79,6 +79,69 @@ PROPOSAL_REFUSED: Final = (
 OWN_PROPOSAL: Final = (
     "You proposed this change, so a different officer must approve it. Nothing changed."
 )
+PROPOSED_WAITS: Final = (
+    "This change needs a second officer, but the church has no other officer who can approve"
+    " it (an officer for at least 7 days, not brought in by you within 30 days). So it waits"
+    " 7 days: every officer and the church's contact address have been emailed, and any"
+    " officer can withdraw it on this page before then. Nothing has changed yet."
+)
+NOT_ELIGIBLE: Final = (
+    "You cannot approve this change: the second officer must have been an officer for at"
+    " least 7 days, and must not have been brought in by the officer who proposed it within"
+    " 30 days. Nothing changed."
+)
+# Hardening fix A: changes to where the money goes and to the contact address.
+ACCOUNT_CHANGE_TITLE: Final = "The account that receives your church's gifts is about to change"
+CONTACT_CHANGE_TITLE: Final = "The church's contact address is about to change"
+ACCOUNT_CHANGE_WHAT: Final = (
+    "An officer asked to send the church's gifts to payment account {account}. Until the"
+    " change takes effect, gifts still go to the account you have now. When it takes effect,"
+    " repeating gifts saved with the old account are paused and their givers asked to set"
+    " them up again."
+)
+CONTACT_CHANGE_WHAT: Final = "An officer asked to change the church's contact address to {address}."
+CHANGE_APPROVED_WHEN: Final = (
+    "A second officer approved it. It takes effect on {day}. Any officer can cancel it before then."
+)
+CHANGE_WAITS_WHEN: Final = (
+    "The church has no other officer who can approve it, so it waits 7 days and takes effect"
+    " on {day}. Every officer and the church's contact address were told. Any officer can"
+    " cancel it before then."
+)
+CHANGE_YOURS_WHEN: Final = (
+    "You proposed it, so a different officer must approve it by {day}, or it lapses."
+)
+CHANGE_NEEDS_SECOND_WHEN: Final = (
+    "A different officer from the one who proposed it must approve it by {day}, or it lapses."
+)
+ACCOUNT_PROPOSED: Final = (
+    "That key is for a different payment account from the one the church uses, so it was not"
+    " used yet. The change is proposed, and every officer and the church's contact address"
+    ' were emailed. See "Changes waiting" at the top of this page.'
+)
+CHANGE_WAITING: Final = (
+    "Another change of this kind is already waiting. Cancel it, or let it finish, first."
+)
+CHANGE_APPROVED: Final = "Approved. Every officer and the church's contact address were emailed."
+CHANGE_CANCELLED: Final = "The change was cancelled. Nothing changed."
+CHANGE_REFUSED: Final = (
+    "That change can no longer be approved or cancelled: it lapsed, took effect or was"
+    " already settled. Nothing changed."
+)
+CONTACT_PROPOSED: Final = (
+    "The other details were saved. A new contact address needs a second officer, or a 7-day"
+    " wait if the church has no other officer who can approve it. It is proposed, and every"
+    " officer and the current contact address were emailed."
+)
+INVITE_CANCEL_TITLE: Final = "Cancel the new officer"
+INVITE_CANCEL: Final = (
+    "The person who runs the giving service is adding an officer to your church, because it"
+    " has no active officer. If you did not ask for this, press the button to cancel it."
+)
+INVITE_CANCELLED: Final = "The new officer was cancelled. Nothing else changed."
+INVITE_NOTHING: Final = (
+    "There is nothing to cancel: the officer was already cancelled or is in place."
+)
 FUND_STILL_GIVEN_TO: Final = "This fund still has repeating gifts, so it cannot be closed yet."
 POLICY_WORDS: Final[dict[str, str]] = {
     "small_group_threshold": "Hide any total from fewer than this many givers",

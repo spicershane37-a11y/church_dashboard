@@ -36,6 +36,7 @@ import json
 from datetime import datetime
 from typing import Final
 
+from giving.contracts.authz import Principal
 from giving.contracts.email import AlertCode, EnqueueEmail, Recipient, RecipientKind, TemplateKind
 from giving.contracts.provider import (
     AccountStatus,
@@ -194,10 +195,24 @@ class ProviderAccounts:
         capabilities, account_ref = _probe(bound)
         return ProbedAccount(tenant_id, account_id, capabilities, account_ref, _PROOF)
 
-    def activate_probed(self, conn: Conn, probed: ProbedAccount, *, at: datetime) -> Capabilities:
-        """Store what ``probe`` found and activate the account if it is usable (contract).
-        The row is locked and its status checked again: it may have changed while the probe
-        ran with no transaction open."""
+    def activate_probed(
+        self,
+        conn: Conn,
+        probed: ProbedAccount,
+        *,
+        at: datetime,
+        by: Principal | None = None,
+    ) -> Capabilities:
+        """Store what ``probe`` found and, if the key is usable, make the account active
+        **only where that may be done at once** (hardening fix A item 1): the church's first
+        account ever, or a new key for the processor account the church already uses (the
+        probe found the same account id). Any other usable account stays ``pending``: where
+        the money goes then changes only through ``tenancy.changes`` (a second officer and a
+        wait, every officer and the contact address told). The database refuses any other
+        way to make an account active (migration 0009). ``by`` is the officer who asked
+        (``None``: the program itself), named in the change's record. The row is locked and
+        its status checked again: it may have changed while the probe ran with no
+        transaction open."""
         if probed.proof is not _PROOF:
             raise InvalidInput("only a probe made by the providers package can activate")
         tenant_id = church_of(conn)
@@ -207,12 +222,15 @@ class ProviderAccounts:
         mode = self._require_status(conn, tenant_id, account_id, _PENDING, lock=True)
         self._store(conn, tenant_id, account_id, capabilities, probed.account_ref, at)
         if _usable(capabilities, mode):
-            conn.execute(
-                "update provider_accounts set status = %s, updated_at = %s"
-                " where tenant_id = %s and status = %s and id <> %s",
-                (_DISABLED, at, tenant_id, _ACTIVE, account_id),
-            )
-            self._set_status(conn, tenant_id, account_id, _ACTIVE, at)
+            at_once = immediate_mode(conn, account_id)
+            if at_once is not None:
+                user = None if by is None else by.user_id
+                kind = "system" if by is None else by.kind.value
+                actor = "giving" if by is None else by.actor_id
+                ((change_id,),) = conn.execute(
+                    _PROPOSE, ("processor_account", at_once, user, kind, actor, account_id, at)
+                ).fetchall()
+                conn.execute(_APPLY, (change_id, at))
         return capabilities
 
     def reprobe(
@@ -341,6 +359,27 @@ def _stop_and_alert(
         vault=vault,
         at=at,
     )
+
+
+_PROPOSE: Final = "select church_change_propose(%s, %s, %s, %s, %s, %s, null, %s)"
+_APPLY: Final = "select church_change_apply(%s, %s)"
+_IMMEDIATE: Final = (
+    "select case"
+    " when not exists (select 1 from provider_accounts where activated_at is not null)"
+    "   then 'first'"
+    " when a.account_ref is not null and a.account_ref = church_current_account_ref()"
+    "   then 'same_account' end"
+    " from provider_accounts a where a.id = %s"
+)
+
+
+def immediate_mode(conn: Conn, account_id: ProviderAccountId) -> str | None:
+    """How a pending account may become active at once, if it may (migration 0009):
+    ``first`` when the church has never had an active account, ``same_account`` when the
+    probe found the processor account the church already uses; otherwise ``None`` (the
+    change rules apply). The database checks the same again."""
+    row = conn.execute(_IMMEDIATE, (account_id,)).fetchone()
+    return None if row is None or row[0] is None else str(row[0])
 
 
 def _probe(bound: BoundProvider) -> tuple[Capabilities, str | None]:

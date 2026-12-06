@@ -42,7 +42,6 @@ from enum import StrEnum
 from functools import partial
 from typing import TYPE_CHECKING, Final
 
-from psycopg import Error as DatabaseError
 from psycopg import errors as pg_errors
 
 from giving.contracts.email import AlertCode, TemplateKind
@@ -71,7 +70,7 @@ from giving.contracts.scheduler import (
 )
 from giving.contracts.stuck import StuckKind
 from giving.core.clock import local_date
-from giving.core.errors import GivingError, InvalidInput, SwitchedOff
+from giving.core.errors import InvalidInput, SwitchedOff
 from giving.db.tx import tenant_tx
 from giving.scheduler import repository as repo
 from giving.scheduler.calendar import due_dates, next_due_date
@@ -296,7 +295,12 @@ class _Run:
             return _Stop.SWITCH
         except _RunClosedError:
             return _Stop.CLOSED
-        except (GivingError, DatabaseError) as exc:  # R2: one stuck item never blocks the rest
+        except Exception as exc:  # noqa: BLE001 - R2: any error of one item, never the rest
+            # Hardening fix A item 8 (R2 F5): not only GivingError and database errors. No
+            # double charge can come of it: the item's attempt row was committed before the
+            # processor was asked (R5) and is settled by the resolver with the same key; the
+            # run never retries an item it set down, and a later run finds the gift's open
+            # attempt and starts no other.
             self.item_errors += 1
             self._stuck(key, exc)
             return None

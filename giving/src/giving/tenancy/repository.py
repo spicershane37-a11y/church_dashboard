@@ -131,6 +131,18 @@ def update_settings(conn: Conn, values: Mapping[str, object], at: datetime) -> R
     unknown = set(values) - UPDATABLE_SETTINGS
     if unknown:
         raise ValueError(sorted(unknown))
+    columns = dict(values)
+    policy = columns.pop("policy", None)
+    with conn.transaction():
+        if policy is not None:
+            # Migration 0009 (hardening fix A, review R2 F2): the program's login cannot write
+            # the policy column; policy_set does, and refuses a change that needs a second
+            # officer (that goes through policy_propose / policy_decide).
+            conn.execute("select policy_set(%s, %s)", (_adapt(policy), at))
+        return _update_columns(conn, columns, at)
+
+
+def _update_columns(conn: Conn, values: Mapping[str, object], at: datetime) -> Row | None:
     names = sorted(values)
     assignments = sql.SQL(", ").join(
         sql.SQL("{} = %s").format(sql.Identifier(name)) for name in [*names, "updated_at"]
@@ -139,8 +151,7 @@ def update_settings(conn: Conn, values: Mapping[str, object], at: datetime) -> R
         assignments, _SETTINGS_LIST
     )
     params = [_adapt(values[name]) for name in names]
-    with conn.transaction():
-        return conn.execute(query, (*params, at)).fetchone()
+    return conn.execute(query, (*params, at)).fetchone()
 
 
 def create_tenant(

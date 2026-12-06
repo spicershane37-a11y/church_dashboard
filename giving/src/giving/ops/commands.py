@@ -35,7 +35,7 @@ from psycopg.conninfo import make_conninfo
 from giving.audit.verify import Verification, verify_chain
 from giving.contracts.audit import JsonValue, SubjectRef
 from giving.contracts.authz import Role
-from giving.core.errors import ConfigError, NotFound
+from giving.core.errors import ConfigError, NotFound, PermissionDenied
 from giving.db import service_tx, tenant_tx
 from giving.db.bootstrap import (
     APP_ROLE,
@@ -134,8 +134,17 @@ def create_church(s: Services, *, slug: str, display_name: str, time_zone: str) 
 
 
 def invite_officer(s: Services, tenant_id: TenantId, *, name: str, email: str) -> UserId:
+    """Only for a church with **no active officer** (hardening fix A item 3; R2 F1, R3
+    F3): officers invite officers themselves, from the people page. A new church's first
+    officer takes effect at once. For a church that has had officers (recovery: the last one
+    left or was disabled), the grant takes effect 72 hours later and the church's contact
+    address is told at once, with a link that cancels it (``Roles.grant_role``,
+    ``AlertCode.OFFICER_ADDED_BY_OPERATOR``); the database refuses anything sooner, and
+    refuses the operator for a church that has an active officer."""
     at = s.clock.now()
     with tenant_tx(s.pool, tenant_id) as conn:
+        if s.roles.active_officer_count(conn, at=at):
+            raise PermissionDenied("the church has an officer: officers invite officers")
         user_id = s.auth.invite_user(conn, name=name, email=email, vault=s.vault, at=at)
         s.roles.grant_role(conn, user_id, Role.OFFICER, by=operator(tenant_id), at=at)
         _record(s, conn, tenant_id, "invite_officer", ["users", "user_roles"])
@@ -170,10 +179,22 @@ def rewrap_keys(s: Services, tenant_id: TenantId) -> int:
 
 
 def verify_audit(s: Services, tenant_id: TenantId) -> Verification:
+    """The operator reads the church's whole record: that is itself written to it first
+    (``operator.access``, fix A item 3), in its own committed transaction."""
+    with tenant_tx(s.pool, tenant_id) as conn:
+        _record(s, conn, tenant_id, "verify_audit", ["audit_log"])
     with tenant_tx(s.pool, tenant_id) as conn:
         return verify_chain(conn, tenant_id=tenant_id)
+
+
+def record_checks(s: Services, tenant_id: TenantId) -> None:
+    """``checks`` reads the church's books and set-aside items: written to its record
+    first (fix A item 3)."""
+    with tenant_tx(s.pool, tenant_id) as conn:
+        _record(s, conn, tenant_id, "checks", ["gifts", "payouts", "stuck_items"])
 
 
 def reset_authenticator(s: Services, tenant_id: TenantId, user_id: UserId) -> None:
     with tenant_tx(s.pool, tenant_id) as conn:
         s.auth.reset_authenticator(conn, user_id, by=operator(tenant_id), at=s.clock.now())
+        _record(s, conn, tenant_id, "reset_authenticator", ["users", "sessions"])

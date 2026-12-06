@@ -20,7 +20,7 @@ EXPECTED: dict[str, tuple[set[str], str | set[str]]] = {
         {
             "time_zone",
             "profile",
-            "policy",
+            # "policy": revoked by migration 0009 (fix A; R2 F2), written by policy_set/decide
             "features",
             "fee_rates",
             "limits",
@@ -110,12 +110,15 @@ EXPECTED: dict[str, tuple[set[str], str | set[str]]] = {
     # migration 0007
     "totals_payouts": ({S, INS}, set()),
     "policy_proposals": ({S}, set()),  # written only by policy_propose/policy_decide (C4)
+    # migration 0009 (hardening fix A)
+    "audit_macs": ({S, INS}, set()),
+    "church_changes": ({S}, set()),  # written only by the church_change_* functions
 }
 
 APPEND_ONLY = {
     "gift_events", "adjustments", "audit_log", "month_signoffs", "authorizations",
     "rate_check_payments", "totals_snapshots", "totals_snapshot_cells", "payout_pulls",
-    "deposit_splits", "totals_payouts",
+    "deposit_splits", "totals_payouts", "audit_macs",
 }  # fmt: skip
 
 
@@ -206,6 +209,9 @@ SECURITY_DEFINER = {
     "append_audit", "role_grant", "role_remove", "add_first_church_keys",
     # migration 0007 (fix-round-2 C4)
     "policy_propose", "policy_decide",
+    # migration 0009 (hardening fix A)
+    "policy_set", "policy_apply", "church_change_propose", "church_change_decide",
+    "church_change_drop", "church_change_apply",
 }  # fmt: skip
 
 

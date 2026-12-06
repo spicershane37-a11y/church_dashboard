@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""DEFECT (R2 finding F5; DECISIONS-AFTER-REVIEW R2). Named ``defect_*`` so it is not
-collected: it FAILS on the real code.
+"""R2 finding F5 (DECISIONS-AFTER-REVIEW R2), fixed by hardening fix A item 8. Was
+``defect_one_bug_blocks_the_day.py``. R2's finding:
 
 R2: "One stuck item never blocks the ones behind it. Every sweep ... isolates each item's
 failure, records it, alerts under R1, and continues. An item that stays stuck is set aside
@@ -12,7 +12,8 @@ schedule after it is never charged and, beyond ``MAX_DAYS_LATE``, skipped; the b
 never counted in ``stuck_items`` nor set aside. (``test_an_unexpected_error_marks_the_run_
 failed_and_is_raised`` documents the behaviour for a transient error only.)
 
-Run with: pytest tests/hardening_r2/defect_one_bug_blocks_the_day.py
+Now any exception from one schedule is recorded for it, the others go on, and it is set
+aside after its tries.
 """
 
 from __future__ import annotations

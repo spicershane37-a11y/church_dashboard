@@ -63,6 +63,9 @@ class TemplateKind(StrEnum):
     GIFT_SKIPPED = "gift_skipped"  # to the giver: a recurring gift was skipped (decision 3, 35)
     STATEMENT_RESEND = "statement_resend"  # the steward re-sends a statement (contract-gaps 77)
     AUDIT_DIGEST = "audit_digest"  # weekly, to every officer: the chain head (decision 17)
+    # Added in hardening fix A (item 1).
+    SCHEDULE_PAUSED = "schedule_paused"  # to the giver: the church changed the account that
+    #                                      receives gifts, so the repeating gift is paused
 
 
 class OutboxStatus(StrEnum):
@@ -117,6 +120,9 @@ class RecipientKind(StrEnum):
     OFFICERS = "officers"  # every active user holding the officer role, one email each; if
     #                        the church has none, its profile's contact address instead, and
     #                        that is recorded (decision 27). An alert is never dropped.
+    OFFICERS_AND_CONTACT = "officers_and_contact"  # every active officer **and** the
+    #                        church's contact address (outside the officers), for changes
+    #                        one person must not make quietly (hardening fix A)
 
 
 @dataclass(frozen=True, slots=True)
@@ -168,6 +174,18 @@ class AlertCode(StrEnum):
     LATE_MONEY_RECORDED = "late_money_recorded"  # a gift never confirmed was paid after all
     # Added in fix round 3 (item 1).
     MONEY_HELD = "money_held"  # money for a gift still open arrived: the gift is stopped
+    # Added in hardening fix A (sent to every officer and the church's contact address).
+    ACCOUNT_CONNECTED = "account_connected"  # the church's first processor account is in use
+    ACCOUNT_KEY_REPLACED = "account_key_replaced"  # a new key for the same processor account
+    ACCOUNT_CHANGE_PROPOSED = "account_change_proposed"  # where gifts go is about to change
+    ACCOUNT_CHANGE_APPROVED = "account_change_approved"  # a second officer agreed; 72 h left
+    ACCOUNT_CHANGED = "account_changed"  # the new account now receives the church's gifts
+    CHANGE_CANCELLED = "change_cancelled"  # a proposed change was cancelled or dropped
+    OFFICER_GRANTED = "officer_granted"  # someone is being made an officer (24 h, cancellable)
+    OFFICER_ADDED_BY_OPERATOR = "officer_added_by_operator"  # recovery: 72 h, cancel link
+    CONTACT_CHANGE_PROPOSED = "contact_change_proposed"  # the contact address may change
+    CONTACT_CHANGED = "contact_changed"  # the contact address changed
+    POLICY_WAITING = "policy_waiting"  # a privacy change with no second officer: 7 days
 
 
 class AlertState(StrEnum):
@@ -210,6 +228,7 @@ TEMPLATE_PARAMS: Final[Mapping[TemplateKind, frozenset[str]]] = {
     TemplateKind.GIFT_SKIPPED: frozenset({"schedule_id", "day"}),
     TemplateKind.STATEMENT_RESEND: frozenset({"statement_id", "audit_seq"}),
     TemplateKind.AUDIT_DIGEST: frozenset({"week", "head_seq", "head_hash"}),
+    TemplateKind.SCHEDULE_PAUSED: frozenset({"schedule_id", "day"}),
 }
 """The exact parameter keys of each kind. Parameters are **ids and codes** (``day`` and
 ``month`` as ``YYYY-MM-DD`` / ``YYYY-MM``); the template reads the current rows (amount,
@@ -236,6 +255,7 @@ DEDUPE_PARTS: Final[Mapping[TemplateKind, tuple[str, ...]]] = {
     TemplateKind.GIFT_SKIPPED: ("schedule_id", "day"),
     TemplateKind.STATEMENT_RESEND: ("statement_id", "audit_seq"),
     TemplateKind.AUDIT_DIGEST: ("week",),
+    TemplateKind.SCHEDULE_PAUSED: ("schedule_id", "day"),
 }
 """Which parameters, in order, make each kind's de-duplication key: one receipt per gift,
 one failure notice per attempt, one alert per (code, subject, day)."""
@@ -261,6 +281,17 @@ def dedupe_key_for(kind: TemplateKind, params: Mapping[str, object]) -> str:
     if not all(_DEDUPE_PART.match(part) for part in parts):
         raise InvalidInput("de-duplication parts are ids and codes")
     return ":".join([kind.value, *parts])
+
+
+def invite_cancel_mac(vault: KeyVault, tenant_id: TenantId, user_id: str) -> str:
+    """The proof in the link that cancels an officer the operator added to a church with no
+    active officer (hardening fix A item 3). The link goes only to the church's contact
+    address, in ``AlertCode.OFFICER_ADDED_BY_OPERATOR``; it names the church user and carries
+    this keyed MAC (the service key, so only the program can make one), so the address's
+    owner can cancel without signing in. It cancels only a grant that has not yet taken
+    effect, and does nothing else."""
+    message = f"giving-cancel-officer-invite-v1|{tenant_id}|{_canonical(user_id)}".encode()
+    return vault.service_mac(message).hex()
 
 
 def check_params(kind: TemplateKind, params: Mapping[str, object]) -> None:

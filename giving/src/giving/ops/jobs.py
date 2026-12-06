@@ -53,6 +53,7 @@ from giving.db.stuck import stuck_items
 from giving.notify.summary import iso_week, queue_monthly_summary, queue_weekly_digest
 from giving.ops import repository as repo
 from giving.scheduler.runner import Outcome
+from giving.tenancy.changes import ChangeApplier
 
 if TYPE_CHECKING:
     from giving.core.ids import TenantId
@@ -146,7 +147,11 @@ def daily_run(s: Services, tenant_id: TenantId, now: datetime) -> None:
 
 
 def resolve_unknown(s: Services, tenant_id: TenantId, now: datetime) -> None:
-    s.scheduler.resolve(tenant_id)
+    """The resolver isolates each attempt (R2); any that failed makes the step fail too, so
+    the run reports it (R1; hardening fix A item 8)."""
+    report = s.scheduler.resolve(tenant_id)
+    if report.errors:
+        raise StepFailed(f"resolver_items_failed_{report.errors}")
 
 
 def events_catch_up(s: Services, tenant_id: TenantId, now: datetime) -> None:
@@ -160,6 +165,16 @@ def held_payments(s: Services, tenant_id: TenantId, now: datetime) -> None:
     never charges."""
     del now  # the service reads its own clock
     s.webhooks.settle_held(tenant_id)
+
+
+def apply_changes(s: Services, tenant_id: TenantId, now: datetime) -> None:
+    """Hardening fix A: changes to where the money goes, to the contact address and to the
+    privacy policy take effect once their wait is over (``tenancy.changes``). A new account's
+    key is probed again first, with no transaction open (R5)."""
+    ChangeApplier(
+        pool=s.pool, admin=s.church_admin, accounts=s.accounts, tenancy=s.tenancy,
+        scheduler=s.scheduler, givers=s.givers, enqueue_email=s.outbox, vault=s.vault,
+    ).apply_due(tenant_id, at=now)  # fmt: skip
 
 
 def expire_abandoned(s: Services, tenant_id: TenantId, now: datetime) -> None:
@@ -292,6 +307,9 @@ JOBS: Final[tuple[Job, ...]] = (
         "close checkout pages that were never finished"),
     Job("held_payments", _HOUR, Churches.EVER_ACTIVE, held_payments,
         "ask again about held payments and retry their cancel (each once a day)"),
+    Job("apply_changes", _HOUR, Churches.ALL, apply_changes,
+        "make confirmed changes take effect once their wait is over (account, contact,"
+        " privacy)"),
     Job("daily_run", _HOUR, Churches.CHARGING, daily_run,
         "charge today's recurring gifts (church time; today only)"),
     Job("payouts", _DAY, Churches.EVER_ACTIVE, pull_payouts,

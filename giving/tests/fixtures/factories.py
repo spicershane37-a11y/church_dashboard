@@ -20,7 +20,7 @@ import hmac
 import itertools
 import json
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
 from giving.contracts.authz import ChurchPolicy
 from giving.contracts.ledger import idempotency_key_for
@@ -215,7 +215,7 @@ def account_for(conn: Conn, tenant_id: TenantId, clock: FakeClock) -> ProviderAc
     made = conn.execute(
         "insert into provider_accounts (tenant_id, processor, mode, key_sealed,"
         " webhook_secret_sealed, capabilities, capabilities_probed_at, status, created_at,"
-        " updated_at) values (%s, 'fake', 'test', %s, %s, %s, %s, 'active', %s, %s)"
+        " updated_at) values (%s, 'fake', 'test', %s, %s, %s, %s, 'pending', %s, %s)"
         " returning id",
         (
             tenant_id,
@@ -228,7 +228,19 @@ def account_for(conn: Conn, tenant_id: TenantId, clock: FakeClock) -> ProviderAc
         ),
     ).fetchone()
     assert made is not None
+    activate_first_account(conn, ProviderAccountId(made[0]), now)
     return ProviderAccountId(made[0])
+
+
+def activate_first_account(conn: Conn, account_id: ProviderAccountId, at: datetime) -> None:
+    """Make a pending, probed-safe account active the only way the program's login may
+    (migration 0009): a change of mode ``first`` (the church has never had an active
+    account), proposed and applied by the program itself."""
+    conn.execute(
+        "select church_change_apply(church_change_propose('processor_account', 'first', null,"
+        " 'system', 'tests', %s, null, %s), %s)",
+        (account_id, at, at),
+    )
 
 
 def insert_payment_method(
@@ -756,9 +768,18 @@ def populate_church(pool: Pool, clock: FakeClock) -> PopulatedChurch:
             " values (%s, %s, %s, 2026)",
             (tid, snapshot[0], payout_id),
         )
-        conn.execute(  # migration 0007: only through its function
-            "select policy_propose(%s, 'user', %s, '{}'::jsonb, %s, %s, '{}', %s)",
+        conn.execute(  # migration 0007: only through its function (0009: with its mode)
+            "select policy_propose(%s, 'user', %s, '{}'::jsonb, %s, %s, '{}', %s, 'two_officer')",
             (user_id, str(user_id), "0" * 64, now + timedelta(hours=72), now),
+        )
+        conn.execute(  # migration 0009: only through its function
+            "select church_change_propose('contact_email', 'two_officer', %s, 'user', %s,"
+            " null, 'office-new@example.test', %s)",
+            (user_id, str(user_id), now),
+        )
+        conn.execute(  # migration 0009
+            "insert into audit_macs (tenant_id, seq, key_version, mac) values (%s, 1, 1, %s)",
+            (tid, b"\x01" * 32),
         )
     return PopulatedChurch(
         church=church, giver_id=giver_id, fund_id=fund_id, gift_id=gift_id, user_id=user_id

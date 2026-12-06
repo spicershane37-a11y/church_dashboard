@@ -83,7 +83,11 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("slug")
     p.add_argument("--name", required=True, help="the church's display name")
     p.add_argument("--time-zone", required=True, help="an IANA zone, e.g. America/New_York")
-    p = sub.add_parser("invite-officer", help="invite a church's officer (first or another)")
+    p = sub.add_parser(
+        "invite-officer",
+        help="invite an officer to a church with no active officer (its first, or recovery:"
+        " waits 72 hours, the church's contact address told)",
+    )
     p.add_argument("slug")
     p.add_argument("--name", required=True)
     p.add_argument("--email", required=True)
@@ -187,7 +191,12 @@ def _create_church(s: Services, args: argparse.Namespace, out: TextIO) -> int:
 def _invite_officer(s: Services, args: argparse.Namespace, out: TextIO) -> int:
     tid = commands.church_by_slug(s, args.slug).id
     user_id = commands.invite_officer(s, tid, name=args.name, email=args.email)
-    _say(f"officer: {user_id}\nnext: they ask for a sign-in link on the church's page", file=out)
+    _say(
+        f"officer: {user_id}\nnext: they ask for a sign-in link on the church's page"
+        "\nif the church had officers before: the role takes effect in 72 hours, and the"
+        " church's contact address was told and can cancel it",
+        file=out,
+    )
     return EXIT_OK
 
 
@@ -303,6 +312,7 @@ def _checks(s: Services, args: argparse.Namespace, out: TextIO) -> int:
             if r is not None
         ]
     for record in churches:
+        commands.record_checks(s, record.id)
         report = s.reconciler.run_self_check(record.id)
         with tenant_tx(s.pool, record.id) as conn:
             aside = stuck_items.set_aside_items(conn)

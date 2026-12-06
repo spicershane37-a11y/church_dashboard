@@ -12,12 +12,13 @@ from psycopg import errors
 from giving.contracts.settings import ChurchProfile
 from giving.contracts.states import TENANT_TRANSITIONS, TenantStatus
 from giving.core.clock import FakeClock
-from giving.core.ids import TenantId
+from giving.core.ids import ProviderAccountId, TenantId
 from giving.db import service_tx, tenant_tx
 from giving.db.pool import Conn, Pool
 from tests.fixtures.factories import (
     CREATE_TENANT,
     SAFE_CAPABILITIES,
+    activate_first_account,
     create_tenant_args,
     fake_sealed,
     make_church,
@@ -27,23 +28,32 @@ from tests.fixtures.factories import (
 P0001 = errors.RaiseException
 
 
-def add_account(conn: Conn, tenant_id: TenantId, clock: FakeClock, status: str = "active") -> None:
+def add_account(
+    conn: Conn, tenant_id: TenantId, clock: FakeClock, status: str = "active"
+) -> ProviderAccountId:
+    """A probed-safe account; ``active`` the only way the program's login may make one
+    (migration 0009: the church's first account, through ``church_change_apply``)."""
     now = clock.now()
-    conn.execute(
+    row = conn.execute(
         "insert into provider_accounts (tenant_id, processor, mode, key_sealed,"
         " webhook_secret_sealed, capabilities, capabilities_probed_at, status, created_at,"
-        " updated_at) values (%s, 'fake', 'test', %s, %s, %s, %s, %s, %s, %s)",
+        " updated_at) values (%s, 'fake', 'test', %s, %s, %s, %s, 'pending', %s, %s)"
+        " returning id",
         (
             tenant_id,
             fake_sealed(),
             fake_sealed(),
             json.dumps(SAFE_CAPABILITIES.to_json()),
             now,
-            status,
             now,
             now,
         ),
-    )
+    ).fetchone()
+    assert row is not None
+    account_id = ProviderAccountId(row[0])
+    if status == "active":
+        activate_first_account(conn, account_id, now)
+    return account_id
 
 
 def status_of(pool: Pool, tenant_id: TenantId) -> str:
@@ -127,8 +137,11 @@ def test_a_church_becomes_active_only_with_a_safe_account(app_pool: Pool, clock:
         add_account(conn, tid, clock, status="pending")
     with pytest.raises(P0001, match="verified, safe"), tenant_tx(app_pool, tid) as conn:
         set_status(conn, tid, "active", clock)
+    with pytest.raises(errors.InsufficientPrivilege), tenant_tx(app_pool, tid) as conn:
+        conn.execute("update provider_accounts set status = 'active'")  # migration 0009
     with tenant_tx(app_pool, tid) as conn:
-        conn.execute("update provider_accounts set status = 'active'")
+        ((account,),) = conn.execute("select id from provider_accounts").fetchall()
+        activate_first_account(conn, account, clock.now())
         prepare_for_activation(conn, tid, clock)
         set_status(conn, tid, "active", clock)
     assert status_of(app_pool, tid) == "active"
@@ -141,10 +154,11 @@ def test_a_church_needs_a_complete_profile_to_become_active(
     tid = church.tenant_id
     with tenant_tx(app_pool, tid) as conn:
         add_account(conn, tid, clock)
-        conn.execute(
-            "update tenant_settings set profile = %s",
-            (json.dumps(ChurchProfile(legal_name="Test Church").to_json()),),
-        )
+        ((contact,),) = conn.execute(
+            "select profile ->> 'contact_email' from tenant_settings"
+        ).fetchall()
+        incomplete = ChurchProfile(legal_name="Test Church", contact_email=contact)
+        conn.execute("update tenant_settings set profile = %s", (json.dumps(incomplete.to_json()),))
     with pytest.raises(P0001, match="complete profile"), tenant_tx(app_pool, tid) as conn:
         set_status(conn, tid, "active", clock)
 
@@ -182,7 +196,9 @@ def test_the_database_church_status_machine_is_exactly_the_contract(owner_conn: 
     assert allowed == set(TENANT_TRANSITIONS)
 
 
-def test_an_active_church_keeps_an_active_account(app_pool: Pool, clock: FakeClock) -> None:
+def test_an_active_church_keeps_an_active_account(
+    app_pool: Pool, clock: FakeClock, owner_conn: Conn
+) -> None:
     church = make_church(app_pool, clock)
     tid = church.tenant_id
     with tenant_tx(app_pool, tid) as conn:
@@ -191,9 +207,16 @@ def test_an_active_church_keeps_an_active_account(app_pool: Pool, clock: FakeClo
         set_status(conn, tid, "active", clock)
     with pytest.raises(P0001, match="active processor account"), tenant_tx(app_pool, tid) as c:
         c.execute("update provider_accounts set status = 'disabled'")
-    with tenant_tx(app_pool, tid) as conn:  # replacing the account in one go is fine
-        conn.execute("update provider_accounts set status = 'disabled'")
-        add_account(conn, tid, clock)
+    with tenant_tx(app_pool, tid) as conn:
+        spare = add_account(conn, tid, clock, status="pending")
+    # Replacing the account in one go is fine. Since migration 0009 only church_change_apply
+    # (running as the owner) makes an account active, so the owner stands in for it here.
+    with owner_conn.transaction():
+        owner_conn.execute("select set_config('app.tenant_id', %s, true)", (str(tid),))
+        owner_conn.execute("update provider_accounts set status = 'disabled' where id <> %s",
+                           (spare,))  # fmt: skip
+        owner_conn.execute("update provider_accounts set status = 'active' where id = %s",
+                           (spare,))  # fmt: skip
     with tenant_tx(app_pool, tid) as conn:  # so is setting the church pending first
         set_status(conn, tid, "pending", clock)
         conn.execute("update provider_accounts set status = 'disabled'")
