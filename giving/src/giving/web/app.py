@@ -7,7 +7,7 @@ line and the job runner). ``create_app_from_env(env)`` is the web process's entr
 reads the settings (``ops.settings.load_settings``, the one settings module), opens the
 services with ``ops.compose.open_services`` (a pool sized for the read log,
 ``pool_size_for``: two connections per request handled at once, decision 15) and returns the
-app (``uvicorn 'giving.web.app:main' --factory``).
+app (``python -m giving serve``, ``web.serve``, which runs it with no access log).
 
 **Every error is one plain page** (``ERROR_PAGES``), the same words whoever asks, never the
 error's message and never a stack trace:
@@ -25,7 +25,8 @@ from __future__ import annotations
 
 import io
 import os
-from collections.abc import Callable, Coroutine, Mapping
+from collections.abc import AsyncIterator, Callable, Coroutine, Mapping
+from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any, Final
 
 from fastapi import FastAPI, Request
@@ -61,6 +62,7 @@ from giving.web.routes import (
     signin,
     site,
 )
+from giving.web.serve import require_no_access_log, silence_access_log
 
 if TYPE_CHECKING:
     from giving.ops.compose import Services
@@ -144,6 +146,16 @@ def _handlers() -> dict[int | type[Exception], Handler]:
     }
 
 
+@asynccontextmanager
+async def _start_up(app: FastAPI) -> AsyncIterator[None]:
+    """Before the first connection: uvicorn's access log off, and refuse to run if any
+    access logger would still write a request's address (``web.serve``, I2-D4)."""
+    del app
+    silence_access_log()
+    require_no_access_log()
+    yield
+
+
 def create_app(services: Services, settings: Settings) -> FastAPI:
     """The app on ``services`` (module docstring). No documentation pages, no OpenAPI."""
     app = FastAPI(
@@ -151,6 +163,7 @@ def create_app(services: Services, settings: Settings) -> FastAPI:
         redoc_url=None,
         openapi_url=None,
         exception_handlers=_handlers(),
+        lifespan=_start_up,
     )
     app.state.web = Web.build(services, settings)
     for router in (site.router, hooks.router, giving.router, manage.router, signin.router,
@@ -199,7 +212,7 @@ class _Nowhere(io.StringIO):
         return len(text)
 
 
-def main() -> FastAPI:  # pragma: no cover - the process entry point, run by uvicorn
+def main() -> FastAPI:  # pragma: no cover - kept for a bare uvicorn; use ``giving serve``
     return create_app_from_env(os.environ)
 
 

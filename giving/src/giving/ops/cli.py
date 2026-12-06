@@ -25,6 +25,8 @@ from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack
 from typing import TYPE_CHECKING, Final, TextIO
 
+import uvicorn
+
 from giving.contracts.reasons import SwitchReason
 from giving.contracts.states import DataKeyKind
 from giving.core.clock import SystemClock
@@ -38,6 +40,7 @@ from giving.ops.health import check_health
 from giving.ops.jobs import JOBS, JobReport, JobRunner
 from giving.ops.settings import Settings, load_settings
 from giving.vault.keys import current_version
+from giving.web.serve import run_server, serve_config
 
 if TYPE_CHECKING:
     from giving.core.clock import Clock
@@ -66,6 +69,14 @@ def _parser() -> argparse.ArgumentParser:
         prog="giving", description="Operate the giving platform (no web login: D22)."
     )
     sub = parser.add_subparsers(dest="command", required=True)
+    p = sub.add_parser("serve", help="run the web process (no access log: web.serve)")
+    p.add_argument("--host", default="127.0.0.1")
+    p.add_argument("--port", type=int, default=8000)
+    p.add_argument(
+        "--forwarded-allow-ips",
+        default="127.0.0.1",
+        help="the HTTPS proxy's address, trusted for the client's address",
+    )
     sub.add_parser("setup-database", help="once: roles, database, hardening, migrations")
     sub.add_parser("migrate", help="apply pending database migrations (owner login)")
     p = sub.add_parser("create-church", help="a new pending church with its first keys")
@@ -118,6 +129,7 @@ def main(
     out: TextIO | None = None,
     clock: Clock | None = None,
     connector: Connect = connect,
+    server: Callable[[uvicorn.Config], None] = run_server,
 ) -> int:
     """Run one command; returns the exit code (module docstring)."""
     out = out or sys.stdout
@@ -131,6 +143,11 @@ def main(
         _say(f"error: {exc}", file=out)
         return EXIT_USAGE
     clock = clock or SystemClock()
+    if args.command == "serve":
+        given = os.environ if env is None else env
+        server(serve_config(given, host=args.host, port=args.port,
+                            forwarded_allow_ips=args.forwarded_allow_ips))  # fmt: skip
+        return EXIT_OK
     try:
         if args.command == "setup-database":
             admin_url = (os.environ if env is None else env).get(ADMIN_URL)

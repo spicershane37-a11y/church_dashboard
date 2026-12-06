@@ -142,8 +142,8 @@ def test_a_whole_journey_and_every_job_leave_nothing_personal_or_secret_anywhere
     assert len(tokens) >= 3
     captured = capfd.readouterr()
     # The test client's own loggers (httpx, httpcore, asyncio) are the browser's, not the
-    # program's. uvicorn's access log, which the documented run command leaves on, is the
-    # subject of tests/e2e/defects_found/defect_access_log.py.
+    # program's. uvicorn's access log is never on (I2-D4 fixed: tests/web/test_serve.py
+    # runs a real server both ways).
     program = [r for r in caplog.records if not r.name.startswith(HARNESS)]
     everything = "\n".join(
         [

@@ -83,6 +83,6 @@ command with a space where your shell is set to skip those.
 
 ## 5. Start the web process and the jobs
 
-See `run.md`. In short: run the web process (`uvicorn 'giving.web.app:main' --factory`
-behind your HTTPS proxy), and run `python -m giving run-due` every minute from a timer
+See `run.md`. In short: run the web process (`python -m giving serve`, never
+`uvicorn` directly: `run.md` says why, behind your HTTPS proxy), and run `python -m giving run-due` every minute from a timer
 (systemd or cron); it runs each job only when it is due.

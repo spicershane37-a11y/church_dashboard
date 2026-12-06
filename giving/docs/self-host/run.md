@@ -6,13 +6,23 @@ Run everything from the `giving/` folder with `PYTHONPATH=src` and the settings 
 ## The web process
 
 ```sh
-PYTHONPATH=src .venv/bin/uvicorn 'giving.web.app:main' --factory \
-  --host 127.0.0.1 --port 8000 --proxy-headers --forwarded-allow-ips=127.0.0.1
+PYTHONPATH=src .venv/bin/python -m giving serve \
+  --host 127.0.0.1 --port 8000 --forwarded-allow-ips 127.0.0.1
 ```
 
 Put it behind an HTTPS proxy that serves `GIVING_PUBLIC_BASE_URL` (the pages' cookies are
-`Secure`, so a browser sends them only over HTTPS) and give uvicorn that proxy's address in
-`--forwarded-allow-ips`, so the per-address limits see the real client. It reads the same
+`Secure`, so a browser sends them only over HTTPS) and give that proxy's address in
+`--forwarded-allow-ips`, so the per-address limits see the real client.
+
+**Always start it with `serve`**, never with `uvicorn` directly. `serve` runs uvicorn with
+its access log off and the program's own request log on (one line per request: the route's
+pattern, never the address itself). uvicorn's access log writes every full address, and
+the sign-in links emailed to givers and church users carry their token in the address:
+anyone reading such a log within the link's lifetime could sign in. If the app is started
+some other way, it switches uvicorn's access log off itself as it starts, and refuses to
+start if any access log would still be written (`giving.web.serve`). Do not add an access
+log in your HTTPS proxy either, or set it to leave out the path (for nginx,
+`access_log off;` or a `log_format` without `$request`). It reads the same
 settings as the command line (`giving.ops.settings`) and builds the same services
 (`giving.ops.compose`). It runs no job and sends no email: those are the job runner's.
 `/health` answers while the process runs; `/ready` answers `ready` only when the database
@@ -25,6 +35,7 @@ plain lines of ids, codes and counts, never a person's name, an email address or
 
 | Command | What it does |
 |---|---|
+| `serve [--host H] [--port P] [--forwarded-allow-ips A]` | run the web process (no access log; above) |
 | `setup-database` | make the roles and the database, harden it, migrate (once; `install.md`) |
 | `migrate` | apply new migrations (every upgrade) |
 | `create-church SLUG --name N --time-zone Z` | a new church, `pending`, with its first keys |

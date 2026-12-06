@@ -61,7 +61,7 @@ export GIVING_MAIL_FILE=/tmp/giving-dev-mail.txt   # emails land here (outside t
 unset GIVING_ADMIN_DATABASE_URL
 .venv/bin/python -m giving create-church test-church --name 'Test Church' --time-zone America/New_York
 .venv/bin/python -m giving invite-officer test-church --name 'Test Officer 001' --email officer001@example.test
-.venv/bin/uvicorn 'giving.web.app:main' --factory --host 127.0.0.1 --port 8000
+.venv/bin/python -m giving serve --host 127.0.0.1 --port 8000
 .venv/bin/python -m giving run-due            # in another terminal, as often as you like
 .venv/bin/python -m giving health
 ```
