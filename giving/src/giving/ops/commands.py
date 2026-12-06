@@ -47,6 +47,7 @@ from giving.db.bootstrap import (
     harden_database,
 )
 from giving.db.migrate import MIGRATIONS_DIR, migrate
+from giving.ops.repository import ChurchUser, church_users
 from giving.ops.switches import operator
 from giving.vault.keys import rewrap_church_keys
 from giving.vault.rotation import ColumnStatus, reseal_all, rotate_index_key
@@ -196,6 +197,21 @@ def verify_audit(s: Services, tenant_id: TenantId) -> Verification:
         return verify_chain(conn, tenant_id=tenant_id)
 
 
-def reset_authenticator(s: Services, tenant_id: TenantId, user_id: UserId) -> None:
+def list_users(s: Services, tenant_id: TenantId) -> list[ChurchUser]:
+    """The church's users by id, status and roles, never a name (fix B item 7; R4 finding
+    12): how the operator finds the id ``reset-authenticator`` needs. Recorded as
+    ``operator.access`` in the church's log (S15)."""
+    with tenant_tx(s.pool, tenant_id) as conn:
+        users = church_users(conn)
+        _record(s, conn, tenant_id, "list_users", ["users", "user_roles"])
+    return users
+
+
+def reset_authenticator(s: Services, tenant_id: TenantId, user_id: UserId) -> bool:
+    """The reset (P09 refuses anyone but the church's only officer, alerts the officers and
+    sends the operator notice; with the only officer reset, both go to the church's contact
+    address). Returns whether the church has a contact address to tell: ``False`` means
+    nobody but the officer's own mailbox can hear of it, and the command says so."""
     with tenant_tx(s.pool, tenant_id) as conn:
         s.auth.reset_authenticator(conn, user_id, by=operator(tenant_id), at=s.clock.now())
+        return s.tenancy.get_profile(conn).contact_email is not None

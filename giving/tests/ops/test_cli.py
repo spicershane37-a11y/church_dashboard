@@ -30,6 +30,7 @@ from giving.ops import cli, commands
 from giving.ops.cli import EXIT_OK, EXIT_PROBLEMS, EXIT_REFUSED, EXIT_USAGE, main
 from giving.ops.compose import Services
 from giving.ops.health import Health
+from giving.ops.jobs import JobRunner
 from giving.ops.settings import Settings
 from giving.vault import LocalKeyVault
 from tests.conftest import admin_connect
@@ -172,13 +173,51 @@ def test_the_audit_chain_of_one_church_or_all(ops: Ops, monkeypatch: pytest.Monk
 
 
 def test_the_operator_resets_a_churchs_only_officer(ops: Ops) -> None:
+    """Fix B item 7 (R4 finding 12): only with the identity check confirmed; the output
+    says who was told, truthfully. Removal proof (fix-B.md): without the flag check the
+    first call resets."""
     church = _church(ops)
     code, text = run(ops, "reset-authenticator", church.slug, str(church.officer))
+    assert code == EXIT_REFUSED
+    assert "confirm who is asking first" in text
+    code, text = run(
+        ops, "reset-authenticator", church.slug, str(church.officer), "--identity-confirmed"
+    )
     assert code == EXIT_OK
     assert "reset: done" in text
+    assert "told: the church's contact address" in text  # ready_church has one
     with tenant_tx(ops.services.pool, church.tenant_id) as conn:
         status = conn.execute("select status from users where id = %s", (church.officer,))
         assert status.fetchone() == ("invited",)
+    JobRunner(ops.services).run("outbox", only=church.tenant_id)
+    sent = ops.sent.getvalue()
+    assert "authenticator" in sent.lower()
+    assert sent.count("To: ") >= 2  # the alert and the operator notice
+
+
+def test_a_reset_with_no_contact_address_says_nobody_else_was_told(ops: Ops) -> None:
+    church = _church(ops)
+    with tenant_tx(ops.services.pool, church.tenant_id) as conn:
+        conn.execute("update tenant_settings set profile = profile || '{\"contact_email\": null}'")
+    code, text = run(
+        ops, "reset-authenticator", church.slug, str(church.officer), "--identity-confirmed"
+    )
+    assert code == EXIT_OK, text
+    assert "NOT told: the church has no contact address" in text
+    assert "told: the church's contact address" not in text
+
+
+def test_list_users_shows_ids_statuses_and_roles_never_names(ops: Ops) -> None:
+    church = _church(ops)
+    code, text = run(ops, "list-users", church.slug)
+    assert code == EXIT_OK
+    assert text.startswith(f"user {church.officer}: active, roles: officer, since ")
+    number = int(church.slug.rsplit("-", 1)[1])
+    assert user_name(number) not in text
+    assert user_email(number) not in text
+    commands_run = [d["command"] for a, _, d in _entries(ops, church.tenant_id)
+                    if a == "operator.access"]  # fmt: skip
+    assert commands_run == ["list_users"]
 
 
 def test_jobs_run_one_at_a_time_or_all_that_are_due(ops: Ops) -> None:

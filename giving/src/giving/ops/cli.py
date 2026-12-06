@@ -127,9 +127,16 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("slug")
     p = sub.add_parser("verify-audit", help="walk a church's audit chain (all churches if none)")
     p.add_argument("slug", nargs="?")
+    p = sub.add_parser("list-users", help="a church's users by id, status and roles (no names)")
+    p.add_argument("slug")
     p = sub.add_parser("reset-authenticator", help="reset a church's only officer (decision 23)")
     p.add_argument("slug")
     p.add_argument("user_id")
+    p.add_argument(
+        "--identity-confirmed",
+        action="store_true",
+        help="you confirmed who is asking by the steps of runbooks/officer-changing.md",
+    )
     p = sub.add_parser("run-scheduler", help="today's recurring gifts (church time) now")
     p.add_argument("slug", nargs="?")
     p = sub.add_parser("run-job", help="run one job once now")
@@ -343,10 +350,38 @@ def _verify_audit(s: Services, args: argparse.Namespace, out: TextIO) -> int:
     return EXIT_PROBLEMS if broken else EXIT_OK
 
 
-def _reset_authenticator(s: Services, args: argparse.Namespace, out: TextIO) -> int:
+def _list_users(s: Services, args: argparse.Namespace, out: TextIO) -> int:
     tid = commands.church_by_slug(s, args.slug).id
-    commands.reset_authenticator(s, tid, UserId(parse_id(args.user_id)))
-    _say("reset: done; the church's contact address and officers are told", file=out)
+    for user in commands.list_users(s, tid):
+        _say(
+            f"user {user.id}: {user.status}, roles: {', '.join(user.roles) or 'none'},"
+            f" since {user.created_on}",
+            file=out,
+        )
+    return EXIT_OK
+
+
+def _reset_authenticator(s: Services, args: argparse.Namespace, out: TextIO) -> int:
+    """Only after the identity check of the runbook (R4 finding 12); says truthfully who
+    was told."""
+    if not args.identity_confirmed:
+        _say(
+            "refused: confirm who is asking first (runbooks/officer-changing.md, 'Before a"
+            " reset'), then run this again with --identity-confirmed",
+            file=out,
+        )
+        return EXIT_REFUSED
+    tid = commands.church_by_slug(s, args.slug).id
+    told = commands.reset_authenticator(s, tid, UserId(parse_id(args.user_id)))
+    _say("reset: done; the officer signs in with a new link and sets up a new app", file=out)
+    if told:
+        _say("told: the church's contact address (an alert and the operator notice)", file=out)
+    else:
+        _say(
+            "NOT told: the church has no contact address on its profile, so nobody else"
+            " hears of this reset; ask the church to add one",
+            file=out,
+        )
     return EXIT_OK
 
 
@@ -510,6 +545,7 @@ _COMMANDS: Final[Mapping[str, Callable[[Services, argparse.Namespace, TextIO], i
     "rotate-index-key": _rotate_index,
     "rewrap-keys": _rewrap,
     "verify-audit": _verify_audit,
+    "list-users": _list_users,
     "reset-authenticator": _reset_authenticator,
     "run-scheduler": _run_scheduler,
     "run-job": _run_one,

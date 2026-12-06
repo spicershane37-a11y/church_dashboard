@@ -51,6 +51,33 @@ def items_failed_since(conn: Conn, kinds: tuple[StuckKind, ...], since: datetime
 
 
 @dataclass(frozen=True, slots=True)
+class ChurchUser:
+    """One church user as the operator may see it: an id, a status, roles. Never a name or
+    an address (those are sealed and stay so)."""
+
+    id: str
+    status: str
+    roles: tuple[str, ...]
+    created_on: str
+
+
+_USERS: Final = (
+    "select u.id::text, u.status, coalesce(array_agg(r.role order by r.role)"
+    " filter (where r.role is not null), '{}'), u.created_at::date::text"
+    " from users u left join user_roles r on r.user_id = u.id"
+    " group by u.id, u.status, u.created_at order by u.created_at, u.id"
+)
+
+
+def church_users(conn: Conn) -> list[ChurchUser]:
+    """The church's users (the ``tenant_tx``'s church), oldest first (``list-users``)."""
+    return [
+        ChurchUser(id=row[0], status=row[1], roles=tuple(row[2]), created_on=row[3])
+        for row in conn.execute(_USERS).fetchall()
+    ]
+
+
+@dataclass(frozen=True, slots=True)
 class JobStateRow:
     """One ``job_state`` row."""
 
