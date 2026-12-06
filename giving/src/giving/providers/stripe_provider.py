@@ -76,6 +76,7 @@ from giving.providers import _json as j
 from giving.providers import signature
 from giving.providers import stripe_shapes as shapes
 from giving.providers.events import event_from_listed_json, parse_event_body
+from giving.providers.keys import refuse_live
 from giving.providers.probe import probe_stripe_key
 from giving.providers.stripe_api import ApiFailure, FailureKind, Method, StripeApi
 
@@ -135,19 +136,20 @@ class StripeProvider:
     ) -> None:
         """``api_key`` is the key ``api`` was built with; only its prefix is read here and
         the key itself is not kept on this object."""
-        # Defence in depth (decision D12): the accounts API and the factory refuse it too.
+        # Defence in depth (decision D12; fix B item 2): the accounts API and the factory
+        # refuse these too. No live key in this version (ADR 0041), so every account is test.
+        refuse_live(live=key_is_live(api_key))
         self._key_kind = classify_key(api_key)
         if self._key_kind is not KeyKind.RESTRICTED:
             raise InvalidInput("StripeProvider takes only a restricted key (rk_)")
         self._webhook_secret = webhook_secret
         self._clock = clock
-        self._livemode = key_is_live(api_key)
+        self._livemode = False
         self._api = api
         self._probed_account: str | None = None
 
     def __repr__(self) -> str:
-        mode = "live" if self._livemode else "test"
-        return f"StripeProvider(mode={mode}, key=<hidden>, webhook_secret=<hidden>)"
+        return "StripeProvider(mode=test, key=<hidden>, webhook_secret=<hidden>)"
 
     # --- helpers ---------------------------------------------------------------------------
 

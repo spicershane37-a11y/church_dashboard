@@ -35,6 +35,7 @@ from giving.db.tx import service_tx, tenant_tx
 from giving.providers.accounts import ProviderAccounts, church_of
 from giving.providers.factory import KEY_OPENED, DefaultProviderFactory, SignatureVerifier
 from giving.providers.fake import FakeProvider, safe_capabilities
+from giving.providers.keys import NOT_FOR_REAL_MONEY, LiveKeyRefused
 from giving.providers.probe import ROUTE_PROBES
 from giving.providers.rotation import provider_resealers
 from giving.providers.stripe_api import LibraryStripeApi
@@ -777,9 +778,11 @@ def test_the_verifier_checks_signatures_without_opening_the_key_or_logging(world
 
 
 def test_the_verifier_follows_the_accounts_mode_and_secret(world: World) -> None:
+    """A live row can no longer be added (fix B item 2); one that reached the database some
+    other way still verifies only live events (and is refused when its key is opened:
+    ``test_a_live_account_in_the_database_is_refused_when_opened``)."""
     tenant_id = new_church(world)
-    live = add(world, tenant_id, processor=ProcessorName.STRIPE, mode=ProviderMode.LIVE,
-               key=restricted_key(1, live=True))  # fmt: skip
+    live = insert_raw(world, tenant_id, restricted_key(1, live=True), SECRET, mode="live")
     unsigned = add(world, tenant_id, secret=None)
     sender = FakeProvider(world.clock, account_ref="a", webhook_secret=SECRET, livemode=True)
     sender.charge_saved(a_charge(), idempotency_key="k")
@@ -816,7 +819,12 @@ def test_every_account_but_a_pending_one_is_visited(world: World) -> None:
 
 
 def insert_raw(
-    world: World, tenant_id: TenantId, key: str, secret: str | None, processor: str = "stripe"
+    world: World,
+    tenant_id: TenantId,
+    key: str,
+    secret: str | None,
+    processor: str = "stripe",
+    mode: str = "test",
 ) -> ProviderAccountId:
     """A row written round ``add_account``, as a bug or an intruder might."""
     account_id = ProviderAccountId(new_uuid())
@@ -841,8 +849,8 @@ def insert_raw(
         conn.execute(
             "insert into provider_accounts (id, tenant_id, processor, mode, key_sealed,"
             " webhook_secret_sealed, status, created_at, updated_at)"
-            " values (%s, %s, %s, 'test', %s, %s, 'pending', %s, %s)",
-            (account_id, tenant_id, processor, sealed_key.encode(), sealed_secret, now, now),
+            " values (%s, %s, %s, %s, %s, %s, 'pending', %s, %s)",
+            (account_id, tenant_id, processor, mode, sealed_key.encode(), sealed_secret, now, now),
         )
     return account_id
 
@@ -858,6 +866,40 @@ def test_a_key_that_slipped_into_the_database_is_refused_when_opened(
     with tenant_tx(world.pool, tenant_id) as conn, pytest.raises(InvalidInput):
         world.factory.provider_for_account(tenant_id, conn, account_id)
     assert world.stubs == {}  # no client was ever built with it
+
+
+@pytest.mark.parametrize("key", [restricted_key(1, live=True), "sk_live_FAKE001"])
+def test_a_live_account_in_the_database_is_refused_when_opened(world: World, key: str) -> None:
+    """Fix B item 2: no live key is ever loaded, even from a row written round the checks."""
+    tenant_id = new_church(world)
+    account_id = insert_raw(world, tenant_id, key, SECRET, processor="stripe", mode="live")
+    with tenant_tx(world.pool, tenant_id) as conn, pytest.raises(LiveKeyRefused) as raised:
+        world.factory.provider_for_account(tenant_id, conn, account_id)
+    assert str(raised.value) == NOT_FOR_REAL_MONEY
+    assert world.stubs == {}
+
+
+@pytest.mark.parametrize(
+    ("processor", "mode", "key"),
+    [
+        (ProcessorName.STRIPE, ProviderMode.LIVE, restricted_key(1, live=True)),
+        (ProcessorName.STRIPE, ProviderMode.LIVE, "sk_live_FAKE001"),
+        (ProcessorName.STRIPE, ProviderMode.TEST, restricted_key(1, live=True)),
+        (ProcessorName.STRIPE, ProviderMode.LIVE, restricted_key(1)),
+    ],
+)
+def test_no_live_key_or_live_account_is_ever_added(
+    world: World, processor: ProcessorName, mode: ProviderMode, key: str
+) -> None:
+    """Fix B item 2 (R4 finding 4): refused with the Gate A message, nothing stored. Removal
+    proof (fix-B.md): without ``refuse_live`` in ``check_api_key`` the first case is stored
+    as a pending live account."""
+    tenant_id = new_church(world)
+    with pytest.raises(LiveKeyRefused) as raised:
+        add(world, tenant_id, processor=processor, mode=mode, key=key)
+    assert str(raised.value) == NOT_FOR_REAL_MONEY
+    with tenant_tx(world.pool, tenant_id) as conn:
+        assert conn.execute("select count(*) from provider_accounts").fetchone() == (0,)
 
 
 def test_an_account_without_a_webhook_secret_refuses_every_event(world: World) -> None:

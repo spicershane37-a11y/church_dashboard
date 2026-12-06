@@ -350,4 +350,6 @@ def _probe(bound: BoundProvider) -> tuple[Capabilities, str | None]:
 
 
 def _usable(capabilities: Capabilities, mode: ProviderMode) -> bool:
-    return capabilities.is_usable() and capabilities.livemode == (mode is ProviderMode.LIVE)
+    """Usable, and test mode as probed and as recorded: a probe that reports live mode is
+    never usable in this version (fix B item 2, ADR 0041), whatever the account says."""
+    return capabilities.is_usable() and not capabilities.livemode and mode is ProviderMode.TEST

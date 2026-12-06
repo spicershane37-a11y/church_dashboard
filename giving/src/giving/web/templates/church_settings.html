@@ -115,10 +115,10 @@
 {% endfor %}
 <form method="post" action="{{ base }}/church/processor">
 <input type="hidden" name="csrf" value="{{ csrf }}">
-<label for="key">A restricted key (it starts rk_)</label>
+<p><strong>Test mode only.</strong> This version is not ready for real money. Live keys are refused until an outside human review (Gate A) is done.</p>
+<label for="key">A restricted test key (it starts rk_test_)</label>
 <input id="key" name="key" autocomplete="off">
-<label for="mode">Mode</label>
-<select id="mode" name="mode"><option value="test">Test</option><option value="live">Live</option></select>
+<input type="hidden" name="mode" value="test">
 <button type="submit">Add the key</button>
 </form>
 

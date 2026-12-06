@@ -243,6 +243,42 @@ def test_a_key_that_is_not_a_restricted_one_is_refused(officer: Site, form: dict
     assert wording.REFUSED_CHANGE in page.text
 
 
+@pytest.mark.parametrize(
+    "form",
+    [
+        {"processor": "stripe", "mode": "live", "key": "rk_live_FAKE904"},
+        {"processor": "stripe", "mode": "test", "key": "rk_live_FAKE905"},
+        {"processor": "stripe", "mode": "live", "key": "sk_live_FAKE906"},
+        {"processor": "stripe", "mode": "live", "key": "rk_test_FAKE907"},
+    ],
+)
+def test_a_live_key_is_refused_with_the_gate_a_reason(officer: Site, form: dict[str, str]) -> None:
+    """Fix B item 2 (R4 finding 4): the screen offers test mode only and says why; anything
+    live posted anyway is refused with the plain reason and nothing is stored. Removal proof
+    (fix-B.md): without the route's ``refuse_live`` the ``sk_live_`` key gets only the
+    generic refusal."""
+    page = officer.post(f"{officer.base}/church/processor", form)
+    assert page.status_code == 400
+    assert "not ready for real money" in page.text
+    assert "Gate A" in page.text
+    assert "FAKE90" not in page.text  # the key is never shown back
+    assert officer.rows("select count(*) from provider_accounts where mode = 'live'") == [(0,)]
+    settings = settings_of(officer)
+    assert 'value="live"' not in settings
+    assert "Test mode only." in settings
+
+
+def test_a_malformed_restricted_key_is_refused_with_its_reason(officer: Site) -> None:
+    """R4 finding 27: the refusal says what is wrong, not only "not accepted"."""
+    page = officer.post(
+        f"{officer.base}/church/processor",
+        {"processor": "stripe", "mode": "test", "key": "rk_test_FAKE-908"},
+    )
+    assert page.status_code == 400
+    assert "not in the expected form" in page.text
+    assert "FAKE-908" not in page.text
+
+
 def test_an_unknown_account_is_not_found(officer: Site) -> None:
     for path in ("not-an-id/secret", "00000000-0000-4000-8000-000000000000/activate"):
         assert officer.post(f"{officer.base}/church/processor/{path}").status_code == 404

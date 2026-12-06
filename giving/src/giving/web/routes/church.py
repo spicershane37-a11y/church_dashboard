@@ -30,10 +30,12 @@ from fastapi.responses import Response
 from giving.authz import describe_policy_change
 from giving.contracts.audit import SubjectRef
 from giving.contracts.authz import Action, ChurchPolicy, ResourceKind, Role, TotalsCadence
+from giving.contracts.provider import key_is_live
 from giving.contracts.settings import ChurchProfile, Limits
 from giving.contracts.states import ProcessorName, ProviderMode, TenantStatus
 from giving.core.errors import Conflict, InvalidInput, NotFound, PermissionDenied
 from giving.core.ids import FundId, ProviderAccountId, parse_id
+from giving.providers.keys import KeyRefused, refuse_live
 from giving.tenancy import SWITCH_OFF_WORDING
 from giving.tenancy.admin import PROPOSER_CANNOT_APPROVE, PolicyProposal
 from giving.web import wording
@@ -322,10 +324,14 @@ def add_processor(request: Request, slug: str, form: CheckedForm) -> Response:
         try:
             processor = ProcessorName(form.get("processor") or "stripe")
             mode = ProviderMode(form.get("mode") or "test")
+            # Before anything else, so even a full-power live key gets the plain reason.
+            refuse_live(live=key_is_live(form.get("key")) or mode is ProviderMode.LIVE)
             added = admin.add_processor(
                 church.conn, user(church), processor=processor, mode=mode,
                 api_key=form.get("key"), at=church.at,
             )  # fmt: skip
+        except KeyRefused as exc:  # its own words: why, never the key (R4 finding 27)
+            return _settings_page(request, church, problem=f"{exc}")
         except (ValueError, InvalidInput):
             return _settings_page(request, church, problem=wording.REFUSED_CHANGE)
         address = web_of(request).settings.public_base_url + added.webhook_path

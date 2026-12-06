@@ -92,7 +92,6 @@ def check_master_keys(
     for version, value in _stored(pool).items():
         if version in unseen and not hmac.compare_digest(value, vault.key_check(version)):
             raise WrongMasterKey(
-                f"master key version {version} was just recorded with another key;"
-                " nothing was done"
+                f"master key version {version} was just recorded with another key; nothing was done"
             )
     return tuple(unseen)
