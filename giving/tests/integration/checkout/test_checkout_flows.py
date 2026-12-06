@@ -27,6 +27,7 @@ from giving.core.money import Cents
 from giving.ledger import Ledger
 from giving.providers.fake import FakeProvider
 from tests.fixtures.factories import giver_name
+from tests.fixtures.pool import CheckedOut
 from tests.integration.checkout.support import Giving
 
 pytestmark = pytest.mark.db
@@ -495,11 +496,6 @@ def test_the_email_confirming_a_change_does_not_carry_the_givers_name(giving: Gi
     assert "$70.00" in emails["schedule_changed"]
 
 
-def _connections_in_use(giving: Giving) -> int:
-    stats = giving.stack.pool.get_stats()
-    return int(stats["pool_size"]) - int(stats["pool_available"])
-
-
 @pytest.mark.parametrize("recurring", [False, True])
 def test_the_return_page_holds_no_connection_while_the_processor_is_asked(
     giving: Giving, recurring: bool, monkeypatch: pytest.MonkeyPatch
@@ -512,19 +508,22 @@ def test_the_return_page_holds_no_connection_while_the_processor_is_asked(
     gift_id = gift_of(giving, redirect.checkout_ref)
     giving.fake.complete_checkout(redirect.checkout_ref, method_kind=MethodKind.CARD)
     fake = giving.fake
+    # Counted exactly at getconn/putconn (tests/fixtures/pool.py), not from the pool's
+    # statistics, which lag behind a returned connection (the old flake: [1, 1] == [2, 2]).
+    out = CheckedOut(giving.stack.pool, monkeypatch)
     in_use: list[tuple[str, int]] = []
     for name in ("fetch_checkout", "fetch_payment", "fetch_payment_method"):
         original = getattr(fake, name)
 
         def watched(*args: Any, _name: str = name, _original: Any = original) -> Any:
-            in_use.append((_name, _connections_in_use(giving)))
+            in_use.append((_name, out.count))
             return _original(*args)
 
         monkeypatch.setattr(fake, name, watched)
-    idle = _connections_in_use(giving)  # whatever the test itself holds
     assert back(giving, gift_id) is ReturnOutcome.COMPLETED
     asked = {name for name, _ in in_use}
     assert {"fetch_checkout", "fetch_payment"} <= asked
     assert ("fetch_payment_method" in asked) is recurring
-    assert [count for _, count in in_use] == [idle] * len(in_use)
+    assert [count for _, count in in_use] == [0] * len(in_use)
+    assert out.count == 0  # every connection the page took was given back
     assert status_of(giving, gift_id) is GiftStatus.SUCCEEDED

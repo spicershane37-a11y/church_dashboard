@@ -7,7 +7,6 @@ transaction is open while it is asked; the list shows no giver and no amount."""
 from __future__ import annotations
 
 import html
-import time
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -21,6 +20,7 @@ from giving.contracts.ratelimit import RATE_LIMITS, LimitPurpose
 from giving.core.ids import AttemptId, parse_id
 from giving.web import wording
 from tests.fixtures.factories import giver_email, giver_name
+from tests.fixtures.pool import CheckedOut
 from tests.web.support import Site
 from tests.web.test_manage_pages import monthly_gift
 
@@ -195,29 +195,18 @@ def test_no_transaction_is_open_while_the_processor_is_asked(site: Site, monkeyp
     fake = site.fake()
     real = fake.find_payment_for_attempt
     held: list[int] = []
-
-    def in_use() -> int:
-        stats = site.stack.pool.get_stats()
-        return int(stats["pool_size"]) - int(stats["pool_available"])
+    # Counted exactly at getconn/putconn (tests/fixtures/pool.py): no waiting for the pool's
+    # worker thread, and a connection still held is never missed.
+    out = CheckedOut(site.stack.pool, monkeypatch)
 
     def counting(*args: Any, **kwargs: Any) -> Any:
-        # The pool hands a returned connection back from its own worker thread, a moment
-        # after the transaction ended: wait (at most two seconds) for that, never longer.
-        deadline = time.monotonic() + 2
-        while in_use() > idle and time.monotonic() < deadline:
-            time.sleep(0.01)
-        held.append(in_use())
+        held.append(out.count)
         return real(*args, **kwargs)
 
     monkeypatch.setattr(fake, "find_payment_for_attempt", counting)
-    # Whatever the test itself holds, once the pool has taken back what earlier requests
-    # returned (from its worker thread): measured settled, so it is never inflated.
-    deadline = time.monotonic() + 2
-    while in_use() > 0 and time.monotonic() < deadline:
-        time.sleep(0.01)
-    idle = in_use()
     _ask(site, attempt)
-    assert held == [idle]
+    assert held == [0]
+    assert out.count == 0
 
 
 # --- Held ----------------------------------------------------------------------------------
