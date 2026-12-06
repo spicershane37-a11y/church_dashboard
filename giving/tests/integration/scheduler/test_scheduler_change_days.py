@@ -179,6 +179,28 @@ def test_a_charge_not_finished_counts_as_charged(world: World, step: Step) -> No
     assert gift.move(15) == date(2027, 1, 15)
 
 
+def test_a_gift_left_unknown_with_nothing_open_counts_as_charged(world: World) -> None:
+    """A gift still ``unknown`` whose attempt was closed (stranded, for a person: review M2)
+    may have taken the money: its date counts by the gift's own status."""
+    gift = Gift(world, Cadence.MONTHLY, D)
+    world.script(gift.id, Step.TIMEOUT_NO_CHARGE)
+    world.run()
+    from giving.contracts.ledger import AttemptOutcome, AttemptStatus
+
+    (gift_id,) = world.gift_ids(gift.id)
+    with world.tx() as conn:
+        (attempt,) = conn.execute(
+            "select id from gift_attempts where gift_id = %s", (gift_id,)
+        ).fetchone()
+        world.ledger.finish_attempt(
+            conn, attempt, AttemptOutcome(AttemptStatus.NOT_SENT), at=world.clock.now(),
+            expect=AttemptStatus.UNKNOWN,
+        )  # fmt: skip
+    assert world.gifts(gift.id) == [(D, "unknown")]
+    world.go_to(date(2026, 12, 2))
+    assert gift.move(15) == date(2027, 1, 15)
+
+
 def test_a_failed_gift_waiting_for_its_retry_is_cancelled_and_does_not_count(
     world: World,
 ) -> None:
