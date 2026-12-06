@@ -423,8 +423,9 @@ def test_a_completed_checkout_goes_to_the_checkout_package(world: World) -> None
         gift.checkout_ref or "", gift_id=gift.id, status=CheckoutStatus.COMPLETE, amount=5000,
         payment_ref=pay.ref)))  # fmt: skip
     assert reply.outcome == "applied"
-    assert world.checkout.calls == [f"{gift.checkout_ref}:complete"]
     assert world.gift_status(gift.id) == "succeeded"
+    # P05's own completion did it (R6: the real CheckoutService): its receipt, once.
+    assert world.outbox.kinds().count("gift_receipt") == 1
 
 
 def test_a_completed_page_with_no_saved_method_is_read_ahead_without_one(world: World) -> None:
@@ -470,8 +471,8 @@ def test_a_payment_before_its_checkout_completes_goes_through_the_checkout(world
                                      payment_ref=pay.ref))  # fmt: skip
     reply = world.receive(world.processor.emit("payment_intent.succeeded", pay))
     assert reply.status_code == 200
-    assert world.checkout.calls == [f"{gift.checkout_ref}:complete"]
     assert world.gift_status(gift.id) == "succeeded"
+    assert world.outbox.kinds().count("gift_receipt") == 1  # through P05, once
 
 
 def test_money_on_a_page_that_is_still_open_is_tried_again_later(world: World) -> None:

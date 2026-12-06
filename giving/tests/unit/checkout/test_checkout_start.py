@@ -735,7 +735,7 @@ def test_a_first_gift_refused_by_the_processor_cancels_its_schedule_too(world: W
     (schedule,) = world.scheduler.rows.values()
     assert gift.status is GiftStatus.CANCELLED
     assert schedule.status is ScheduleStatus.CANCELLED
-    assert world.outbox.emails == []  # the giver saw the refusal on our page
+    assert world.outbox.queued == []  # the giver saw the refusal on our page
 
 
 def test_two_starts_at_once_make_one_customer_at_the_processor(world: World) -> None:

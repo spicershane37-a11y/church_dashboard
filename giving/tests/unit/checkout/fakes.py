@@ -19,7 +19,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import itertools
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
@@ -32,8 +32,6 @@ from giving.contracts.email import (
     Recipient,
     RecipientKind,
     TemplateKind,
-    check_params,
-    dedupe_key_for,
 )
 from giving.contracts.givers import GiverRecord, PaymentMethodRecord
 from giving.contracts.ledger import (
@@ -87,7 +85,7 @@ from giving.contracts.settings import (
     RateCheck,
 )
 from giving.contracts.states import ProcessorName, ProviderMode, RateState, TenantStatus
-from giving.contracts.stuck import SET_ASIDE_AFTER_TRIES, StuckKind, StuckState
+from giving.contracts.stuck import StuckKind
 from giving.contracts.tenancy import TenantRecord, TenantSettings
 from giving.core.errors import Conflict, GivingError, InvalidInput, NotFound, SwitchedOff
 from giving.core.ids import (
@@ -106,6 +104,7 @@ from giving.core.ids import (
 from giving.core.money import Cents
 from giving.ledger.machine import check_reason, check_reason_target
 from tests.fixtures.factories import church_profile, giver_email, giver_name
+from tests.fixtures.strict import StrictOutbox, StrictStuck
 
 _refs = itertools.count(1)
 
@@ -639,7 +638,7 @@ class StoredSchedule:
 
 
 class FakeScheduler:
-    def __init__(self, ledger: FakeLedger, givers: FakeGivers, outbox: FakeOutbox) -> None:
+    def __init__(self, ledger: FakeLedger, givers: FakeGivers, outbox: StrictOutbox) -> None:
         self._ledger = ledger
         self._givers = givers
         self._outbox = outbox
@@ -719,94 +718,6 @@ class FakeScheduler:
 
 
 # --- P11 notify -------------------------------------------------------------------------------
-
-
-@dataclass
-class QueuedEmail:
-    kind: TemplateKind
-    recipient: object
-    params: Mapping[str, object]
-    dedupe_key: str
-
-
-class FakeOutbox:
-    def __init__(self) -> None:
-        self.emails: list[QueuedEmail] = []
-
-    def __call__(
-        self,
-        conn: object,
-        *,
-        kind: TemplateKind,
-        recipient: object,
-        params: Mapping[str, Any],
-        vault: object,
-        at: datetime,
-        send_after: datetime | None = None,
-    ) -> object:
-        check_params(kind, params)
-        key = dedupe_key_for(kind, params)
-        if any(e.dedupe_key == key for e in self.emails):
-            return None
-        self.emails.append(QueuedEmail(kind, recipient, dict(params), key))
-        return new_uuid()
-
-    def of(self, kind: TemplateKind) -> list[QueuedEmail]:
-        return [e for e in self.emails if e.kind is kind]
-
-    def alerts(self) -> list[Mapping[str, object]]:
-        return [e.params for e in self.of(TemplateKind.OFFICER_ALERT)]
-
-
-# --- The shared stuck-items writer ------------------------------------------------------------
-
-
-class FakeStuck:
-    """``StuckItemsApi`` with the real rules: counted, set aside at the limit, resolved."""
-
-    def __init__(self) -> None:
-        self.items: dict[tuple[StuckKind, str], dict[str, Any]] = {}
-
-    def record_failure(
-        self, conn: object, *, kind: StuckKind, subject_id: str, error_code: str, at: datetime
-    ) -> StuckState:
-        item = self.items.get((kind, subject_id))
-        if item is None or item["status"] == "resolved":
-            item = {"tries": 0, "status": "failing", "code": error_code}
-            self.items[(kind, subject_id)] = item
-        item["tries"] += 1
-        item["code"] = error_code
-        if item["status"] == "failing" and item["tries"] >= SET_ASIDE_AFTER_TRIES:
-            item["status"] = "set_aside"
-            return StuckState(tries=item["tries"], set_aside=True, newly_set_aside=True)
-        return StuckState(
-            tries=item["tries"], set_aside=item["status"] == "set_aside", newly_set_aside=False
-        )
-
-    def is_set_aside(self, conn: object, *, kind: StuckKind, subject_id: str) -> bool:
-        item = self.items.get((kind, subject_id))
-        return item is not None and item["status"] == "set_aside"
-
-    def resolve(self, conn: object, *, kind: StuckKind, subject_id: str, at: datetime) -> None:
-        item = self.items.get((kind, subject_id))
-        if item is not None:
-            item["status"] = "resolved"
-
-    def set_aside_now(
-        self, conn: object, *, kind: StuckKind, subject_id: str, error_code: str, at: datetime
-    ) -> bool:
-        item = self.items.get((kind, subject_id))
-        newly = item is None or item["status"] != "set_aside"
-        tries = 0 if item is None or item["status"] == "resolved" else item["tries"]
-        self.items[(kind, subject_id)] = {
-            "tries": tries + 1,
-            "status": "set_aside",
-            "code": error_code,
-        }
-        return newly
-
-    def set_aside_items(self, conn: object) -> list[Any]:
-        return []
 
 
 # --- P04 provider -----------------------------------------------------------------------------
@@ -1102,7 +1013,7 @@ class FakeFactory:
 
 class FakeReads:
     def __init__(
-        self, ledger: FakeLedger, scheduler: FakeScheduler, givers: FakeGivers, stuck: FakeStuck
+        self, ledger: FakeLedger, scheduler: FakeScheduler, givers: FakeGivers, stuck: StrictStuck
     ) -> None:
         self._ledger = ledger
         self._scheduler = scheduler
@@ -1224,9 +1135,9 @@ class World:
         self.reconcile = FakeReconcile()
         self.givers = FakeGivers()
         self.ledger = FakeLedger(self.givers)
-        self.outbox = FakeOutbox()
+        self.outbox = StrictOutbox()
         self.scheduler = FakeScheduler(self.ledger, self.givers, self.outbox)
-        self.stuck = FakeStuck()
+        self.stuck = StrictStuck()
         self.provider = FakeProvider(clock_at=at)
         self.factory = FakeFactory(self.provider, self.tenant_id)
         self.reads = FakeReads(self.ledger, self.scheduler, self.givers, self.stuck)
@@ -1279,7 +1190,7 @@ class World:
             ),
         ),
         ("scheduler", ("rows",)),
-        ("outbox", ("emails",)),
+        ("outbox", ("queued",)),
         ("stuck", ("items",)),
     )
 
@@ -1313,7 +1224,7 @@ class World:
             or self.ledger.authorizations
             or self.scheduler.rows
             or self.provider.sessions
-            or self.outbox.emails
+            or self.outbox.queued
         )
 
 

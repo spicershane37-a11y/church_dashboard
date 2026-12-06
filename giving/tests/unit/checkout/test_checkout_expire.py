@@ -164,10 +164,9 @@ def test_a_failing_item_is_set_aside_after_its_tries_and_alerted_once(world: Wor
     for day in range(SET_ASIDE_AFTER_TRIES + 2):  # one sweep a day: the outbox keys by day
         assert sweep(world, AFTER + timedelta(days=day)) == 0
     item = world.stuck.items[(StuckKind.CHECKOUT_EXPIRY, str(gift_id))]
-    assert item == {"tries": SET_ASIDE_AFTER_TRIES, "status": "set_aside", "code": "provider_error"}
-    (alert,) = world.outbox.alerts()
-    assert alert["alert"] == AlertCode.ITEM_SET_ASIDE.value
-    assert alert["subject_id"] == str(gift_id)
+    assert (item["tries"], item["status"], item["code"]) == (
+        SET_ASIDE_AFTER_TRIES, "set_aside", "provider_error")  # fmt: skip
+    assert world.outbox.alerts() == [(AlertCode.ITEM_SET_ASIDE.value, str(gift_id))]
     calls = world.provider.calls.count("fetch_checkout")
     assert calls == SET_ASIDE_AFTER_TRIES  # set aside: not asked about again
 
@@ -396,7 +395,7 @@ def test_a_first_gift_found_paid_whose_method_cannot_be_read_is_recorded_and_cou
     assert sweep(world) == 0
     assert world.ledger.gifts[gift_id].status is GiftStatus.SUCCEEDED
     assert world.scheduler.rows[schedule_id].status is ScheduleStatus.PENDING_SETUP
-    assert [a["alert"] for a in world.outbox.alerts()] == [AlertCode.SCHEDULE_NOT_STARTED.value]
+    assert [a for a, _ in world.outbox.alerts()] == [AlertCode.SCHEDULE_NOT_STARTED.value]
     item = world.stuck.items[(StuckKind.CHECKOUT_EXPIRY, str(gift_id))]
     assert item["code"] == "after_money_refused"
 

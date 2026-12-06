@@ -90,7 +90,7 @@ def from_return(world: World, reference: object, checkout_ref: str | None = None
 
 
 def alerts(world: World, code: AlertCode) -> list[str]:
-    return [str(a["subject_id"]) for a in world.outbox.alerts() if a["alert"] == code.value]
+    return [subject for alert, subject in world.outbox.alerts() if alert == code.value]
 
 
 # --- One gift, whatever the order ------------------------------------------------------------
@@ -408,7 +408,7 @@ def test_an_expired_page_cancels_the_gift_once(world: World) -> None:
     last = world.ledger.events_of(gift_id)[-1]
     assert last.reason is GiftEventReason.CHECKOUT_EXPIRED
     assert last.attempt_id == attempt.id
-    assert world.outbox.emails == []
+    assert world.outbox.queued == []
     assert from_return(world, gift_id) is ReturnOutcome.NOTHING_TO_DO
 
 

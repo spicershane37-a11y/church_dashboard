@@ -13,6 +13,11 @@ P04-3, vault-givers F1). These refuse exactly what the real ones refuse:
   (``check_params``), a de-duplication key the database would accept (``dedupe_key_for``),
   an officers' alert only to ``OFFICERS``, an aware time; a repeat of a key queues nothing.
   Use the real ``notify.Outbox`` wherever a database is to hand.
+* ``StrictStuck`` is ``contracts.stuck.StuckItemsApi`` without a database, with the real
+  writer's rules (``giving.db.stuck``): an error code is a code, a subject fits the column,
+  times are aware; counted, set aside at ``SET_ASIDE_AFTER_TRIES``, set aside at once,
+  resolved, and asked about again by ``due_again``. Use the real ``stuck_items`` wherever a
+  database is to hand (follow-ups note, item 6).
 * ``allowed_decision`` makes an allowing ``Decision`` the only way one can be made: minted and
   bound to a church, a principal, an action and a resource (decision 14). Tests that need a
   decision should prefer the real, pure ``giving.authz.decide``.
@@ -20,9 +25,11 @@ P04-3, vault-givers F1). These refuse exactly what the real ones refuse:
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
+from typing import Any, Final
 
 from giving.contracts.audit import AUDIT_ACTIONS, JsonValue, SubjectRef, canonical_json
 from giving.contracts.authz import (
@@ -42,6 +49,7 @@ from giving.contracts.email import (
     check_params,
     dedupe_key_for,
 )
+from giving.contracts.stuck import SET_ASIDE_AFTER_TRIES, StuckKind, StuckState
 from giving.contracts.vault import KeyVault
 from giving.core.errors import InvalidInput
 from giving.core.ids import GiverId, OutboxEmailId, TenantId, new_uuid
@@ -134,6 +142,92 @@ class StrictOutbox:
             (str(q.params["alert"]), str(q.params["subject_id"]))
             for q in self.queued
             if q.kind is TemplateKind.OFFICER_ALERT
+        ]
+
+    def of(self, kind: TemplateKind) -> list[QueuedEmail]:
+        return [q for q in self.queued if q.kind is kind]
+
+
+_STUCK_CODE: Final = re.compile(r"^[a-z][a-z0-9_.]{0,99}$")  # giving.db.stuck, the column
+_STUCK_SUBJECT: Final = re.compile(r"^[A-Za-z0-9_.:-]{1,200}$")  # stuck_items.subject_id
+
+
+@dataclass
+class StrictStuck:
+    """``contracts.stuck.StuckItemsApi`` as ``giving.db.stuck`` behaves (module docstring).
+    ``items`` maps ``(kind, subject)`` to ``tries``, ``status``, ``code`` and
+    ``last_failed_at``, for a test to read."""
+
+    items: dict[tuple[StuckKind, str], dict[str, Any]] = field(default_factory=dict)
+
+    @staticmethod
+    def _check(kind: StuckKind, subject_id: str, at: datetime, code: str | None = None) -> None:
+        if not isinstance(kind, StuckKind):
+            raise InvalidInput("a stuck item has one of the known kinds")
+        if not _STUCK_SUBJECT.match(subject_id):
+            raise InvalidInput("a stuck item's subject is an id")
+        if code is not None and not _STUCK_CODE.match(code):
+            raise InvalidInput("an error code is lower-case words, never a message")
+        if at.tzinfo is None or at.utcoffset() is None:
+            raise InvalidInput("times are aware")
+
+    def record_failure(
+        self, conn: object, *, kind: StuckKind, subject_id: str, error_code: str, at: datetime
+    ) -> StuckState:
+        self._check(kind, subject_id, at, error_code)
+        item = self.items.get((kind, subject_id))
+        if item is None or item["status"] == "resolved":
+            item = {"tries": 0, "status": "failing"}
+            self.items[(kind, subject_id)] = item
+        item["tries"] += 1
+        item["code"] = error_code
+        item["last_failed_at"] = at
+        if item["status"] == "failing" and item["tries"] >= SET_ASIDE_AFTER_TRIES:
+            item["status"] = "set_aside"
+            return StuckState(tries=item["tries"], set_aside=True, newly_set_aside=True)
+        return StuckState(
+            tries=item["tries"], set_aside=item["status"] == "set_aside", newly_set_aside=False
+        )
+
+    def is_set_aside(self, conn: object, *, kind: StuckKind, subject_id: str) -> bool:
+        item = self.items.get((kind, subject_id))
+        return item is not None and item["status"] == "set_aside"
+
+    def resolve(self, conn: object, *, kind: StuckKind, subject_id: str, at: datetime) -> None:
+        self._check(kind, subject_id, at)
+        item = self.items.get((kind, subject_id))
+        if item is not None:
+            item["status"] = "resolved"
+
+    def set_aside_now(
+        self, conn: object, *, kind: StuckKind, subject_id: str, error_code: str, at: datetime
+    ) -> bool:
+        self._check(kind, subject_id, at, error_code)
+        item = self.items.get((kind, subject_id))
+        newly = item is None or item["status"] != "set_aside"
+        tries = 0 if item is None or item["status"] == "resolved" else item["tries"]
+        last = at if item is None else max(at, item.get("last_failed_at", at))
+        self.items[(kind, subject_id)] = {
+            "tries": tries + 1,
+            "status": "set_aside",
+            "code": error_code,
+            "last_failed_at": last,
+        }
+        return newly
+
+    def set_aside_items(self, conn: object) -> list[Any]:
+        return []
+
+    def due_again(
+        self, conn: object, *, kind: StuckKind, retried_code: str, retried_before: datetime
+    ) -> list[str]:
+        self._check(kind, "due_again", retried_before, retried_code)
+        return [
+            subject
+            for (found, subject), item in self.items.items()
+            if found is kind
+            and item["status"] == "set_aside"
+            and (item["code"] != retried_code or item["last_failed_at"] <= retried_before)
         ]
 
 

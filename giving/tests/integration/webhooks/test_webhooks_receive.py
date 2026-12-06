@@ -170,7 +170,8 @@ def test_an_event_for_church_a_posted_to_church_bs_address_fails_verification(
     assert reply.status_code == 400
     assert _count_events(other_world) == 0
     assert world.gift_status(gift.id) == "pending"
-    assert world.checkout.calls == []
+    assert world.outbox.kinds() == []
+    assert other_world.outbox.kinds() == []
 
 
 def test_an_account_is_reached_whatever_its_status(world: World) -> None:
