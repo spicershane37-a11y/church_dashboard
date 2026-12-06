@@ -220,8 +220,7 @@ def test_the_restore_check_checks_the_keyed_macs_of_the_record(
     with admin_connect(seeded.db.admin_url) as admin:
         admin.execute("set session_replication_role = replica")
         changed = admin.execute(
-            "update audit_macs set mac = sha256(mac)"
-            " where seq = (select max(seq) from audit_macs)"
+            "update audit_macs set mac = sha256(mac) where seq = (select max(seq) from audit_macs)"
         )
         assert changed.rowcount == 1
     dump = tmp_path / "giving.dump"

@@ -83,7 +83,10 @@ def test_a_schedule_that_does_not_add_up_is_refused(
     [
         {"start_date": date(2027, 2, 28), "anchor_day_1": 31},  # the 31st's February date
         {"cadence": Cadence.SEMIMONTHLY, "start_date": date(2026, 12, 16), "anchor_day_2": 16},
-        {"start_date": date(2027, 12, 1)},  # a year ahead, the last day allowed
+        # Nearly a year ahead, on the rule (the 1st). Not the last day allowed: that is
+        # 2027-12-02, a year and a day (R1 defect note; tests/mutation_found/
+        # test_scheduler_schedule_rules.py tests the edge itself).
+        {"start_date": date(2027, 12, 1)},
         {"amount_cents": Cents(500)},
     ],
 )

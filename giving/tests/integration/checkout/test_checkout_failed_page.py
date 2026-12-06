@@ -23,6 +23,7 @@ from giving.contracts.fake_provider import ChargeScript, Fault, Scenario
 from giving.contracts.ledger import GiftStatus
 from giving.contracts.provider import FailureCode, MethodKind
 from giving.core.ids import GiftId
+from tests.fixtures.pool import CheckedOut
 from tests.integration.checkout.support import Giving
 
 pytestmark = pytest.mark.db
@@ -190,17 +191,18 @@ def test_the_return_page_cancels_with_no_connection_held(
     fake = giving.fake
     original = fake.cancel_payment
     in_use: list[int] = []
+    # Counted at the program's own getconn and putconn (tests/fixtures/pool.py), not from the
+    # pool's statistics, which take a returned connection back in a worker thread: the old
+    # count failed now and then under load (R2 F7).
+    checked_out = CheckedOut(giving.stack.pool, monkeypatch)
 
     def watched(ref: str) -> Any:
-        stats = giving.stack.pool.get_stats()
-        in_use.append(int(stats["pool_size"]) - int(stats["pool_available"]))
+        in_use.append(checked_out.count)
         return original(ref)
 
     monkeypatch.setattr(fake, "cancel_payment", watched)
-    stats = giving.stack.pool.get_stats()
-    idle = int(stats["pool_size"]) - int(stats["pool_available"])
     back(giving, gift_id)
-    assert in_use == [idle]
+    assert in_use == [0]
 
 
 # --- The debit failed before the page was read at all (follow-ups note, item 3) -----------

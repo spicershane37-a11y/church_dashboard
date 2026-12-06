@@ -276,7 +276,9 @@ def test_a_receipt_through_the_real_neighbours(real_stack: RealStack) -> None:
     assert report.sent == 1
     out = real_stack.sent.getvalue()
     assert "To: g***@example.test" in out
-    assert f"Thank you. {f.church_name(int(church.slug[-3:]))} received your gift." in out
+    assert (
+        f"Thank you. {f.church_name(int(church.slug.rsplit('-', 1)[1]))} received your gift." in out
+    )
     assert "Amount: $43.21. Fund: General Fund. Paid by: card." in out
 
 

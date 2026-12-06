@@ -49,7 +49,7 @@ def _signed_in(site: Site) -> Site:
     return site
 
 
-@pytest.mark.parametrize("key", ["rk_live_FAKE0000000000001", "sk_live_FAKE0000000000001"])
+@pytest.mark.parametrize("key", ["rk_live_FAKE907", "sk_live_FAKE908"])
 def test_a_live_key_is_refused_when_proposed_not_after_the_wait(site: Site, key: str) -> None:
     _signed_in(site)
     accounts = site.rows("select count(*) from provider_accounts")

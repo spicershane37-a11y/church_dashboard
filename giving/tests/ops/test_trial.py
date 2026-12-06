@@ -374,28 +374,25 @@ def test_the_pretend_account_follows_the_first_account_and_second_officer_rules(
     )
     assert added.status_code == 200
     ((new,),) = site.rows("select id::text from provider_accounts where status = 'pending'")
-    assert site.post(
-        f"{site.base}/church/processor/{new}/secret", {"secret": PRACTICE_SECRET}
-    ).status_code == 303
+    assert (
+        site.post(
+            f"{site.base}/church/processor/{new}/secret", {"secret": PRACTICE_SECRET}
+        ).status_code
+        == 303
+    )
     used = site.post(f"{site.base}/church/processor/{new}/activate")
     assert used.status_code == 200
     assert site.rows("select mode, status from church_changes order by proposed_at") == [
         ("first", "applied"), ("wait", "pending"),
     ]  # fmt: skip
-    assert site.rows("select id::text from provider_accounts where status = 'active'") == [
-        (old,)
-    ]
+    assert site.rows("select id::text from provider_accounts where status = 'active'") == [(old,)]
     ((change,),) = site.rows("select id::text from church_changes where status = 'pending'")
     own = site.post(f"{site.base}/church/changes/{change}/approve")
     assert own.status_code == 400  # the proposer is never the second person
-    assert site.rows("select status from church_changes where id = %s", change) == [
-        ("pending",)
-    ]
+    assert site.rows("select status from church_changes where id = %s", change) == [("pending",)]
     # With no other officer it waits 7 days, practice or not: after 3 days, still waiting,
     # however the practice jobs run.
     site.later(timedelta(days=3))
     pretend_processor_step(practice.services, practice.registry)
     JobRunner(practice.services).run_due()
-    assert site.rows("select id::text from provider_accounts where status = 'active'") == [
-        (old,)
-    ]
+    assert site.rows("select id::text from provider_accounts where status = 'active'") == [(old,)]
