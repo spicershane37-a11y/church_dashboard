@@ -34,7 +34,7 @@ import logging
 import re
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, cast
 
 from giving.auth import repo
 from giving.auth import totp as totp_codes
@@ -61,7 +61,7 @@ from giving.contracts.scheduler import ADVISORY_TRY_LOCK, ADVISORY_UNLOCK, LockN
 from giving.contracts.states import LoginPurpose, SignInRequestStatus, SubjectKind, UserStatus
 from giving.contracts.stuck import StuckKind
 from giving.contracts.vault import IndexPurpose, Sealed, SealPurpose, normalize_for_index
-from giving.core.errors import Conflict, InvalidInput, NotFound, PermissionDenied
+from giving.core.errors import ConfigError, Conflict, InvalidInput, NotFound, PermissionDenied
 from giving.core.ids import GiverId, UserId
 
 if TYPE_CHECKING:
@@ -198,11 +198,13 @@ class AuthService:
     * ``audit``: P10's ``AuditWriter`` (default: ``AuditWriter(seal=seal)``);
     * ``blind_index_versioned``, ``share_church_keys``: P02's (default: ``giving.vault``'s);
     * ``stuck``: the shared ``StuckItemsApi`` (default: ``giving.db.stuck.stuck_items``);
-    * ``vault``: the ``KeyVault``, used only by ``reset_authenticator`` (whose contract
-      signature has none).
+    * ``vault``: the ``KeyVault``, **required** (the wiring passes it; integration-seams
+      7): ``reset_authenticator`` writes an audit entry and queues emails, both of which
+      seal, and its contract signature carries no vault. A service built without one
+      refuses to start (``ConfigError``) rather than fail at the first reset.
 
-    The last five are optional so the wiring in ``docs/dev/package-contracts.md`` keeps
-    working; the integrator should pass the shared ``audit`` instance.
+    ``audit``, ``blind_index_versioned``, ``share_church_keys`` and ``stuck`` are optional
+    (each has the package's default); the wiring passes the shared ``audit`` instance.
     """
 
     def __init__(
@@ -214,12 +216,14 @@ class AuthService:
         open_sealed: OpenFunction,
         blind_index: BlindIndexFunction,
         rate_limiter: RateLimiter,
+        vault: KeyVault,
         audit: AuditFunction | None = None,
         blind_index_versioned: BlindIndexVersionedFunction | None = None,
         share_church_keys: ShareChurchKeys | None = None,
         stuck: StuckItemsApi | None = None,
-        vault: KeyVault | None = None,
     ) -> None:
+        if cast("object", vault) is None:  # past the type checker: refuse at start-up
+            raise ConfigError("the sign-in service needs the key vault")
         if audit is None:
             from giving.audit import AuditWriter
 
@@ -722,14 +726,10 @@ class AuthService:
         *,
         by: Principal,
         at: datetime,
-        vault: KeyVault | None = None,
     ) -> None:
-        """As the contract says. The audit entry and the emails need the key vault, which the
-        contract's signature leaves out (hand-back, shared problems): pass ``vault=`` here or
-        give ``AuthService`` one; without either it is ``InvalidInput`` before any change."""
-        keys = vault or self._vault
-        if keys is None:
-            raise InvalidInput("resetting an authenticator needs the key vault")
+        """As the contract says. The audit entry and the emails seal with the service's own
+        key vault (``AuthService(vault=)``, required)."""
+        keys = self._vault
         tenant_id = _church(conn)
         if by.tenant_id != tenant_id:
             raise PermissionDenied("not this church's principal")

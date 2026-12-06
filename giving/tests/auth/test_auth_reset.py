@@ -14,7 +14,7 @@ from giving.auth import AuthService
 from giving.auth.tokens import token_hash
 from giving.contracts.authz import Principal, PrincipalKind, Role
 from giving.contracts.states import SubjectKind
-from giving.core.errors import Conflict, InvalidInput, NotFound, PermissionDenied
+from giving.core.errors import ConfigError, Conflict, NotFound, PermissionDenied
 from giving.core.ids import UserId
 from giving.db.stuck import stuck_items
 from giving.db.tx import tenant_tx
@@ -38,7 +38,7 @@ def _operator(church: Church) -> Principal:
 
 def _reset(kit: Kit, church: Church, user_id: UserId, by: Principal) -> None:
     with tenant_tx(kit.pool, church.tenant_id) as conn:
-        kit.auth.reset_authenticator(conn, user_id, by=by, at=kit.now(), vault=kit.vault)
+        kit.auth.reset_authenticator(conn, user_id, by=by, at=kit.now())
 
 
 def test_another_officer_resets_a_lost_authenticator(kit: Kit) -> None:
@@ -177,19 +177,24 @@ def test_unknown_and_disabled_users_are_not_reset(kit: Kit) -> None:
         _reset(kit, church, user.user_id, _officer(church, officer))
 
 
-def test_a_reset_needs_the_key_vault_from_the_call_or_the_service(kit: Kit) -> None:
+def test_the_service_is_never_built_without_the_key_vault(kit: Kit) -> None:
+    """Integration-seams 7: a reset seals its audit entry and emails, and its contract
+    signature carries no vault, so the service holds one and refuses to start without it
+    (there is no per-call keyword that could hide a missing one)."""
     church = kit.church()
     officer = kit.signed_in_user(church)
     user = kit.signed_in_user(church, roles=("bookkeeper",))
     stack = kit.stack
-    without_vault = AuthService(
-        givers=stack.givers, enqueue_email=stack.outbox, seal=kit.auth._seal,
-        open_sealed=kit.auth._open, blind_index=kit.auth._blind_index,
-        rate_limiter=stack.limiter, audit=stack.audit, stuck=stuck_items,
-    )  # fmt: skip
-    with tenant_tx(kit.pool, church.tenant_id) as conn, pytest.raises(InvalidInput):
-        without_vault.reset_authenticator(
-            conn, user.user_id, by=_officer(church, officer), at=kit.now()
+    with pytest.raises(ConfigError, match="key vault"):
+        AuthService(
+            givers=stack.givers, enqueue_email=stack.outbox, seal=kit.auth._seal,
+            open_sealed=kit.auth._open, blind_index=kit.auth._blind_index,
+            rate_limiter=stack.limiter, audit=stack.audit, stuck=stuck_items,
+            vault=None,  # type: ignore[arg-type]
+        )  # fmt: skip
+    with pytest.raises(TypeError):
+        kit.auth.reset_authenticator(  # type: ignore[call-arg]
+            None, user.user_id, by=_officer(church, officer), at=kit.now(), vault=kit.vault
         )
     # The stack wires the service with the vault (``docs/dev/package-contracts.md``).
     with tenant_tx(kit.pool, church.tenant_id) as conn:
@@ -219,6 +224,6 @@ def test_a_service_built_without_an_audit_writer_uses_the_vaults_seal(kit: Kit) 
     bare = AuthService(
         givers=stack.givers, enqueue_email=stack.outbox, seal=kit.auth._seal,
         open_sealed=kit.auth._open, blind_index=kit.auth._blind_index,
-        rate_limiter=stack.limiter,
+        rate_limiter=stack.limiter, vault=kit.vault,
     )  # fmt: skip
     assert isinstance(bare._audit, AuditWriter)

@@ -166,7 +166,9 @@ class AuthApi(Protocol):
         is cleared (``totp_last_step`` kept), every session and link revoked, lock counters
         cleared; audited ``user.authenticator_reset`` and every officer alerted. ``by`` is
         another officer (``PermissionDenied`` for oneself), or the operator, who alone may
-        reset a church's only officer, with ``operator_access_notice`` to the church."""
+        reset a church's only officer, with ``operator_access_notice`` to the church. The
+        entry and the emails seal with the key vault the implementation is built with (P09's
+        ``AuthService(vault=)``, required; integration-seams 7), so no vault is passed here."""
         ...
 
     def purge_expired(self, conn: Conn, *, at: datetime) -> int:
