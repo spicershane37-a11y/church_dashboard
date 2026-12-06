@@ -69,7 +69,8 @@ def test_a_database_with_other_migrations_is_not_ready(ops: Ops, tmp_path: Path)
     for path in MIGRATIONS_DIR.glob("*.sql"):
         shutil.copy(path, tmp_path / path.name)
     assert check_health(ops.services, migrations_dir=tmp_path).ready
-    (tmp_path / "0005_future.sql").write_text("select 1;\n")
+    following = len(list(MIGRATIONS_DIR.glob("*.sql"))) + 1
+    (tmp_path / f"{following:04d}_future.sql").write_text("select 1;\n")
     health = check_health(ops.services, migrations_dir=tmp_path)
     assert health.database
     assert not health.migrations_current

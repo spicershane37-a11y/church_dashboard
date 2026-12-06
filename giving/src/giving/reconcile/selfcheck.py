@@ -31,7 +31,12 @@ database already enforces, so that a row changed behind the program's back is st
 
 * ``event_failed``: a processor event P07 could not apply (``provider_events.outcome =
   'failed'``).
-* ``item_set_aside``: a ``stuck_items`` row set aside after its tries, of any package.
+* ``item_set_aside``: a ``stuck_items`` row set aside after its tries, of any package, and
+  every attempt held because its failed payment could not be shown canceled
+  (``StuckKind.HELD_ATTEMPT``, set aside at once, migration 0005). A held item whose attempt
+  has since become final (the processor canceled the payment, or it took the money and the
+  gift was recorded) is resolved first by ``release_held``, so it is counted every day until
+  then and never after.
 * ``payout_reopened``: a signed month's payout whose status changed and that no officer has
   acknowledged yet (decision 8).
 * ``payout_mismatch`` (quiet: alerted once when its verdict changed, review F7): a payout
@@ -50,7 +55,7 @@ from datetime import datetime, timedelta
 from enum import StrEnum
 from typing import Final
 
-from giving.contracts.stuck import StuckItem
+from giving.contracts.stuck import StuckItem, StuckItemsApi, StuckKind
 from giving.db.pool import Conn
 
 ADJUSTMENT_SETTLE: Final = timedelta(hours=24)
@@ -202,6 +207,26 @@ def ledger_findings(conn: Conn, *, now: datetime) -> list[Finding]:
         " order by l.id",
     )
     return found
+
+
+_HELD_NOW_FINAL: Final = (
+    "select s.subject_id from stuck_items s where s.kind = %s and s.status <> 'resolved'"
+    " and not exists (select 1 from gift_attempts a where a.id::text = s.subject_id"
+    "   and a.status in ('requires_action', 'processing'))"
+    " order by s.subject_id"
+)
+
+
+def release_held(conn: Conn, stuck: StuckItemsApi, *, now: datetime) -> list[str]:
+    """Resolve every held attempt (``StuckKind.HELD_ATTEMPT``) whose attempt is final now;
+    returns their ids. Run before ``standing_findings`` reads the items set aside."""
+    released = [
+        str(row[0])
+        for row in conn.execute(_HELD_NOW_FINAL, (StuckKind.HELD_ATTEMPT.value,)).fetchall()
+    ]
+    for subject in released:
+        stuck.resolve(conn, kind=StuckKind.HELD_ATTEMPT, subject_id=subject, at=now)
+    return released
 
 
 def standing_findings(conn: Conn, *, set_aside: list[StuckItem]) -> list[Finding]:

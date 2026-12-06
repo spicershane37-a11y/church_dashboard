@@ -71,6 +71,10 @@ def test_a_decline_whose_cancel_is_not_answered_holds_the_gift_and_nothing_retri
     assert world.gifts(sid) == [(D, "failed")]
     attempt_id = world.one("select id from gift_attempts where gift_id = %s", gift)
     assert _alerts(world, "item_set_aside") == [str(attempt_id)]
+    # Listed as set aside at once, so the daily self-check counts it (join note, item 4).
+    assert world.rows("select subject_id, status from stuck_items where kind = 'held_attempt'") == [
+        (str(attempt_id), "set_aside")
+    ]
     world.provider.confirm_later(ref)  # the old payment is confirmed after all
     for day in range(1, 12):
         world.go_to(D + timedelta(days=day))

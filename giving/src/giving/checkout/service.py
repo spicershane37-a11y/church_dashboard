@@ -97,7 +97,7 @@ from giving.contracts.provider import (
 from giving.contracts.reasons import GiftEventReason, UnmatchedReason
 from giving.contracts.scheduler import NewSchedule
 from giving.contracts.settings import fee_cover_cents, fee_rate_for
-from giving.contracts.stuck import StuckKind
+from giving.contracts.stuck import HELD_ATTEMPT_CODE, StuckKind
 from giving.core.clock import local_date
 from giving.core.errors import ConfigError, Conflict, GivingError, InvalidInput, NotFound
 from giving.core.ids import AttemptId, GiftId, ScheduleId, parse_id
@@ -665,10 +665,10 @@ class CheckoutService:
         payment = fetched.payment if fetched is not None else None
         if payment is None:
             payment = bind().provider.fetch_payment(result.payment_ref)
-        reason = _mismatch(gift, attempt, payment, result, other_page=other_page)
-        if reason is not None:
-            return done(self._unmatched(conn, gift, payment, reason, at))
-        changed = self._record_money(conn, gift, attempt, payment, result, at)
+        fits = _fits(gift, attempt, payment, result, other_page=other_page)
+        if isinstance(fits, UnmatchedReason):
+            return done(self._unmatched(conn, gift, payment, fits, at))
+        changed = self._record_money(conn, gift, fits, payment, result, at)
         if payment.status not in TAKEN:
             return done(changed)
         if gift.schedule_id is None:
@@ -685,13 +685,22 @@ class CheckoutService:
         self,
         conn: Conn,
         gift: GiftRecord,
-        attempt: AttemptRecord | None,
+        attempt: AttemptRecord,
         payment: PaymentState,
         result: CheckoutResult,
         at: datetime,
     ) -> bool:
         """Finish the attempt, move the gift and queue the receipt or failure notice (R4).
-        Returns whether anything changed."""
+        Returns whether anything changed.
+
+        **A failed payment is not final** at the processor (it can still be confirmed and take
+        the money; lead decision after I1-ops). The callers that read the payment with no
+        transaction open (the return page, the sweep, the webhook's read-ahead) cancel such a
+        payment first and hand over its state afterwards, so the attempt is closed ``failed``
+        only once that state is ``canceled`` (final, no money taken); money taken after all is
+        recorded as such (R4). A payment still ``failed`` here could not be shown canceled (or
+        was read inside this transaction, where the processor is never asked to cancel, R5):
+        its attempt is **held** (``_hold``)."""
         target = _PAYMENT_TARGETS.get(payment.status)
         if target is None:
             return False  # requires_action: the giver is still on the processor's page
@@ -700,6 +709,8 @@ class CheckoutService:
             # A later failure of money already on its way is the scheduler's to handle
             # (decision 7: SchedulerApi.record_failure, called by P07), never a second rule here.
             return False
+        if payment.status is PaymentStatus.FAILED:
+            return self._hold(conn, gift, attempt, payment, at)
         kind = payment.method_kind or result.method_kind or gift.method_kind
         if kind is None:
             raise ProviderError("the processor did not say how the gift was paid")
@@ -720,7 +731,7 @@ class CheckoutService:
         if attempt_to is AttemptStatus.FAILED:
             failure = payment.failure_code or FailureCode.OTHER
         changed = False
-        if attempt is not None and (attempt.status, attempt_to) in ATTEMPT_TRANSITIONS:
+        if (attempt.status, attempt_to) in ATTEMPT_TRANSITIONS:
             self._ledger.finish_attempt(
                 conn,
                 attempt.id,
@@ -742,20 +753,78 @@ class CheckoutService:
             reason=reason,
             at=at,
             zone=self._tenancy.get_settings(conn).time_zone,
-            attempt_id=None if attempt is None else attempt.id,
+            attempt_id=attempt.id,
             payment=facts,
         )
-        giver = Recipient(kind=RecipientKind.GIVER, giver_id=gift.giver_id)
         if gift_to is GiftStatus.SUCCEEDED:
-            self._email(conn, TemplateKind.GIFT_RECEIPT, giver, {"gift_id": str(gift.id)}, at)
-        elif failure is not None and attempt is not None:
-            params = {
-                "gift_id": str(gift.id),
-                "attempt_id": str(attempt.id),
-                "failure_code": failure.value,
-            }
-            self._email(conn, TemplateKind.GIFT_FAILED, giver, params, at)
+            self._email_giver(conn, gift, TemplateKind.GIFT_RECEIPT, {"gift_id": str(gift.id)}, at)
+        elif failure is not None:
+            self._tell_failed(conn, gift, attempt, failure, at)
         return True
+
+    def _hold(
+        self,
+        conn: Conn,
+        gift: GiftRecord,
+        attempt: AttemptRecord,
+        payment: PaymentState,
+        at: datetime,
+    ) -> bool:
+        """A completed page whose payment failed and could not be shown canceled: it may still
+        take the money. Its attempt is recorded ``requires_action`` carrying the payment (it
+        blocks any new attempt, ledger M2, and follows that payment once more: taken, or
+        canceled), the gift is failed and the giver told, and the officers are alerted and see
+        it among the items set aside until the payment is final (R1, R3; migration 0005).
+        Nothing retries it. Returns whether anything changed (a second look changes nothing)."""
+        if (attempt.status, AttemptStatus.REQUIRES_ACTION) not in ATTEMPT_TRANSITIONS:
+            return False
+        code = payment.failure_code or FailureCode.OTHER
+        self._ledger.finish_attempt(
+            conn,
+            attempt.id,
+            AttemptOutcome(
+                status=AttemptStatus.REQUIRES_ACTION,
+                payment_ref=payment.payment_ref,
+                failure_code=code,
+                processor_code=payment.processor_code,
+            ),
+            at=at,
+        )
+        self._ledger.move_gift(
+            conn,
+            gift.id,
+            GiftStatus.FAILED,
+            reason=GiftEventReason.PAYMENT_FAILED,
+            at=at,
+            zone=self._tenancy.get_settings(conn).time_zone,
+            attempt_id=attempt.id,
+        )
+        self._stuck.set_aside_now(
+            conn,
+            kind=StuckKind.HELD_ATTEMPT,
+            subject_id=str(attempt.id),
+            error_code=HELD_ATTEMPT_CODE,
+            at=at,
+        )
+        self._alert(conn, AlertCode.ITEM_SET_ASIDE, str(attempt.id), at)
+        self._tell_failed(conn, gift, attempt, code, at)
+        return True
+
+    def _tell_failed(
+        self, conn: Conn, gift: GiftRecord, attempt: AttemptRecord, code: FailureCode, at: datetime
+    ) -> None:
+        params = {
+            "gift_id": str(gift.id),
+            "attempt_id": str(attempt.id),
+            "failure_code": code.value,
+        }
+        self._email_giver(conn, gift, TemplateKind.GIFT_FAILED, params, at)
+
+    def _email_giver(
+        self, conn: Conn, gift: GiftRecord, kind: TemplateKind, params: dict[str, str], at: datetime
+    ) -> None:
+        giver = Recipient(kind=RecipientKind.GIVER, giver_id=gift.giver_id)
+        self._email(conn, kind, giver, params, at)
 
     def _expire_gift(
         self, conn: Conn, gift: GiftRecord, attempt: AttemptRecord | None, at: datetime
@@ -1441,16 +1510,16 @@ class CheckoutService:
             log.warning("checkout: could not detach the method of schedule %s", schedule_id)
 
 
-def _mismatch(
+def _fits(
     gift: GiftRecord,
     attempt: AttemptRecord | None,
     payment: PaymentState,
     result: CheckoutResult,
     *,
     other_page: bool,
-) -> UnmatchedReason | None:
-    """Why ``payment`` cannot be this gift's, or ``None`` if it can (the one rule of
-    ``LedgerApi.record_unmatched_payment``)."""
+) -> UnmatchedReason | AttemptRecord:
+    """Why ``payment`` cannot be this gift's, or, if it can, the attempt it belongs to (the
+    one rule of ``LedgerApi.record_unmatched_payment``)."""
     recorded = gift.payment_ref or (None if attempt is None else attempt.payment_ref)
     if other_page or (recorded is not None and recorded != payment.payment_ref):
         return UnmatchedReason.DUPLICATE_PAYMENT
@@ -1467,7 +1536,7 @@ def _mismatch(
         return UnmatchedReason.METHOD_KIND_DIFFERS
     if payment.amount_cents != gift.total_cents:
         return UnmatchedReason.AMOUNT_DIFFERS
-    return None
+    return attempt
 
 
 def _gather(bound: BoundProvider, result: CheckoutResult, *, wants_method: bool) -> _Fetched:
@@ -1477,7 +1546,7 @@ def _gather(bound: BoundProvider, result: CheckoutResult, *, wants_method: bool)
         return _Fetched()
     payment = None
     if result.payment_ref is not None:
-        payment = bound.provider.fetch_payment(result.payment_ref)
+        payment = _final_unless_held(bound, bound.provider.fetch_payment(result.payment_ref))
     method_ref = result.payment_method_ref or (
         None if payment is None else payment.payment_method_ref
     )
@@ -1488,6 +1557,21 @@ def _gather(bound: BoundProvider, result: CheckoutResult, *, wants_method: bool)
     except ProviderError as exc:
         return _Fetched(payment=payment, method_error=_code(exc))
     return _Fetched(payment=payment, method=method)
+
+
+def _final_unless_held(bound: BoundProvider, payment: PaymentState) -> PaymentState:
+    """A completed page's payment that reads ``failed`` is not final (it can still be
+    confirmed and take the money): cancel it at the processor, with no transaction open
+    (R5), and return its state afterwards: ``canceled`` (the failure may close the attempt),
+    or the money taken after all (recorded, R4). If the cancel is not confirmed the payment is
+    returned still ``failed`` and its attempt is held (``CheckoutService._hold``; R3)."""
+    if payment.status is not PaymentStatus.FAILED:
+        return payment
+    try:
+        return bound.provider.cancel_payment(payment.payment_ref)
+    except ProviderError:
+        log.warning("checkout: payment of a completed page not shown canceled; held")
+        return payment
 
 
 def _replayed(bound: BoundProvider, request: CheckoutRequest, key: str) -> str | None:

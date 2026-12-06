@@ -76,6 +76,7 @@ from giving.reconcile.selfcheck import (
     FindingCode,
     SelfCheckReport,
     ledger_findings,
+    release_held,
     standing_findings,
 )
 
@@ -669,6 +670,7 @@ class Reconciler:
         with tenant_tx(self._pool, tenant_id) as conn:
             zone_name = self._tenancy.get_settings(conn).time_zone
             found += ledger_findings(conn, now=now)
+            release_held(conn, stuck_items, now=now)
             found += standing_findings(conn, set_aside=stuck_items.set_aside_items(conn))
             gifts = _recent_gifts(conn, now=now)
             accounts = set(self._providers.accounts_to_visit(conn))

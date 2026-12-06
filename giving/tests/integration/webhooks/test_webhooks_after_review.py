@@ -309,6 +309,10 @@ def test_a_failed_payment_that_cannot_be_canceled_holds_its_gift_and_a_late_succ
     assert world.attempt_status(gift.attempt_id) == "requires_action"  # still blocking
     assert world.gift_status(gift.id) == "failed"
     assert ("item_set_aside", str(gift.attempt_id)) in world.outbox.alerts()
+    # Listed as set aside at once, so the daily self-check counts it (join note, item 4).
+    assert world.all("select subject_id, status from stuck_items where kind = 'held_attempt'") == [
+        (str(gift.attempt_id), "set_aside")
+    ]
     with tenant_tx(world.pool, world.tenant_id) as conn, pytest.raises(Conflict, match="earlier"):
         world.ledger.start_attempt(conn, gift.id, kind=AttemptKind.SAVED_CHARGE,
                                    at=world.clock.now())  # fmt: skip

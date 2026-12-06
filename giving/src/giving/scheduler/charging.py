@@ -43,6 +43,7 @@ from giving.contracts.scheduler import (
     RETRY_EXPIRES_AFTER,
     next_retry_in_days,
 )
+from giving.contracts.stuck import HELD_ATTEMPT_CODE, StuckKind
 from giving.core.clock import local_date
 from giving.core.errors import GivingError, InvalidInput
 from giving.db.stuck import stuck_items
@@ -415,7 +416,16 @@ def record_answer(
         attempt_id=attempt_id,
     )
     if answer.held:
-        # R1: the officers learn that this gift waits on a payment that may still be taken.
+        # R1: the officers learn that this gift waits on a payment that may still be taken,
+        # and it stays on their list of items set aside (counted by the daily self-check)
+        # until the payment is final (migration 0005).
+        deps.stuck.set_aside_now(
+            conn,
+            kind=StuckKind.HELD_ATTEMPT,
+            subject_id=str(attempt_id),
+            error_code=HELD_ATTEMPT_CODE,
+            at=at,
+        )
         alert(deps, conn, AlertCode.ITEM_SET_ASIDE, attempt_id, place.today, at=at)
     after_failure(deps, conn, place, gift, attempt_id, method, code)
 

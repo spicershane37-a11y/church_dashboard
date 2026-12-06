@@ -170,6 +170,7 @@ class WebhookService:
             vault=vault,
             scheduler=scheduler,
             not_ready_grace=not_ready_grace,
+            stuck=self._stuck,
         )
 
     # --- Receiving --------------------------------------------------------------------------

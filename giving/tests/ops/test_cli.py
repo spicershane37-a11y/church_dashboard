@@ -325,7 +325,7 @@ def test_setup_database_makes_a_ready_database_once(
     try:
         out = io.StringIO()
         assert main(["setup-database"], env=env, out=out, clock=ops.clock) == EXIT_OK
-        assert out.getvalue() == "applied: 0001, 0002, 0003, 0004\n"
+        assert out.getvalue() == "applied: 0001, 0002, 0003, 0004, 0005\n"
         out = io.StringIO()
         assert main(["setup-database"], env=env, out=out, clock=ops.clock) == EXIT_OK
         assert out.getvalue() == "applied: none\n"

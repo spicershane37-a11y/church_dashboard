@@ -43,6 +43,14 @@ class StuckKind(StrEnum):
     PAYOUT_ACCOUNT = "payout_account"  # P08 a processor account whose payouts cannot be
     #                                    listed (its id; migration 0004, was PAYOUT "account:")
     OPS_JOB = "ops_job"  # I1 an operations job that failed for this church (the job's name)
+    HELD_ATTEMPT = "held_attempt"  # an attempt kept blocking because its failed payment could
+    #                                not be shown canceled (its id; migration 0005): set aside
+    #                                at once, resolved by the self-check once it is final
+
+
+HELD_ATTEMPT_CODE: Final = "cancel_not_confirmed"
+"""The error code of a ``HELD_ATTEMPT`` item: its payment failed and could not be shown
+canceled at the processor, so it may still take the money."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,6 +84,14 @@ class StuckItemsApi(Protocol):
 
     def resolve(self, conn: Conn, *, kind: StuckKind, subject_id: str, at: datetime) -> None:
         """The item later succeeded, or a person dealt with it."""
+        ...
+
+    def set_aside_now(
+        self, conn: Conn, *, kind: StuckKind, subject_id: str, error_code: str, at: datetime
+    ) -> bool:
+        """Record the item as set aside at once, with no tries left to count: it needs a
+        person now (a held attempt, migration 0005). True when this call set it aside (alert
+        then, once); False when it was set aside already."""
         ...
 
     def set_aside_items(self, conn: Conn) -> list[StuckItem]:

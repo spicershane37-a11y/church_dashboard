@@ -34,6 +34,7 @@ from giving.contracts.provider import (
 )
 from giving.contracts.reasons import GiftEventReason, RevocationReason, UnmatchedReason
 from giving.contracts.states import ProviderMode
+from giving.contracts.stuck import StuckKind
 from giving.core.errors import Conflict, InvalidId, InvalidInput, NotFound
 from giving.core.ids import GiftId, GiverId, ScheduleId, new_uuid
 from giving.core.money import Cents
@@ -251,36 +252,110 @@ def test_a_bank_gift_is_on_its_way_then_received(world: World) -> None:
     assert complete(world).already is True
 
 
-@pytest.mark.parametrize(
-    ("status", "code"),
-    [
-        (PaymentStatus.FAILED, FailureCode.INSUFFICIENT_FUNDS),
-        (PaymentStatus.CANCELED, FailureCode.OTHER),
-    ],
-)
-def test_a_payment_that_failed_fails_the_gift_and_tells_the_giver(
-    world: World, status: PaymentStatus, code: FailureCode
+def test_a_payment_canceled_at_the_processor_fails_the_gift_and_tells_the_giver(
+    world: World,
 ) -> None:
+    """A canceled payment is final and took no money: its attempt is closed as failed."""
     gift_id = start_one_time(world)
-    world.provider.pay(
-        page(world),
-        status=status,
-        failure_code=FailureCode.INSUFFICIENT_FUNDS if status is PaymentStatus.FAILED else None,
-    )
+    world.provider.pay(page(world), status=PaymentStatus.CANCELED)
     complete(world)
     (attempt,) = world.ledger.attempts_of(gift_id)
     assert world.ledger.gifts[gift_id].status is GiftStatus.FAILED
     assert attempt.status is AttemptStatus.FAILED
-    assert attempt.failure_code is code
+    assert attempt.failure_code is FailureCode.OTHER
     (notice,) = world.outbox.of(TemplateKind.GIFT_FAILED)
     assert notice.params == {
         "gift_id": str(gift_id),
         "attempt_id": str(attempt.id),
-        "failure_code": code.value,
+        "failure_code": FailureCode.OTHER.value,
     }
     assert complete(world).already is True
     assert len(world.outbox.of(TemplateKind.GIFT_FAILED)) == 1
     assert from_return(world, gift_id) is ReturnOutcome.NOTHING_TO_DO
+    assert world.stuck.items == {}
+
+
+def held_items(world: World) -> list[str]:
+    return [
+        subject
+        for (kind, subject), item in world.stuck.items.items()
+        if kind is StuckKind.HELD_ATTEMPT and item["status"] == "set_aside"
+    ]
+
+
+def test_a_failed_payment_read_inside_the_transaction_is_held_not_closed(world: World) -> None:
+    """Join note item 3 (was: closed as failed). A failed payment is not final at the
+    processor; read inside our transaction it is never canceled there (R5), so its attempt is
+    held: blocking, the gift failed and the giver told, the officers alerted, listed as set
+    aside. Nothing is retried."""
+    gift_id = start_one_time(world)
+    world.provider.pay(page(world), status=PaymentStatus.FAILED,
+                       failure_code=FailureCode.INSUFFICIENT_FUNDS)  # fmt: skip
+    assert complete(world).already is False
+    (attempt,) = world.ledger.attempts_of(gift_id)
+    assert world.ledger.gifts[gift_id].status is GiftStatus.FAILED
+    assert attempt.status is AttemptStatus.REQUIRES_ACTION
+    assert attempt.failure_code is FailureCode.INSUFFICIENT_FUNDS
+    assert "cancel_payment" not in world.provider.calls
+    assert held_items(world) == [str(attempt.id)]
+    assert alerts(world, AlertCode.ITEM_SET_ASIDE) == [str(attempt.id)]
+    (notice,) = world.outbox.of(TemplateKind.GIFT_FAILED)
+    assert notice.params["failure_code"] == FailureCode.INSUFFICIENT_FUNDS.value
+    assert complete(world).already is True  # a second look changes nothing
+    assert len(world.outbox.of(TemplateKind.GIFT_FAILED)) == 1
+
+
+def test_the_return_page_cancels_a_failed_payment_before_closing_its_attempt(
+    world: World,
+) -> None:
+    gift_id = start_one_time(world)
+    session = world.provider.pay(page(world), status=PaymentStatus.FAILED)
+    seen: list[str] = []
+    world.provider.on_cancel.append(
+        lambda _: seen.append("open" if world.open_transactions else "none")
+    )
+    assert from_return(world, gift_id) is ReturnOutcome.NOTHING_TO_DO
+    assert seen == ["none"]  # R5: no transaction open at the cancel
+    assert world.provider.payments[session.payment_ref].status is PaymentStatus.CANCELED  # type: ignore[index]
+    (attempt,) = world.ledger.attempts_of(gift_id)
+    assert attempt.status is AttemptStatus.FAILED
+    assert world.ledger.gifts[gift_id].status is GiftStatus.FAILED
+    assert held_items(world) == []
+
+
+def test_the_return_page_holds_a_failed_payment_whose_cancel_is_not_answered(
+    world: World,
+) -> None:
+    gift_id = start_one_time(world)
+    world.provider.pay(page(world), status=PaymentStatus.FAILED)
+    world.provider.fail_cancel = True
+    assert from_return(world, gift_id) is ReturnOutcome.NOTHING_TO_DO
+    (attempt,) = world.ledger.attempts_of(gift_id)
+    assert attempt.status is AttemptStatus.REQUIRES_ACTION
+    assert world.ledger.gifts[gift_id].status is GiftStatus.FAILED
+    assert held_items(world) == [str(attempt.id)]
+    assert alerts(world, AlertCode.ITEM_SET_ASIDE) == [str(attempt.id)]
+
+
+def test_the_return_page_records_money_taken_before_the_cancel(world: World) -> None:
+    gift_id = start_one_time(world)
+    world.provider.pay(page(world), status=PaymentStatus.FAILED)
+    world.provider.taken_before_cancel = True
+    assert from_return(world, gift_id) is ReturnOutcome.COMPLETED
+    assert_one_succeeded_gift(world, gift_id)
+    assert held_items(world) == []
+
+
+def test_a_held_attempt_is_not_held_twice(world: World) -> None:
+    """A gift held already (its attempt ``requires_action``) is left as it is by a second
+    completion that still reads the payment failed."""
+    gift_id = start_one_time(world)
+    world.provider.pay(page(world), status=PaymentStatus.FAILED)
+    world.provider.fail_cancel = True
+    from_return(world, gift_id)
+    world.ledger.gifts[gift_id] = replace(world.ledger.gifts[gift_id], status=GiftStatus.PENDING)
+    assert complete(world).already is True
+    assert len(alerts(world, AlertCode.ITEM_SET_ASIDE)) == 1
 
 
 def test_a_later_failure_of_money_on_its_way_is_left_to_the_scheduler(world: World) -> None:

@@ -67,10 +67,12 @@ from giving.contracts.provider import (
 )
 from giving.contracts.reasons import GiftEventReason, UnmatchedReason
 from giving.contracts.states import ProviderEventOutcome
+from giving.contracts.stuck import HELD_ATTEMPT_CODE, StuckKind
 from giving.core.clock import local_date
 from giving.core.errors import Conflict, GivingError, InvalidId, InvalidInput, NotFound
 from giving.core.ids import AttemptId, GiftId, parse_id
 from giving.core.money import Cents, SignedCents
+from giving.db.stuck import stuck_items
 
 if TYPE_CHECKING:
     from giving.contracts.checkout import CheckoutApi
@@ -80,6 +82,7 @@ if TYPE_CHECKING:
     from giving.contracts.provider import BoundProvider, ProviderEvent
     from giving.contracts.reconcile import ReconcileApi
     from giving.contracts.scheduler import SchedulerApi
+    from giving.contracts.stuck import StuckItemsApi
     from giving.contracts.tenancy import TenancyApi
     from giving.contracts.vault import KeyVault
     from giving.db.pool import Conn
@@ -182,6 +185,7 @@ class EventApplier:
         vault: KeyVault,
         scheduler: SchedulerApi,
         not_ready_grace: timedelta = NOT_READY_GRACE,
+        stuck: StuckItemsApi = stuck_items,
     ) -> None:
         if not_ready_grace <= timedelta(0):
             raise ValueError("the not-ready grace period must be above zero")
@@ -194,6 +198,7 @@ class EventApplier:
         self._vault = vault
         self._scheduler = scheduler
         self._grace = not_ready_grace
+        self._stuck = stuck
 
     # --- Entry point ------------------------------------------------------------------------
 
@@ -272,7 +277,11 @@ class EventApplier:
 
     def _read_ahead(self, ctx: _Ctx, result: CheckoutResult) -> CheckoutReadAhead:
         """The completed page's payment and saved method, fetched by the service with no
-        transaction open (``NeedsFetch``), so P05 asks the processor nothing here (R5)."""
+        transaction open (``NeedsFetch``), so P05 asks the processor nothing here (R5). A
+        payment that reads ``failed`` is not final: it is canceled first (also by the
+        service), and P05 is handed its state afterwards, ``canceled`` or the money taken
+        after all; if the cancel is not confirmed it is handed still ``failed`` and P05 holds
+        its attempt (lead decision after I1-ops; R3)."""
         if result.status is not CheckoutStatus.COMPLETE:
             return CheckoutReadAhead()
         payment = (
@@ -280,6 +289,10 @@ class EventApplier:
             if result.payment_ref is None
             else self._fetched(ctx, PAYMENT, result.payment_ref, PaymentState)
         )
+        if payment is not None and payment.status is PaymentStatus.FAILED:
+            canceled = self._fetched_cancel(ctx, payment.payment_ref)
+            if isinstance(canceled, PaymentState):
+                payment = canceled
         method_ref = result.payment_method_ref or (
             None if payment is None else payment.payment_method_ref
         )
@@ -479,6 +492,15 @@ class EventApplier:
             if state.status in {PaymentStatus.SUCCEEDED, PaymentStatus.PROCESSING}:
                 return state, _present_target(state)
         attempt_id = _attempt_id(payment)
+        # Listed as set aside until the payment is final, so the daily self-check counts it
+        # (R1, migration 0005), and alerted now.
+        self._stuck.set_aside_now(
+            ctx.conn,
+            kind=StuckKind.HELD_ATTEMPT,
+            subject_id=str(attempt_id),
+            error_code=HELD_ATTEMPT_CODE,
+            at=ctx.now,
+        )
         self.alert(ctx.conn, AlertCode.ITEM_SET_ASIDE, str(attempt_id), at=ctx.now)
         if self._ledger.get_attempt(ctx.conn, attempt_id).status is AttemptStatus.PROCESSING:
             return None

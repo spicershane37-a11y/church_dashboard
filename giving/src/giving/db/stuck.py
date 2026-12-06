@@ -41,6 +41,17 @@ _RESOLVE: Final = (
     "update stuck_items set status = 'resolved', resolved_at = %s"
     " where kind = %s and subject_id = %s and status <> 'resolved'"
 )
+_SET_ASIDE_NOW: Final = (
+    "insert into stuck_items as s (tenant_id, kind, subject_id, status, tries, last_error_code,"
+    " first_failed_at, last_failed_at, set_aside_at)"
+    " values (app_tenant_id(), %s, %s, 'set_aside', 1, %s, %s, %s, %s)"
+    " on conflict (tenant_id, kind, subject_id) do update set"
+    " status = 'set_aside', resolved_at = null, last_error_code = excluded.last_error_code,"
+    " tries = case when s.status = 'resolved' then 1 else s.tries + 1 end,"
+    " last_failed_at = greatest(s.last_failed_at, excluded.last_failed_at),"
+    " set_aside_at = coalesce(case when s.status = 'set_aside' then s.set_aside_at end,"
+    " excluded.set_aside_at)"
+)
 _SET_ASIDE_ITEMS: Final = (
     "select kind, subject_id, tries, last_error_code, first_failed_at, set_aside_at"
     " from stuck_items where status = 'set_aside' order by set_aside_at, id limit 500"
@@ -69,6 +80,18 @@ class StuckItems:
 
     def resolve(self, conn: Conn, *, kind: StuckKind, subject_id: str, at: datetime) -> None:
         conn.execute(_RESOLVE, (at, kind.value, subject_id))
+
+    def set_aside_now(
+        self, conn: Conn, *, kind: StuckKind, subject_id: str, error_code: str, at: datetime
+    ) -> bool:
+        if not _ERROR_CODE.match(error_code):
+            raise InvalidInput("an error code is lower-case words, never a message")
+        was = conn.execute(
+            "select status from stuck_items where kind = %s and subject_id = %s",
+            (kind.value, subject_id),
+        ).fetchone()
+        conn.execute(_SET_ASIDE_NOW, (kind.value, subject_id, error_code, at, at, at))
+        return was is None or was[0] != "set_aside"
 
     def set_aside_items(self, conn: Conn) -> list[StuckItem]:
         return [

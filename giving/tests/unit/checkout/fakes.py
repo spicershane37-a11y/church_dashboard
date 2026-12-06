@@ -789,6 +789,19 @@ class FakeStuck:
         if item is not None:
             item["status"] = "resolved"
 
+    def set_aside_now(
+        self, conn: object, *, kind: StuckKind, subject_id: str, error_code: str, at: datetime
+    ) -> bool:
+        item = self.items.get((kind, subject_id))
+        newly = item is None or item["status"] != "set_aside"
+        tries = 0 if item is None or item["status"] == "resolved" else item["tries"]
+        self.items[(kind, subject_id)] = {
+            "tries": tries + 1,
+            "status": "set_aside",
+            "code": error_code,
+        }
+        return newly
+
     def set_aside_items(self, conn: object) -> list[Any]:
         return []
 
@@ -828,6 +841,9 @@ class FakeProvider:
     fail_method_fetch: bool = False
     fail_detach: bool = False
     fail_customer: bool = False
+    fail_cancel: bool = False
+    taken_before_cancel: bool = False
+    on_cancel: list[Any] = field(default_factory=list)
     on_create: list[Any] = field(default_factory=list)
     customers: dict[str, tuple[str, str]] = field(default_factory=dict)  # key: (ref, cus)
 
@@ -897,6 +913,28 @@ class FakeProvider:
         if self.fail_method_fetch:
             raise ProviderError("down")
         return self.methods[ref_]
+
+    def cancel_payment(self, ref_: str) -> PaymentState:
+        """Like Stripe: a failed (or waiting) payment becomes ``canceled``; one that took the
+        money is returned as it is. ``taken_before_cancel``: the giver's bank or card took it
+        just before (the payment comes back succeeded). ``fail_cancel``: no answer."""
+        self.calls.append("cancel_payment")
+        for hook in self.on_cancel:
+            hook(ref_)
+        if self.fail_cancel:
+            raise ProviderError("down")
+        payment = self.payments[ref_]
+        if self.taken_before_cancel and payment.status is PaymentStatus.FAILED:
+            payment = replace(
+                payment,
+                status=PaymentStatus.SUCCEEDED,
+                failure_code=None,
+                succeeded_at=self.clock_at + timedelta(seconds=3),
+            )
+        elif payment.status in {PaymentStatus.FAILED, PaymentStatus.REQUIRES_ACTION}:
+            payment = replace(payment, status=PaymentStatus.CANCELED)
+        self.payments[ref_] = payment
+        return payment
 
     def detach_payment_method(self, ref_: str) -> None:
         self.calls.append("detach_payment_method")
