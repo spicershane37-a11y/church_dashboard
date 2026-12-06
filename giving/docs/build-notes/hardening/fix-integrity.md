@@ -247,7 +247,46 @@ fix needs a later migration and a decision; it is listed in section 13.
 Each protection was removed in a copy under `/tmp/integ-scratch/mut/<n>` (never in the
 repository) and its tests run there (`/tmp/integ-scratch/mutate.py`):
 
-RESULTS
+All 30 removals are caught (the last full run of the script on the final code; the
+first, before section 13's tests were written, left 13, 14 and 15 uncaught, which led to the
+tests named for them below). `n: protection removed -> the test that fails`:
+
+| n | Protection removed | Caught by |
+|---|---|---|
+| 0 | session row MAC checked | `hardening_confirm2/test_fixed_db_login.py::test_a_giver_session_moved_onto_an_officer_is_no_session` |
+| 1 | user row MAC checked | `hardening_integrity/test_attacks_on_protected_rows.py::test_an_officers_status_changed_by_the_owner_is_refused` |
+| 2 | role row MAC checked | `test_attacks_on_protected_rows.py` (role rows) |
+| 3 | sign-in link row MAC checked | `...::test_a_sign_in_link_row_with_a_copied_mac_signs_nobody_in` |
+| 4 | stop link row MAC checked | `...::test_a_stop_link_row_inserted_with_a_copied_mac_stops_nothing` |
+| 5 | the sender checks the outbox row MAC | `...::test_an_email_row_written_round_the_program_is_never_sent` |
+| 6 | sealed values bound to their row | `unit/vault/test_vault_crypto.py` |
+| 7 | format-1 values open only where 0013 found them | `test_record_and_clocks.py::test_a_value_sealed_before_0013_opens_only_where_it_was_found` |
+| 8 | a delivery's MAC checked | `...::test_a_delivery_row_the_sender_did_not_write_proves_nothing` |
+| 9 | proposal MAC checked by the job | `test_attacks_on_protected_rows.py` (change rows) |
+| 10 | approval MAC checked by the job | `...::test_an_approval_written_by_the_owner_is_set_aside` |
+| 11 | a change closed in the record stays closed | `...::test_a_cancelled_change_put_back_by_the_owner_stays_closed` |
+| 12 | no change while the record does not verify | `test_record_and_clocks.py::test_an_entry_written_round_the_program_holds_every_change` |
+| 13 | who had to be told at the proposal is required too | `...::test_an_officer_taken_out_of_the_database_after_a_proposal_is_still_waited_for` |
+| 14 | the contact row must name the newest contact change | `...::test_an_older_contact_address_put_back_by_the_owner_is_never_sent_to` |
+| 15 | the database's entries get the program's MAC | `hardening_r3/test_r3_audit_mac.py::test_every_entry_the_program_writes_gets_a_mac_that_checks` |
+| 16 | every entry needs a MAC from 0013 on | `hardening_confirm2/test_fixed_clock_and_record.py` |
+| 17 | another officer's reset is a change (screen) | `hardening_confirm2/test_fixed_reset_and_stop.py` |
+| 18 | the sign-in package refuses an officer's reset by an officer | `test_reset_and_stop_links.py::test_the_sign_in_package_refuses_an_officers_reset_at_once` |
+| 19 | a stop token is checked before any limit | `test_reset_and_stop_links.py::test_a_real_token_works_whatever_was_posted_before` |
+| 20 | failures limited across every church | `test_reset_and_stop_links.py::test_failures_are_limited_per_address` |
+| 21 | the third approved contact stop holds | `test_contact_stops.py` |
+| 22 | the database sets a new officer's start | `hardening_confirm2/test_fixed_clock_and_record.py::test_an_officer_can_invite_an_officer_when_the_database_reads_its_clock_later` |
+| 23 | both clocks must agree a wait is over | `test_record_and_clocks.py::test_a_database_clock_moved_ahead_does_not_end_a_wait` |
+| 24 | a sent email counts only with its proven delivery | `test_attacks_on_protected_rows.py` (deliveries) |
+| 25 | refusals recorded even when the request is refused | `test_attacks_on_protected_rows.py` (sessions) |
+| 26 | `migrate` stops waiting on a held table | `integration/test_migrate.py::test_a_table_held_by_another_session_stops_a_migration_soon_not_never` (it hangs: stopped after 300 s) |
+| 27 | `backup` refuses a table it cannot read plainly | `ops/test_backup.py::test_a_table_the_backup_login_may_not_read_is_a_plain_refusal` |
+| 28 | a damaged change never silences the contact address | `...::test_a_damaged_change_never_silences_the_contact_address` |
+| 29 | the contact address's MAC checked | `...::test_a_contact_address_written_by_the_owner_is_never_sent_to` |
+
+Unmarked file names are under `tests/hardening_integrity/`; `...::` is
+`test_attacks_on_protected_rows.py`. Not proven by a removal: equal work for wrong, used and
+late stop tokens (a test shows the same page, not the same time).
 
 ## 12. Final check
 
@@ -281,8 +320,8 @@ not measured.
 
 ## 14. Attack tests
 
-`hardening_integrity/test_attacks_on_protected_rows.py` (16), each showing the refusal, the
-`integrity_events` row and the alert:
+`hardening_integrity/test_attacks_on_protected_rows.py` (19 tests, 21 cases), each showing the refusal (and,
+where a row fails its MAC, the `integrity_events` row and the alert):
 
 | Table | Insert | Update | Copy | Replay | Login |
 |---|---|---|---|---|---|
@@ -291,9 +330,10 @@ not measured.
 | stop_tokens | copied MAC | | | | `giving_app`, owner |
 | user_roles | round the program; by calling the function | | | | owner, `giving_app` |
 | users | | status | | | owner |
-| tenant_settings (contact) | | address | | | owner |
-| church_changes | copied proposal MAC | approval; claimed step | | cancelled put back | owner |
-| outbox_emails | copied row | | | | `giving_app` |
+| user_roles (deleted) | | | | an officer's row deleted after a proposal: still waited for | superuser |
+| tenant_settings (contact) | | address | | older row put back after a contact change | owner, superuser |
+| church_changes | copied proposal MAC | approval; a claimed step (other changes held, alerts still reach the contact address) | | cancelled put back | owner |
+| outbox_emails | copied row; copied into a change's alerts | marked sent, never delivered | | | `giving_app` |
 | outbox_deliveries | | | another row's | | `giving_app` |
 | account_activations | another account's | MAC changed | | | superuser (`hardening_confirm/test_fixed_edges.py`) |
 | audit_anchors | | | | old anchor put back: caught only by the digest (inherent) | superuser (`hardening_confirm/test_fixed_audit_cut.py`) |

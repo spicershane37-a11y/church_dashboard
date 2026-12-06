@@ -21,7 +21,7 @@ import pytest
 from giving.auth.tokens import token_mac
 from giving.contracts.authz import Role
 from giving.ops.jobs import StepFailed, check_integrity
-from tests.fixtures.factories import restricted_key, user_email
+from tests.fixtures.factories import owner_tx, restricted_key, user_email
 from tests.hardening_confirm.conftest import open_change, propose_new_account, superuser
 from tests.hardening_integrity.conftest import (
     as_church,
@@ -505,3 +505,42 @@ def test_a_delivery_row_the_sender_did_not_write_proves_nothing(site: Site) -> N
         "select count(*) from outbox_emails where status = 'queued' and dedupe_key like %s",
         "officer_alert:account_change_proposed:%",
     ) != [(0,)]
+
+
+def test_an_alert_about_a_change_that_is_not_there_still_reaches_everyone(site: Site) -> None:
+    """Who is told of a change is worked out from the change; when it is not there (its row
+    deleted by someone with the database), the alert goes to every officer, the contact
+    address and every officer who left in the last 30 days, as the rows stand."""
+    from uuid import uuid4
+
+    from giving.contracts.email import Recipient, RecipientKind, TemplateKind
+
+    gone = site.person(72, Role.OFFICER, settle=timedelta(days=1))
+    gone.fresh_code()
+    gone.post(f"{site.base}/church/people/{gone.user_id}/remove", {"role": "officer"})
+    damaged = site.person(73, Role.OFFICER, settle=timedelta(days=1))
+    damaged.fresh_code()
+    damaged.post(f"{site.base}/church/people/{damaged.user_id}/remove", {"role": "officer"})
+    with owner_tx(site.church.tenant_id) as conn:  # its address will not open
+        conn.execute(
+            "update users set identity_sealed = '\\x00'::bytea where id = %s",
+            (damaged.user_id,),
+        )
+    missing = uuid4()
+    for _ in range(2):  # the second time, nobody is told again
+        with site.tx() as conn:
+            site.stack.outbox(
+                conn, kind=TemplateKind.OFFICER_ALERT,
+                recipient=Recipient(RecipientKind.OFFICERS_AND_CONTACT),
+                params={"alert": "change_cancelled", "subject_id": str(missing),
+                        "day": site.now().date().isoformat()},
+                vault=site.stack.vault, at=site.now(),
+            )  # fmt: skip
+    keys = [
+        str(k).rsplit(":", 1)[1]
+        for (k,) in site.rows(
+            "select dedupe_key from outbox_emails where dedupe_key like %s",
+            f"officer_alert:change_cancelled:{missing}:%",
+        )
+    ]
+    assert sorted(keys) == sorted([str(site.church.officer), "contact", str(gone.user_id)])

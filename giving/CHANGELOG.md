@@ -312,6 +312,10 @@ Nothing has been released yet.
   account activations and the record's anchor. A row written, changed, copied or put back by
   someone with the database but not the master keys is refused, recorded and alerted to
   every officer and the contact address; a daily job checks them all. (CONFIRM-2 X1, X2.)
+- Who an alert goes to never depends on a row someone could damage to silence it: a damaged
+  change holds the other changes and is alerted, and the contact address is still told.
+- Upgrading: after migration 0013, run `upgrade-integrity` once per church before starting
+  the program (`self-host/upgrade.md`). Everyone signs in again.
 - Every sealed value is bound to its table, column and row: one copied elsewhere does not
   open. Values sealed before are opened only where migration 0013 found them, and are
   re-sealed by the new one-time command `upgrade-integrity`.
