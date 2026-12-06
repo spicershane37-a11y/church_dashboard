@@ -9,12 +9,14 @@ from __future__ import annotations
 import html
 from datetime import timedelta
 
+import psycopg
 import pytest
 
 from giving.contracts.authz import Action, ChurchPolicy, Role
 from giving.core.errors import Conflict, InvalidInput, NotFound, PermissionDenied
 from giving.tenancy.admin import PROPOSAL_LIFETIME, PROPOSER_CANNOT_APPROVE
 from giving.web import wording
+from tests.conftest import TestDatabase
 from tests.fixtures.factories import user_email
 from tests.web.support import Site
 
@@ -296,3 +298,102 @@ def test_a_role_given_the_settings_is_still_no_second_officer(first: Site) -> No
     answer = bookkeeper.post(f"{first.base}/church/settings/proposals/{seq}/approve")
     assert answer.status_code == 403
     assert _threshold(first) == "5"
+
+
+# --- The proposals' own table (fix-round-2 C4) ------------------------------------------------
+
+
+def test_the_database_refuses_an_approval_by_the_proposer_and_any_direct_write(
+    first: Site, test_db: TestDatabase
+) -> None:
+    first.post(f"{first.base}/church/settings/policy", LOWER)
+    seq = _seq(first)
+    officer = first.church.officer
+    with first.tx() as conn:
+        assert conn.execute("select seq, status from policy_proposals").fetchall() == [
+            (seq, "pending")
+        ]
+    # The program's login writes proposals only through the two functions.
+    for sql in (
+        "update policy_proposals set status = 'withdrawn'",
+        "delete from policy_proposals",
+        "insert into policy_proposals (tenant_id, seq, proposed_by, proposed_at, expires_at,"
+        " policy, base_hash) select tenant_id, seq + 1, proposed_by, proposed_at, expires_at,"
+        " policy, base_hash from policy_proposals",
+    ):
+        with pytest.raises(psycopg.errors.InsufficientPrivilege), first.tx() as conn:
+            conn.execute(sql)
+    # The function refuses the proposer as approver, whatever the program asked.
+    with pytest.raises(psycopg.errors.InsufficientPrivilege), first.tx() as conn:
+        conn.execute(
+            "select policy_decide(%s, %s, 'user', %s, 'approved', %s)",
+            (seq, officer, str(officer), first.now()),
+        )
+    # And the table itself, even for its owner.
+    with (
+        psycopg.Connection.connect(test_db.owner_url) as owner,
+        pytest.raises(psycopg.errors.CheckViolation),
+    ):
+        owner.execute(
+            "select set_config('app.tenant_id', %s, false)", (str(first.church.tenant_id),)
+        )
+        owner.execute(
+            "update policy_proposals set status = 'approved', decided_by = proposed_by,"
+            " decided_at = proposed_at"
+        )
+    assert _threshold(first) == "5"
+
+
+def test_an_approval_needs_the_proposer_still_an_active_officer(first: Site) -> None:
+    first.post(f"{first.base}/church/settings/policy", LOWER)
+    seq = _seq(first)
+    second = _second(first)
+    removed = second.post(
+        f"{first.base}/church/people/{first.church.officer}/remove", {"role": "officer"}
+    )
+    assert removed.status_code in {200, 303}, removed.text
+    third = _second(first, 64)
+    answer = third.post(f"{first.base}/church/settings/proposals/{seq}/approve")
+    assert wording.PROPOSAL_REFUSED in _text(answer)
+    assert _threshold(first) == "5"
+    # The database says the same if the program did not ask.
+    with pytest.raises(psycopg.errors.InsufficientPrivilege), first.tx() as conn:
+        conn.execute(
+            "select policy_decide(%s, %s, 'user', %s, 'approved', %s)",
+            (seq, third.user_id, str(third.user_id), first.now()),
+        )
+
+
+def test_an_approval_needs_the_approver_an_active_officer(first: Site) -> None:
+    """A principal that claims the officer role (a stale session) but is no active
+    officer in the church's own rows is refused, by the program and the database."""
+    from giving.contracts.authz import Principal, PrincipalKind
+
+    first.post(f"{first.base}/church/settings/policy", LOWER)
+    seq = _seq(first)
+    leader = first.person(65, Role.LEADER)
+    claimed = Principal(
+        kind=PrincipalKind.USER, tenant_id=first.church.tenant_id, user_id=leader.user_id,
+        roles=frozenset({Role.OFFICER}), stepped_up=True,
+    )  # fmt: skip
+    with pytest.raises(PermissionDenied), first.tx() as conn:
+        first.stack.church_admin.approve_policy(conn, claimed, seq, at=first.now())
+    with pytest.raises(psycopg.errors.InsufficientPrivilege), first.tx() as conn:
+        conn.execute(
+            "select policy_decide(%s, %s, 'user', %s, 'approved', %s)",
+            (seq, leader.user_id, str(leader.user_id), first.now()),
+        )
+    assert _threshold(first) == "5"
+
+
+def test_a_lapsed_proposal_makes_way_for_a_new_one(first: Site) -> None:
+    first.post(f"{first.base}/church/settings/policy", LOWER)
+    old = _seq(first)
+    first.later(PROPOSAL_LIFETIME + timedelta(minutes=1))
+    first.sign_in_officer()
+    first.step_up()
+    again = first.post(f"{first.base}/church/settings/policy", LOWER)
+    assert wording.PROPOSED in _text(again)
+    with first.tx() as conn:
+        rows = conn.execute("select seq, status from policy_proposals order by seq").fetchall()
+    assert rows == [(old, "lapsed"), (_seq(first), "pending")]

@@ -109,6 +109,7 @@ EXPECTED: dict[str, tuple[set[str], str | set[str]]] = {
     "deposit_splits": ({S, INS}, set()),
     # migration 0007
     "totals_payouts": ({S, INS}, set()),
+    "policy_proposals": ({S}, set()),  # written only by policy_propose/policy_decide (C4)
 }
 
 APPEND_ONLY = {
@@ -203,6 +204,8 @@ SECURITY_DEFINER = {
     "create_tenant", "set_tenant_status",
     # migration 0002 (decisions 16, 17, 26)
     "append_audit", "role_grant", "role_remove", "add_first_church_keys",
+    # migration 0007 (fix-round-2 C4)
+    "policy_propose", "policy_decide",
 }  # fmt: skip
 
 

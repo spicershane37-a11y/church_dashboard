@@ -166,3 +166,142 @@ alter table rate_buckets_global add constraint rate_buckets_global_keep_after_st
   check (keep_until is null or keep_until > window_start);
 create index rate_buckets_keep_until on rate_buckets (tenant_id, keep_until);
 create index rate_buckets_global_keep_until on rate_buckets_global (keep_until);
+
+-- =======================================================================================
+-- 4. Policy proposals: their own table, written only through database functions
+--    (fix-round-2 C4; screens note decision 1)
+-- =======================================================================================
+
+-- A privacy change one officer proposed and a different officer must approve within its
+-- lifetime (tenancy.admin). Its number is the seq of its policy.proposed entry in the
+-- church's record, which the functions below write in the same statement; approval and
+-- withdrawal write policy.approved / policy.withdrawn the same way. The database itself
+-- refuses an approval by the proposer, and an approval unless both are active officers.
+create table policy_proposals (
+  tenant_id uuid not null references tenants (id),
+  seq bigint not null check (seq > 0),
+  proposed_by uuid not null,
+  proposed_at timestamptz not null,
+  expires_at timestamptz not null,
+  policy jsonb not null check (jsonb_typeof(policy) = 'object'),
+  base_hash text not null check (base_hash ~ '^[0-9a-f]{64}$'),
+  status text not null default 'pending'
+    check (status in ('pending', 'approved', 'withdrawn', 'lapsed')),
+  decided_by uuid,
+  decided_at timestamptz,
+  primary key (tenant_id, seq),
+  foreign key (tenant_id, proposed_by) references users (tenant_id, id),
+  foreign key (tenant_id, decided_by) references users (tenant_id, id),
+  check (expires_at > proposed_at),
+  check ((status in ('approved', 'withdrawn')) = (decided_by is not null)),
+  check ((decided_by is null) = (decided_at is null)),
+  constraint policy_proposals_approver_is_not_proposer
+    check (status <> 'approved' or decided_by <> proposed_by)
+);
+create unique index policy_proposals_one_pending on policy_proposals (tenant_id)
+  where status = 'pending';
+create index policy_proposals_tenant_id on policy_proposals (tenant_id);
+create index policy_proposals_proposed_by on policy_proposals (tenant_id, proposed_by);
+create index policy_proposals_decided_by on policy_proposals (tenant_id, decided_by);
+comment on table policy_proposals is
+  'Privacy changes waiting for a second officer (tenancy.admin; migration 0007).';
+
+alter table policy_proposals enable row level security;
+alter table policy_proposals force row level security;
+create policy tenant_isolation on policy_proposals
+  using (tenant_id = app_tenant_id()) with check (tenant_id = app_tenant_id());
+
+-- Whether a user is an active officer of the transaction's church at p_at.
+create function is_active_officer(p_user uuid, p_at timestamptz) returns boolean
+  language sql stable
+  set search_path = pg_catalog, public, pg_temp
+  as $$
+    select exists (
+      select 1 from public.user_roles r join public.users u
+        on u.tenant_id = r.tenant_id and u.id = r.user_id
+      where r.tenant_id = public.app_tenant_id() and r.user_id = p_user
+        and r.role = 'officer' and r.effective_at <= p_at and u.status = 'active')
+  $$;
+
+-- Propose: lapse what has expired, write policy.proposed, store the proposal under its seq.
+create function policy_propose(
+  p_by uuid, p_actor_kind text, p_actor_id text, p_policy jsonb, p_base_hash text,
+  p_expires_at timestamptz, p_data text, p_at timestamptz
+) returns bigint
+  language plpgsql security definer
+  set search_path = pg_catalog, public, pg_temp
+  as $$
+  declare
+    entry bigint;
+  begin
+    if public.app_tenant_id() is null then
+      raise exception 'a proposal is made in the church''s own transaction' using errcode = '42501';
+    end if;
+    update public.policy_proposals set status = 'lapsed'
+      where tenant_id = public.app_tenant_id() and status = 'pending' and expires_at <= p_at;
+    select a.seq into entry from public.append_audit(
+      public.app_tenant_id(), p_at, p_actor_kind, p_actor_id, 'policy.proposed', 'settings',
+      public.app_tenant_id()::text, null, null, p_data
+    ) a;
+    insert into public.policy_proposals (tenant_id, seq, proposed_by, proposed_at, expires_at,
+                                         policy, base_hash)
+      values (public.app_tenant_id(), entry, p_by, p_at, p_expires_at, p_policy, p_base_hash);
+    return entry;
+  end
+  $$;
+
+-- Approve or withdraw a pending proposal and write its entry. An approval needs a different
+-- user, and the proposer and the approver both active officers now.
+create function policy_decide(
+  p_seq bigint, p_by uuid, p_actor_kind text, p_actor_id text, p_status text, p_at timestamptz
+) returns bigint
+  language plpgsql security definer
+  set search_path = pg_catalog, public, pg_temp
+  as $$
+  declare
+    proposal record;
+    entry bigint;
+  begin
+    if public.app_tenant_id() is null then
+      raise exception 'a proposal is decided in the church''s own transaction'
+        using errcode = '42501';
+    end if;
+    if p_status not in ('approved', 'withdrawn') then
+      raise exception 'a proposal is approved or withdrawn' using errcode = 'P0001';
+    end if;
+    select * into proposal from public.policy_proposals
+      where tenant_id = public.app_tenant_id() and seq = p_seq for update;
+    if proposal.seq is null or proposal.status <> 'pending' or proposal.expires_at <= p_at then
+      raise exception 'the proposal is no longer pending' using errcode = 'P0001';
+    end if;
+    if p_status = 'approved' and (
+         p_by = proposal.proposed_by
+         or not public.is_active_officer(proposal.proposed_by, p_at)
+         or not public.is_active_officer(p_by, p_at)) then
+      raise exception 'a proposal is approved by a different active officer, while its'
+                      ' proposer is still one' using errcode = '42501';
+    end if;
+    update public.policy_proposals
+      set status = p_status, decided_by = p_by, decided_at = p_at
+      where tenant_id = public.app_tenant_id() and seq = p_seq;
+    select a.seq into entry from public.append_audit(
+      public.app_tenant_id(), p_at, p_actor_kind, p_actor_id,
+      case p_status when 'approved' then 'policy.approved' else 'policy.withdrawn' end,
+      'settings', public.app_tenant_id()::text, null, null,
+      '{"proposal_seq":' || p_seq::text || '}'
+    ) a;
+    return entry;
+  end
+  $$;
+
+revoke all on policy_proposals from public;
+grant select on policy_proposals to giving_app;
+revoke all on function is_active_officer(uuid, timestamptz) from public;
+revoke all on function policy_propose(uuid, text, text, jsonb, text, timestamptz, text,
+  timestamptz) from public;
+revoke all on function policy_decide(bigint, uuid, text, text, text, timestamptz) from public;
+grant execute on function policy_propose(uuid, text, text, jsonb, text, timestamptz, text,
+  timestamptz) to giving_app;
+grant execute on function policy_decide(bigint, uuid, text, text, text, timestamptz)
+  to giving_app;
+grant execute on function is_active_officer(uuid, timestamptz) to giving_app;

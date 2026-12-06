@@ -36,8 +36,10 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Final, cast
 
+from psycopg.types.json import Jsonb
+
 from giving.authz import check_policy_change, describe_policy_change
-from giving.contracts.audit import AuditFunction, JsonValue, SubjectRef
+from giving.contracts.audit import AuditFunction, JsonValue, SubjectRef, canonical_json
 from giving.contracts.authz import (
     Action,
     ChurchPolicy,
@@ -63,7 +65,7 @@ from giving.contracts.vault import KeyVault
 from giving.contracts.webhooks import WEBHOOK_PATH
 from giving.core.clock import local_date
 from giving.core.errors import Conflict, InvalidInput, NotFound, PermissionDenied
-from giving.core.ids import ProviderAccountId, TenantId, UserId, parse_id
+from giving.core.ids import ProviderAccountId, TenantId, UserId
 from giving.db.pool import Conn, Pool
 from giving.db.tx import tenant_tx
 from giving.tenancy.rules import fee_rate_changes, known, policy_changes
@@ -83,11 +85,15 @@ PROPOSER_CANNOT_APPROVE: Final = "proposer_cannot_approve"
 PROPOSAL_LIFETIME: Final = timedelta(hours=72)
 """How long a proposed policy change waits for a second officer before it lapses."""
 
-_PROPOSAL_ACTIONS: Final = ("policy.proposed", "policy.approved", "policy.withdrawn")
+# Migration 0007 (fix-round-2 C4): proposals have their own table, written only through
+# these database functions, which write the policy.* entry in the same statement.
+_PROPOSE: Final = "select policy_propose(%s, %s, %s, %s, %s, %s, %s, %s)"
+_DECIDE: Final = "select policy_decide(%s, %s, %s, %s, %s, %s)"
 _PROPOSAL_ROWS: Final = (
-    "select seq, actor_id, action, data, occurred_at from audit_log"
-    " where action = any(%s) order by seq"
+    "select seq, proposed_by, proposed_at, expires_at, policy, base_hash, status"
+    " from policy_proposals order by seq"
 )
+_ACTIVE_OFFICER: Final = "select is_active_officer(%s, %s)"
 _PROPOSAL_LOCK: Final = "select pg_advisory_xact_lock(hashtext('giving-policy-proposal:' || %s))"
 _SETTINGS_LOCK: Final = "select 1 from tenant_settings where tenant_id = %s for update"
 
@@ -252,61 +258,41 @@ class ChurchAdmin:
             raise Conflict("another proposed change is waiting for a second officer")
         expires = at + PROPOSAL_LIFETIME
         changed: list[JsonValue] = list(policy_changes(before, policy))
-        seq = self._audit(
-            conn,
-            actor=actor,
-            action="policy.proposed",
-            subject=SubjectRef("settings", str(tenant_id)),
-            data={
+        data = canonical_json(
+            {
                 "policy": _json(policy.to_json()),
                 "base_hash": policy_hash(before),
                 "expires_at": expires.isoformat(),
                 "changed": changed,
-            },
-            occurred_at=at,
-            vault=self._vault,
+            }
         )
-        self._policy_alert(conn, AlertCode.POLICY_PROPOSED, seq, at)
+        ((seq,),) = conn.execute(
+            _PROPOSE,
+            (_user(actor), actor.kind.value, actor.actor_id, Jsonb(policy.to_json()),
+             policy_hash(before), expires, data, at),
+        ).fetchall()  # fmt: skip
+        self._policy_alert(conn, AlertCode.POLICY_PROPOSED, int(seq), at)
         return PolicyProposal(
-            seq, _user(actor), at, expires, policy, policy_hash(before), "pending"
+            int(seq), _user(actor), at, expires, policy, policy_hash(before), "pending"
         )
 
     def policy_proposals(self, conn: Conn, *, at: datetime) -> list[PolicyProposal]:
-        """Every proposal, oldest first, with its status now (read from the record)."""
-        proposals: dict[int, PolicyProposal] = {}
-        decided: dict[int, str] = {}
-        rows = conn.execute(_PROPOSAL_ROWS, (list(_PROPOSAL_ACTIONS),)).fetchall()
-        for seq, actor_id, action, data, occurred_at in rows:
-            values = json.loads(data)
-            if action == "policy.proposed":
-                proposals[int(seq)] = PolicyProposal(
-                    seq=int(seq),
-                    proposed_by=UserId(parse_id(str(actor_id))),
-                    proposed_at=occurred_at,
-                    expires_at=datetime.fromisoformat(values["expires_at"]),
-                    policy=ChurchPolicy.from_json(values["policy"]),
-                    base_hash=str(values["base_hash"]),
-                    status="pending",
-                )
-            else:
-                decided[int(values["proposal_seq"])] = (
-                    "approved" if action == "policy.approved" else "withdrawn"
-                )
-        result = []
-        for seq, p in sorted(proposals.items()):
-            status = decided.get(seq) or ("lapsed" if at >= p.expires_at else "pending")
-            result.append(
-                PolicyProposal(
-                    p.seq,
-                    p.proposed_by,
-                    p.proposed_at,
-                    p.expires_at,
-                    p.policy,
-                    p.base_hash,
-                    status,
-                )
+        """Every proposal, oldest first, with its status now (a pending one whose time has
+        passed is ``lapsed``)."""
+        return [
+            PolicyProposal(
+                seq=int(seq),
+                proposed_by=UserId(by),
+                proposed_at=proposed_at,
+                expires_at=expires_at,
+                policy=ChurchPolicy.from_json(policy),
+                base_hash=str(base_hash),
+                status="lapsed" if status == "pending" and at >= expires_at else str(status),
             )
-        return result
+            for seq, by, proposed_at, expires_at, policy, base_hash, status in conn.execute(
+                _PROPOSAL_ROWS
+            )
+        ]
 
     def pending_policy(self, conn: Conn, *, at: datetime) -> PolicyProposal | None:
         """The proposal waiting for a second officer now, if any."""
@@ -332,6 +318,11 @@ class ChurchAdmin:
         before = self._tenancy.get_policy(conn)
         if policy_hash(before) != proposal.base_hash:
             raise Conflict("the policy changed since this was proposed")
+        # Both still active officers now (fix-round-2 C4; the database checks it again).
+        if not _active_officer(conn, proposal.proposed_by, at):
+            raise Conflict("the officer who proposed this is no longer an active officer")
+        if not _active_officer(conn, _user(approver), at):
+            raise PermissionDenied("only an active officer approves a proposed change")
         proposer = Principal(
             kind=PrincipalKind.USER,
             tenant_id=tenant_id,
@@ -342,7 +333,8 @@ class ChurchAdmin:
         settings = self._tenancy.update_settings(conn, at=at, policy=proposal.policy)
         changed: list[JsonValue] = list(policy_changes(before, proposal.policy))
         self._record(conn, approver, "settings.update", "settings", tenant_id, at, changed=changed)
-        self._record(conn, approver, "policy.approved", "settings", tenant_id, at, proposal_seq=seq)
+        conn.execute(_DECIDE, (seq, _user(approver), approver.kind.value, approver.actor_id,
+                               "approved", at))  # fmt: skip
         self._policy_alert(conn, AlertCode.POLICY_APPROVED, seq, at)
         return settings
 
@@ -351,7 +343,8 @@ class ChurchAdmin:
         tenant_id = self._allow(conn, actor, Action.MANAGE_SETTINGS, ResourceKind.SETTINGS)
         conn.execute(_PROPOSAL_LOCK, (str(tenant_id),))
         self._pending(conn, seq, at)
-        self._record(conn, actor, "policy.withdrawn", "settings", tenant_id, at, proposal_seq=seq)
+        conn.execute(_DECIDE, (seq, _user(actor), actor.kind.value, actor.actor_id,
+                               "withdrawn", at))  # fmt: skip
 
     def _pending(self, conn: Conn, seq: int, at: datetime) -> PolicyProposal:
         for proposal in self.policy_proposals(conn, at=at):
@@ -567,6 +560,11 @@ def _user(principal: Principal) -> UserId:
     """The church user ``decide`` just allowed ``MANAGE_SETTINGS`` (only church users hold
     roles, and every church user has an id)."""
     return cast("UserId", principal.user_id)
+
+
+def _active_officer(conn: Conn, user_id: UserId, at: datetime) -> bool:
+    ((active,),) = conn.execute(_ACTIVE_OFFICER, (user_id, at)).fetchall()
+    return bool(active)
 
 
 def _json(value: object) -> JsonValue:
