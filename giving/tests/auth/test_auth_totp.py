@@ -11,7 +11,7 @@ from datetime import timedelta
 import pytest
 
 from giving.auth import repo, totp
-from giving.auth.tokens import token_hash
+from giving.auth.tokens import token_mac
 from giving.contracts.auth import (
     LOGIN_LINK_LIFETIME,
     SESSION_IDLE_LIMIT,
@@ -89,7 +89,7 @@ def test_confirming_a_code_replaces_the_session_token(kit: Kit) -> None:
         ).fetchone()
     assert old == (kit.now(), None)
     assert new is not None
-    assert bytes(new[0]) == token_hash(confirmed.token)
+    assert bytes(new[0]) == token_mac(kit.vault, confirmed.token)
     # The sign-in code counts as a fresh code for one minute only (fix A item 9).
     assert new[1:] == (kit.now(), kit.now() - STEP_UP_MAX_AGE + SIGN_IN_CODE_STEP_UP, kit.now())
 
@@ -115,7 +115,7 @@ def test_the_step_update_refuses_a_disabled_user(kit: Kit) -> None:
     """Review auth R4: if ``disable_user`` commits while a code is being checked, the step
     update finds the user disabled and the code is refused."""
     church = kit.church()
-    user = kit.signed_in_user(church)
+    user = kit.signed_in_user(church, roles=("bookkeeper",))  # an officer leaves by a change
     with tenant_tx(kit.pool, church.tenant_id) as conn:
         kit.auth.disable_user(conn, user.user_id, at=kit.now())
         step = totp.step_at(kit.now()) + 1

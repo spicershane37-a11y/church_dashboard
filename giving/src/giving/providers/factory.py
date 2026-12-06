@@ -10,6 +10,10 @@ and the purpose it was sealed for (``contracts.audit.AUDIT_ACTIONS``, review P04
 ``verifier_for_account`` opens only the webhook secret, to check a signature, and writes
 nothing (decision 32): an unsigned post can neither open the key nor grow the audit log.
 
+An account that is not ``pending`` is bound only if its activation carries the MAC a
+confirmed change wrote (``providers.activation``; CONFIRM N3 b): otherwise
+``AccountNotConfirmed`` and no key is opened.
+
 Every key is checked again as it is opened (``keys.check_api_key``): a full-power ``sk_``
 key, or a key of the wrong mode, that reached the database by any road is refused here too.
 
@@ -41,6 +45,7 @@ from giving.core.ids import ProviderAccountId, TenantId
 from giving.db.pool import Conn
 from giving.providers import signature
 from giving.providers.accounts import church_of
+from giving.providers.activation import AccountNotConfirmed, activation_confirmed
 from giving.providers.events import parse_event_body
 from giving.providers.fake import FakeProvider
 from giving.providers.keys import check_api_key
@@ -175,8 +180,14 @@ class DefaultProviderFactory:
         return self._open_text(tenant_id, conn, sealed, SealPurpose.PROVIDER_WEBHOOK_SIGNING_KEY)
 
     def _bind(self, tenant_id: TenantId, conn: Conn, row: tuple[Any, ...]) -> BoundProvider:
-        raw_id, raw_processor, raw_mode, _status, key_sealed, secret_sealed, account_ref = row
+        raw_id, raw_processor, raw_mode, status, key_sealed, secret_sealed, account_ref = row
         account_id = ProviderAccountId(raw_id)
+        # CONFIRM N3 b: an account made active (or once active) is used only if a confirmed
+        # change made it so, as its activation MAC shows; the database alone cannot make one.
+        if status != ProviderAccountStatus.PENDING.value and not activation_confirmed(
+            conn, tenant_id, account_id, vault=self._vault
+        ):
+            raise AccountNotConfirmed("no confirmed change made this account active")
         processor = ProcessorName(raw_processor)
         mode = ProviderMode(raw_mode)
         key_version = self._key_version(key_sealed)

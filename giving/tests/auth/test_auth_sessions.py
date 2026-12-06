@@ -10,7 +10,7 @@ import psycopg
 import pytest
 
 from giving.auth import repo
-from giving.auth.tokens import new_token, token_hash
+from giving.auth.tokens import new_token, token_mac
 from giving.contracts.auth import (
     GIVER_SESSION_LIFETIME,
     SESSION_IDLE_LIMIT,
@@ -33,7 +33,7 @@ def test_only_the_hash_of_a_session_token_is_stored(kit: Kit) -> None:
         rows = conn.execute("select * from sessions").fetchall()
     assert len(rows) == 1
     flat = b"".join(v if isinstance(v, bytes) else str(v).encode() for v in rows[0])
-    assert token_hash(session.token) in flat
+    assert token_mac(kit.vault, session.token) in flat
     assert session.token.encode() not in flat
     assert session.token not in repr(session)
 
@@ -215,7 +215,7 @@ def test_sign_out_everywhere_refuses_another_churchs_principal_and_non_people(
 
 def test_a_disabled_user_loses_every_session_and_link_and_cannot_sign_in(kit: Kit) -> None:
     church = kit.church()
-    user = kit.signed_in_user(church)
+    user = kit.signed_in_user(church, roles=("bookkeeper",))  # an officer leaves by a change
     kit.request_user_link(church, user.email)
     unused_link = kit.last_token()
     with tenant_tx(kit.pool, church.tenant_id) as conn:
@@ -250,7 +250,7 @@ def test_inviting_a_disabled_users_address_again_makes_a_fresh_account(kit: Kit)
     """Lead decision: a disabled user is never brought back; a new invitation creates a new
     account (new id, no roles, its own sign-in), and the old one stays disabled."""
     church = kit.church()
-    user = kit.signed_in_user(church)
+    user = kit.signed_in_user(church, roles=("bookkeeper",))  # an officer leaves by a change
     with tenant_tx(kit.pool, church.tenant_id) as conn:
         kit.auth.disable_user(conn, user.user_id, at=kit.now())
     fresh, _ = kit.invite(church, email=user.email)
@@ -276,7 +276,7 @@ def test_inviting_a_disabled_users_address_again_makes_a_fresh_account(kit: Kit)
 
 def test_a_disabled_user_with_a_live_session_row_is_still_refused(kit: Kit) -> None:
     church = kit.church()
-    user = kit.signed_in_user(church)
+    user = kit.signed_in_user(church, roles=("bookkeeper",))  # an officer leaves by a change
     with tenant_tx(kit.pool, church.tenant_id) as conn:
         conn.execute("update users set status = 'disabled' where id = %s", (user.user_id,))
     assert kit.principal(church, user.session.token) is None
@@ -394,4 +394,6 @@ def test_old_links_sessions_requests_and_buckets_are_purged(kit: Kit) -> None:
         assert conn.execute("select count(*) from sessions").fetchone() == (1,)
         assert conn.execute("select count(*) from sign_in_requests").fetchone() == (0,)
         assert conn.execute("select count(*) from rate_buckets").fetchone() == (0,)
-        assert repo.live_session(conn, church.tenant_id, token_hash(live.token), kit.now())
+        assert repo.live_session(
+            conn, church.tenant_id, token_mac(kit.vault, live.token), kit.now()
+        )

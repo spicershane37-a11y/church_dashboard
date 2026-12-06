@@ -69,6 +69,7 @@ from giving.core.money import SignedCents
 from giving.db.pool import Conn, Pool
 from giving.db.stuck import stuck_items
 from giving.db.tx import tenant_tx
+from giving.providers.activation import AccountNotConfirmed
 from giving.reconcile import rate, repository
 from giving.reconcile.matching import (
     NEVER_ARRIVED,
@@ -198,12 +199,20 @@ class Reconciler:
 
     # --- Alerts and the audit log ------------------------------------------------------
 
-    def _alert(self, conn: Conn, code: AlertCode, subject: object, *, at: datetime) -> None:
+    def _alert(
+        self,
+        conn: Conn,
+        code: AlertCode,
+        subject: object,
+        *,
+        at: datetime,
+        to: RecipientKind = RecipientKind.OFFICERS,
+    ) -> None:
         zone_name = self._tenancy.get_settings(conn).time_zone
         self._enqueue(
             conn,
             kind=TemplateKind.OFFICER_ALERT,
-            recipient=Recipient(RecipientKind.OFFICERS),
+            recipient=Recipient(to),
             params={
                 "alert": code.value,
                 "subject_id": str(subject),
@@ -819,6 +828,12 @@ class Reconciler:
             report = SelfCheckReport(tuple(sorted(set(found))))
             if report.alarming:
                 self._alert(conn, AlertCode.SELF_CHECK_FAILED, tenant_id, at=now)
+            for finding in report.findings:
+                if finding.code is FindingCode.ACCOUNT_NOT_CONFIRMED:
+                    self._alert(
+                        conn, AlertCode.ACCOUNT_NOT_CONFIRMED, finding.subject_id, at=now,
+                        to=RecipientKind.OFFICERS_AND_CONTACT,
+                    )  # fmt: skip
         return report
 
     def _open(
@@ -826,6 +841,9 @@ class Reconciler:
     ) -> PaymentProvider | None:
         try:
             return self._providers.provider_for_account(tenant_id, conn, account_id).provider
+        except AccountNotConfirmed:
+            found.append(Finding(FindingCode.ACCOUNT_NOT_CONFIRMED, str(account_id)))
+            return None
         except (NotFound, ProviderError):
             found.append(Finding(FindingCode.PROCESSOR_UNREACHABLE, str(account_id)))
             return None

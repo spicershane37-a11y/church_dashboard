@@ -11,7 +11,7 @@ import pytest
 
 from giving.audit import AuditWriter
 from giving.auth import AuthService
-from giving.auth.tokens import token_hash
+from giving.auth.tokens import token_mac
 from giving.contracts.authz import Principal, PrincipalKind, Role
 from giving.contracts.states import SubjectKind
 from giving.core.errors import ConfigError, Conflict, NotFound, PermissionDenied
@@ -95,7 +95,7 @@ def test_another_officer_resets_a_lost_authenticator(kit: Kit) -> None:
     with tenant_tx(kit.pool, church.tenant_id) as conn:
         assert conn.execute(
             "select token_hash from sessions where id = %s", (confirmed.session_id,)
-        ).fetchone() == (token_hash(confirmed.token),)
+        ).fetchone() == (token_mac(kit.vault, confirmed.token),)
 
 
 @pytest.mark.parametrize(

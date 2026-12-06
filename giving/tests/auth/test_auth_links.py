@@ -12,7 +12,7 @@ import pytest
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
-from giving.auth.tokens import token_hash
+from giving.auth.tokens import token_hash, token_mac
 from giving.contracts.auth import GIVER_SESSION_LIFETIME, LOGIN_LINK_LIFETIME
 from giving.contracts.ratelimit import RATE_LIMITS, LimitPurpose
 from giving.contracts.states import SubjectKind
@@ -51,7 +51,8 @@ def test_a_known_giver_gets_one_link_and_its_token_is_stored_only_hashed(kit: Ki
         ).fetchone()
     assert row is not None
     assert sent.login_token_id == row[0]
-    assert bytes(row[1]) == token_hash(sent.token)
+    assert bytes(row[1]) == token_mac(kit.vault, sent.token)
+    assert bytes(row[1]) != token_hash(sent.token)  # CONFIRM N3: keyed, never a bare hash
     assert sent.token.encode() not in b"".join(
         v if isinstance(v, bytes) else str(v).encode() for v in row
     )

@@ -13,9 +13,10 @@ from hypothesis import strategies as st
 
 from giving.auth import repo, totp
 from giving.auth.service import check_email
-from giving.auth.tokens import TOKEN_LENGTH, is_token_shaped, new_token, token_hash
+from giving.auth.tokens import TOKEN_LENGTH, is_token_shaped, new_token, token_hash, token_mac
 from giving.contracts.auth import TOTP_ACCEPTED_DRIFT_STEPS, TOTP_STEP_SECONDS
 from giving.core.errors import DatabaseError, InvalidInput
+from giving.vault import LocalKeyVault
 
 # RFC 6238 appendix B: the SHA-1 secret is the ASCII "12345678901234567890".
 RFC_SECRET = base64.b32encode(b"12345678901234567890").decode()
@@ -30,10 +31,17 @@ def test_a_token_is_43_url_safe_characters_and_never_repeats() -> None:
     assert all(len(t) == TOKEN_LENGTH and is_token_shaped(t) for t in tokens)
 
 
-def test_only_the_sha256_of_a_token_is_stored() -> None:
+def test_a_stored_token_is_keyed_by_the_vault_never_a_bare_hash() -> None:
+    """CONFIRM N3: the stored form needs the vault's service key, so a row written by someone
+    with only the database cannot be a session or a link."""
     token = new_token()
-    assert token_hash(token) == hashlib.sha256(token.encode()).digest()
-    assert len(token_hash(token)) == 32
+    vault = LocalKeyVault.from_spec(LocalKeyVault.generate_spec())
+    other = LocalKeyVault.from_spec(LocalKeyVault.generate_spec())
+    stored = token_mac(vault, token)
+    assert len(stored) == 32
+    assert stored == token_mac(vault, token)
+    assert stored != token_mac(other, token)
+    assert stored != token_hash(token) == hashlib.sha256(token.encode()).digest()
 
 
 @pytest.mark.parametrize(

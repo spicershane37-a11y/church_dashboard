@@ -41,6 +41,11 @@ database already enforces, so that a row changed behind the program's back is st
   acknowledged yet (decision 8).
 * ``payout_mismatch`` (quiet: alerted once when its verdict changed, review F7): a payout
   still mismatched.
+* ``account_not_confirmed``: a processor account marked active (or disabled after being
+  active) that no confirmed change made active: its activation MAC is missing or does not
+  check (``providers.activation``; CONFIRM N3). The provider factory refuses to open its key,
+  so nothing is charged on it; the officers and the contact address are told
+  (``ACCOUNT_NOT_CONFIRMED``) every day until it is put right.
 
 **The ledger against the processor** (``service``): every gift that succeeded in the last
 ``LOOKBACK`` is still a succeeded payment of the same amount at the processor, and a
@@ -87,6 +92,9 @@ class FindingCode(StrEnum):
     ITEM_SET_ASIDE = "item_set_aside"  # R1, R2
     PAYOUT_REOPENED = "payout_reopened"  # decision 8
     PAYOUT_MISMATCH = "payout_mismatch"  # waiting for a person; alerted when it changed
+    # CONFIRM N3 b: an account in use (or once in use) with no activation MAC that checks:
+    # no confirmed change made it active. Its key is never opened; everyone is told.
+    ACCOUNT_NOT_CONFIRMED = "account_not_confirmed"
 
 
 QUIET: Final = frozenset({FindingCode.PROCESSOR_UNREACHABLE, FindingCode.PAYOUT_MISMATCH})

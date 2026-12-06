@@ -59,6 +59,7 @@ from giving.core.errors import ConfigError, Conflict, InvalidInput, NotFound
 from giving.core.ids import ProviderAccountId, TenantId, new_uuid
 from giving.db.pool import Conn, Pool
 from giving.db.tx import tenant_tx
+from giving.providers.activation import record_activation
 from giving.providers.fake import FakeProvider
 from giving.providers.keys import check_api_key, check_webhook_secret
 from giving.providers.stripe_provider import StripeProvider, probed_account_ref
@@ -232,6 +233,7 @@ class ProviderAccounts:
                     _PROPOSE, ("processor_account", at_once, user, kind, actor, account_id, at)
                 ).fetchall()
                 conn.execute(_APPLY, (change_id, at))
+                record_activation(conn, tenant_id, account_id, change_id, vault=self._vault, at=at)
         return capabilities
 
     def reprobe(

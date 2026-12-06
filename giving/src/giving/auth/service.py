@@ -40,7 +40,7 @@ from giving.auth import repo
 from giving.auth import totp as totp_codes
 from giving.auth.ratelimit import KEEP_CHURCH_BUCKETS
 from giving.auth.rotation import SignInRequestReindexer, UserColumnResealer, UserEmailReindexer
-from giving.auth.tokens import is_token_shaped, new_token, token_hash
+from giving.auth.tokens import is_token_shaped, new_token, token_mac
 from giving.contracts.audit import SubjectRef, format_instant
 from giving.contracts.auth import (
     GIVER_SESSION_LIFETIME,
@@ -400,7 +400,7 @@ class AuthService:
         token_id = repo.insert_login_token(
             conn,
             tenant_id,
-            token_hash=token_hash(token),
+            token_hash=self._stored(token),
             purpose=purpose.value,
             giver_id=giver_id,
             user_id=user_id,
@@ -423,6 +423,11 @@ class AuthService:
             vault=vault,
             at=at,
         )
+
+    def _stored(self, token: str) -> bytes:
+        """The stored form of a sign-in link's or a session's token: keyed by the vault, so
+        the database alone cannot make one (CONFIRM N3; ``auth.tokens.token_mac``)."""
+        return token_mac(self._vault, token)
 
     def _alert(
         self, conn: Conn, alert: AlertCode, subject_id: str, *, vault: KeyVault, at: datetime
@@ -450,7 +455,7 @@ class AuthService:
         tenant_id = _church(conn)
         if not is_token_shaped(token):
             raise NotFound("this sign-in link is not valid")
-        link = repo.use_login_token(conn, tenant_id, token_hash(token), _PURPOSE_OF[expect], at)
+        link = repo.use_login_token(conn, tenant_id, self._stored(token), _PURPOSE_OF[expect], at)
         if link is None:
             raise NotFound("this sign-in link is not valid")
         giver_id: GiverId | None = None
@@ -467,13 +472,13 @@ class AuthService:
                 raise NotFound("this sign-in link is not valid")
             lifetime = USER_SESSION_LIFETIME
         if previous_token is not None and is_token_shaped(previous_token):
-            repo.revoke_session(conn, tenant_id, token_hash(previous_token), at)
+            repo.revoke_session(conn, tenant_id, self._stored(previous_token), at)
         session_token = new_token()
         expires_at = at + lifetime
         session_id = repo.insert_session(
             conn,
             tenant_id,
-            token_hash=token_hash(session_token),
+            token_hash=self._stored(session_token),
             subject_kind=link.kind,
             giver_id=giver_id,
             user_id=user_id,
@@ -497,7 +502,7 @@ class AuthService:
     ) -> repo.SessionRow | None:
         if not is_token_shaped(token):
             return None
-        session = repo.live_session(conn, tenant_id, token_hash(token), at)
+        session = repo.live_session(conn, tenant_id, self._stored(token), at)
         if (
             session is None
             or session.subject_kind is not SubjectKind.USER
@@ -546,7 +551,7 @@ class AuthService:
         tenant_id = _church(conn)
         if not is_token_shaped(session_token):
             return None
-        session = repo.live_session(conn, tenant_id, token_hash(session_token), at)
+        session = repo.live_session(conn, tenant_id, self._stored(session_token), at)
         if session is None or session.subject_kind is not SubjectKind.USER:
             return None
         user_id = UserId(session.subject_id)
@@ -591,7 +596,7 @@ class AuthService:
         new_id = repo.insert_confirmed_session(
             conn,
             tenant_id,
-            token_hash=token_hash(new_token_text),
+            token_hash=self._stored(new_token_text),
             user_id=user.id,
             at=at,
             expires_at=session.expires_at,
@@ -651,7 +656,7 @@ class AuthService:
     ) -> Principal | None:
         if _church(conn) != tenant_id or not is_token_shaped(token):
             return None
-        session = repo.live_session(conn, tenant_id, token_hash(token), at)
+        session = repo.live_session(conn, tenant_id, self._stored(token), at)
         if session is None:
             return None
         if session.subject_kind is SubjectKind.GIVER:
@@ -684,7 +689,7 @@ class AuthService:
     def sign_out(self, conn: Conn, token: str, *, at: datetime) -> None:
         tenant_id = _church(conn)
         if is_token_shaped(token):
-            repo.revoke_session(conn, tenant_id, token_hash(token), at)
+            repo.revoke_session(conn, tenant_id, self._stored(token), at)
 
     def sign_out_everywhere(self, conn: Conn, principal: Principal, *, at: datetime) -> int:
         tenant_id = _church(conn)
