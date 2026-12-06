@@ -210,7 +210,33 @@ asked of future human contributors; history not rewritten), `SECURITY.md`, `GOVE
 Each protection was removed in a scratch copy (`/tmp/hfb-scratch/removal-copy`, never the
 repository) and the named test run; results in `/tmp/hfb-scratch/removals.txt`:
 
-REMOVALS-TABLE
+| Protection removed | Test run | Result |
+|---|---|---|
+| backup: refuse a login bound by row security | `test_backup.py::test_a_login_bound_by_row_security_is_refused_and_writes_nothing` | failed: proven |
+| backup: compare every table's rows | `test_backup.py::test_a_dump_that_does_not_hold_every_row_is_deleted_not_reported` | failed: proven |
+| restore: refuse a database that exists | `test_backup.py::test_a_backup_restored_into_a_second_database_holds_everything_and_opens` | failed: proven |
+| restore: never change a role that exists | `test_bootstrap.py::test_a_restore_makes_only_missing_roles_with_no_login_and_changes_none_that_exist` | failed: proven |
+| keys: the master key check at start | `test_cli.py::test_a_wrong_master_key_is_refused_before_any_command_changes_anything` | failed: proven |
+| keys: the derived wrapping key | `test_vault_local.py::test_the_wrap_format_is_fixed` | failed: proven |
+| live keys: `check_api_key` | `test_providers_accounts.py::test_no_live_key_or_live_account_is_ever_added` | failed: proven |
+| live keys: the settings route | `test_church_settings.py::test_a_live_key_is_refused_with_the_gate_a_reason` | first run **passed** (the test was satisfied by the screen's own note); test tightened (commit `d65c8bb`), second run failed: proven |
+| live keys: a probe reporting live | `test_providers_accounts.py::test_an_account_that_cannot_take_gifts_or_is_of_the_wrong_mode_stays_pending` | failed: proven |
+| live keys: `StripeProvider` | `test_providers_stripe.py::test_a_live_key_is_refused_and_a_test_account_refuses_live_events` | failed: proven |
+| jobs: items that failed inside a step | `test_jobs.py::test_the_events_catch_up_reports_an_account_that_failed` | failed: proven |
+| health: ready includes the jobs | `test_health.py::test_a_job_whose_last_run_failed_makes_the_program_not_ready` | failed: proven |
+| checks: one church at a time | `test_cli.py::test_checks_reports_a_church_whose_check_fails_and_checks_the_rest` | failed: proven |
+| mail file: owner only | `test_cli.py::test_a_mail_file_others_can_read_is_refused_and_a_new_one_is_owner_only` | failed: proven |
+| mail switch: sign-in links and alerts still go | `test_jobs.py::test_the_mail_jobs_honour_both_mail_switches` | failed: proven |
+| switch email: which, which way, who | `test_switches.py::test_the_switch_email_says_which_switch_which_way_and_who` | failed: proven |
+| permission text names the button | `test_giving_pages.py::test_the_stored_permission_is_the_text_the_page_showed_and_names_its_button` | failed: proven |
+| reset: the identity check | `test_cli.py::test_the_operator_resets_a_churchs_only_officer` | failed: proven |
+| practice: a database is one mode for good | `test_trial.py::test_a_database_is_practice_or_real_for_good` | failed: proven |
+| practice: only the pretend processor, and only there | `test_trial.py::test_practice_mode_connects_only_the_pretend_processor` | failed: proven |
+| docs: a written command that does not exist (planted) | `test_docs_match_the_program.py` | failed: proven |
+| docs: a written page that does not exist (planted) | `test_docs_match_the_program.py::test_every_address_in_the_guides_is_a_route` | first run **passed** (addresses written with a host were skipped); regex fixed (commit `d65c8bb`), second run failed: proven |
+
+Script: `/tmp/hfb-scratch/removals.py`; outputs `/tmp/hfb-scratch/removals.txt` and
+`removals-first.txt`. The removals ran against a PostgreSQL of their own (port 5623).
 
 ## Followed from nothing
 
