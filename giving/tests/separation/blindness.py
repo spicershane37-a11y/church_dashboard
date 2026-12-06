@@ -6,8 +6,9 @@
 * ``Walk``: everything a church user can reach, read from **the app's own route table**:
   every GET page (its address filled with this church's real ids, each deposit in turn) and
   every POST that only shows something (``READ_POSTS``: deposit lines, the look-up, the
-  record's download). Every POST route must be classified here as a read or a change; a new
-  one fails the walk until it is (``classify_posts``). The walk keeps each response's
+  record's download, the church's data export, whose zip is opened and read). Every POST
+  route must be classified here as a read or a change; a new one fails the walk until it
+  is (``classify_posts``). The walk keeps each response's
   status, headers and body, and the address asked for.
 * ``officer_emails(sent)``: the emails to church users in the console sender's stream.
 * ``money_figures(texts)`` and ``isolating_combinations``: the oracle. It reads every dollar
@@ -17,8 +18,10 @@
 
 from __future__ import annotations
 
+import io
 import itertools
 import re
+import zipfile
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -33,6 +36,7 @@ READ_POSTS: frozenset[str] = frozenset(
         "/c/{slug}/church/deposits/{payout}/lines",
         "/c/{slug}/church/look-up",
         "/c/{slug}/church/audit/export",
+        "/c/{slug}/church/export",
     }
 )
 """POST routes that only show or download something: walked with a reason."""
@@ -66,6 +70,10 @@ CHANGE_POSTS: frozenset[str] = frozenset(
         "/c/{slug}/church/rate/{step}",
         "/c/{slug}/church/people",
         "/c/{slug}/church/people/{person}/{what}",
+        "/c/{slug}/church/settings/proposals/{seq}/{what}",
+        "/c/{slug}/church/settle/{attempt}",
+        "/c/{slug}/manage/statements/{statement}/resend",
+        "/c/{slug}/church/look-up/{giver}/statements/{statement}/resend",
     }
 )
 """POST routes that change something (and show only what their GET page shows)."""
@@ -124,7 +132,7 @@ class Walk:
 
     def _keep(self, method: str, url: str, answer: Any) -> None:
         self.seen.append(
-            Seen(self.who, method, url, answer.status_code, dict(answer.headers), answer.text)
+            Seen(self.who, method, url, answer.status_code, dict(answer.headers), _body(answer))
         )
 
     def run(self) -> Walk:
@@ -145,6 +153,17 @@ class Walk:
 
     def texts(self) -> list[str]:
         return [s.text() for s in self.seen]
+
+
+def _body(answer: Any) -> str:
+    """The response's text; a download (the church export's zip) is opened and every file
+    in it read, so the walk searches what the person would read, not compressed bytes."""
+    if answer.headers.get("content-type", "").startswith("application/zip"):
+        with zipfile.ZipFile(io.BytesIO(answer.content)) as archive:
+            return "\n".join(
+                f"--- {name}\n" + archive.read(name).decode() for name in archive.namelist()
+            )
+    return str(answer.text)
 
 
 _EMAIL = re.compile(

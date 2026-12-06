@@ -22,13 +22,13 @@ oracle's targets are the gifts' own amounts (what the giver gave), which no figu
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from giving.contracts.authz import Role
-from giving.contracts.fake_provider import ChargeScript, EventOrder
+from giving.contracts.authz import Action, Role
+from giving.contracts.fake_provider import ChargeScript, EventOrder, Scenario
 from giving.contracts.provider import MethodKind
 from tests.e2e.support import World, make_world
 from tests.fixtures.real_stack import RealStack
@@ -129,6 +129,15 @@ def ids_of(world: World) -> dict[str, list[str]]:
 def walk_everyone(world: World) -> list[Walk]:
     site = world.site
     classify_posts(site)
+    # The church lets the officer, the bookkeeper and the leader download its data (totals
+    # level; as two officers would approve it), so the walk reads the export too.
+    with site.tx() as conn:
+        policy = site.stack.tenancy.get_policy(conn)
+        widen = {
+            role: policy.widen.get(role, frozenset()) | {Action.EXPORT_CHURCH_DATA}
+            for role in (Role.OFFICER, Role.BOOKKEEPER, Role.LEADER)
+        }
+        site.stack.tenancy.update_settings(conn, at=site.now(), policy=replace(policy, widen=widen))
     site.sign_in_officer()
     site.step_up()
     ids = ids_of(world)
@@ -179,6 +188,14 @@ def walked_enough(seeded: Seeded) -> None:
     statuses = {s.url.split("/c/", 1)[-1]: s.status for s in officer.seen}
     assert any(s.status == 200 and "/church/deposits/" in s.url for s in officer.seen)
     assert any(s.status == 200 and s.url.endswith("/church/totals") for s in officer.seen)
+    for walk in seeded.walks:  # each downloaded the church's data and it was read
+        assert any(
+            s.status == 200
+            and s.method == "POST"
+            and s.url.endswith("/church/export")
+            and "--- totals.csv" in s.body
+            for s in walk.seen
+        ), walk.who
     assert len(statuses) > 20
 
 
@@ -225,8 +242,8 @@ def test_three_givers_in_one_payout_and_a_fourth_in_the_next_day(
 def test_a_lone_gift_between_two_groups_of_three_is_not_on_any_page(
     real_stack: RealStack, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """The page-by-page half of the case in ``tests/e2e/defects_found/defect_blind_giving.py``
-    (which fails on the oracle): no single page shows giver 4's amount."""
+    """The page-by-page half of the I2-D1 case (``test_i2_d1_...`` below is the oracle's
+    half): no single page shows giver 4's amount."""
     first = [Gift(1, SENTINELS[0]), Gift(2, SENTINELS[1]), Gift(3, SENTINELS[2])]
     third = [Gift(n, SENTINELS[n - 1]) for n in (5, 6, 7)]
     seeded = seed(real_stack, [first, [Gift(4, SENTINELS[3])], third], caplog)
@@ -235,9 +252,53 @@ def test_a_lone_gift_between_two_groups_of_three_is_not_on_any_page(
     assert found == [], "\n".join(found)
 
 
-# Defects found here (failing tests, not collected): tests/e2e/defects_found/
-# defect_blind_giving.py: a lone gift by difference of totals and deposit rows; a duplicate
-# payment's amount on the deposit page; a refund's amount on the deposit page.
+# The three defects the end-to-end tester found here (I2-D1, D2, D3), were failing tests in
+# tests/e2e/defects_found/defect_blind_giving.py; closed by the deposits hiding rule
+# (follow-ups note item 1, 2a) and the totals aligned with deposits (fix-round-2 note, C1).
+
+
+@pytest.mark.parametrize("third_fund", ["General Fund", "Building Fund"])
+def test_i2_d1_a_lone_gift_between_two_groups_of_three_is_not_computable(
+    real_stack: RealStack, caplog: pytest.LogCaptureFixture, third_fund: str
+) -> None:
+    """I2-D1: day 1 givers 1-3, day 2 giver 4 alone, day 3 givers 5-7 (same fund or
+    another): no sum or difference of the figures shown on any page, deposit, download or
+    published snapshot is giver 4's gift (it was: year total less the two shown fund rows)."""
+    first = [Gift(1, SENTINELS[0]), Gift(2, SENTINELS[1]), Gift(3, SENTINELS[2])]
+    third = [Gift(n, SENTINELS[n - 1], fund=third_fund) for n in (5, 6, 7)]
+    seeded = seed(real_stack, [first, [Gift(4, SENTINELS[3])], third], caplog)
+    walked_enough(seeded)
+    assert leaks(seeded) == []
+    assert oracle(seeded) == []
+
+
+def test_i2_d2_a_duplicate_payment_amount_is_not_shown_to_officers(
+    real_stack: RealStack, caplog: pytest.LogCaptureFixture
+) -> None:
+    """I2-D2: a giver who paid twice (two tabs) among three: the deposit page showed the
+    second payment's amount as "not yet explained"; now only a flag."""
+    gifts = [Gift(1, SENTINELS[0], twice=True), Gift(2, SENTINELS[1]), Gift(3, SENTINELS[2])]
+    seeded = seed(real_stack, [gifts], caplog)
+    found = leaks(seeded)
+    assert found == [], "\n".join(found)
+    assert oracle(seeded) == []
+    officer = seeded.walks[0]
+    deposit = [s for s in officer.seen if "/church/deposits/" in s.url and s.status == 200]
+    assert any("not explained" in s.body for s in deposit)  # the flag is there
+
+
+def test_i2_d3_a_refund_amount_is_not_shown_to_officers(
+    real_stack: RealStack, caplog: pytest.LogCaptureFixture
+) -> None:
+    """I2-D3: a refunded gift in a deposit of three givers: "Refunds and corrections" was
+    the refund (the giver's whole gift); the correction is now folded or hidden."""
+    refunded = ChargeScript(scenario=Scenario.SUCCEEDS_THEN_REFUNDED, delay=timedelta(hours=1))
+    gifts = [Gift(1, SENTINELS[0], script=refunded), Gift(2, SENTINELS[1]),
+             Gift(3, SENTINELS[2])]  # fmt: skip
+    seeded = seed(real_stack, [gifts], caplog)
+    found = leaks(seeded)
+    assert found == [], "\n".join(found)
+    assert oracle(seeded) == []
 
 
 # --- The steward: the one way to an individual line, and always written down --------------

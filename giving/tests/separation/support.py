@@ -11,7 +11,7 @@ church-owned table as church A's own transaction sees it, to prove a request cha
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -109,6 +109,14 @@ def two_churches(stack: RealStack) -> tuple[ChurchA, ChurchB]:
     ((giver,),) = a.rows("select giver_id::text from gifts where id = %s", gift_id)
     ((method,),) = a.rows("select payment_method_id::text from schedules where id = %s",
                           schedule_id)  # fmt: skip
+    # A pending policy change of A (one officer proposed turning the reviewer on).
+    with a.tx() as conn:
+        policy = stack.tenancy.get_policy(conn)
+        proposal = stack.church_admin.propose_policy(
+            conn, a.church.officer_principal(), replace(policy, reviewer_enabled=True),
+            at=a.now(),
+        )  # fmt: skip
+    ((attempt,),) = a.rows("select id::text from gift_attempts where gift_id = %s limit 1", gift_id)
     # A sign-in link of A's giver, not used.
     a.post(f"{a.base}/sign-in", {"email": "giver001@example.test"})
     token = a.last_link().rsplit("/", 1)[1]
@@ -127,6 +135,8 @@ def two_churches(stack: RealStack) -> tuple[ChurchA, ChurchB]:
         "person": str(a.church.officer),
         "giver": giver,
         "method": method,
+        "seq": str(proposal.seq),
+        "attempt": attempt,
     }
     # Church B: an officer (fresh code), a steward (fresh code) and a giver, all signed in.
     officer = other_site(a, ("198.51.100.61", 1))

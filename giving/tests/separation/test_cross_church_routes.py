@@ -82,6 +82,7 @@ ROUTES: dict[tuple[str, str], RouteSpec] = {
         form={"amount": "1.00", "method": "{method}", "cover_fee": "", "shown": "00" * 32}
     ),
     ("GET", "/c/{slug}/manage/statements/{statement}"): RouteSpec(),
+    ("POST", "/c/{slug}/manage/statements/{statement}/resend"): RouteSpec(),
     ("GET", "/c/{slug}/sign-in"): RouteSpec(public=True),
     ("GET", "/c/{slug}/church/sign-in"): RouteSpec(public=True),
     ("POST", "/c/{slug}/sign-in"): RouteSpec(public=True, form={"email": giver_email(1)}),
@@ -100,6 +101,9 @@ ROUTES: dict[tuple[str, str], RouteSpec] = {
     ("POST", "/c/{slug}/sign-out"): RouteSpec(public=True),
     ("GET", "/c/{slug}/church"): RouteSpec(),
     ("GET", "/c/{slug}/church/settings"): RouteSpec(),
+    ("POST", "/c/{slug}/church/settings/proposals/{seq}/{what}"): RouteSpec(
+        words={"what": ("approve", "withdraw")}
+    ),
     ("POST", "/c/{slug}/church/settings/{part}"): RouteSpec(
         words={"part": ("profile", "limits", "policy")},
         form={
@@ -148,8 +152,16 @@ ROUTES: dict[tuple[str, str], RouteSpec] = {
     ),
     ("GET", "/c/{slug}/church/look-up"): RouteSpec(),
     ("POST", "/c/{slug}/church/look-up"): RouteSpec(form={"giver": "{giver}", **REASON}),
+    ("POST", "/c/{slug}/church/look-up/{giver}/statements/{statement}/resend"): RouteSpec(
+        form=REASON
+    ),
     ("GET", "/c/{slug}/church/audit"): RouteSpec(),
     ("POST", "/c/{slug}/church/audit/export"): RouteSpec(form=REASON),
+    ("GET", "/c/{slug}/church/settle"): RouteSpec(),
+    ("POST", "/c/{slug}/church/settle/{attempt}"): RouteSpec(),
+    ("GET", "/c/{slug}/church/alerts"): RouteSpec(),
+    ("GET", "/c/{slug}/church/export"): RouteSpec(),
+    ("POST", "/c/{slug}/church/export"): RouteSpec(form=REASON),
 }
 """Every route of the app (the test below fails on any difference in either direction)."""
 
@@ -202,7 +214,7 @@ def churches(real_stack: RealStack) -> tuple[ChurchA, ChurchB]:
 def nowhere_ids(ids: dict[str, str], slug: str) -> dict[str, str]:
     """The same names with ids that exist in no church (and ``slug`` as given)."""
     made = dict.fromkeys(ids, NOWHERE)
-    made.update(slug=slug, token="A" * 43, tenant_id=NOWHERE)
+    made.update(slug=slug, token="A" * 43, tenant_id=NOWHERE, seq="999999999")
     return made
 
 
