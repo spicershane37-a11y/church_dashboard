@@ -320,3 +320,27 @@ def test_the_route_table_skips_what_is_not_a_page() -> None:
         return "here"
 
     assert route_table(app) == [("GET", "/here")]
+
+
+@pytest.mark.parametrize(
+    ("value", "usable"),
+    [
+        ("plain words", True),
+        ("a note\nover two lines\r\nwith a\ttab", True),
+        ("x" * 2000, True),
+        ("x" * 2001, False),
+        ("nul\x00", False),
+        ("bell\x07", False),
+        ("escape\x1b[0m", False),
+        ("delete\x7f", False),
+        ("next line\x85", False),
+        ("Ünïcödé ✓", True),
+    ],
+)
+def test_every_form_field_is_checked_for_control_characters_and_length(
+    value: str, usable: bool
+) -> None:
+    """I2-D7: the one check every form passes through (``web.forms.usable_text``)."""
+    from giving.web.forms import usable_text
+
+    assert usable_text(value) is usable

@@ -290,6 +290,21 @@ def test_a_month_is_named_by_its_first_day(world: World) -> None:
             world.reconciler.signoff_status(conn, date(2026, 11, 30))
 
 
+@pytest.mark.parametrize("month", [date(9999, 12, 1), date(2201, 1, 1), date(1999, 12, 1)])
+def test_a_month_out_of_range_is_refused_plainly(world: World, month: date) -> None:
+    """I2-D8: ``9999-12`` (whose next month is year 10000) broke the page; any month outside
+    the years the program works in is refused as input, before any arithmetic."""
+    church = world.church()
+    officer = world.officer(church)
+    with tenant_tx(world.pool, church.tenant_id) as conn:
+        with pytest.raises(InvalidInput):
+            world.reconciler.sign_off_month(conn, month, by=officer, at=world.clock.now())
+        with pytest.raises(InvalidInput):
+            world.reconciler.signoff_status(conn, month)
+    with tenant_tx(world.pool, church.tenant_id) as conn:
+        assert world.reconciler.signoff_status(conn, date(2200, 12, 1)).signed == 0
+
+
 def test_only_an_active_user_signs(world: World) -> None:
     church = world.church()
     officer = world.officer(church)

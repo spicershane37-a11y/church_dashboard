@@ -67,16 +67,6 @@ SKIPPED = frozenset(
 )
 
 
-DEFECTS = frozenset(
-    {
-        ("POST", "/c/{slug}/church/funds", "\x00"),  # I2-D7
-        ("POST", "/c/{slug}/church/sign-off", "9999-12"),  # I2-D8
-    }
-)
-"""The two found here, left out so the rest still guards: each is a failing test in
-``tests/e2e/defects_found/defect_odd_input.py``."""
-
-
 def test_no_odd_value_anywhere_breaks_a_page(people: tuple[Site, Site]) -> None:
     broken: list[tuple[Any, ...]] = []
     for who in people:
@@ -85,8 +75,6 @@ def test_no_odd_value_anywhere_breaks_a_page(people: tuple[Site, Site]) -> None:
             if (method, path) in SKIPPED:
                 continue
             for value in ODD:
-                if (method, path, value) in DEFECTS:
-                    continue
                 url = fill(path, who.church.slug, value)
                 query = dict.fromkeys(QUERY, value)
                 if method == "GET":
@@ -102,3 +90,36 @@ def test_no_odd_value_anywhere_breaks_a_page(people: tuple[Site, Site]) -> None:
     officer, giver = people
     assert officer.client.get(f"{officer.base}/church").status_code == 200  # not vacuous
     assert "Your gifts" in giver.client.get(f"{giver.base}/manage").text
+
+
+@pytest.mark.parametrize(
+    ("path", "form"),
+    [
+        ("/church/funds", {"name": "Fund\x00Name"}),  # I2-D7
+        ("/church/funds", {"name": "Fund\x07Name"}),
+        ("/church/funds", {"name": "F" * 2001}),
+        ("/church/sign-off", {"month": "9999-12"}),  # I2-D8
+    ],
+)
+def test_odd_form_values_are_refused_plainly_and_change_nothing(
+    real_stack: RealStack, path: str, form: dict[str, str]
+) -> None:
+    """I2-D7 and I2-D8 (were ``tests/e2e/defects_found/defect_odd_input.py``): a NUL (or
+    any control character) or an over-long value in any form field, and a month whose next
+    month is beyond what a date holds, are refused with the plain 400 page; nothing is
+    stored."""
+    site = make_site(real_stack)
+    site.sign_in_officer()
+    site.step_up()
+    before = (
+        site.rows("select count(*) from funds"),
+        site.rows("select count(*) from month_signoffs"),
+    )
+    answer = site.post(site.base + path, form)
+    assert answer.status_code == 400, answer.status_code
+    assert answer.text == plain_page(400).decode()
+    after = (
+        site.rows("select count(*) from funds"),
+        site.rows("select count(*) from month_signoffs"),
+    )
+    assert after == before

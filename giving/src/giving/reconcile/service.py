@@ -123,9 +123,16 @@ def next_month(month: date) -> date:
     return date(month.year + month.month // 12, month.month % 12 + 1, 1)
 
 
+MONTH_YEARS: Final = range(2000, 2201)
+"""The years a month may be in (the totals' ``Period`` range; I2-D8: ``9999-12`` ended in
+year 10000, which ``date`` cannot hold, and broke the page)."""
+
+
 def _require_month(month: date) -> None:
     if month.day != 1:
         raise InvalidInput("a month is given as its first day")
+    if month.year not in MONTH_YEARS:
+        raise InvalidInput("a month out of range")
 
 
 def error_code(exc: BaseException) -> str:

@@ -16,6 +16,12 @@ Every POST route reads its form through ``checked_form`` (a FastAPI dependency);
 the app's own route table and posts to every POST route without the field, with a wrong one
 and from another origin. The processor's webhook route is the one POST without a form: it is
 authenticated by its signature instead (``web.routes.hooks``).
+
+**Every text field is checked here, once, for every form** (I2-D7): a field holding a control
+character (anything Unicode calls ``Cc`` but a tab, a line feed or a carriage return, which a
+note may hold; NUL among them, which PostgreSQL refuses in text) or longer than
+``MAX_TEXT_CHARS`` refuses the whole form with ``InvalidInput``: the plain 400 page, nothing
+read further and nothing stored. A route's own checks (formats, shorter limits) still apply.
 """
 
 from __future__ import annotations
@@ -23,12 +29,14 @@ from __future__ import annotations
 import base64
 import hmac
 import secrets
+import unicodedata
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final
 
 from fastapi import Request
 from starlette.exceptions import HTTPException
 
+from giving.core.errors import InvalidInput
 from giving.web.errors import FormRefused
 
 if TYPE_CHECKING:
@@ -38,7 +46,18 @@ CSRF_COOKIE: Final = "giving_csrf"
 CSRF_FIELD: Final = "csrf"
 MAX_FIELDS: Final = 60
 MAX_FIELD_BYTES: Final = 8 * 1024
+MAX_TEXT_CHARS: Final = 2000
+"""The longest text any form field may hold (the longest any route takes is a note of 2,000)."""
 _ALLOWED_FETCH_SITES: Final = frozenset({"same-origin", "none"})
+_ALLOWED_CONTROLS: Final = frozenset("\t\n\r")
+
+
+def usable_text(value: str) -> bool:
+    """Whether ``value`` may go any further: no control character but a tab or a line break,
+    and not longer than ``MAX_TEXT_CHARS`` (module docstring)."""
+    return len(value) <= MAX_TEXT_CHARS and not any(
+        unicodedata.category(ch) == "Cc" and ch not in _ALLOWED_CONTROLS for ch in value
+    )
 
 
 def csrf_for(vault: KeyVault, cookie: str) -> str:
@@ -90,4 +109,6 @@ async def checked_form(request: Request) -> Form:
     expected = csrf_for(web.services.vault, cookie or "")
     if not cookie or not hmac.compare_digest(sent.encode(), expected.encode()):
         raise FormRefused("a form without its anti-forgery token")
+    if not all(usable_text(value) for value in fields.values()):
+        raise InvalidInput("a form field holds a control character or is too long")
     return Form(fields)
