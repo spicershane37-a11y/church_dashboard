@@ -241,6 +241,7 @@ AUDIT_ACTIONS: Final[Mapping[str, AuditActionSpec]] = {
     "export_church_data": _spec("web", "year", "tables", "names_included"),
     "settle_unknown": _spec("web", "gift_id", "attempt_id", "outcome"),
     "acknowledge_deposit_line": _spec("reconcile", "payout_id", "line_id", "ack_code"),
+    "view_alerts": _spec("authz", "limit"),
     # Events that are not a person asking ``decide`` for something.
     "settings.update": _spec("tenancy", "changed"),
     # Written by ``tenancy`` for an officer, and by ``ops`` for the operator's command.

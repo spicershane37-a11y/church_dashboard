@@ -48,7 +48,17 @@ from giving.web import wording
 from giving.web.context import TEMPLATES, Web, see_other
 from giving.web.errors import FormRefused, TooMany
 from giving.web.middleware import SafeEdges
-from giving.web.routes import church, giving, hooks, manage, money, people, signin, site
+from giving.web.routes import (
+    alerts,
+    church,
+    giving,
+    hooks,
+    manage,
+    money,
+    people,
+    signin,
+    site,
+)
 
 if TYPE_CHECKING:
     from giving.ops.compose import Services
@@ -142,7 +152,7 @@ def create_app(services: Services, settings: Settings) -> FastAPI:
     )
     app.state.web = Web.build(services, settings)
     for router in (site.router, hooks.router, giving.router, manage.router, signin.router,
-                   church.router, money.router, people.router):  # fmt: skip
+                   church.router, money.router, people.router, alerts.router):  # fmt: skip
         app.include_router(router)
     app.add_middleware(SafeEdges, fallback=plain_page)
     return app

@@ -72,6 +72,14 @@ MONTH_NOT_READY: Final = (
 )
 WRONG_PERSON: Final = "That person was not found in this church."
 
+ALERT_STATE: Final[dict[str, str]] = {
+    "sent": "Sent",
+    "waiting": "Waiting to be sent",
+    "not_sent": "Could not be sent",
+    "cancelled": "Not sent (mail was switched off or it was withdrawn)",
+}
+"""How a past alert stands (``contracts.email.AlertState``), in plain words."""
+
 GIFT_FREQUENCY: Final[dict[str, str]] = {
     "once": "One time",
     "weekly": "Every week",

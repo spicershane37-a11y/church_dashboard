@@ -26,7 +26,7 @@ import re
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from enum import StrEnum
 from typing import TYPE_CHECKING, Final, Protocol
 
@@ -161,6 +161,28 @@ class AlertCode(StrEnum):
     # Added at the integration.
     SCHEDULE_NOT_STARTED = "schedule_not_started"  # first gift paid, schedule not set up (R4)
     POLICY_CHANGED = "policy_changed"  # who may see what changed (review authz F11)
+
+
+class AlertState(StrEnum):
+    """How an officer alert stands, over every officer it went to (``PastAlert``)."""
+
+    SENT = "sent"  # every copy was sent
+    WAITING = "waiting"  # at least one copy is still queued
+    NOT_SENT = "not_sent"  # a copy was given up (failed) and none is waiting
+    CANCELLED = "cancelled"  # every copy was cancelled (for example mail switched off)
+
+
+@dataclass(frozen=True, slots=True)
+class PastAlert:
+    """One officer alert as the alerts screen lists it (``notify.alerts``): what it was
+    about (its code), the day it is about, when it was first queued, and how it stands.
+    No subject id, no address and no parameter: nothing that names or singles out a giver."""
+
+    code: AlertCode
+    day: date
+    queued_at: datetime
+    state: AlertState
+    copies: int
 
 
 TEMPLATE_PARAMS: Final[Mapping[TemplateKind, frozenset[str]]] = {

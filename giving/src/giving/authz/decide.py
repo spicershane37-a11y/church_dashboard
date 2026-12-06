@@ -125,6 +125,7 @@ KINDS_BY_ACTION: Final[Mapping[Action, frozenset[ResourceKind]]] = {
     Action.VIEW_DEPOSIT_LINES: frozenset({_K.DEPOSIT}),
     Action.SETTLE_UNKNOWN: frozenset({_K.GIFT}),
     Action.ACKNOWLEDGE_DEPOSIT_LINE: frozenset({_K.DEPOSIT}),
+    Action.VIEW_ALERTS: frozenset({_K.ALERTS}),
     Action.SEND_MESSAGE: frozenset({_K.GIVER_RECORD, _K.USER}),
 }
 """Which kinds of resource each action can be about (review F9). Anything else is denied."""

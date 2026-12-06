@@ -213,6 +213,25 @@ class Guard:
         rows = read_rows(conn, after_seq=after_seq, limit=limit)
         return [entry_for(row, decision) for row in rows]
 
+    def view_alerts(
+        self, conn: Conn, principal: Principal, policy: ChurchPolicy, *, at: datetime, limit: int
+    ) -> Decision:
+        """Decide ``view_alerts`` for the church's list of past alerts and log the viewing,
+        committed, before anything is read; the returned decision is what
+        ``notify.alerts.officer_alerts`` checks."""
+        tenant_id = church_of(conn)
+        resource = Resource(kind=ResourceKind.ALERTS, tenant_id=tenant_id, ref=str(tenant_id))
+        decision = self._decide(tenant_id, principal, Action.VIEW_ALERTS, resource, policy, at=at)
+        self._log.write(
+            tenant_id,
+            actor=principal,
+            action=Action.VIEW_ALERTS,
+            subject=SubjectRef(kind="alerts", id=str(tenant_id)),
+            data={"limit": limit},
+            at=at,
+        )
+        return decision
+
     def export_audit_log(
         self, conn: Conn, principal: Principal, policy: ChurchPolicy, *, at: datetime
     ) -> list[str]:
