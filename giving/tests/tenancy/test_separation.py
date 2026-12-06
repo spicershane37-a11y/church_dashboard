@@ -34,6 +34,8 @@ CHURCH_TABLES = {
     "totals_snapshots", "totals_snapshot_cells",
     # migration 0003
     "payout_pulls",
+    # migration 0006
+    "deposit_splits",
 }  # fmt: skip
 
 

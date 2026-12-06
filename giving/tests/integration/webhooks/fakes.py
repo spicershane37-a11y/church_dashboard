@@ -14,8 +14,8 @@
 * ``RecordingLedger``: **P03's real ``Ledger``**, unchanged, remembering the calls P07 made.
 * The givers, and tenancy are **the real ``Scheduler`` and ``Tenancy``** (built in
   ``conftest.py``): P02's ``Givers``, P06's ``Scheduler``, P01's ``Tenancy``.
-* ``FakeCheckout``: P05's one completion path, reduced to moving the gift and its attempt
-  with the reasons the real ledger accepts (review F14).
+* Checkout is **P05's real ``CheckoutService``** (built in ``conftest.py``; follow-ups note,
+  item 6): a completed page goes through the one completion path itself.
 * ``SpyOutbox`` checks parameters and de-duplicates as P11 does; ``SpyReconcile`` refuses
   anything but a card payment (``ReconcileApi.observe_payment_fee`` judges card payments).
 
@@ -34,7 +34,6 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from giving.contracts.checkout import CheckoutReadAhead, Completed
 from giving.contracts.email import check_params, dedupe_key_for
 from giving.contracts.ledger import (
     AdjustmentKind,
@@ -42,7 +41,6 @@ from giving.contracts.ledger import (
     AttemptRecord,
     AttemptStatus,
     GiftStatus,
-    PaymentFacts,
 )
 from giving.contracts.provider import (
     BoundProvider,
@@ -61,10 +59,10 @@ from giving.contracts.provider import (
     ProviderUnavailable,
     WebhookRejected,
 )
-from giving.contracts.reasons import GiftEventReason, UnmatchedReason
+from giving.contracts.reasons import UnmatchedReason
 from giving.contracts.states import ProcessorName, ProviderMode
 from giving.core.clock import FakeClock
-from giving.core.errors import ConfigError, Conflict, InvalidInput, NotFound
+from giving.core.errors import ConfigError, InvalidInput, NotFound
 from giving.core.ids import (
     AdjustmentId,
     AttemptId,
@@ -440,73 +438,6 @@ class RecordingLedger(Ledger):
     def set_next_attempt(self, conn: Conn, gift_id: GiftId, on: Any, **kwargs: Any) -> None:
         self.calls.append("set_next_attempt")
         super().set_next_attempt(conn, gift_id, on, **kwargs)
-
-
-# --- Checkout (P05's completion path, reduced) ----------------------------------------------
-
-
-class FakeCheckout:
-    """Completes a checkout the way P05 does: from the fetched result, idempotently, with
-    the reasons the real ledger accepts."""
-
-    def __init__(self, ledger: RecordingLedger, processors: FakeFactory) -> None:
-        self.ledger = ledger
-        self.processors = processors
-        self.calls: list[str] = []
-
-    def complete_checkout(
-        self,
-        conn: Conn,
-        result: CheckoutResult,
-        *,
-        at: datetime,
-        read_ahead: CheckoutReadAhead | None = None,
-    ) -> Completed:
-        self.calls.append(f"{result.checkout_ref}:{result.status.value}")
-        if result.status is CheckoutStatus.COMPLETE and (
-            read_ahead is None or read_ahead.payment is None
-        ):
-            # R5: P07 reads the payment ahead, with no transaction open.
-            raise Conflict("a completed page arrived without its payment read ahead")
-        gift = self.ledger.get_gift(conn, GiftId(uuid.UUID(result.reference)))
-        if gift.status is not GiftStatus.PENDING:
-            return Completed(gift_id=gift.id, schedule_id=None, already=True)
-        attempt = conn.execute(
-            "select id from gift_attempts where gift_id = %s and status = 'started'", (gift.id,)
-        ).fetchone()
-        assert attempt is not None
-        attempt_id = AttemptId(attempt[0])
-        if result.status is CheckoutStatus.EXPIRED:
-            self.ledger.finish_attempt(
-                conn, attempt_id, AttemptOutcome(AttemptStatus.EXPIRED), at=at
-            )
-            self.ledger.move_gift(conn, gift.id, GiftStatus.CANCELLED,
-                                  reason=GiftEventReason.CHECKOUT_EXPIRED, at=at, zone=ZONE,
-                                  attempt_id=attempt_id)  # fmt: skip
-            return Completed(gift_id=gift.id, schedule_id=None, already=False)
-        assert read_ahead is not None
-        assert read_ahead.payment is not None
-        payment = read_ahead.payment
-        if payment.status is PaymentStatus.SUCCEEDED:
-            to, status = GiftStatus.SUCCEEDED, AttemptStatus.SUCCEEDED
-            reason = GiftEventReason.PAYMENT_SUCCEEDED
-        else:
-            to, status = GiftStatus.PROCESSING, AttemptStatus.PROCESSING
-            reason = GiftEventReason.PROCESSOR_ACCEPTED  # review F14
-        self.ledger.finish_attempt(
-            conn, attempt_id, AttemptOutcome(status, payment_ref=payment.payment_ref), at=at
-        )
-        facts = PaymentFacts(
-            payment_ref=payment.payment_ref,
-            method_kind=payment.method_kind or MethodKind.CARD,
-            payment_created_at=payment.created_at,
-            succeeded_at=payment.succeeded_at or payment.created_at,
-            amount_cents=payment.amount_cents,
-        )
-        self.ledger.move_gift(conn, gift.id, to, reason=reason, at=at, zone=ZONE,
-                              attempt_id=attempt_id,
-                              payment=facts if to is GiftStatus.SUCCEEDED else None)  # fmt: skip
-        return Completed(gift_id=gift.id, schedule_id=None, already=False)
 
 
 # --- Spies ----------------------------------------------------------------------------------

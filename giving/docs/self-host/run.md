@@ -65,6 +65,7 @@ and never runs a job that another runner is already running.
 | `resolver` | 10 minutes | ever active | settle charges whose result is unknown |
 | `events_catch_up` | hour | ever active | read processor events that never arrived |
 | `abandoned_pages` | hour | ever active | close checkout pages never finished |
+| `held_payments` | hour | ever active | ask the processor again about each held payment (one that failed and could not be shown canceled) and retry its cancel: at the next run after it is held, then once a day; never charges |
 | `daily_run` | hour | active | charge today's recurring gifts, in each church's own time zone |
 | `payouts` | day | ever active | pull and match the processor's payouts (40 days back) |
 | `self_check` | day | ever active | check the books against themselves and the processor |
@@ -92,3 +93,25 @@ and `checks` lists it every day until it is fixed. The next success clears it.
 its migrations are exactly the program's, each job's last success (a job is *overdue* when
 it has not succeeded within two of its cadences), and the oldest item still waiting. Watch
 `checks` every day; a non-zero exit from `run-due` or `checks` is worth a look the same day.
+
+## Webhooks during a flood
+
+The processor's posts arrive at `/hooks/<church id>/<account id>`. Two limits count posts
+that were **not** correctly signed: 600 a minute to one church's address and 120 a minute
+from one network address (decision 32). A correctly signed post never counts. But while a
+flood of bad posts keeps one of these limits full, **every** post to that address is
+answered `429 Too Many Requests` before it is checked, the processor's own signed posts
+included: checking a signature means opening a key, and a flood must not make the program
+open keys at the attacker's pace. This is accepted (follow-ups note, item 8).
+
+What happens to the processor's posts refused that way: Stripe retries a refused webhook for
+up to three days, and the hourly `events_catch_up` job reads every event the program has not
+seen, so nothing is lost; gifts are recorded late by up to an hour (or until the flood
+stops). What to do:
+
+1. Nothing, for a short flood. The limits empty a minute after the bad posts stop.
+2. For a long one, block the sending addresses in front of the program (your proxy or
+   firewall). Keep the processor's published webhook addresses allowed.
+3. If the processor emails that webhooks to the church are failing, check `checks` and the
+   `events_catch_up` job's last success (`health`): while catch-up succeeds, the books are
+   complete. The processor disables an endpoint only after three days of failures.

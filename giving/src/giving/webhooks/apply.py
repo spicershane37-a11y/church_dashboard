@@ -33,7 +33,7 @@ a payment is recorded as unmatched, anything else fails (with an alert, R1).
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Final
 
@@ -153,7 +153,7 @@ class _Ctx:
 
     conn: Conn
     bound: BoundProvider
-    event: ProviderEvent
+    event: ProviderEvent | None  # None: a held payment's state read by the daily retry
     now: datetime
     fetched: dict[FetchKey, object]
     subject: str
@@ -306,9 +306,44 @@ class EventApplier:
 
     # --- Payments ---------------------------------------------------------------------------
 
+    def apply_payment(
+        self,
+        conn: Conn,
+        bound: BoundProvider,
+        payment: PaymentState,
+        *,
+        fetched: dict[FetchKey, object],
+        subject: str,
+        now: datetime,
+    ) -> ProviderEventOutcome:
+        """Apply a payment's current state read from the processor without an event: the
+        daily retry of held payments (``WebhookService.settle_held``; follow-ups note, item
+        4). The same rules as a payment event; ``NeedsFetch`` as for ``apply``."""
+        ctx = _Ctx(conn=conn, bound=bound, event=None, now=now, fetched=fetched, subject=subject)
+        return self._payment(ctx, payment)
+
     def _payment(self, ctx: _Ctx, payment: PaymentState) -> ProviderEventOutcome:
         outcome, _ = self._payment_and_gift(ctx, payment)
+        self._release_if_final(ctx, payment)
         return outcome
+
+    def _release_if_final(self, ctx: _Ctx, payment: PaymentState) -> None:
+        """A held attempt (``StuckKind.HELD_ATTEMPT``) leaves the items set aside the moment
+        the payment it waits on is final and recorded, not at the next daily self-check
+        (follow-ups note, item 4)."""
+        if payment.attempt_reference is None:
+            return
+        try:
+            attempt = self._ledger.get_attempt(ctx.conn, _attempt_id(payment))
+        except (InvalidId, NotFound):
+            return
+        if attempt.status in _STILL_HELD:
+            return
+        subject = str(attempt.id)
+        if self._stuck.is_set_aside(ctx.conn, kind=StuckKind.HELD_ATTEMPT, subject_id=subject):
+            self._stuck.resolve(
+                ctx.conn, kind=StuckKind.HELD_ATTEMPT, subject_id=subject, at=ctx.now
+            )
 
     def _payment_and_gift(
         self, ctx: _Ctx, payment: PaymentState
@@ -394,12 +429,29 @@ class EventApplier:
     def _apply_payment(
         self, ctx: _Ctx, gift: GiftRecord, payment: PaymentState
     ) -> tuple[ProviderEventOutcome, GiftRecord | None]:
+        final_failure = False
         if payment.status is PaymentStatus.CANCELED:
-            return (_O.APPLIED if self._close_canceled(ctx, gift, payment) else _O.IGNORED), gift
+            if self._close_canceled(ctx, gift, payment):
+                return _O.APPLIED, gift
+            if not self._canceled_while_processing(ctx, gift, payment):
+                return _O.IGNORED, gift
+            # A bank debit held while still processing (its failure could not be shown
+            # canceled, ``_closed_first``) is canceled now: final, no money taken. It fails
+            # as any late failure does, through the scheduler's rules (decision 7).
+            payment = replace(
+                payment,
+                status=PaymentStatus.FAILED,
+                failure_code=payment.failure_code or FailureCode.OTHER,
+            )
+            final_failure = True
         target = _target_for(payment)
         if target is None:  # pragma: no cover - every other status has a target
             return _O.IGNORED, gift
-        if target.gift_status is not gift.status and self._would_free(ctx, gift, payment):
+        if (
+            not final_failure
+            and target.gift_status is not gift.status
+            and self._would_free(ctx, gift, payment)
+        ):
             closed = self._closed_first(ctx, payment, target)
             if closed is None:
                 return _O.APPLIED, gift  # held as it is, and alerted
@@ -427,7 +479,7 @@ class EventApplier:
                     at=ctx.now,
                     zone=self._zone(ctx),
                     attempt_id=_attempt_id(payment),
-                    provider_event_id=ctx.event.event_id,
+                    provider_event_id=None if ctx.event is None else ctx.event.event_id,
                     payment=_facts(payment, gift) if target.gift_status is _SUCCEEDED else None,
                 )
                 changed = True
@@ -549,6 +601,23 @@ class EventApplier:
         )
         return True
 
+    def _canceled_while_processing(
+        self, ctx: _Ctx, gift: GiftRecord, payment: PaymentState
+    ) -> bool:
+        """Whether a canceled payment is the one a ``processing`` attempt of this gift
+        carries (an attempt held while processing; follow-ups note, item 4)."""
+        if payment.attempt_reference is None:
+            return False
+        try:
+            attempt = self._ledger.get_attempt(ctx.conn, _attempt_id(payment))
+        except NotFound:
+            return False
+        return (
+            attempt.gift_id == gift.id
+            and attempt.status is AttemptStatus.PROCESSING
+            and attempt.payment_ref == payment.payment_ref
+        )
+
     def _after_move(
         self,
         ctx: _Ctx,
@@ -580,8 +649,8 @@ class EventApplier:
                 self._scheduler.record_failure(ctx.conn, gift.id, attempt.id, code, at=ctx.now)
         except GivingError as exc:
             log.warning(
-                "webhook event %s: the retry rules refused a failed gift (%s)",
-                ctx.event.event_id,
+                "webhook %s: the retry rules refused a failed gift (%s)",
+                ctx.subject,
                 type(exc).__name__,
             )
             self.alert(ctx.conn, AlertCode.EVENT_FAILED, ctx.subject, at=ctx.now)
@@ -604,10 +673,10 @@ class EventApplier:
                     AdjustmentKind.RETURN,
                     payment.amount_cents,
                     payment.payment_ref,
-                    occurred_at=ctx.event.created_at,
+                    occurred_at=_occurred(ctx),
                 )
         except Conflict:
-            log.warning("webhook event %s: the ledger refused a return", ctx.event.event_id)
+            log.warning("webhook %s: the ledger refused a return", ctx.subject)
             self.alert(ctx.conn, AlertCode.EVENT_FAILED, ctx.subject, at=ctx.now)
             return False
 
@@ -633,7 +702,7 @@ class EventApplier:
                     AdjustmentKind.REFUND_REVERSAL,
                     refund.amount_cents,
                     refund.refund_ref,
-                    occurred_at=ctx.event.created_at,
+                    occurred_at=_occurred(ctx),
                 )
                 or recorded
             )
@@ -663,7 +732,7 @@ class EventApplier:
                     AdjustmentKind.DISPUTE_REVERSAL,
                     dispute.amount_cents,
                     dispute.dispute_ref,
-                    occurred_at=ctx.event.created_at,
+                    occurred_at=_occurred(ctx),
                 )
                 or recorded
             )
@@ -751,11 +820,21 @@ class EventApplier:
     def _not_ready(self, ctx: _Ctx) -> None:
         """Raise ``RetryLater`` while the event is within the grace period. After it,
         return: the caller then fails the event or treats the thing as not ours."""
-        if ctx.now - ctx.event.created_at < self._grace:
+        if ctx.event is not None and ctx.now - ctx.event.created_at < self._grace:
             raise RetryLater
 
 
 # --- Pure rules -----------------------------------------------------------------------------
+
+
+_STILL_HELD: Final = frozenset({AttemptStatus.REQUIRES_ACTION, AttemptStatus.PROCESSING})
+"""An attempt in one of these, set aside as held, still waits on its payment."""
+
+
+def _occurred(ctx: _Ctx) -> datetime:
+    """When a correction happened: the event's time, or (read by the daily retry, with no
+    event) the moment it was read."""
+    return ctx.now if ctx.event is None else ctx.event.created_at
 
 
 def _cannot_take(gift: GiftRecord, payment: PaymentState) -> UnmatchedReason | None:

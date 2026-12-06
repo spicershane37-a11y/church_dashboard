@@ -189,6 +189,21 @@ class Site:
         )
         return str(payout_id)
 
+    def publish_totals(self) -> None:
+        """What the daily totals job does (``ops.jobs.publish_totals``): publish a snapshot
+        of the year, then decide how each deposit now ready is shown (follow-ups item 1)."""
+        with self.tx() as conn:
+            settings = self.stack.tenancy.get_settings(conn)
+            self.stack.totals.publish_snapshot(
+                conn, year=self.now().year, policy=settings.policy,
+                zone=settings.time_zone, at=self.now(),
+            )  # fmt: skip
+        with self.tx() as conn:
+            settings = self.stack.tenancy.get_settings(conn)
+            self.stack.deposits.decide_splits(
+                conn, policy=settings.policy, zone=settings.time_zone, at=self.now()
+            )
+
     # --- Signing in --------------------------------------------------------------------
 
     def run_mail(self) -> str:

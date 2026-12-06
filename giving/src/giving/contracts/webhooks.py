@@ -84,3 +84,12 @@ class WebhookApi(Protocol):
         resets the cursor and alerts. Visits suspended and closed churches (decision 28).
         Returns how many events it applied."""
         ...
+
+    def settle_held(self, tenant_id: TenantId) -> int:
+        """The retry of held payments (``StuckKind.HELD_ATTEMPT``; follow-ups note, item 4):
+        for each held attempt due a look (at the next run after it was held, then once a
+        day), read its payment, cancel it if it has taken no money, and apply what the
+        processor answers as a payment event would be applied; a payment now final releases
+        its item at once. Never creates a charge; no transaction open across a processor
+        call (R5); each item isolated (R2). Returns how many items were released."""
+        ...

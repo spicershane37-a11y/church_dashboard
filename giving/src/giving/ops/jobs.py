@@ -153,6 +153,15 @@ def events_catch_up(s: Services, tenant_id: TenantId, now: datetime) -> None:
     s.webhooks.catch_up(tenant_id)
 
 
+def held_payments(s: Services, tenant_id: TenantId, now: datetime) -> None:
+    """Ask the processor again about every held payment (one that failed and could not be
+    shown canceled) and retry its cancel; release it once final (follow-ups note, item 4).
+    Each held item is asked about at the next run after it was held, then once a day; it
+    never charges."""
+    del now  # the service reads its own clock
+    s.webhooks.settle_held(tenant_id)
+
+
 def expire_abandoned(s: Services, tenant_id: TenantId, now: datetime) -> None:
     s.checkout.expire_abandoned(tenant_id, at=now)
 
@@ -160,6 +169,16 @@ def expire_abandoned(s: Services, tenant_id: TenantId, now: datetime) -> None:
 def pull_payouts(s: Services, tenant_id: TenantId, now: datetime) -> None:
     today = local_date(now, _zone(s, tenant_id))
     s.reconciler.pull_payouts(tenant_id, since=today - PAYOUT_LOOKBACK)
+    decide_deposit_splits(s, tenant_id, now)
+
+
+def decide_deposit_splits(s: Services, tenant_id: TenantId, now: datetime) -> None:
+    """Decide, once, how each deposit now ready is shown (by fund or total only; follow-ups
+    note item 1): after the payouts are pulled and after a totals snapshot is published,
+    either of which can make a deposit ready."""
+    with tenant_tx(s.pool, tenant_id) as conn:
+        settings = s.tenancy.get_settings(conn)
+        s.deposits.decide_splits(conn, policy=settings.policy, zone=settings.time_zone, at=now)
 
 
 def self_check(s: Services, tenant_id: TenantId, now: datetime) -> None:
@@ -208,6 +227,7 @@ def publish_totals(s: Services, tenant_id: TenantId, now: datetime) -> None:
         s.totals.publish_snapshot(
             conn, year=year, policy=settings.policy, zone=settings.time_zone, at=now
         )
+    decide_deposit_splits(s, tenant_id, now)
 
 
 def verify_audit_chain(s: Services, tenant_id: TenantId, now: datetime) -> None:
@@ -267,6 +287,8 @@ JOBS: Final[tuple[Job, ...]] = (
         "read processor events that never arrived"),
     Job("abandoned_pages", _HOUR, Churches.EVER_ACTIVE, expire_abandoned,
         "close checkout pages that were never finished"),
+    Job("held_payments", _HOUR, Churches.EVER_ACTIVE, held_payments,
+        "ask again about held payments and retry their cancel (each once a day)"),
     Job("daily_run", _HOUR, Churches.CHARGING, daily_run,
         "charge today's recurring gifts (church time; today only)"),
     Job("payouts", _DAY, Churches.EVER_ACTIVE, pull_payouts,

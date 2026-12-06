@@ -58,6 +58,13 @@ _SET_ASIDE_ITEMS: Final = (
 )
 
 
+_DUE_AGAIN: Final = (
+    "select subject_id from stuck_items where kind = %s and status = 'set_aside'"
+    " and (last_error_code <> %s or last_failed_at <= %s)"
+    " order by first_failed_at, subject_id limit 500"
+)
+
+
 class StuckItems:
     """``StuckItemsApi``. Every call runs in the caller's ``tenant_tx``."""
 
@@ -105,6 +112,14 @@ class StuckItems:
             )
             for row in conn.execute(_SET_ASIDE_ITEMS).fetchall()
         ]
+
+    def due_again(
+        self, conn: Conn, *, kind: StuckKind, retried_code: str, retried_before: datetime
+    ) -> list[str]:
+        if not _ERROR_CODE.match(retried_code):
+            raise InvalidInput("an error code is lower-case words, never a message")
+        rows = conn.execute(_DUE_AGAIN, (kind.value, retried_code, retried_before)).fetchall()
+        return [str(row[0]) for row in rows]
 
 
 stuck_items = StuckItems()

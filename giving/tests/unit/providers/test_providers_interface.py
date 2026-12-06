@@ -181,7 +181,7 @@ MARK = re.compile(r"# VERIFY-WITH-STRIPE: (\d+)\b")
 
 def test_every_item_to_verify_with_stripe_is_marked_where_the_code_relies_on_it() -> None:
     items = {int(n) for n in re.findall(r"^\| (\d+) \|", DOC.read_text(), re.MULTILINE)}
-    assert items == set(range(1, 27))
+    assert items == set(range(1, 28))
     marked = {int(n) for path in PROVIDERS.glob("*.py") for n in MARK.findall(path.read_text())}
     assert marked == items
 

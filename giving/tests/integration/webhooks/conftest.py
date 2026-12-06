@@ -11,6 +11,8 @@ from typing import Any
 
 import pytest
 
+from giving.checkout.repository import PgCheckoutReads
+from giving.checkout.service import CheckoutService, HttpsReturnUrls
 from giving.contracts.provider import MethodKind
 from giving.contracts.webhooks import WebhookReply
 from giving.core.clock import FakeClock
@@ -42,7 +44,6 @@ from tests.fixtures.factories import (
 )
 from tests.integration.webhooks.fakes import (
     Delivery,
-    FakeCheckout,
     FakeFactory,
     FakeProcessor,
     RecordingLedger,
@@ -75,7 +76,7 @@ class World:
     processor: FakeProcessor
     factory: FakeFactory
     ledger: RecordingLedger
-    checkout: FakeCheckout
+    checkout: CheckoutService
     outbox: SpyOutbox
     givers: Givers
     reconcile: SpyReconcile
@@ -258,7 +259,6 @@ def build_world(pool: Pool, clock: FakeClock) -> World:
     processor = FakeProcessor(clock, webhook_secret(church.number))
     factory.processors[account_id] = processor
     ledger = RecordingLedger(seal=seal, open_sealed=open_sealed)
-    checkout = FakeCheckout(ledger, factory)
     outbox, givers, reconcile, tenancy = SpyOutbox(), Givers(), SpyReconcile(), Tenancy()
     scheduler = Scheduler(
         SchedulerDeps(
@@ -271,6 +271,20 @@ def build_world(pool: Pool, clock: FakeClock) -> World:
             providers=factory,  # type: ignore[arg-type]
             enqueue_email=outbox,
         )
+    )
+    # P05's real completion path (R6), with the same neighbours as the service under test.
+    checkout = CheckoutService(
+        tenancy=tenancy,
+        givers=givers,
+        ledger=ledger,
+        scheduler=scheduler,
+        reconcile=reconcile,  # type: ignore[arg-type]
+        providers=factory,  # type: ignore[arg-type]
+        enqueue_email=outbox,
+        vault=VAULT,
+        return_urls=HttpsReturnUrls("https://giving.example.test"),
+        reads=PgCheckoutReads(),
+        pool=pool,
     )
     service = WebhookService(
         pool=pool,

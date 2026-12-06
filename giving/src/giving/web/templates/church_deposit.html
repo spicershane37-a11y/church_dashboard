@@ -1,8 +1,11 @@
 {% extends "base.html" %}
 {% block content %}
 <p>Deposit arriving {{ view.arrival_date | day }}: {{ view.amount_cents | money }}.</p>
+{% if view.to_explain %}
+<p>Something in this deposit is not explained yet. Its amount is not shown here: only the giving steward sees the deposit line by line.</p>
+{% endif %}
 {% if view.total_only %}
-<p>This deposit holds gifts from fewer than {{ threshold }} givers, so only its total is shown, as the bank shows it.</p>
+<p>Here only its total is shown, as the bank shows it. A deposit is shown by fund once the totals of its gifts are published, and only if that cannot tell what fewer than {{ threshold }} givers gave, alone or with the other deposits.</p>
 {% else %}
 <table>
 <caption>This deposit by fund</caption>
@@ -12,7 +15,11 @@
 <tr><td>{{ "Other funds" if row.fund_id is none else funds.get(row.fund_id, "A fund") }}</td><td>{{ row.gross_cents | money }}</td></tr>
 {% endfor %}
 <tr><td>Processing fees</td><td>{{ view.fees_cents | money }}</td></tr>
+{% if view.corrections_cents is none %}
+<tr><td>Refunds and corrections</td><td>Included in the funds above</td></tr>
+{% else %}
 <tr><td>Refunds and corrections</td><td>{{ view.corrections_cents | money }}</td></tr>
+{% endif %}
 <tr><td>Not yet explained</td><td>{{ view.unexplained_cents | money }}</td></tr>
 </tbody>
 </table>

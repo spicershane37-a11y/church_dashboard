@@ -201,3 +201,109 @@ def test_the_return_page_cancels_with_no_connection_held(
     idle = int(stats["pool_size"]) - int(stats["pool_available"])
     back(giving, gift_id)
     assert in_use == [idle]
+
+
+# --- The debit failed before the page was read at all (follow-ups note, item 3) -----------
+
+
+def failed_before_the_page(giving: Giving) -> tuple[GiftId, str, list[Any]]:
+    """A one-time bank gift whose page completed and whose debit **failed before anything
+    read the page**: the page then reads its method not ready. It once was refused as "not
+    ready" and waited for the payment's event, counted by the sweep as failing. Returns the
+    gift, the payment and the events of the page and of the failure, not yet delivered."""
+    request = giving.one_time(method_kind=MethodKind.BANK)
+    redirect = giving.checkout.start(giving.church.tenant_id, request, at=giving.now())
+    result = giving.fake.complete_checkout(
+        redirect.checkout_ref, method_kind=MethodKind.BANK, script=FAILS
+    )
+    giving.stack.clock.advance(timedelta(days=2))
+    giving.fake.advance()  # the debit fails
+    assert not giving.fake.fetch_checkout(redirect.checkout_ref).method_ready
+    ((gift_id,),) = giving.rows("select id from gifts where checkout_ref = %s", result.checkout_ref)
+    assert result.payment_ref is not None
+    return GiftId(gift_id), result.payment_ref, giving.fake.take_events()
+
+
+def giver_told(giving: Giving, gift_id: GiftId) -> int:
+    """The failure notices queued for the gift's attempt (``gift_failed:<attempt id>``)."""
+    ((count,),) = giving.rows(
+        "select count(*) from outbox_emails where kind = 'gift_failed' and dedupe_key like %s",
+        f"%{attempt_id(giving, gift_id)}%",
+    )
+    return int(count)
+
+
+def sweep_failures(giving: Giving) -> list[tuple[str, int]]:
+    return [
+        (str(r[0]), int(r[1]))
+        for r in giving.rows(
+            "select subject_id, tries from stuck_items where kind = 'checkout_expiry'"
+            " and status <> 'resolved'"
+        )
+    ]
+
+
+def complete_by(giving: Giving, way: str, gift_id: GiftId, events: list[Any]) -> None:
+    if way == "event":
+        deliver(giving, [e for e in events if b"checkout.session.completed" in e.body])
+    elif way == "return":
+        assert back(giving, gift_id) is ReturnOutcome.NOTHING_TO_DO
+    else:
+        giving.checkout.expire_abandoned(giving.church.tenant_id, at=giving.now())
+
+
+@pytest.mark.parametrize("way", ["event", "return", "sweep"])
+def test_a_page_whose_debit_already_failed_is_canceled_and_closed_quietly(
+    giving: Giving, way: str
+) -> None:
+    """Canceled at the processor: the gift is closed failed and the giver told; no hold, no
+    alert, no item counted as failing by the sweep."""
+    gift_id, payment_ref, events = failed_before_the_page(giving)
+    complete_by(giving, way, gift_id, events)
+    assert giving.fake.fetch_payment(payment_ref).status.value == "canceled"
+    assert gift_status(giving, gift_id) is GiftStatus.FAILED
+    assert attempt_of(giving, gift_id) == ("failed", "account_closed")  # final: freed
+    assert giver_told(giving, gift_id) == 1
+    assert held(giving) == []
+    assert set_aside_alerts(giving) == []
+    assert sweep_failures(giving) == []
+    # Seen again (the payment's own events, the sweep, the page): nothing more happens.
+    deliver(giving, events)
+    giving.checkout.expire_abandoned(giving.church.tenant_id, at=giving.now())
+    assert back(giving, gift_id) is ReturnOutcome.NOTHING_TO_DO
+    assert giver_told(giving, gift_id) == 1
+    assert sweep_failures(giving) == []
+
+
+@pytest.mark.parametrize("way", ["event", "return", "sweep"])
+def test_a_page_whose_debit_already_failed_and_whose_cancel_is_not_confirmed_is_held(
+    giving: Giving, way: str
+) -> None:
+    gift_id, payment_ref, events = failed_before_the_page(giving)
+    giving.fake.inject(Fault.CANCEL_FAILS)
+    complete_by(giving, way, gift_id, events)
+    assert giving.fake.fetch_payment(payment_ref).status.value == "failed"
+    attempt = attempt_id(giving, gift_id)
+    assert gift_status(giving, gift_id) is GiftStatus.FAILED
+    assert attempt_of(giving, gift_id) == ("requires_action", "account_closed")  # blocking
+    assert held(giving) == [(attempt, "set_aside")]
+    assert len(set_aside_alerts(giving)) == 1
+    assert giver_told(giving, gift_id) == 1
+
+
+def test_a_page_whose_debit_already_failed_but_took_the_money_at_the_cancel_is_recorded(
+    giving: Giving, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gift_id, _, _ = failed_before_the_page(giving)
+    fake = giving.fake
+    original = fake.cancel_payment
+
+    def taken_first(ref: str) -> Any:
+        fake.confirm_later(ref)
+        return original(ref)
+
+    monkeypatch.setattr(fake, "cancel_payment", taken_first)
+    assert back(giving, gift_id) is ReturnOutcome.COMPLETED
+    assert gift_status(giving, gift_id) is GiftStatus.SUCCEEDED
+    assert attempt_of(giving, gift_id)[0] == "succeeded"
+    assert held(giving) == []

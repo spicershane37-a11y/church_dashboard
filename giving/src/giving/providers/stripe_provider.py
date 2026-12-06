@@ -366,6 +366,9 @@ class StripeProvider:
         # cancel; a failed (requires_payment_method) or requires_action intent can be
         # canceled and then never succeeds; a succeeded, processing or canceled one answers
         # 400 payment_intent_unexpected_state.
+        # VERIFY-WITH-STRIPE: 27 - the same holds for the PaymentIntent of a completed
+        # Checkout Session; if Stripe refuses it (another 400), the intent is read back as it
+        # is and its attempt stays held.
         path = f"/v1/payment_intents/{_ref(ref)}/cancel"
         try:
             intent = self._send(
