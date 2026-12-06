@@ -116,6 +116,63 @@ Nothing has been released yet.
   the people screen (each showing is written down), and have an off-switch screen. The
   processor's correctly signed messages no longer count against the webhook rate limit.
 
+### Added in the remaining screens
+
+- A change that lets more people see who gave, or hides fewer totals, is now proposed by
+  one officer and approved by a different one within three days, and every officer is
+  emailed at each step. Officers can ask the payment processor about a gift whose outcome
+  was never confirmed, and what the processor says is recorded exactly; nothing is ever
+  charged from that page. Givers can have a copy of a statement emailed, and the giving
+  steward can send one from a giver's record. Officers can see past alerts. The church can
+  download its own data, with names only for the steward. Setting up an authenticator app
+  now shows a QR code made on our own server. All wording is a draft.
+
+### Changed in the follow-ups after the join
+
+- A deposit is shown by fund only once the totals of its gifts are published, and only if
+  neither it nor what stays hidden around it comes from fewer givers than the church's
+  threshold; the decision is stored and never changes. Refunds in a deposit are shown apart
+  only when they come from enough givers; otherwise they are counted in their funds. A
+  completed giving page whose payment already failed is canceled at the processor and
+  closed; payments held because a cancel was not confirmed are asked about again (hourly,
+  then daily) and released the moment they are final. The database refuses a repeating gift
+  on a closed fund and closing a fund with live repeating gifts. Operators: a webhook flood
+  also delays the processor's signed posts. To verify with Stripe: cancelling the payment
+  of a completed checkout page.
+
+### Tested end to end
+
+- Every giver journey, a church's month and repeating gifts over months were run through
+  the real pages, jobs and command line; church separation was checked on every route and
+  blindness by a walk of every page. Eight defects were found and are fixed (below).
+
+### Changed in the second fix round
+
+- **The web process is started with `python -m giving serve`.** It runs with no access
+  log, which wrote every emailed sign-in link into the log; if the program is started any
+  other way it switches that log off itself and refuses to start while one is on. Every
+  guide uses the new command.
+- **Totals count only money already paid into the church's bank**, are brought up to date
+  once a month by default (a church may choose after each deposit, which a second officer
+  must approve), and each update adds whole deposits, never part of one. This keeps the
+  totals and the deposits from being subtracted from each other to find one person's gift.
+- A gift whose charge could never be confirmed, and that later shows as paid, is now
+  recorded on the day the processor took it, with a receipt and an alert to the officers;
+  nothing is charged again. Officers can also ask the processor about it from the settle
+  page for 120 days.
+- A giver may have three copies of a statement emailed a day (it was three an hour).
+- Proposed privacy changes are kept in their own table that only the database's own
+  functions write; it refuses an approval by the proposer, and both officers must still be
+  active officers when it is approved.
+- The church's data download adds the deposits by fund (only where the deposit screen
+  shows them) and the month sign-offs, and for the steward the repeating gifts (no payment
+  details) and the refunds and other corrections.
+- Smaller fixes: error pages are never cached; the code page's return address cannot climb
+  to another church's address; any form field with a control character or over 2,000
+  characters is refused plainly; signing off an impossible month is refused plainly; an
+  officer who loses a race to close a fund gets plain words; a test that sometimes failed
+  now counts database connections exactly.
+
 ### Being phased out
 
 Nothing yet.

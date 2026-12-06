@@ -173,8 +173,13 @@ Rules for every package:
 - **Implements:** `DecideFunction` (`authz.decide`, the only caller of `mint_decision`),
   `RolesApi`, `TotalsApi`, `DepositsApi`, `AuditFunction` (`AuditWriter`), the chain verifier
   and export.
-- **May call:** `seal` (reason notes); `LedgerApi.breakdown`; `ReconcileApi.deposit_lines`;
-  `role_grant`, `role_remove`, `append_audit`; `enqueue_email` (steward-grant alerts).
+- **May call:** `seal` (reason notes); `LedgerApi.breakdown` and (fix round 2, C1)
+  `LedgerApi.paid_breakdown` (totals count only money in pulled deposits); 
+  `ReconcileApi.deposit_lines`; `role_grant`, `role_remove`, `append_audit`; `enqueue_email`
+  (steward-grant alerts). Fix round 2 adds `Deposits.export_rows` (the church export's
+  deposit splits, only where shown, under the export's own decision) and the policy setting
+  `ChurchPolicy.totals_cadence` (`TotalsCadence`: `monthly` default, `per_deposit` needs a
+  second officer, `PolicyChange.cadence_quickened`).
 - **Must never:** allow `SEND_MESSAGE` to anyone but a system principal; let anyone grant
   themselves steward; show a total but from a published snapshot; let a read that shows a name
   or an individual amount happen before its audit entry has committed; write a name, email or
@@ -201,12 +206,20 @@ Rules for every package:
   fund_has_live_schedules`, and `AuthApi.user_names` (only for a `MANAGE_USERS` decision,
   which `Guard.require` audits as `manage_users` `listed` first).
   The remaining screens (`build-notes/screens.md`) add: `ChurchAdmin.propose_policy`/
-  `approve_policy`/`withdraw_policy`/`pending_policy` (the second officer; proposals live in
-  the audit record), `Scheduler.settle_items`/`settle` (an officer asks the processor about
+  `approve_policy`/`withdraw_policy`/`pending_policy` (the second officer; since fix round 2
+  (C4) proposals live in `policy_proposals`, written only by the database functions
+  `policy_propose`/`policy_decide`, which also write the `policy.*` entries), `Scheduler.settle_items`/`settle` (an officer asks the processor about
   an unknown or held attempt; reads only, no transaction open), `LedgerApi.unknown_attempts`
   and `all_gifts`, `Guard.check`, `view_alerts`, `resend_statement`, `export_church_data`
   and `export_identities`, `Totals.export_cells`, `notify.alerts.officer_alerts` (keys and
   statuses only), and `web.qr` (the set-up QR code, drawn by a template).
+  Fix round 2 (`build-notes/fix-round-2.md`) adds: `LedgerApi.never_confirmed_attempts`
+  (the settle screen's charges closed "outcome never confirmed"; C2), `SchedulerApi.
+  all_schedules` and `ReconcileApi.signoffs` (the church export; C5), `web.serve`
+  (`python -m giving serve`: the only documented way to run the web process, no access
+  log; I2-D4), and `AlertCode.LATE_MONEY_RECORDED` (C2). The ledger's late-success rule
+  also takes money through a `not_sent` attempt of a `failed` gift (migration 0007;
+  `ATTEMPT_TRANSITIONS` gains `not_sent -> succeeded`, made only by `move_gift`).
 - **Builds on** `giving.ops.compose` (the one composition root: `open_services` in the web
   process and the command line) and `giving.ops.settings` (the one settings module).
 - **Must never:** make its own privacy decision; put a church id from a form into a query;
