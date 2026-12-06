@@ -273,7 +273,10 @@ class ChangeApplier:
         if announced is None:
             return False
         when = due(change, announced, trusted)
-        ((now,),) = conn.execute(_NOW).fetchall()
+        ((db_time,),) = conn.execute(_NOW).fetchall()
+        # The time has come only when both clocks say so: the database's (which its owner
+        # could replace) and the program's own (which nobody with the database can move).
+        now = min(at, db_time)
         if when is None or when > now or change.expires_at <= now:
             return False
         ((db_due,),) = conn.execute(_DB_DUE, (change.id,)).fetchall()

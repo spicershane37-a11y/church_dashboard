@@ -52,7 +52,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Final
 
-from psycopg import Connection, sql
+from psycopg import Connection, errors, sql
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from psycopg_pool import ConnectionPool
 
@@ -164,11 +164,18 @@ def table_counts(conn: Conn) -> TableCounts:
     ).fetchall()
     counts: TableCounts = {}
     for schema, table in names:
-        row = conn.execute(
-            sql.SQL("select count(*) from {}.{}").format(
-                sql.Identifier(schema), sql.Identifier(table)
-            )
-        ).fetchone()
+        try:
+            row = conn.execute(
+                sql.SQL("select count(*) from {}.{}").format(
+                    sql.Identifier(schema), sql.Identifier(table)
+                )
+            ).fetchone()
+        except errors.InsufficientPrivilege:
+            # CONFIRM-2 X11: a plain refusal, never a traceback; no backup is written.
+            raise BackupRefused(
+                f"this login may not read the table {schema}.{table}, so a backup would not"
+                " hold it: grant the backup login read access to it, or remove the table"
+            ) from None
         counts[f"{schema}.{table}"] = int(row[0]) if row else 0
     return counts
 

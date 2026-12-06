@@ -256,7 +256,11 @@ class Delivery:
         MAC (so to its recipient, address and change; ``giving.integrity.rows.delivery``),
         which only the key vault can make. In the same transaction as the row is marked
         sent. Only a row whose own MAC checked was sent (``_ready``)."""
-        ((sent_at,),) = conn.execute("select db_now()").fetchall()
+        ((db_time,),) = conn.execute("select db_now()").fetchall()
+        # The later of the two clocks: a database clock set back (its owner can replace
+        # db_now) does not make an alert look older than it is. The database refuses a time
+        # more than a minute from its own, so a program clock far ahead records nothing.
+        sent_at = max(db_time, now)
         bound = integrity_rows.delivery(row.id, outbox_mac=row.row_mac or b"", sent_at=sent_at)
         conn.execute(
             "insert into outbox_deliveries (tenant_id, outbox_id, sent_at, row_mac)"

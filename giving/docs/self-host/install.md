@@ -57,7 +57,9 @@ export GIVING_OPERATOR_EMAIL='operator@example.test'   # your own address: confi
 
 `setup-database` needs every one of them except the mail file and your own address; it reports
 a missing one by name. `create-church` needs `GIVING_OPERATOR_EMAIL`: it refuses to make a
-church whose contact address is yours.
+church whose contact address is that exact address. This only catches a slip of the keyboard;
+it is not a protection (any other address of yours passes). The protection is that the
+church gives you an address someone at the church reads.
 
 ## 3. Make the database (once)
 
@@ -126,8 +128,9 @@ for example `https://giving.example.test/c/test-church/church/sign-in`. (The add
 
 1. asks for a sign-in link there and opens it from their email (the link works for 15 minutes);
 2. sets up an authenticator app with the key the page shows, and enters a code;
-3. fills in the church's profile on the settings screen, including a contact address (it is
-   where alerts go when no officer can be reached, and it is told of any operator reset);
+3. fills in the rest of the church's profile on the settings screen. The contact address is
+   already the one `create-church` was given; leave it as it is (a different one here is a
+   change that waits 7 days, the old address emailed with a link that stops it);
 4. adds a fund;
 5. connects the processor account in three steps on the settings screen (`processor-key.md`
    says which key to make: a restricted **test** key in this version);

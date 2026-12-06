@@ -290,6 +290,20 @@ def test_backup_refuses_an_existing_file_or_a_missing_folder(
     assert there.read_text() == "an older backup"
 
 
+def test_a_table_the_backup_login_may_not_read_is_a_plain_refusal(
+    seeded: Seeded, tmp_path: Path
+) -> None:
+    """CONFIRM-2 X11: before, a traceback (``InsufficientPrivilege``); now a refusal that
+    names the table, and no file."""
+    with admin_connect(seeded.db.admin_url) as admin:
+        admin.execute("create table public.scratch_fake (n int)")
+        admin.execute("revoke all on public.scratch_fake from public")
+    dump = tmp_path / "giving.dump"
+    with pytest.raises(BackupRefused, match=r"may not read the table public\.scratch_fake"):
+        backup.backup(seeded.backup_url, dump, TOOLS)
+    assert list(tmp_path.iterdir()) == []
+
+
 def test_reading_back_a_missing_or_broken_file(tmp_path: Path) -> None:
     with pytest.raises(BackupRefused, match="no backup file"):
         dump_counts(TOOLS, tmp_path / "none.dump")

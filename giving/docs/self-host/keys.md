@@ -82,10 +82,23 @@ made under the old key are dropped (the person asks again).
 2. For every church (`status` lists them): `.venv/bin/python -m giving rewrap-keys SLUG`. It
    prints how many keys it re-wrapped; run again, it re-wraps none.
 3. Only when every church shows `keys re-wrapped: 0`, remove the old key from the setting and
-   from the password managers, and restart both again. Dropping the lowest version also resets
-   the counters kept across churches (sign-in limits), which is harmless. A church key still
-   wrapped by a version you removed makes the next start refuse with the version's number:
-   put the old key back and finish step 2.
+   from the password managers, and restart both again. A church key still wrapped by a version
+   you removed makes the next start refuse with the version's number: put the old key back and
+   finish step 2.
+
+   **Dropping the lowest version ends every link and sign-in that is out there** (CONFIRM-2
+   X8). The program's service key is made from the lowest version it holds, and every
+   outstanding token is stored only as a MAC under it. When it changes, these stop working at
+   once, everywhere: every session (everyone signs in again); every sign-in link not yet
+   used; every **"Stop this change"** link of a change still waiting (the change can then be
+   stopped only on the screens, by an officer); every "This is mine" / "This was not me" link
+   in a receipt; and the contact address's "Cancel the new officer" link. The counters kept
+   across churches (sign-in limits) also start again. So: before step 3, run `status` and,
+   for each church, look at **Changes waiting** on its settings page. **Do not drop a version
+   while any church has a change waiting**; wait until each has taken effect or been
+   cancelled, or tell that church's officers and contact address that their stop links will
+   stop working and that they must stop a change on the screens instead. (DRAFT: the program
+   does not yet refuse this itself; see `fix-integrity.md`, "Not done".)
 
 ## After upgrading to this version
 

@@ -19,7 +19,7 @@ church's pages (the church home page lists them all after you sign in at
 2. Tell the new officer where to sign in: `/c/<church address>/church/sign-in` on the church's giving address (not the givers' sign-in page). They ask for a link there and set up an authenticator app once the 24 hours have passed.
 3. Remove the leaving officer's *officer* role (or disable their account) on **People and roles**. This is not at once: it takes effect **24 hours** after every officer (the leaving one too) and the church's contact address have been emailed, and any officer, or anyone with the "Stop this change" link in that email, can stop it meanwhile. An officer who leaves removes their own role, which is at once, and everyone is emailed. For 30 days a removed officer still gets every email about changing where the gifts go or the contact address, with its stop link, and any change of where the gifts go asked for in those 30 days waits at least 14 days.
 4. Within 7 days, update the processor's named representative in its dashboard.
-5. If an officer lost their authenticator and another officer can sign in, that officer resets it on **People and roles**. If the church's **only** officer lost it, the operator resets it, but only after *Before a reset* below.
+5. If an officer lost their authenticator and another officer can sign in, that officer asks for a reset on **People and roles**. Like a removal it is not at once: it takes effect **24 hours** after every officer (that officer too) and the contact address have been emailed, and anyone with the "Stop this change" link can stop it. Until then nothing changes; afterwards that officer sets up again from a sign-in link, and they keep getting every email about changes all along (a reset never takes anyone out of the emails). An account change asked for within 30 days of a reset waits at least 14 days. If the church's **only** officer lost it, the operator resets it, but only after *Before a reset* below.
 
 ## Who can be the second person
 
@@ -37,6 +37,37 @@ at least **7 days** after; each email has a "Stop this change" link that works o
 signing in. Any officer can also cancel it on the settings page.
 A steward is made only by an officer of at least 7 days who did not bring the new steward in
 (and was not brought in by them) in the last 30 days.
+
+## When the contact address keeps stopping a change
+
+DRAFT. The church's contact address (a board member's mailbox, read by someone who is not an
+officer) can stop any change with the link in its email. A stop from the contact address
+**pauses** the change: it is cancelled, the officers get "The church's contact address
+stopped a change", and they can propose the same change again.
+
+If the mailbox is lost, or in the wrong hands, and it keeps stopping a change the officers
+need (a new account because the old one is closed, or a new contact address because the old
+one is gone):
+
+1. Talk to the board first, on a number you already had. Most stops are someone being
+   careful. Do not go on until you know why the address stopped it, or that nobody at the
+   church controls that mailbox any more.
+2. Propose the change again, and have a **second officer who is not linked to you** (see
+   *Who can be the second person*) approve it each time.
+3. If the same change (the same new account, or the same new address) is stopped from the
+   contact address **three times**, each time after it was approved this way, within 180
+   days, the third stop does not cancel it. It is **held**, and takes effect **30 days**
+   after everyone has been emailed that it is held. Everyone, the contact address too, gets
+   "A change stopped three times will take effect in 30 days" **every week** until then.
+4. An officer can still stop a held change (with their own link, or **Cancel** on the
+   settings page); the contact address cannot.
+
+What this does not cover, plainly: **a church with one officer** never gets a second
+approval, so its changes stay stoppable by the contact address forever. Such a church whose
+contact mailbox is lost or hostile needs the operator: invite a second officer first (if
+the one officer can still sign in), or, if not, follow *When the church has no officer left*
+below after the operator has confirmed, as in *Before a reset*, that the church really wants
+this. The operator cannot change the contact address alone either.
 
 ## When the church has no officer left (the operator)
 
