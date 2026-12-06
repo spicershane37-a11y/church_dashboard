@@ -60,10 +60,13 @@ class GlobalSwitch(StrEnum):
 
     ``all_giving``: no new gift of any kind, at any church. ``recurring_runs``: the scheduler
     charges nothing at any church. Both rows exist from migration 0001, set to "on".
+    ``outgoing_mail`` (migration 0004): the jobs that send mail (outbox delivery and the
+    sign-in queue, ``giving.ops``) send nothing at any church; what is queued stays queued.
     """
 
     ALL_GIVING = "all_giving"
     RECURRING_RUNS = "recurring_runs"
+    OUTGOING_MAIL = "outgoing_mail"
 
 
 class RateState(StrEnum):

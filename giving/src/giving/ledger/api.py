@@ -434,6 +434,8 @@ class Ledger:
             outcome.payment_ref,
         }:
             raise Conflict("an attempt's payment never changes")
+        if attempt.status is AttemptStatus.REQUIRES_ACTION and attempt.payment_ref is None:
+            raise Conflict("an attempt that needed the giver and carries no payment is final")
         if attempt.status is new:
             if outcome.failure_code is not attempt.failure_code:
                 raise Conflict("the attempt already finished differently")
@@ -872,10 +874,21 @@ class Ledger:
             )
         elif payment is not None and to in _NO_PAYMENT_FOR:
             raise InvalidInput(f"a move to {to.value} carries no payment")
-        self._check_attempts(conn, gift_id, to, attempt_id, payment)
+        late = self._check_attempts(conn, gift_id, to, attempt_id, payment)
         values = self._paid_by(conn, gift, payment)
         church = church_of(conn)
         with savepoint(conn, "the gift's move"):
+            if late and attempt_id is not None and payment is not None:
+                # The attempt that needed the giver took the money after all: it moves to
+                # succeeded with its gift (integration-seams 6.2; migration 0004), so the
+                # gift and the attempt never disagree.
+                self.finish_attempt(
+                    conn,
+                    attempt_id,
+                    AttemptOutcome(AttemptStatus.SUCCEEDED, payment_ref=payment.payment_ref),
+                    at=at,
+                    expect=AttemptStatus.REQUIRES_ACTION,
+                )
             conn.execute(
                 sql.INSERT_EVENT,
                 (
@@ -920,7 +933,7 @@ class Ledger:
         to: GiftStatus,
         attempt_id: AttemptId | None,
         payment: PaymentFacts | None,
-    ) -> None:
+    ) -> bool:
         """A move agrees with the gift's attempts (review ledger M3, webhooks F9): money
         taken only through an attempt that took it, with no other attempt still open; an
         attempt that took money moves its gift nowhere but ``succeeded``; and a gift does
@@ -928,7 +941,10 @@ class Ledger:
 
         An attempt that ended ``requires_action`` carrying a payment may still take money
         (the giver authenticates late; this is why it blocks a new attempt, M2): when that
-        very payment succeeds, the money is recorded through it (R4), never refused."""
+        very payment succeeds, the money is recorded through it (R4), never refused, and the
+        attempt is moved to ``succeeded`` with the gift. Returns whether this is such a late
+        success."""
+        late = False
         if attempt_id is not None:
             row = conn.execute(sql.ATTEMPT_STATUS_OF_GIFT, (attempt_id, gift_id)).fetchone()
             if row is None:
@@ -951,6 +967,7 @@ class Ledger:
             raise Conflict("another attempt of the gift is still open")
         if to in _SETTLED and open_ids:
             raise Conflict("an attempt of the gift is still open")
+        return late and to is GiftStatus.SUCCEEDED
 
     def _paid_by(
         self, conn: Conn, gift: GiftRecord, payment: PaymentFacts | None

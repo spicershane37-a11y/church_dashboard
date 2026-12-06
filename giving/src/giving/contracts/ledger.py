@@ -171,10 +171,16 @@ ATTEMPT_TRANSITIONS: Final[frozenset[tuple[AttemptStatus, AttemptStatus]]] = fro
         (_A.UNKNOWN, _A.NOT_SENT),
         (_A.PROCESSING, _A.SUCCEEDED),
         (_A.PROCESSING, _A.FAILED),
+        # Migration 0004 (integration-seams 6.2): an attempt that ended needing the giver,
+        # carrying a payment, follows that payment once more: it took the money after all,
+        # or it finally failed.
+        (_A.REQUIRES_ACTION, _A.SUCCEEDED),
+        (_A.REQUIRES_ACTION, _A.FAILED),
     }
 )
 """Every allowed attempt move; the database trigger is generated from it (a test compares).
-Every status outside ``OPEN_ATTEMPT_STATUSES`` is final."""
+Every status outside ``OPEN_ATTEMPT_STATUSES`` is final, except ``requires_action`` with a
+payment, which may move once more through that payment (the two moves above)."""
 
 
 def idempotency_key_for(gift_id: GiftId, attempt_no: int) -> str:

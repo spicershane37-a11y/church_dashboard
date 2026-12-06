@@ -42,7 +42,7 @@ import logging
 import re
 from collections.abc import Mapping
 from datetime import timedelta
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, cast
 
 from giving.contracts.email import AlertCode
 from giving.contracts.provider import (
@@ -57,7 +57,7 @@ from giving.contracts.scheduler import ADVISORY_TRY_LOCK, LockName, lock_text
 from giving.contracts.states import ProviderEventOutcome, ProviderMode
 from giving.contracts.stuck import StuckKind
 from giving.contracts.webhooks import EVENT_SET_ASIDE_AFTER_TRIES, WebhookReply
-from giving.core.errors import GivingError, NotFound
+from giving.core.errors import ConfigError, GivingError, NotFound
 from giving.db.stuck import StuckItems
 from giving.db.tx import tenant_tx
 from giving.webhooks import repository
@@ -130,9 +130,10 @@ class _Refused(Exception):  # noqa: N818 - raised to leave the transaction witho
 class WebhookService:
     """Implements ``contracts.webhooks.WebhookApi``. Built once at start-up.
 
-    ``scheduler`` is required in production (the wiring map): a failure learned late and a
-    payment method the processor can no longer use go to it. Built without it, such an
-    event is alerted, never handled by rules of our own."""
+    ``scheduler`` is required (the wiring map; integration-seams 6.5): a failure learned late
+    and a payment method the processor can no longer use go to it, the single owner of the
+    retry and block rules (decision 7). Built without it, the service refuses to start
+    (``ConfigError``) rather than meet such an event unable to handle it."""
 
     def __init__(
         self,
@@ -147,10 +148,12 @@ class WebhookService:
         reconcile: ReconcileApi,
         tenancy: TenancyApi,
         enqueue_email: EnqueueEmail,
-        scheduler: SchedulerApi | None = None,
+        scheduler: SchedulerApi,
         stuck: StuckItemsApi | None = None,
         not_ready_grace: timedelta = NOT_READY_GRACE,
     ) -> None:
+        if cast("object", scheduler) is None:  # past the type checker: refuse at start-up
+            raise ConfigError("webhooks need the scheduler (late failures go through it)")
         self._pool = pool
         self._providers = providers
         self._clock = clock

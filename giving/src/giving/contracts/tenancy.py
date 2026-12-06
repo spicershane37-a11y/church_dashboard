@@ -55,19 +55,22 @@ class TenantSettings:
     giving_enabled: bool  # the church's own off switch for all new gifts
     recurring_paused: bool  # the church's "pause all recurring" switch
     updated_at: datetime
+    mail_paused: bool = False  # the church's "send no mail" switch (migration 0004; ops jobs)
 
 
 @dataclass(frozen=True, slots=True)
 class Switches:
-    """The two service-wide switches (``service_switches``), read in any transaction."""
+    """The service-wide switches (``service_switches``), read in any transaction."""
 
     all_giving_off: bool
     recurring_runs_off: bool
+    outgoing_mail_off: bool = False  # migration 0004
 
     def is_off(self, switch: GlobalSwitch) -> bool:
         return {
             GlobalSwitch.ALL_GIVING: self.all_giving_off,
             GlobalSwitch.RECURRING_RUNS: self.recurring_runs_off,
+            GlobalSwitch.OUTGOING_MAIL: self.outgoing_mail_off,
         }[switch]
 
 
@@ -131,7 +134,11 @@ class TenancyApi(Protocol):
         at: datetime,
         giving_enabled: bool | None = None,
         recurring_paused: bool | None = None,
-    ) -> TenantSettings: ...
+        mail_paused: bool | None = None,
+    ) -> TenantSettings:
+        """The church's own switches (``None`` keeps one). ``mail_paused`` stops the mail
+        jobs for this church (migration 0004); the caller writes ``switch.church``."""
+        ...
 
     def set_status(
         self, conn: Conn, tenant_id: TenantId, status: TenantStatus, *, at: datetime

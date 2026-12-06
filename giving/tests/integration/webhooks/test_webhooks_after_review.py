@@ -23,7 +23,7 @@ from giving.contracts.provider import (
     RefundState,
     RefundStatus,
 )
-from giving.core.errors import Conflict
+from giving.core.errors import ConfigError, Conflict
 from giving.core.money import Cents
 from giving.db.tx import tenant_tx
 from giving.webhooks import WebhookService
@@ -115,19 +115,13 @@ def test_the_retry_rules_are_the_schedulers_alone(world: World) -> None:
     assert "set_next_attempt" not in world.ledger.calls
 
 
-def test_built_without_the_scheduler_a_late_failure_is_alerted_not_handled_by_our_own_rules(
-    world: World,
-) -> None:
-    service = _service(world, scheduler=None)
-    gift = world.charged_gift(method=MethodKind.BANK)
-    pay = _pay(world, gift, PaymentStatus.FAILED, method=MethodKind.BANK,
-               failure_code=FailureCode.INSUFFICIENT_FUNDS)  # fmt: skip
-    delivery = world.processor.emit("payment_intent.payment_failed", pay)
-    reply = service.receive(world.tenant_id, world.account_id, delivery.body, delivery.headers)
-    assert reply.outcome == "applied"
-    assert world.gift_status(gift.id) == "failed"
-    assert world.one("select next_attempt_on from gifts where id = %s", gift.id) is None
-    assert world.outbox.alerts() == [("event_failed", delivery.event_id)]
+def test_webhooks_are_never_built_without_the_scheduler(world: World) -> None:
+    """Integration-seams 6.5: the scheduler is required. A service that could meet a late
+    failure or an unusable method with nobody to apply the retry and block rules refuses to
+    start instead (it used to alert such events at run time)."""
+    with pytest.raises(ConfigError, match="scheduler"):
+        _service(world, scheduler=None)
+    assert _service(world)._applier._scheduler is world.scheduler
 
 
 # --- F3: a failed event is never silent --------------------------------------------------------
@@ -244,7 +238,28 @@ def test_a_late_success_of_the_only_attempt_still_succeeds_the_gift(world: World
     late = with_payment(first, status=PaymentStatus.SUCCEEDED)
     world.receive(world.processor.emit("payment_intent.succeeded", late))
     assert world.gift_status(gift.id) == "succeeded"
+    # Integration-seams 6.2 (migration 0004): the attempt moves with its gift.
+    assert world.attempt_status(gift.attempt_id) == "succeeded"
     assert world.unmatched() == []
+
+
+def test_a_payment_that_needed_the_giver_and_finally_fails_closes_its_attempt(
+    world: World,
+) -> None:
+    """Migration 0004: the attempt that ended ``requires_action`` records its payment's final
+    failure; the gift (already failed) and the giver's emails are left as they were."""
+    gift = world.charged_gift(method=MethodKind.CARD, status="unknown")
+    first = _pay(world, gift, PaymentStatus.REQUIRES_ACTION)
+    world.receive(world.processor.emit("payment_intent.requires_action", first))
+    alerts = world.outbox.alerts()
+    failed = with_payment(first, status=PaymentStatus.FAILED, failure_code=FailureCode.OTHER)
+    delivery = world.processor.emit("payment_intent.payment_failed", failed)
+    assert world.receive(delivery).outcome == "applied"
+    assert world.attempt_status(gift.attempt_id) == "failed"
+    assert world.gift_status(gift.id) == "failed"
+    assert world.outbox.alerts() == alerts
+    again = world.processor.emit("payment_intent.payment_failed", failed)
+    assert world.receive(again).outcome == "ignored"  # nothing left to close
 
 
 # --- F10: an inquiry takes no money --------------------------------------------------------------
@@ -353,16 +368,3 @@ def test_a_retry_after_a_failure_we_applied_can_still_succeed(world: World) -> N
     world.receive(world.processor.emit("payment_intent.succeeded", retry))
     assert world.gift_status(gift.id) == "succeeded"
     assert world.unmatched() == []
-
-
-def test_a_payment_method_event_without_the_scheduler_fails_loudly(world: World) -> None:
-    from tests.integration.webhooks.test_webhooks_payments import _method_ref, _method_state
-
-    service = _service(world, scheduler=None)
-    gift = world.charged_gift(method=MethodKind.BANK)
-    state = _method_state(world, _method_ref(world, gift), usable=False)
-    delivery = world.processor.emit("payment_method.detached", state)
-    reply = service.receive(world.tenant_id, world.account_id, delivery.body, delivery.headers)
-    assert reply.outcome == "failed"
-    assert world.method_status(gift) == "active"  # rolled back with the try
-    assert world.outbox.alerts() == [("event_failed", delivery.event_id)]

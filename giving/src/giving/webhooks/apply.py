@@ -68,7 +68,7 @@ from giving.contracts.provider import (
 from giving.contracts.reasons import GiftEventReason, UnmatchedReason
 from giving.contracts.states import ProviderEventOutcome
 from giving.core.clock import local_date
-from giving.core.errors import ConfigError, Conflict, GivingError, InvalidId, InvalidInput, NotFound
+from giving.core.errors import Conflict, GivingError, InvalidId, InvalidInput, NotFound
 from giving.core.ids import AttemptId, GiftId, parse_id
 from giving.core.money import Cents, SignedCents
 
@@ -170,7 +170,7 @@ class EventApplier:
         tenancy: TenancyApi,
         enqueue_email: EnqueueEmail,
         vault: KeyVault,
-        scheduler: SchedulerApi | None = None,
+        scheduler: SchedulerApi,
         not_ready_grace: timedelta = NOT_READY_GRACE,
     ) -> None:
         if not_ready_grace <= timedelta(0):
@@ -402,6 +402,8 @@ class EventApplier:
                 )
                 changed = True
                 self._after_move(ctx, gift, target, attempt)
+        elif target.outcome.status is AttemptStatus.FAILED:
+            changed = self._close_waiting_attempt(ctx, gift, payment, target.outcome)
         if gift.status is GiftStatus.SUCCEEDED and payment.status is PaymentStatus.SUCCEEDED:
             changed = self._after_success(ctx, gift, payment) or changed
         return (_O.APPLIED if changed else _O.IGNORED), gift
@@ -432,6 +434,26 @@ class EventApplier:
         except Conflict:
             return None
 
+    def _close_waiting_attempt(
+        self, ctx: _Ctx, gift: GiftRecord, payment: PaymentState, outcome: AttemptOutcome
+    ) -> bool:
+        """A payment that needed the giver has finally failed. Its gift failed when the
+        attempt ended ``requires_action``; the attempt now records the failure too (migration
+        0004), so the two agree and the payment is spent. Nothing else changes: the giver
+        and the retry rules heard of the failure then. Only this gift's attempt, carrying
+        this very payment, is moved."""
+        attempt = self._ledger.get_attempt(ctx.conn, _attempt_id(payment))
+        if not (
+            attempt.gift_id == gift.id
+            and attempt.status is AttemptStatus.REQUIRES_ACTION
+            and attempt.payment_ref == payment.payment_ref
+        ):
+            return False
+        self._ledger.finish_attempt(
+            ctx.conn, attempt.id, outcome, at=ctx.now, expect=AttemptStatus.REQUIRES_ACTION
+        )
+        return True
+
     def _after_move(
         self,
         ctx: _Ctx,
@@ -460,9 +482,7 @@ class EventApplier:
         never undoes the gift's move (R1, R4)."""
         try:
             with ctx.conn.transaction():
-                self._require_scheduler().record_failure(
-                    ctx.conn, gift.id, attempt.id, code, at=ctx.now
-                )
+                self._scheduler.record_failure(ctx.conn, gift.id, attempt.id, code, at=ctx.now)
         except GivingError as exc:
             log.warning(
                 "webhook event %s: the retry rules refused a failed gift (%s)",
@@ -470,11 +490,6 @@ class EventApplier:
                 type(exc).__name__,
             )
             self.alert(ctx.conn, AlertCode.EVENT_FAILED, ctx.subject, at=ctx.now)
-
-    def _require_scheduler(self) -> SchedulerApi:
-        if self._scheduler is None:
-            raise ConfigError("webhooks were built without the scheduler")
-        return self._scheduler
 
     def _after_success(self, ctx: _Ctx, gift: GiftRecord, payment: PaymentState) -> bool:
         """The fee (for the rate check, card payments only) and a return after success.
@@ -610,7 +625,7 @@ class EventApplier:
             self._givers.set_payment_method_status(
                 ctx.conn, method.id, PaymentMethodStatus.BLOCKED, at=ctx.now
             )
-            self._require_scheduler().block_schedules_using(ctx.conn, method.id, at=ctx.now)
+            self._scheduler.block_schedules_using(ctx.conn, method.id, at=ctx.now)
             return _O.APPLIED
         if state.verified and method.status is PaymentMethodStatus.PENDING_VERIFICATION:
             self._givers.set_payment_method_status(

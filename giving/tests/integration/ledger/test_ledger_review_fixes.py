@@ -188,6 +188,27 @@ def test_a_payment_that_needed_the_giver_and_succeeds_late_is_recorded(world: Wo
             attempt_id=attempt.id,
         )  # fmt: skip
         assert done.status is S.SUCCEEDED  # type: ignore[attr-defined]
+        # Integration-seams 6.2 (migration 0004): the attempt moves to succeeded with it.
+        moved = world.ledger.get_attempt(conn, attempt.id)
+        assert (moved.status, moved.payment_ref, moved.failure_code) == (
+            A.SUCCEEDED, "pi_FAKE_late", None,
+        )  # fmt: skip
+
+
+def test_an_attempt_that_needed_the_giver_without_a_payment_stays_final(world: World) -> None:
+    """Migration 0004 lets ``requires_action`` move on only through the payment it carries;
+    one without a payment can take no money later, so it is final (code and database)."""
+    with world.tx() as conn:
+        gift = world.new_gift(conn)
+        attempt = world.start(conn, gift.id)
+        world.finish(conn, attempt, A.REQUIRES_ACTION)
+        for then in (
+            AttemptOutcome(A.SUCCEEDED, payment_ref="pi_FAKE_x"),
+            AttemptOutcome(A.FAILED, payment_ref="pi_FAKE_x", failure_code=FailureCode.OTHER),
+        ):
+            with pytest.raises(Conflict, match="carries no payment") as refused:
+                world.ledger.finish_attempt(conn, attempt.id, then, at=world.clock.now())
+            assert refused.value.__cause__ is None
 
 
 def test_no_success_while_an_attempt_is_still_open(world: World) -> None:

@@ -13,7 +13,8 @@ payouts and lines with none open, then records each payout in its own transactio
 self-check does the same: read, call, then compare and alert in a new transaction.
 
 **One stuck payout never blocks the others (R2).** A payout the database refuses or the
-processor will not list is counted in ``stuck_items`` (``StuckKind.PAYOUT``), alerted the first
+processor will not list is counted in ``stuck_items`` (``StuckKind.PAYOUT``; a processor
+account whose payouts cannot be listed at all, ``StuckKind.PAYOUT_ACCOUNT``), alerted the first
 time, set aside after ``SET_ASIDE_AFTER_TRIES`` with one ``item_set_aside`` alert, and skipped
 until a person resolves it; the self-check reports it every day meanwhile (R1).
 """
@@ -269,17 +270,17 @@ class Reconciler:
 
     def _pull(self, tenant_id: TenantId, *, since: date) -> int:
         at = self._clock.now()
-        failures: list[tuple[str, str]] = []
+        failures: list[tuple[_Subject, str]] = []
         bound: list[BoundProvider] = []
         with tenant_tx(self._pool, tenant_id) as conn:
             today = local_date(at, self._tenancy.get_settings(conn).time_zone)
             aside = {
-                item.subject_id
+                (item.kind, item.subject_id)
                 for item in stuck_items.set_aside_items(conn)
-                if item.kind is StuckKind.PAYOUT
+                if item.kind in {StuckKind.PAYOUT, StuckKind.PAYOUT_ACCOUNT}
             }
             for account_id in self._providers.accounts_to_visit(conn):
-                if _account_subject(account_id) in aside:
+                if (StuckKind.PAYOUT_ACCOUNT, str(account_id)) in aside:
                     continue
                 try:
                     bound.append(self._providers.provider_for_account(tenant_id, conn, account_id))
@@ -289,7 +290,7 @@ class Reconciler:
             signed = repository.signed_months(conn)
         start = since if oldest is None else min(since, oldest)
         fetched: list[_Fetched] = []
-        visited: list[str] = []
+        visited: list[ProviderAccountId] = []
         troubled: set[ProviderAccountId] = set()  # an account the pull did not read whole
         for account in bound:  # no transaction open (R5)
             try:
@@ -297,9 +298,9 @@ class Reconciler:
             except ProviderError as exc:
                 failures.append((_account_subject(account.account_id), error_code(exc)))
                 continue
-            visited.append(_account_subject(account.account_id))
+            visited.append(account.account_id)
             for summary in summaries:
-                if summary.payout_ref in aside:
+                if (StuckKind.PAYOUT, summary.payout_ref) in aside:
                     troubled.add(account.account_id)
                     continue
                 if first_of_month(summary.arrival_date) in signed:
@@ -308,7 +309,7 @@ class Reconciler:
                 try:
                     lines = list(account.provider.list_payout_lines(summary.payout_ref))
                 except ProviderError as exc:
-                    failures.append((summary.payout_ref, error_code(exc)))
+                    failures.append(((StuckKind.PAYOUT, summary.payout_ref), error_code(exc)))
                     troubled.add(account.account_id)
                     continue
                 fetched.append(_Fetched(account.account_id, summary, lines))
@@ -319,12 +320,12 @@ class Reconciler:
                 troubled.add(item.account_id)
             done += bool(recorded)
         with tenant_tx(self._pool, tenant_id) as conn:
-            for subject in visited:
-                stuck_items.resolve(conn, kind=StuckKind.PAYOUT, subject_id=subject, at=at)
+            for account_id in visited:
+                stuck_items.resolve(
+                    conn, kind=StuckKind.PAYOUT_ACCOUNT, subject_id=str(account_id), at=at
+                )
             for account in bound:
-                if _account_subject(account.account_id) in visited and (
-                    account.account_id not in troubled
-                ):
+                if account.account_id in visited and (account.account_id not in troubled):
                     # Every payout of this account was read and recorded: sign-off may rely
                     # on it (review F5; migration 0003).
                     repository.record_pull(conn, tenant_id, account.account_id, start, at=at)
@@ -332,11 +333,14 @@ class Reconciler:
                 self._failed(conn, subject, code, at=at)
         return done
 
-    def _failed(self, conn: Conn, subject: str, code: str, *, at: datetime) -> None:
+    def _failed(self, conn: Conn, subject: _Subject, code: str, *, at: datetime) -> None:
+        """Count one failure of a payout (``StuckKind.PAYOUT``, its reference) or of a
+        processor account whose payouts could not be listed (``StuckKind.PAYOUT_ACCOUNT``,
+        its id); alert the first time and when it is set aside (R1, R2)."""
+        kind, about = subject
         state = stuck_items.record_failure(
-            conn, kind=StuckKind.PAYOUT, subject_id=subject, error_code=code, at=at
+            conn, kind=kind, subject_id=about, error_code=code, at=at
         )
-        about = subject.removeprefix(_ACCOUNT)  # an alert names the account by its id alone
         if state.tries == 1:
             self._alert(conn, AlertCode.DEPOSIT_MISMATCH, about, at=at)
         if state.newly_set_aside:
@@ -357,7 +361,7 @@ class Reconciler:
             signed = isinstance(exc, pg_errors.RaiseException | SignedMonthError)
             code = "signed_month" if signed else error_code(exc)
             with tenant_tx(self._pool, tenant_id) as conn:
-                self._failed(conn, ref, code, at=at)
+                self._failed(conn, (StuckKind.PAYOUT, ref), code, at=at)
             return None
 
     def _record(self, conn: Conn, tenant_id: TenantId, item: _Fetched, *, at: datetime) -> bool:
@@ -702,9 +706,6 @@ class Reconciler:
 # --- Helpers ----------------------------------------------------------------------------------
 
 
-_ACCOUNT: Final = "account:"
-
-
 def _church_user(conn: Conn, by: Principal) -> UserId:
     """The church user acting in ``conn``'s church (an acknowledgement is a person's)."""
     if by.kind is not PrincipalKind.USER or by.user_id is None:
@@ -714,9 +715,12 @@ def _church_user(conn: Conn, by: Principal) -> UserId:
     return by.user_id
 
 
-def _account_subject(account_id: ProviderAccountId) -> str:
-    """A processor account as a stuck item's subject (its listing failed)."""
-    return f"{_ACCOUNT}{account_id}"
+type _Subject = tuple[StuckKind, str]
+
+
+def _account_subject(account_id: ProviderAccountId) -> _Subject:
+    """A processor account as a stuck item (its payouts could not be listed)."""
+    return (StuckKind.PAYOUT_ACCOUNT, str(account_id))
 
 
 def _match_of(lines: Iterable[LineMatch], line_ref: str) -> LineMatch:
