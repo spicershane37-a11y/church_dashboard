@@ -26,6 +26,7 @@ from giving.db import service_tx, tenant_tx
 from giving.db.bootstrap import drop_database
 from giving.db.migrate import MIGRATIONS_DIR
 from giving.db.stuck import stuck_items
+from giving.integrity.users import seal_contact
 from giving.ops import cli, commands
 from giving.ops.cli import EXIT_OK, EXIT_PROBLEMS, EXIT_REFUSED, EXIT_USAGE, main
 from giving.ops.compose import Services
@@ -38,6 +39,7 @@ from tests.fixtures.factories import (
     church_name,
     fake_sealed,
     next_church_number,
+    resigned_state,
     user_email,
     user_name,
 )
@@ -213,6 +215,12 @@ def test_a_reset_with_no_contact_address_says_nobody_else_was_told(ops: Ops) -> 
     with psycopg.Connection.connect(ops.db.owner_url) as owner:
         owner.execute("select set_config('app.tenant_id', %s, true)", (str(church.tenant_id),))
         owner.execute("update tenant_settings set profile = profile || '{\"contact_email\": null}'")
+        # With the church's key, as the program would have signed a church that never had
+        # one: its contact row's MAC and its manifest (fix-integrity-2).
+        at = ops.clock.now()
+        seal_contact(owner, church.tenant_id, None, set_by_change=None, vault=ops.services.vault,
+                     at=at)  # fmt: skip
+        resigned_state(owner, church.tenant_id, vault=ops.services.vault, at=at)
     code, text = run(
         ops, "reset-authenticator", church.slug, str(church.officer), "--identity-confirmed"
     )

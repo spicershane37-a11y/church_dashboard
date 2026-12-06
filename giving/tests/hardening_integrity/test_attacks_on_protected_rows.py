@@ -21,7 +21,7 @@ import pytest
 from giving.auth.tokens import token_mac
 from giving.contracts.authz import Role
 from giving.ops.jobs import StepFailed, check_integrity
-from tests.fixtures.factories import owner_tx, restricted_key, user_email
+from tests.fixtures.factories import owner_tx, resigned_state, restricted_key, user_email
 from tests.hardening_confirm.conftest import open_change, propose_new_account, superuser
 from tests.hardening_integrity.conftest import (
     as_church,
@@ -55,6 +55,19 @@ def _alert_everyone(site: Site) -> None:
                     "day": site.now().date().isoformat()},
             vault=site.stack.vault, at=site.now(),
         )  # fmt: skip
+
+
+def _layer(site: Site, alone: bool) -> str:
+    """Since fix-integrity-2 the church's signed manifest catches each of these first (its
+    rows differ from what the program signed: ``integrity.manifest``). With ``alone``, the
+    manifest is signed again over the attack (as only someone with the master keys could),
+    so the row's own MAC must catch it by itself: each layer is shown to work alone. Returns
+    the purpose the first finding is recorded under."""
+    if not alone:
+        return "manifest"
+    with site.tx() as conn:
+        resigned_state(conn, site.church.tenant_id, vault=site.stack.vault, at=site.now())
+    return ""
 
 
 def _signed_in(site: Site) -> bool:
@@ -155,7 +168,8 @@ def test_a_stop_link_row_inserted_with_a_copied_mac_stops_nothing(
 # --- People: roles and status ------------------------------------------------------------------
 
 
-def test_a_role_row_made_round_the_program_is_no_role(site: Site, owner: Any) -> None:
+@pytest.mark.parametrize("alone", [False, True])
+def test_a_role_row_made_round_the_program_is_no_role(site: Site, owner: Any, alone: bool) -> None:
     clerk = site.person(65, Role.BOOKKEEPER)
     as_church(owner, site)
     owner.execute(
@@ -164,21 +178,26 @@ def test_a_role_row_made_round_the_program_is_no_role(site: Site, owner: Any) ->
         " from user_roles where user_id = %s and role = 'officer'",
         (clerk.user_id, site.church.officer),
     )
+    first = _layer(site, alone)
     assert clerk.client.get(f"{site.base}/church/settings").status_code in {403, 404}
-    _refused(site, "user_role")
+    _refused(site, first or "user_role")
 
 
-def test_a_role_granted_by_calling_the_database_directly_is_no_role(site: Site) -> None:
+@pytest.mark.parametrize("alone", [False, True])
+def test_a_role_granted_by_calling_the_database_directly_is_no_role(
+    site: Site, alone: bool
+) -> None:
     clerk = site.person(66, Role.BOOKKEEPER)
     with site.tx() as conn:  # the database's own rules let an officer grant it...
         conn.execute(
             "select role_grant(%s, 'officer', %s, 'user', %s, null, %s)",
             (clerk.user_id, site.church.officer, str(site.church.officer), site.now()),
         )
+    first = _layer(site, alone)
     site.later(timedelta(hours=25))  # ... and it takes effect a day later
     clerk.sign_in_officer(email=user_email(66), user_id=clerk.user_id)
     assert clerk.client.get(f"{site.base}/church/settings").status_code in {403, 404}
-    _refused(site, "user_role")
+    _refused(site, first or "user_role")
 
 
 def test_an_officers_status_changed_by_the_owner_is_refused(site: Site, owner: Any) -> None:
@@ -198,7 +217,10 @@ def test_an_officers_status_changed_by_the_owner_is_refused(site: Site, owner: A
 # --- The contact address -----------------------------------------------------------------------
 
 
-def test_a_contact_address_written_by_the_owner_is_never_sent_to(site: Site, owner: Any) -> None:
+@pytest.mark.parametrize("alone", [False, True])
+def test_a_contact_address_written_by_the_owner_is_never_sent_to(
+    site: Site, owner: Any, alone: bool
+) -> None:
     site.sign_in_officer()
     site.step_up()
     as_church(owner, site)
@@ -206,16 +228,24 @@ def test_a_contact_address_written_by_the_owner_is_never_sent_to(site: Site, own
         "update tenant_settings set profile = jsonb_set(profile, '{contact_email}',"
         " '\"attacker@example.test\"')"
     )
+    first = _layer(site, alone)
     # No change can be proposed while it stands (the proposal binds who is told) ...
     site.post(f"{site.base}/church/processor",
               {"processor": "fake", "mode": "test", "key": restricted_key(667)})  # fmt: skip
     assert site.rows("select count(*) from church_changes where status = 'pending'") == [(0,)]
-    # ... the daily sweep finds it, and the officers are told; the address never is.
-    with pytest.raises(StepFailed, match="integrity_failed_1"):
+    # ... the daily sweep finds it (and, as it stands, the manifest differing too), and the
+    # officers are told; the address never is.
+    with pytest.raises(StepFailed, match=f"integrity_failed_{2 if first else 1}"):
         check_integrity(services_of(site.stack), site.church.tenant_id, site.now())
+    _refused(site, "contact")
+    if not first:
+        # The manifest signed over the attacker's address: the contact row's own check
+        # still refuses it and records it. (Who is then told is the address that manifest
+        # names: with the master keys, anything goes.)
+        return
+    _refused(site, first)
     site.run_mail()
     assert "a***@example.test" not in site.stack.sent.getvalue()
-    _refused(site, "contact")
 
 
 def test_a_first_contact_address_given_on_the_screens_is_trusted(
@@ -248,8 +278,9 @@ def test_a_first_contact_address_given_on_the_screens_is_trusted(
     ) == [(1,)]
 
 
+@pytest.mark.parametrize("alone", [False, True])
 def test_an_older_contact_address_put_back_by_the_owner_is_never_sent_to(
-    site: Site, superuser: Any
+    site: Site, superuser: Any, alone: bool
 ) -> None:
     """The superuser keeps the contact row (address, MAC and all) and puts it back after a contact
     change took effect: its MAC still checks, but it does not name the newest contact change
@@ -274,18 +305,45 @@ def test_an_older_contact_address_put_back_by_the_owner_is_never_sent_to(
         (profile, set_by, mac, site.church.tenant_id),
     )
     superuser.execute("set session_replication_role = origin")
+    if alone:
+        # The manifest signed over the put-back row: the contact row's own check (it does
+        # not name the newest contact change) still refuses it and records it. (Who is then
+        # told is the address that manifest names: with the master keys, anything goes.)
+        _layer(site, alone)
+        _alert_everyone(site)
+        _refused(site, "contact")
+        return
+    site.run_mail()  # what was queued before (the old address is told of the change)
+    sent_before = len(site.stack.sent.getvalue())
     _alert_everyone(site)
+    # The contact address is still told: the newest one, which the last signed manifest
+    # names (CONFIRM-3 Y2), never the older one put back.
     assert site.rows(
         "select count(*) from outbox_emails where dedupe_key like %s",
         "officer_alert:policy_changed:%:contact",
-    ) == [(0,)]
+    ) == [(1,)]
+    site.run_mail()
+    blocks = site.stack.sent.getvalue()[sent_before:].split("----- outbox email ")
+    told = [b.split("To: ", 1)[1].split("\n", 1)[0] for b in blocks
+            if "Who may see what has changed" in b]  # fmt: skip
+    officers = site.rows(
+        "select count(*) from outbox_emails where dedupe_key like %s and dedupe_key not like %s",
+        "officer_alert:policy_changed:%",
+        "%:contact",
+    )[0][0]
+    # The officers (officer...@) and the newest contact address (board-new@); the older
+    # one (office...@, masked the same as the officers') only as often as there are officers.
+    assert sorted(told) == sorted(["b***@example.test"] + ["o***@example.test"] * officers)
     _refused(site, "contact")
 
 
 # --- Changes and their steps -------------------------------------------------------------------
 
 
-def test_a_change_row_with_a_copied_proposal_mac_is_set_aside(site: Site, owner: Any) -> None:
+@pytest.mark.parametrize("alone", [False, True])
+def test_a_change_row_with_a_copied_proposal_mac_is_set_aside(
+    site: Site, owner: Any, alone: bool
+) -> None:
     site.sign_in_officer()
     site.step_up()
     first = propose_new_account(site)
@@ -302,10 +360,11 @@ def test_a_change_row_with_a_copied_proposal_mac_is_set_aside(site: Site, owner:
         " from church_changes where id = %s",
         (change,),
     )
+    layer = _layer(site, alone)
     site.later(timedelta(days=8))
     run_job(site)
     assert site.rows("select status from provider_accounts where id = %s", first) == [("pending",)]
-    _refused(site, "change.proposed")
+    _refused(site, layer or "change.proposed")
 
 
 def test_an_officer_taken_out_of_the_database_after_a_proposal_is_still_waited_for(
@@ -338,7 +397,10 @@ def test_an_officer_taken_out_of_the_database_after_a_proposal_is_still_waited_f
     ]
 
 
-def test_a_cancelled_change_put_back_by_the_owner_stays_closed(site: Site, owner: Any) -> None:
+@pytest.mark.parametrize("alone", [False, True])
+def test_a_cancelled_change_put_back_by_the_owner_stays_closed(
+    site: Site, owner: Any, alone: bool
+) -> None:
     site.sign_in_officer()
     site.step_up()
     account = propose_new_account(site)
@@ -351,15 +413,17 @@ def test_a_cancelled_change_put_back_by_the_owner_stays_closed(site: Site, owner
         " where id = %s",
         (change,),
     )
+    first = _layer(site, alone)
     site.later(timedelta(days=8))
     run_job(site)
     assert site.rows("select status from provider_accounts where id = %s", account) == [
         ("pending",)
     ]
-    _refused(site, "change.proposed")
+    _refused(site, first or "change.proposed")
 
 
-def test_an_approval_written_by_the_owner_is_set_aside(site: Site, owner: Any) -> None:
+@pytest.mark.parametrize("alone", [False, True])
+def test_an_approval_written_by_the_owner_is_set_aside(site: Site, owner: Any, alone: bool) -> None:
     second = second_officer(site)
     site.sign_in_officer()
     site.step_up()
@@ -372,12 +436,19 @@ def test_an_approval_written_by_the_owner_is_set_aside(site: Site, owner: Any) -
         " effective_at = now() where id = %s",
         (second.user_id, change),
     )
+    first = _layer(site, alone)
     site.run_mail()
     site.later(timedelta(days=4))
     run_job(site)
     assert site.rows("select status from provider_accounts where id = %s", account) == [
         ("pending",)
     ]
+    if first:  # as it stands: the job holds everything while the manifest differs
+        assert site.rows("select status from church_changes where id = %s", change) == [
+            ("approved",)
+        ]
+        _refused(site, first)
+        return
     assert site.rows("select status from church_changes where id = %s", change) == [("cancelled",)]
     _refused(site, "change.approved")
 

@@ -46,7 +46,9 @@ from tests.fixtures.factories import (
     make_church,
     owner_tx,
     prepare_for_activation,
+    resigned_state,
     restricted_key,
+    signed_state,
     webhook_secret,
 )
 from tests.fixtures.real_stack import RealStack, ready_church
@@ -100,6 +102,8 @@ def new_church(world: World) -> TenantId:
     church = make_church(world.pool, world.clock)
     with tenant_tx(world.pool, church.tenant_id) as conn:
         ensure_church_keys(conn, church.tenant_id, vault=world.stack.vault, at=world.clock.now())
+        # As create-church does: its first signed manifest (fix-integrity-2).
+        signed_state(conn, church.tenant_id, vault=world.stack.vault, at=world.clock.now())
     return church.tenant_id
 
 
@@ -690,6 +694,8 @@ def test_an_active_church_cannot_lose_its_only_active_account(world: World) -> N
     activate(world, tenant_id, account_id)
     with tenant_tx(world.pool, tenant_id) as conn:
         prepare_for_activation(conn, tenant_id, world.clock)
+        # Its officer, written by the factory as the program would: signed.
+        resigned_state(conn, tenant_id, vault=world.stack.vault, at=world.clock.now())
     with service_tx(world.pool) as conn:
         conn.execute("select set_tenant_status(%s, 'active', %s)", (tenant_id, world.clock.now()))
     with (

@@ -23,7 +23,7 @@ import pytest
 from giving.core.errors import ConfigError, PermissionDenied
 from giving.db import tenant_tx
 from giving.ops import cli, commands
-from tests.fixtures.factories import user_email, user_name
+from tests.fixtures.factories import every_user_left, user_email, user_name
 from tests.ops.conftest import Ops
 
 pytestmark = pytest.mark.db
@@ -109,7 +109,7 @@ def test_the_command_says_who_was_told(ops: Ops) -> None:
     church = commands.church_by_slug(ops.services, "cli-church").id
     with psycopg.connect(ops.db.owner_url) as owner, owner.transaction():  # past 0012's guard
         owner.execute("select set_config('app.tenant_id', %s, true)", (str(church),))
-        owner.execute("update users set status = 'disabled'")
+        every_user_left(owner, church, vault=ops.services.vault, at=ops.clock.now())
     out = io.StringIO()
     code = cli.main(
         ["invite-officer", "cli-church", "--name", user_name(85), "--email", user_email(85)],

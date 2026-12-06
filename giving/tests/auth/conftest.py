@@ -28,6 +28,8 @@ from giving.core.clock import FakeClock
 from giving.core.ids import GiverId, TenantId, UserId
 from giving.db.pool import Pool
 from giving.db.tx import service_tx, tenant_tx
+from giving.integrity import manifest
+from giving.integrity.policy import CREATED, seal_policy
 from giving.integrity.users import seal_contact
 from giving.vault import LocalKeyVault, ensure_church_keys, open_sealed
 from tests.fixtures.factories import (
@@ -101,6 +103,8 @@ class Kit:
             # As ``create-church`` does: the contact address's MAC (fix-integrity item 2).
             seal_contact(conn, tenant_id, church_profile(n).contact_email, set_by_change=None,
                          vault=self.vault, at=self.now())  # fmt: skip
+            seal_policy(conn, tenant_id, set_by=CREATED, vault=self.vault, at=self.now())
+            manifest.create(conn, tenant_id, vault=self.vault, at=self.now())
         return Church(tenant_id=tenant_id, number=n, slug=slug)
 
     def add_giver(self, church: Church, *, status: str = "active") -> tuple[GiverId, str]:

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import html
 from datetime import timedelta
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import psycopg
 import pytest
@@ -21,11 +21,18 @@ from giving.contracts.authz import (
 from giving.contracts.email import invite_cancel_mac
 from giving.contracts.stuck import SET_ASIDE_AFTER_TRIES
 from giving.core.errors import Conflict, InvalidInput, PermissionDenied
+from giving.integrity.users import seal_contact
 from giving.ops import commands
 from giving.ops.jobs import apply_changes
 from giving.tenancy.admin import NOT_ELIGIBLE
 from giving.web import wording
-from tests.fixtures.factories import owner_tx, user_email, user_name
+from tests.fixtures.factories import (
+    every_user_left,
+    owner_tx,
+    resigned_state,
+    user_email,
+    user_name,
+)
 from tests.web.support import Site, services_of
 from tests.web.test_account_change import ELIGIBLE, _change_id, _monthly, _new_key
 
@@ -54,7 +61,7 @@ def _profile_form(site: Site, contact: str) -> dict[str, str]:
 
 def _operator_officer(site: Site) -> tuple[UUID, str]:
     with owner_tx(site.church.tenant_id) as owner:  # the last officer left (set-up)
-        owner.execute("update users set status = 'disabled'")
+        every_user_left(owner, site.church.tenant_id, vault=site.stack.vault, at=site.now())
     services = services_of(site.stack)
     user_id = commands.invite_officer(
         services, site.church.tenant_id, name=user_name(91), email=user_email(91)
@@ -267,7 +274,7 @@ def test_a_privacy_change_left_to_wait_is_applied_by_the_job_after_7_days(site: 
     site.step_up()
     approver = Principal(kind=PrincipalKind.USER, tenant_id=site.church.tenant_id,
                          user_id=fresh.user_id, roles=frozenset({Role.OFFICER}),
-                         stepped_up=True)  # fmt: skip
+                         stepped_up=True, session_id=uuid4())  # fmt: skip
     form = {"threshold": "3", "signoffs": "1", "reviewer": "yes"}
     page = site.post(f"{site.base}/church/settings/policy", form)
     assert wording.PROPOSED_WAITS in html.unescape(page.text)
@@ -292,7 +299,7 @@ def test_a_waiting_privacy_change_of_a_departed_officer_is_not_applied(site: Sit
     ((seq,),) = site.rows("select seq from policy_proposals where status = 'pending'")
     site.later(WEEK)
     with owner_tx(site.church.tenant_id) as owner:  # the officer who proposed it has gone
-        owner.execute("update users set status = 'disabled'")
+        every_user_left(owner, site.church.tenant_id, vault=site.stack.vault, at=site.now())
     with pytest.raises(psycopg.Error), site.tx() as conn:  # the database checks it too
         conn.execute("select policy_apply(%s, %s)", (seq, site.now()))
     apply_changes(services_of(site.stack), site.church.tenant_id, site.now())
@@ -338,7 +345,7 @@ def _told(site: Site) -> list[str]:
 
 def test_with_no_officer_the_contact_address_is_told_once(site: Site) -> None:
     with owner_tx(site.church.tenant_id) as owner:
-        owner.execute("update users set status = 'disabled'")
+        every_user_left(owner, site.church.tenant_id, vault=site.stack.vault, at=site.now())
     _alert(site)
     keys = _told(site)
     assert len(keys) == 1
@@ -350,14 +357,21 @@ def test_with_no_contact_address_the_officers_are_told_and_it_is_recorded(site: 
         owner.execute(
             "update tenant_settings set profile = jsonb_set(profile, '{contact_email}', 'null')"
         )
+        # A church that has no contact address, as the program would have signed it: the
+        # contact row's MAC and the manifest (fix-integrity-2). The owner taking the address
+        # away is another case: the address the last signed manifest names is still told
+        # (hardening_integrity_2/test_state_anchor.py,
+        # test_a_damaged_contact_row_still_lets_the_signed_contact_address_be_told).
+        seal_contact(owner, site.church.tenant_id, None, set_by_change=None,
+                     vault=site.stack.vault, at=site.now())  # fmt: skip
+        resigned_state(owner, site.church.tenant_id, vault=site.stack.vault, at=site.now())
     _alert(site)
     keys = _told(site)
     assert keys == [f"officer_alert:change_cancelled:x:{site.now().date().isoformat()}:"
                     f"{site.church.officer}"]  # fmt: skip
-    # Recorded for this alert and for the integrity alert the program sent about the contact
-    # row (changed by the owner, its MAC no longer checks: the integrity round).
-    assert site.rows("select last_error_code from stuck_items") == [("no_contact",)] * 2
-    assert site.rows("select purpose from integrity_events") == [("contact",)]
+    # Recorded: nobody but the officers could be told.
+    assert site.rows("select last_error_code from stuck_items") == [("no_contact",)]
+    assert site.rows("select purpose from integrity_events") == []
 
 
 def test_the_same_alert_again_reaches_the_contact_address_once(site: Site) -> None:

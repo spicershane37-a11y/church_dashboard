@@ -40,7 +40,12 @@ def _allow(site: Site, *roles: Role) -> None:
     with site.tx() as conn:
         policy = site.stack.tenancy.get_policy(conn)
         widen = {role: frozenset({Action.EXPORT_CHURCH_DATA}) for role in roles}
-    agreed_policy(site.church.tenant_id, replace(policy, widen=widen))
+    agreed_policy(
+        site.church.tenant_id,
+        replace(policy, widen=widen),
+        vault=site.stack.vault,
+        at=site.stack.clock.now(),
+    )
 
 
 def _files(response: Any) -> dict[str, str]:

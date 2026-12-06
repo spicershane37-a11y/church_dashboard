@@ -30,6 +30,8 @@ EXPECTED: dict[str, tuple[set[str], str | set[str]]] = {
             "mail_paused",  # migration 0004
             "contact_change",  # migration 0013: the contact address's row MAC
             "contact_mac",
+            "policy_set_by",  # migration 0015: the policy's row MAC and where it came from
+            "policy_mac",
         },
     ),
     "tenant_keys": ({S, INS}, {"retired_at", "wrapped_key", "kek_id", "kek_version"}),
@@ -133,13 +135,19 @@ EXPECTED: dict[str, tuple[set[str], str | set[str]]] = {
     "outbox_deliveries": ({S, INS}, {"row_mac"}),  # the sender's MACed delivery records
     "stop_tokens": ({S, INS}, {"row_mac"}),  # used up only by church_change_stop
     "account_activations": ({S, INS}, {"row_mac"}),  # the activation MACs
-    "accounts_before_0012": ({S}, set()),  # written by the migration only
+    # row_mac on the four lists: migration 0015, written once by upgrade-integrity (a trigger)
+    "accounts_before_0012": ({S}, {"row_mac"}),  # written by the migration only
     "audit_anchors": ({S, INS, U}, ALL_COLUMNS),  # moved forward only (a trigger)
-    "audit_rules_from": ({S}, set()),  # written by the migration only
+    "audit_rules_from": ({S}, {"row_mac"}),  # written by the migration only
     # migration 0013 (the integrity round)
     "integrity_events": ({S, INS}, set()),  # rows set aside, appended only
-    "sealed_before_0013": ({S}, set()),  # written by the migration only
-    "audit_all_macs_from": ({S}, set()),  # written by the migration only
+    "sealed_before_0013": ({S}, {"row_mac"}),  # written by the migration only
+    "audit_all_macs_from": ({S}, {"row_mac"}),  # written by the migration only
+    # migration 0016 (fix-integrity-2): the signed manifest, moved forward one version at a
+    # time and never deleted (a trigger); an operator's open recovery request, removed when
+    # it is carried out
+    "church_manifests": ({S, INS, U}, ALL_COLUMNS),
+    "integrity_recoveries": ({S, INS, D}, set()),
 }
 
 APPEND_ONLY = {
@@ -245,6 +253,8 @@ SECURITY_DEFINER = {
     "church_change_propose_removal", "officer_self_removal", "church_change_stop",
     # migration 0013 (the integrity round)
     "user_role_seal", "church_change_seal", "church_change_propose_reset",
+    # migration 0015 (fix-integrity-2): the policy proposals' MACs, written once each
+    "policy_proposal_seal",
 }  # fmt: skip
 
 

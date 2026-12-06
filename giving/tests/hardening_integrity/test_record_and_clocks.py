@@ -15,6 +15,8 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from giving.contracts.states import DataKeyKind
 from giving.contracts.vault import Sealed, SealPurpose, aad_for, place
+from giving.ops.upgrade import Upgraded
+from giving.ops.upgrade import _lists as upgrade_lists
 from giving.vault import SealedValueDoesNotOpen, open_sealed
 from giving.vault.keys import load_key
 from tests.conftest import TestDatabase
@@ -88,6 +90,10 @@ def test_a_value_sealed_before_0013_opens_only_where_it_was_found(
             " values (%s, 'users', 'identity_sealed', %s, sha256(%s))",
             (tid, str(site.church.officer), old.encode()),
         )
+    # The listing's MAC, as upgrade-integrity writes it (migration 0015): without it the
+    # value opens nowhere (fix-integrity-2, tests/hardening_integrity_2).
+    with site.tx() as conn:
+        upgrade_lists(conn, tid, vault, site.now(), Upgraded())
 
     def opens(row: Any) -> bool:
         with site.tx() as conn:

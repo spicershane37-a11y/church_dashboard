@@ -42,6 +42,8 @@ from tests.fixtures.factories import (
     insert_user,
     make_church,
     owner_tx,
+    resigned_state,
+    signed_state,
     user_email,
     user_name,
 )
@@ -94,7 +96,10 @@ ROLES = make_roles()
 def people(app_pool: Pool, clock: FakeClock, n: int) -> tuple[TenantId, list[UserId]]:
     church = make_church(app_pool, clock)
     with tenant_tx(app_pool, church.tenant_id) as conn:
-        return church.tenant_id, [insert_user(conn, church.tenant_id, clock) for _ in range(n)]
+        users = [insert_user(conn, church.tenant_id, clock) for _ in range(n)]
+        # As create-church does: its first signed manifest (fix-integrity-2).
+        signed_state(conn, church.tenant_id, vault=ROLE_VAULT, at=clock.now())
+        return church.tenant_id, users
 
 
 def officer(tenant_id: TenantId, user_id: UserId) -> Principal:
@@ -216,6 +221,7 @@ def test_the_operator_adds_an_officer_only_where_there_is_none_and_then_waits(
     with owner_tx(tid) as owner:
         owner.execute("update users set status = 'disabled' where id = %s", (alice,))
     with tenant_tx(app_pool, tid) as conn:
+        resigned_state(conn, tid, vault=ROLE_VAULT, at=now)  # the owner's step, signed
         roles.grant_role(conn, bob, Role.OFFICER, by=operator(tid), at=now)
         assert roles.roles_of(conn, bob, at=now + timedelta(hours=71)) == frozenset()
         assert roles.roles_of(conn, bob, at=now + OPERATOR_OFFICER_DELAY) == {Role.OFFICER}
@@ -395,6 +401,7 @@ def test_the_sock_puppet_check_follows_only_current_officer_grants(
             "select officer_self_removal(%s, 'remove_role', 'user', %s, %s)",
             (puppet, str(puppet), day),
         )
+        resigned_state(conn, tid, vault=ROLE_VAULT, at=day)  # as the program's leaving signs it
         later = day + OFFICER_GRANT_DELAY + timedelta(days=7)
         clock.set(later)
         ROLES.grant_role(conn, alice, Role.STEWARD, by=officer(tid, puppet2), at=later)
@@ -460,6 +467,7 @@ def test_grants_and_removals_that_make_no_sense_are_refused(
         with pytest.raises(NotFound):
             ROLES.remove_role(conn, bob, Role.LEADER, by=by, at=clock.now())
         conn.execute("update users set status = 'disabled' where id = %s", (bob,))
+        resigned_state(conn, tid, vault=ROLE_VAULT, at=clock.now())  # a disabling, signed
         with pytest.raises(Conflict):
             ROLES.grant_role(conn, bob, Role.LEADER, by=by, at=clock.now())
 

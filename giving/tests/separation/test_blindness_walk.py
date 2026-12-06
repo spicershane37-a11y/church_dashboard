@@ -144,7 +144,12 @@ def walk_everyone(world: World) -> list[Walk]:
             role: policy.widen.get(role, frozenset()) | {Action.EXPORT_CHURCH_DATA}
             for role in (Role.OFFICER, Role.BOOKKEEPER, Role.LEADER)
         }
-    agreed_policy(site.church.tenant_id, replace(policy, widen=widen))
+    agreed_policy(
+        site.church.tenant_id,
+        replace(policy, widen=widen),
+        vault=site.stack.vault,
+        at=site.stack.clock.now(),
+    )
     site.sign_in_officer()
     site.step_up()
     ids = ids_of(world)

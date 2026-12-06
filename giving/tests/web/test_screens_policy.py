@@ -18,7 +18,7 @@ from giving.ops.jobs import apply_changes
 from giving.tenancy.admin import PROPOSAL_LIFETIME, PROPOSER_CANNOT_APPROVE
 from giving.web import wording
 from tests.conftest import TestDatabase
-from tests.fixtures.factories import user_email
+from tests.fixtures.factories import agreed_policy, user_email
 from tests.web.support import Site, services_of
 
 pytestmark = pytest.mark.db
@@ -311,7 +311,8 @@ def test_a_role_given_the_settings_is_still_no_second_officer(first: Site) -> No
     with first.tx() as conn:
         policy = first.stack.tenancy.get_policy(conn)
         widened = replace(policy, widen={Role.BOOKKEEPER: frozenset({Action.MANAGE_SETTINGS})})
-        first.stack.tenancy.update_settings(conn, at=first.now(), policy=widened)
+    # As two officers agreed it: the policy with its MAC and the signed manifest.
+    agreed_policy(first.church.tenant_id, widened, vault=first.stack.vault, at=first.now())
     first.post(f"{first.base}/church/settings/policy", LOWER)
     seq = _seq(first)
     bookkeeper = first.person(66, Role.BOOKKEEPER)

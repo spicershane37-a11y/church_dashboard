@@ -144,10 +144,13 @@ def test_roles_are_read_on_every_request(kit: Kit) -> None:
     assert principal.roles == {Role.OFFICER, Role.BOOKKEEPER}
     with tenant_tx(kit.pool, church.tenant_id) as conn:
         # (Removing the role, not the officer: a second officer would wait a day, fix A.)
-        conn.execute(
-            "select role_remove(%s, 'bookkeeper', 'system', 'tests', %s)",
-            (user.user_id, kit.now()),
-        )
+        # Through the program (fix-integrity-2): a role removed by calling the database
+        # function directly is a change the church's manifest did not sign, and refused.
+        kit.stack.roles.remove_role(
+            conn, user.user_id, Role.BOOKKEEPER,
+            by=Principal(kind=PrincipalKind.OPERATOR, tenant_id=church.tenant_id, label="operator"),
+            at=kit.now(),
+        )  # fmt: skip
     principal = kit.principal(church, user.session.token)
     assert principal is not None
     assert principal.roles == {Role.OFFICER}

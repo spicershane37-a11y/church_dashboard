@@ -19,6 +19,8 @@ from giving.contracts.email import ClaimLink, claim_mac
 from giving.contracts.ledger import PaymentMethodStatus
 from giving.core.errors import Conflict, NotFound, PermissionDenied
 from giving.core.ids import ProviderAccountId
+from giving.ops.upgrade import Upgraded
+from giving.ops.upgrade import _lists as upgrade_lists
 from giving.providers.activation import activation_confirmed
 from giving.vault.church_mac import MacPurpose, church_mac_checks
 from giving.web import wording
@@ -218,6 +220,8 @@ def test_an_activation_mac_is_checked_for_this_account_and_this_key(
             " where tenant_id = %s and id = %s",
             (tenant, account),
         )
+    with site.tx() as conn:  # and its MAC, as upgrade-integrity writes it (migration 0015)
+        upgrade_lists(conn, tenant, vault, site.now(), Upgraded())
     with site.tx() as conn:
         assert activation_confirmed(conn, tenant, account, vault=vault)
 
@@ -243,6 +247,8 @@ def test_a_mac_cut_from_before_the_rules_is_caught_by_the_anchors_count(
             " from audit_macs where tenant_id = %s)",
             (tenant, tenant),
         )
+    with officer.tx() as conn:  # the starting point's MAC, as upgrade-integrity writes it
+        upgrade_lists(conn, tenant, officer.stack.vault, officer.now(), Upgraded())
     with officer.tx() as conn:
         found = verify_chain(conn, tenant_id=tenant, vault=officer.stack.vault)
     assert found.problem is Problem.MACS_FEWER

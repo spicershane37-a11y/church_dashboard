@@ -483,7 +483,11 @@ TRIGGERS: dict[str, tuple[Site, Trigger]] = {
     ),
     "sealed-before-0013-not-where-found": (
         (S, "check_place", "the sealed value does not open"),
-        _in_church(lambda w, c: check_place(c, w.tenant, Sealed(1, bytes(12), BANK.encode()), ROW)),
+        _in_church(
+            lambda w, c: check_place(
+                c, w.tenant, Sealed(1, bytes(12), BANK.encode()), ROW, vault=w.vault
+            )
+        ),
     ),
     "no-such-key-version": (
         (K, "load_key", "the church has no such data key"),

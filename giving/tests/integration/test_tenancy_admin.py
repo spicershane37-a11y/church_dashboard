@@ -40,8 +40,10 @@ from giving.core.money import BasisPoints, Cents
 from giving.db import service_tx, tenant_tx
 from giving.db.pool import Conn, Pool
 from giving.tenancy import SWITCH_OFF_WORDING, ChurchAdmin, ProcessorAdded, Tenancy
+from giving.vault import LocalKeyVault, ensure_church_keys
 from tests.fixtures.factories import (
     SAFE_CAPABILITIES,
+    Church,
     activate_first_account,
     church_profile,
     fake_sealed,
@@ -50,6 +52,7 @@ from tests.fixtures.factories import (
     populate_church,
     prepare_for_activation,
     restricted_key,
+    signed_state,
     webhook_secret,
 )
 from tests.fixtures.strict import StrictAudit, StrictOutbox
@@ -193,6 +196,7 @@ def officer(tenant_id: TenantId, *, stepped_up: bool = True) -> Principal:
         user_id=UserId(new_uuid()),
         roles=frozenset({Role.OFFICER}),
         stepped_up=stepped_up,
+        session_id=new_uuid(),
     )
 
 
@@ -203,6 +207,7 @@ def leader(tenant_id: TenantId) -> Principal:
         user_id=UserId(new_uuid()),
         roles=frozenset({Role.LEADER}),
         stepped_up=True,
+        session_id=new_uuid(),
     )
 
 
@@ -238,6 +243,40 @@ def admin(
         accounts=accounts,
         enqueue_email=outbox,
     )
+
+
+@pytest.fixture
+def signing_vault() -> LocalKeyVault:
+    return LocalKeyVault.from_spec(LocalKeyVault.generate_spec())
+
+
+@pytest.fixture
+def signing_admin(
+    decisions: Decisions,
+    audit: StrictAudit,
+    accounts: StrictAccounts,
+    outbox: StrictOutbox,
+    signing_vault: LocalKeyVault,
+) -> ChurchAdmin:
+    """For a policy change: the program writes the policy's MAC and the church's signed
+    manifest with the church's key (fix-integrity-2 item 2), so a real vault."""
+    return ChurchAdmin(
+        tenancy=Tenancy(),
+        decide=decisions,
+        audit=audit,
+        vault=signing_vault,
+        accounts=accounts,
+        enqueue_email=outbox,
+    )
+
+
+def signed_church(pool: Pool, clock: FakeClock, vault: LocalKeyVault) -> Church:
+    """A church with its keys and its first signed manifest, as ``create-church`` leaves it."""
+    church = make_church(pool, clock)
+    with tenant_tx(pool, church.tenant_id) as conn:
+        ensure_church_keys(conn, church.tenant_id, vault=vault, at=clock.now())
+        signed_state(conn, church.tenant_id, vault=vault, at=clock.now())
+    return church
 
 
 def entries(audit: StrictAudit) -> list[tuple[str, SubjectRef, str]]:
@@ -302,17 +341,22 @@ def test_an_officer_changes_settings_and_it_is_recorded(
 
 
 def test_a_policy_and_fee_rate_change_records_what_changed(
-    app_pool: Pool, clock: FakeClock, admin: ChurchAdmin, audit: StrictAudit, outbox: StrictOutbox
+    app_pool: Pool,
+    clock: FakeClock,
+    signing_admin: ChurchAdmin,
+    signing_vault: LocalKeyVault,
+    audit: StrictAudit,
+    outbox: StrictOutbox,
 ) -> None:
     """Review T8: a widening, or a new fee rate, is visible in the log as codes, and a policy
     change alerts the officers. Widening who may open names goes only through a proposal
     and a second officer's approval since migration 0009 (hardening fix A, R2 F2): even with
     a ``second`` principal, ``change_settings`` cannot make it (the database refuses)."""
-    church = make_church(app_pool, clock)
+    church = signed_church(app_pool, clock, signing_vault)
     widened = ChurchPolicy(widen={Role.LEADER: frozenset({Action.VIEW_DEPOSITS})})
     rates = FeeRates(card=FeeRate(BasisPoints(220), Cents(30)))
     with tenant_tx(app_pool, church.tenant_id) as conn:
-        admin.change_settings(
+        signing_admin.change_settings(
             conn, officer(church.tenant_id), at=clock.now(), policy=widened, fee_rates=rates,
         )  # fmt: skip
     assert [data for _, _, data in entries(audit)] == [
@@ -321,28 +365,37 @@ def test_a_policy_and_fee_rate_change_records_what_changed(
     assert outbox.alerts() == [("policy_changed", str(church.tenant_id))]
     names = ChurchPolicy(widen={Role.LEADER: frozenset({Action.LOOK_UP_GIVER})})
     with pytest.raises(PermissionDenied), tenant_tx(app_pool, church.tenant_id) as conn:
-        admin.change_settings(
+        signing_admin.change_settings(
             conn, officer(church.tenant_id), at=clock.now(), policy=names,
             second=officer(church.tenant_id),
         )  # fmt: skip
 
 
 def test_widening_who_sees_names_alone_is_refused_and_changes_nothing(
-    app_pool: Pool, clock: FakeClock, admin: ChurchAdmin, audit: StrictAudit, outbox: StrictOutbox
+    app_pool: Pool,
+    clock: FakeClock,
+    signing_admin: ChurchAdmin,
+    signing_vault: LocalKeyVault,
+    audit: StrictAudit,
+    outbox: StrictOutbox,
 ) -> None:
     """Review authz F11 wired at the integration: P01 calls P10's ``check_policy_change``
     before storing a policy. One officer alone cannot let leaders open names; a change that
     widens nothing sensitive needs no second officer but still alerts."""
-    church = make_church(app_pool, clock)
+    church = signed_church(app_pool, clock, signing_vault)
     before = settings_of(app_pool, church.tenant_id)
     widened = ChurchPolicy(widen={Role.LEADER: frozenset({Action.LOOK_UP_GIVER})})
     with pytest.raises(PermissionDenied), tenant_tx(app_pool, church.tenant_id) as conn:
-        admin.change_settings(conn, officer(church.tenant_id), at=clock.now(), policy=widened)
+        signing_admin.change_settings(
+            conn, officer(church.tenant_id), at=clock.now(), policy=widened
+        )
     assert settings_of(app_pool, church.tenant_id) == before
     assert (audit.entries, outbox.queued) == ([], [])
     stricter = ChurchPolicy(small_group_threshold=5)
     with tenant_tx(app_pool, church.tenant_id) as conn:
-        admin.change_settings(conn, officer(church.tenant_id), at=clock.now(), policy=stricter)
+        signing_admin.change_settings(
+            conn, officer(church.tenant_id), at=clock.now(), policy=stricter
+        )
     assert outbox.alerts() == [("policy_changed", str(church.tenant_id))]
 
 
@@ -427,21 +480,28 @@ def test_a_refused_change_changes_nothing_and_records_nothing(
 
 
 def test_the_policy_before_the_change_decides(
-    app_pool: Pool, clock: FakeClock, admin: ChurchAdmin, decisions: Decisions, audit: StrictAudit
+    app_pool: Pool,
+    clock: FakeClock,
+    signing_admin: ChurchAdmin,
+    signing_vault: LocalKeyVault,
+    decisions: Decisions,
+    audit: StrictAudit,
 ) -> None:
     """Someone who narrows away their own ``manage_settings`` cannot use it again. (Since
     decision 18 an officer can no longer lose it, so a leader given it by the policy does.)"""
-    church = make_church(app_pool, clock)
+    church = signed_church(app_pool, clock, signing_vault)
     widened = ChurchPolicy(widen={Role.LEADER: frozenset({Action.MANAGE_SETTINGS})})
     with tenant_tx(app_pool, church.tenant_id) as conn:
-        admin.change_settings(conn, officer(church.tenant_id), at=clock.now(), policy=widened)
+        signing_admin.change_settings(
+            conn, officer(church.tenant_id), at=clock.now(), policy=widened
+        )
     actor = leader(church.tenant_id)
     narrowed = ChurchPolicy()
     with tenant_tx(app_pool, church.tenant_id) as conn:
-        admin.change_settings(conn, actor, at=clock.now(), policy=narrowed)
+        signing_admin.change_settings(conn, actor, at=clock.now(), policy=narrowed)
     assert decisions.decided[-1] == (Action.MANAGE_SETTINGS, widened)
     with pytest.raises(PermissionDenied), tenant_tx(app_pool, church.tenant_id) as conn:
-        admin.change_settings(conn, actor, at=clock.now(), policy=widened)
+        signing_admin.change_settings(conn, actor, at=clock.now(), policy=widened)
     assert decisions.decided[-1] == (Action.MANAGE_SETTINGS, narrowed)
     assert len(audit.entries) == 2
 

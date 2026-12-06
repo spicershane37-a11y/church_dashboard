@@ -24,7 +24,7 @@ from giving.contracts.states import DataKeyKind
 from giving.contracts.vault import Sealed, SealPurpose, aad_for
 from giving.integrity.sweep import sweep
 from giving.ops.cli import main
-from giving.ops.upgrade import upgrade_integrity
+from giving.ops.upgrade import AlreadyUpgraded, upgrade_integrity
 from giving.vault import open_sealed
 from giving.vault.church_mac import MacPurpose, _mac
 from giving.vault.keys import load_key
@@ -90,6 +90,18 @@ def _place(table: str, column: str, row: object) -> Any:
 def _as_before_0013(site: Site, admin: Any) -> None:
     tid, vault = site.church.tenant_id, site.stack.vault
     admin.execute("set session_replication_role = replica")  # past the append-only guards
+    # A church that existed when 0013 ran, before 0015 and 0016: listed by 0013, with no
+    # manifest and no policy MAC (fix-integrity-2).
+    admin.execute("delete from church_manifests where tenant_id = %s", (tid,))
+    admin.execute(
+        "insert into audit_all_macs_from (tenant_id, from_seq) select %s, coalesce(max(seq), 0)"
+        " + 1 from audit_log where tenant_id = %s on conflict do nothing",
+        (tid, tid),
+    )
+    admin.execute(
+        "update tenant_settings set policy_mac = null, policy_set_by = null where tenant_id = %s",
+        (tid,),
+    )
     for table, column in (
         ("users", "row_mac"), ("user_roles", "row_mac"), ("stop_tokens", "row_mac"),
         ("outbox_emails", "row_mac"), ("tenant_settings", "contact_mac"),
@@ -170,9 +182,9 @@ def test_an_older_churchs_rows_are_given_their_macs_and_its_values_bound(
 
     use_stop_link(site, link)
     assert site.rows("select status from church_changes where id = %s", change) == [("cancelled",)]
-    again = upgrade_integrity(services_of(site.stack), site.church.tenant_id)
-    assert again.sealed == {}
-    assert again.refused == []
+    # Strictly once (CONFIRM-3 Y6): run again, it refuses and seals nothing.
+    with pytest.raises(AlreadyUpgraded):
+        upgrade_integrity(services_of(site.stack), site.church.tenant_id)
 
 
 def test_a_change_that_took_effect_and_unused_links_are_trusted_as_they_stand(
@@ -235,20 +247,32 @@ def test_a_row_whose_older_mac_does_not_check_stays_refused(
 def test_the_command_says_what_it_did(ops: Ops) -> None:
     church = ready_church(ops.services)  # type: ignore[arg-type]
     with psycopg.Connection.connect(ops.db.admin_url, autocommit=True) as admin:
-        admin.execute("update users set row_mac = null where tenant_id = %s",
-                      (church.tenant_id,))  # fmt: skip
+        admin.execute("set session_replication_role = replica")
+        tid = church.tenant_id
+        admin.execute("delete from church_manifests where tenant_id = %s", (tid,))
+        admin.execute("insert into audit_all_macs_from (tenant_id, from_seq) values (%s, 1)",
+                      (tid,))  # fmt: skip
+        admin.execute("update users set row_mac = null where tenant_id = %s", (tid,))
+        admin.execute("update audit_anchors set row_mac = null, key_version = 1, mac = %s"
+                      " where tenant_id = %s", (bytes(32), tid))  # fmt: skip
     out = io.StringIO()
     code = main(["upgrade-integrity", church.slug], env=ops.env(), out=out, clock=ops.clock)
     assert "given a MAC: users: 1" in out.getvalue()
+    assert "REFUSED, its older MAC does not check: audit_anchors" in out.getvalue()
     assert (code, out.getvalue().splitlines()[-1]) == (
-        0,
+        1,
         "rows trusted as they stand now; sessions and sign-in links end (people sign in again)",
     )
-    with psycopg.Connection.connect(ops.db.admin_url, autocommit=True) as admin:
-        admin.execute("set session_replication_role = replica")
-        admin.execute("update audit_anchors set row_mac = null, key_version = 1, mac = %s",
-                      (bytes(32),))  # fmt: skip
+    # Strictly once (CONFIRM-3 Y6).
     out = io.StringIO()
     code = main(["upgrade-integrity", church.slug], env=ops.env(), out=out, clock=ops.clock)
-    assert code == 1
-    assert "REFUSED, its older MAC does not check: audit_anchors" in out.getvalue()
+    assert code == 3
+    assert "refused: this church was upgraded already" in out.getvalue()
+    # A church made since needs none.
+    later = ready_church(ops.services)  # type: ignore[arg-type]
+    with psycopg.Connection.connect(ops.db.admin_url, autocommit=True) as admin:
+        admin.execute("set session_replication_role = replica")
+        admin.execute("delete from church_manifests where tenant_id = %s", (later.tenant_id,))
+    out = io.StringIO()
+    code = main(["upgrade-integrity", later.slug], env=ops.env(), out=out, clock=ops.clock)
+    assert (code, "made after migration 0013" in out.getvalue()) == (3, True)

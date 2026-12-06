@@ -17,6 +17,7 @@ from giving.core.errors import Conflict, InvalidInput
 from giving.core.money import BasisPoints, Cents
 from giving.db import service_tx, tenant_tx
 from giving.db.pool import Conn
+from giving.integrity.policy import CREATED, seal_policy
 from giving.tenancy import Tenancy
 from giving.vault import first_church_keys, open_sealed, seal
 from tests.fixtures.factories import (
@@ -26,6 +27,7 @@ from tests.fixtures.factories import (
     insert_user,
     next_church_number,
     restricted_key,
+    signed_state,
     webhook_secret,
 )
 from tests.fixtures.real_stack import ReadyChurch, RealStack, ready_church
@@ -126,6 +128,11 @@ def test_a_church_set_up_with_its_first_keys_from_create_church_goes_live(
     with tenant_tx(stack.pool, tenant_id) as conn:
         officer = insert_user(conn, tenant_id, clock)
         grant_role_row(conn, officer, Role.OFFICER.value, clock)
+        # What ``giving create-church`` adds (ops.commands): the default policy's MAC and the
+        # first signed manifest (fix-integrity-2), here with the officer the test made.
+        seal_policy(conn, tenant_id, set_by=CREATED, vault=stack.vault, at=clock.now())
+        signed_state(conn, tenant_id, vault=stack.vault, at=clock.now())
+    with tenant_tx(stack.pool, tenant_id) as conn:
         account_id = stack.accounts.add_account(
             conn,
             processor=ProcessorName.FAKE,

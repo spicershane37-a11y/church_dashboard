@@ -22,7 +22,7 @@ from giving.contracts.authz import OPERATOR_OFFICER_DELAY, Role
 from giving.core.errors import PermissionDenied
 from giving.db import tenant_tx
 from giving.ops import commands
-from tests.fixtures.factories import user_email, user_name
+from tests.fixtures.factories import every_user_left, user_email, user_name
 from tests.fixtures.real_stack import ready_church
 from tests.ops.conftest import Ops
 
@@ -60,7 +60,7 @@ def test_recovery_waits_72_hours_and_the_contact_address_is_told_and_can_cancel(
     # the database's owner, as here for the set-up).
     with psycopg.Connection.connect(ops.db.owner_url) as owner, owner.transaction():
         owner.execute("select set_config('app.tenant_id', %s, true)", (str(church.tenant_id),))
-        owner.execute("update users set status = 'disabled'")
+        every_user_left(owner, church.tenant_id, vault=ops.services.vault, at=ops.clock.now())
     user_id = commands.invite_officer(
         ops.services, church.tenant_id, name=user_name(78), email=user_email(78)
     ).user_id

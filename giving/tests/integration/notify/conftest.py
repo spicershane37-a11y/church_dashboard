@@ -24,6 +24,7 @@ from giving.core.clock import FakeClock
 from giving.core.ids import AttemptId, FundId, GiftId, GiverId, TenantId, UserId
 from giving.db.pool import Conn, Pool
 from giving.db.tx import tenant_tx
+from giving.integrity import manifest
 from giving.integrity.users import seal_contact, seal_user_status
 from giving.notify import Delivery, NotifyDeps, Outbox, Statements
 from giving.vault import audit_key
@@ -94,9 +95,13 @@ class Env:
     ) -> GiftId:
         """A gift; with ``succeeded``, moved to succeeded at that instant, with its date
         from ``effective_date_for`` in the church's zone, as P03 does."""
+        first = conn.execute("select not exists (select 1 from provider_accounts)").fetchone()
         gift_id = f.insert_gift(
             conn, self.tid, giver_id, fund_id, self.clock, amount_cents=amount, **kwargs
         )
+        if first is not None and first[0]:
+            # The factories open the church's first account, standing in for the program.
+            f.resigned_state(conn, self.tid, vault=VAULT, at=self.clock.now())
         if succeeded is not None:
             f.insert_event(conn, self.tid, gift_id, "created", "succeeded", self.clock,
                            reason="payment_succeeded")  # fmt: skip
@@ -141,6 +146,9 @@ class Env:
             f.grant_role_row(conn, user_id, "officer", self.clock, vault=VAULT)
             if waits:  # migration 0009: a second officer takes effect a day later
                 self.clock.advance(timedelta(days=1, minutes=1))
+        # This helper stands in for the program's invitation and grant, and the factories
+        # for the church's first account: their rows, signed (fix-integrity-2).
+        f.resigned_state(conn, self.tid, vault=VAULT, at=now)
         return user_id
 
     def login_token(
@@ -196,6 +204,7 @@ def build_env(pool: Pool, clock: FakeClock) -> Env:
         ).fetchall()
         seal_contact(conn, church.tenant_id, contact, set_by_change=None, vault=VAULT,
                      at=clock.now())  # fmt: skip
+        manifest.create(conn, church.tenant_id, vault=VAULT, at=clock.now())
     sealer = FakeSealer()
     givers = FakeGivers()
     ledger = FakeLedger()

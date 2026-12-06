@@ -197,7 +197,12 @@ def test_the_records_download_needs_the_right_and_a_reason(site: Site) -> None:
 
         policy = site.stack.tenancy.get_policy(conn)
     # Turning the reviewer on shows more, so two officers agree it (hardening fix A).
-    agreed_policy(site.church.tenant_id, replace(policy, reviewer_enabled=True))
+    agreed_policy(
+        site.church.tenant_id,
+        replace(policy, reviewer_enabled=True),
+        vault=site.stack.vault,
+        at=site.stack.clock.now(),
+    )
     site.sign_in_officer()
     site.step_up()
     refused = site.post(f"{site.base}/church/audit/export", {"reason": "board_review"})

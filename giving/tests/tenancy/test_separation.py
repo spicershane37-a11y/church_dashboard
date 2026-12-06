@@ -48,6 +48,8 @@ CHURCH_TABLES = {
     "audit_anchors", "audit_rules_from",
     # migration 0013 (the integrity round)
     "integrity_events", "sealed_before_0013", "audit_all_macs_from",
+    # migration 0016 (fix-integrity-2)
+    "church_manifests", "integrity_recoveries",
 }  # fmt: skip
 
 
