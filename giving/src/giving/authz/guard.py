@@ -213,6 +213,39 @@ class Guard:
         rows = read_rows(conn, after_seq=after_seq, limit=limit)
         return [entry_for(row, decision) for row in rows]
 
+    def resend_statement(
+        self,
+        conn: Conn,
+        principal: Principal,
+        *,
+        statement_id: str,
+        giver_id: GiverId,
+        policy: ChurchPolicy,
+        at: datetime,
+        data: Mapping[str, JsonValue],
+    ) -> int:
+        """The steward asks for another copy of one giver's statement (``RESEND_STATEMENT``:
+        reason and fresh code). Decided on that statement of that giver; a refusal is logged;
+        the entry is written in the caller's transaction, with the email it keys (a change,
+        like ``require``). Returns the entry's ``seq`` for ``StatementsApi.resend_statement``."""
+        tenant_id = church_of(conn)
+        resource = Resource(
+            kind=ResourceKind.STATEMENT,
+            tenant_id=tenant_id,
+            owner_giver_id=giver_id,
+            ref=statement_id,
+        )
+        self._decide(tenant_id, principal, Action.RESEND_STATEMENT, resource, policy, at=at)
+        return self._audit(
+            conn,
+            actor=principal,
+            action=Action.RESEND_STATEMENT.value,
+            subject=SubjectRef(kind="statement", id=statement_id),
+            data=data,
+            occurred_at=at,
+            vault=self._vault,
+        )
+
     def view_alerts(
         self, conn: Conn, principal: Principal, policy: ChurchPolicy, *, at: datetime, limit: int
     ) -> Decision:

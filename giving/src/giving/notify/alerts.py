@@ -62,8 +62,9 @@ def officer_alerts(conn: Conn, *, decision: Decision, limit: int = 100) -> list[
         entry[2].append(status)
         entry[3].append(created_at)
     alerts = [
-        PastAlert(code=code, day=day, queued_at=min(times), state=_state(statuses),
-                  copies=len(statuses))  # fmt: skip
+        PastAlert(
+            code=code, day=day, queued_at=min(times), state=_state(statuses), copies=len(statuses)
+        )
         for code, day, statuses, times in grouped.values()
     ]
     alerts.sort(key=lambda a: a.queued_at, reverse=True)

@@ -29,10 +29,12 @@ from fastapi.responses import PlainTextResponse, Response
 from giving.authz import with_reason
 from giving.contracts.audit import SubjectRef
 from giving.contracts.authz import Action, ResourceKind, Role
+from giving.contracts.ratelimit import LimitPurpose
 from giving.core.errors import Conflict, InvalidInput, NotFound, PermissionDenied
-from giving.core.ids import GiverId, UserId, parse_id
+from giving.core.ids import GiverId, StatementId, UserId, parse_id
+from giving.notify import repository as statements_repo
 from giving.web import wording
-from giving.web.context import Church, church_tx, page, see_other, web_of
+from giving.web.context import Church, church_tx, page, see_other, web_of, within_limits
 from giving.web.routes.officer import REASONS, CheckedForm, allow, reason_of, require, user
 
 router = APIRouter()
@@ -203,10 +205,60 @@ def look_up(request: Request, slug: str, form: CheckedForm) -> Response:
             church.conn, with_reason(principal, code, note), giver_id,
             services.tenancy.get_policy(church.conn), at=church.at,
         )  # fmt: skip
+        statements: dict[int, statements_repo.StatementRecord] = {}
+        for found in statements_repo.statements_for_giver(church.conn, giver_id):
+            statements[found.year] = found  # the latest version of each year
         return page(
             request, "church_look_up.html", title="One giver's record",
             church_name=church.tenant.display_name, base=church.base, reasons=REASONS,
             identity=identity, giver_id=str(giver_id),
+            statements=sorted(statements.values(), key=lambda st: st.year, reverse=True),
+        )  # fmt: skip
+
+
+@router.post("/c/{slug}/church/look-up/{giver}/statements/{statement}/resend")
+def steward_resend(
+    request: Request, slug: str, giver: str, statement: str, form: CheckedForm
+) -> Response:
+    """The steward emails a giver another copy of a statement, from the giver's record
+    opened through the logged look-up (``RESEND_STATEMENT``: reason, fresh code). Counted
+    first, per steward and per giver (committed); then ``Guard.resend_statement`` decides
+    on that very statement of that giver and writes the entry that keys the email."""
+    web = web_of(request)
+    services = web.services
+    try:
+        giver_id = GiverId(parse_id(giver))
+        statement_id = StatementId(parse_id(statement))
+    except InvalidInput:
+        raise NotFound("no such statement") from None
+    with church_tx(request, slug) as church:
+        principal = user(church)
+        tenant = church.tenant
+    within_limits(
+        web,
+        tenant,
+        (LimitPurpose.STATEMENT_RESEND_PER_USER, str(principal.user_id)),
+        (LimitPurpose.STATEMENT_RESEND_PER_GIVER, str(giver_id)),
+    )
+    with church_tx(request, slug) as church:
+        principal = user(church)
+        found = statements_repo.get_statement(church.conn, statement_id)
+        if found.giver_id != giver_id:
+            raise NotFound("no such statement")
+        code, note = reason_of(form)
+        seq = services.guard.resend_statement(
+            church.conn, with_reason(principal, code, note), statement_id=str(found.id),
+            giver_id=giver_id, policy=services.tenancy.get_policy(church.conn), at=church.at,
+            data={"statement_id": str(found.id), "year": found.year,
+                  "version": found.version, "delivery": "email"},
+        )  # fmt: skip
+        services.statements.resend_statement(
+            church.conn, str(found.id), audit_seq=seq, vault=services.vault, at=church.at
+        )
+        return page(
+            request, "church_look_up.html", title="Open one giver's record",
+            church_name=church.tenant.display_name, base=church.base, reasons=REASONS,
+            notice=wording.STATEMENT_RESENT,
         )  # fmt: skip
 
 

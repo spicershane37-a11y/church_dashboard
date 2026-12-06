@@ -58,6 +58,9 @@ CODE_REFUSED: Final = (
 SIGN_IN_ENDED: Final = "Your sign-in has ended. Please ask for a new link."
 STEP_UP_NEEDED: Final = "To do this, please type the six numbers your authenticator app shows now."
 SAVED: Final = "Saved."
+STATEMENT_RESENT: Final = (
+    "A copy of the statement will be emailed shortly to the address the church has for the giver."
+)
 DONE: Final = "Done."
 NEEDS_SECOND_OFFICER: Final = (
     "This change needs a second officer to agree. Please ask another officer to make it with you."

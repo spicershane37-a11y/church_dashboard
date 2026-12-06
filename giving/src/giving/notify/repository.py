@@ -169,9 +169,7 @@ def keys_like(conn: Conn, base_key: str) -> list[tuple[str, OutboxStatus]]:
     return [(str(r[0]), OutboxStatus(r[1])) for r in rows]
 
 
-def officer_alert_rows(
-    conn: Conn, *, limit: int
-) -> list[tuple[str, OutboxStatus, datetime]]:
+def officer_alert_rows(conn: Conn, *, limit: int) -> list[tuple[str, OutboxStatus, datetime]]:
     """``(dedupe key, status, created_at)`` of the newest officer alert rows, newest first,
     at most ``limit`` rows. Keys and statuses only: nothing sealed is read."""
     rows = conn.execute(
