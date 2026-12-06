@@ -39,6 +39,10 @@ GIVER_SESSION_LIFETIME: Final = timedelta(days=30)
 USER_SESSION_LIFETIME: Final = timedelta(hours=12)
 SESSION_IDLE_LIMIT: Final = timedelta(hours=2)  # users only; givers use the lifetime alone
 STEP_UP_MAX_AGE: Final = timedelta(minutes=10)
+SIGN_IN_CODE_STEP_UP: Final = timedelta(minutes=1)
+"""How long the code given at sign-in also counts as a fresh code (hardening fix A item 9):
+the same code cannot be used twice, so without this a person asked for a fresh code straight
+after signing in had to wait for the next one, and a retry counted toward the lock."""
 TOTP_STEP_SECONDS: Final = 30
 TOTP_DIGITS: Final = 6
 TOTP_ACCEPTED_DRIFT_STEPS: Final = 1

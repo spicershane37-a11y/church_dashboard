@@ -46,6 +46,7 @@ from giving.contracts.auth import (
     GIVER_SESSION_LIFETIME,
     LOGIN_LINK_LIFETIME,
     SESSION_IDLE_LIMIT,
+    SIGN_IN_CODE_STEP_UP,
     SIGN_IN_REQUEST_LIFETIME,
     STEP_UP_MAX_AGE,
     TOTP_FAILURES_BEFORE_LOCK,
@@ -65,7 +66,13 @@ from giving.contracts.authz import (
 from giving.contracts.email import AlertCode, Recipient, RecipientKind, TemplateKind
 from giving.contracts.ledger import GiverStatus
 from giving.contracts.ratelimit import LimitPurpose, address_key
-from giving.contracts.scheduler import ADVISORY_TRY_LOCK, ADVISORY_UNLOCK, LockName, lock_text
+from giving.contracts.scheduler import (
+    ADVISORY_TRY_LOCK,
+    ADVISORY_UNLOCK,
+    LockName,
+    lock_text,
+    lock_text_for_ref,
+)
 from giving.contracts.states import LoginPurpose, SignInRequestStatus, SubjectKind, UserStatus
 from giving.contracts.stuck import StuckKind
 from giving.contracts.vault import IndexPurpose, Sealed, SealPurpose, normalize_for_index
@@ -205,7 +212,7 @@ class AuthService:
     * ``enqueue_email``: P11's ``notify.Outbox``;
     * ``seal``, ``open_sealed``, ``blind_index``: P02's ``vault`` functions;
     * ``rate_limiter``: a ``RateLimiter`` (normally ``auth.DbRateLimiter``);
-    * ``audit``: P10's ``AuditWriter`` (default: ``AuditWriter(seal=seal)``);
+    * ``audit``: P10's ``AuditWriter`` (default: ``AuditWriter(seal=seal, mac=seal_entry)``);
     * ``blind_index_versioned``, ``share_church_keys``: P02's (default: ``giving.vault``'s);
     * ``stuck``: the shared ``StuckItemsApi`` (default: ``giving.db.stuck.stuck_items``);
     * ``vault``: the ``KeyVault``, **required** (the wiring passes it; integration-seams
@@ -235,9 +242,9 @@ class AuthService:
         if cast("object", vault) is None:  # past the type checker: refuse at start-up
             raise ConfigError("the sign-in service needs the key vault")
         if audit is None:
-            from giving.audit import AuditWriter
+            from giving.audit import AuditWriter, seal_entry
 
-            audit = AuditWriter(seal=seal)
+            audit = AuditWriter(seal=seal, mac=seal_entry)
         if stuck is None:
             from giving.db.stuck import stuck_items
 
@@ -387,6 +394,9 @@ class AuthService:
     ) -> None:
         token = new_token()
         purpose = LoginPurpose.GIVER_SIGN_IN if giver_id is not None else LoginPurpose.USER_SIGN_IN
+        # A new link retires every older unused one of the same person (hardening fix A item
+        # 9): only the newest email signs in, so an old one left in an inbox is worth nothing.
+        repo.use_up_links_of(conn, tenant_id, giver_id=giver_id, user_id=user_id, at=at)
         token_id = repo.insert_login_token(
             conn,
             tenant_id,
@@ -545,8 +555,14 @@ class AuthService:
             return None
         if not confirmed and at - session.created_at >= LOGIN_LINK_LIFETIME:
             return None
-        # Counted before the code is looked at, and committed with the answer.
-        if not self._limits.hit(
+        # One code check per user at a time, so the look at the limit and the count of a wrong
+        # code cannot be raced. Only wrong codes are counted (hardening fix A item 9, review
+        # R3 F13): an officer doing several sensitive things in a row is not refused for it.
+        conn.execute(
+            "select pg_advisory_xact_lock(hashtextextended(%s, 0))",
+            (lock_text_for_ref(LockName.TOTP_CHECK, tenant_id, str(user_id)),),
+        )
+        if not self._limits.allows(
             conn, LimitPurpose.TOTP_PER_USER, str(user_id), now=at, vault=vault
         ):
             return None
@@ -564,6 +580,7 @@ class AuthService:
         ).decode("ascii")
         step = totp_codes.match_step(secret, code, at=at, last_step=user.totp_last_step)
         if step is None or not repo.advance_totp_step(conn, tenant_id, user.id, step, at):
+            self._limits.hit(conn, LimitPurpose.TOTP_PER_USER, str(user_id), now=at, vault=vault)
             self._code_refused(conn, tenant_id, user.id, vault=vault, at=at)
             return None
         if user.status is UserStatus.INVITED:
@@ -578,7 +595,9 @@ class AuthService:
             user_id=user.id,
             at=at,
             expires_at=session.expires_at,
-            stepped_up_at=at if step_up else session.stepped_up_at,
+            stepped_up_at=_stepped_up_at(
+                at, step_up=step_up, signing_in=not confirmed, before=session.stepped_up_at
+            ),
         )
         self._audit(
             conn,
@@ -841,6 +860,20 @@ class AuthService:
                 open_sealed=self._open,
             ),
         ]
+
+
+def _stepped_up_at(
+    at: datetime, *, step_up: bool, signing_in: bool, before: datetime | None
+) -> datetime | None:
+    """When the new session's step-up counts from. A step-up code: now, for
+    ``STEP_UP_MAX_AGE``. The sign-in code: dated so that it lasts ``SIGN_IN_CODE_STEP_UP``
+    only (hardening fix A item 9: the step-up is not demanded again within the same minute;
+    review auth M6 still holds after that). Any other code keeps what the session had."""
+    if step_up:
+        return at
+    if signing_in:
+        return at - STEP_UP_MAX_AGE + SIGN_IN_CODE_STEP_UP
+    return before
 
 
 def _church(conn: Conn) -> TenantId:

@@ -41,6 +41,9 @@ router = APIRouter()
 
 REFUSED: Final = "refused"
 _BODIES: Final = {200: "ok", 503: "try later", 429: "too many"}
+SIGNATURE_HEADERS: Final = frozenset({"stripe-signature"})
+"""Header names that carry a processor signature: a post with one of them twice is refused
+before it is read (review R2 F11: the copies used to be merged, the last one winning)."""
 _NOT_SIGNED: Final = frozenset({400, 404})
 """Answers of ``WebhookApi.receive`` to a post that was not correctly signed for that church
 and account: only these count against the limits."""
@@ -51,7 +54,12 @@ def _answer(status: int) -> PlainTextResponse:
 
 
 def _receive(
-    web: Web, raw_tenant: str, raw_account: str, body: bytes, headers: dict[str, str], address: str
+    web: Web,
+    raw_tenant: str,
+    raw_account: str,
+    body: bytes,
+    headers: dict[str, str] | None,
+    address: str,
 ) -> int:
     try:
         tenant_id = TenantId(parse_id(raw_tenant))
@@ -68,7 +76,10 @@ def _receive(
     )
     if not limits_allow(web, tenant, *limits):
         return 429
-    status = web.services.webhooks.receive(tenant_id, account_id, body, headers).status_code
+    if headers is None:  # a signature header sent twice: not a signed post (fix A item 9)
+        status = 400
+    else:
+        status = web.services.webhooks.receive(tenant_id, account_id, body, headers).status_code
     if status in _NOT_SIGNED:
         # This post is answered already; once full, the next one is refused by the look.
         with suppress(TooMany):
@@ -79,7 +90,11 @@ def _receive(
 @router.post("/hooks/{tenant_id}/{account_id}")
 async def webhook(request: Request, tenant_id: str, account_id: str) -> PlainTextResponse:
     body = await request.body()
-    headers = {name.lower(): value for name, value in request.headers.items()}
+    lines = [(name.lower(), value) for name, value in request.headers.items()]
+    headers: dict[str, str] | None = dict(lines)
+    signed = [name for name, _ in lines if name in SIGNATURE_HEADERS]
+    if len(signed) != len(set(signed)):
+        headers = None  # which copy is meant is ambiguous: refused, and counted as unsigned
     status = await run_in_threadpool(
         _receive, web_of(request), tenant_id, account_id, body, headers, client_address(request)
     )

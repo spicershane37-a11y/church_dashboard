@@ -188,10 +188,12 @@ def test_a_link_gives_a_giver_session_once(kit: Kit) -> None:
 
 def test_an_expired_link_fails(kit: Kit) -> None:
     church = kit.church()
+    # Two givers: a second link for the same person retires the first (the next test).
     _, email = kit.add_giver(church)
+    _, other = kit.add_giver(church)
     kit.request_giver_link(church, email)
     first = kit.last_token()
-    kit.request_giver_link(church, email)
+    kit.request_giver_link(church, other)
     second = kit.last_token()
 
     kit.clock.advance(LOGIN_LINK_LIFETIME - timedelta(seconds=1))
@@ -199,6 +201,28 @@ def test_an_expired_link_fails(kit: Kit) -> None:
     kit.clock.advance(timedelta(seconds=1))
     with pytest.raises(NotFound):
         kit.redeem(church, second)  # exactly at its expiry: gone
+
+
+def test_a_new_link_retires_the_older_unused_ones(kit: Kit) -> None:
+    """Review R3 F9 (hardening fix A item 9): only the newest link of one person signs in, so
+    an older email left in an inbox is worth nothing; a church user's links likewise."""
+    church = kit.church()
+    _, email = kit.add_giver(church)
+    kit.request_giver_link(church, email)
+    old = kit.last_token()
+    kit.clock.advance(timedelta(seconds=5))
+    kit.request_giver_link(church, email)
+    new = kit.last_token()
+    with pytest.raises(NotFound):
+        kit.redeem(church, old)
+    assert kit.redeem(church, new).subject_kind is SubjectKind.GIVER
+    _, user_email_address = kit.invite(church)
+    kit.request_user_link(church, user_email_address)
+    old = kit.last_token()
+    kit.request_user_link(church, user_email_address)
+    with pytest.raises(NotFound):
+        kit.redeem(church, old, expect=SubjectKind.USER)
+    assert kit.redeem(church, kit.last_token(), expect=SubjectKind.USER) is not None
 
 
 def test_a_link_is_not_usable_before_it_was_made(kit: Kit) -> None:
