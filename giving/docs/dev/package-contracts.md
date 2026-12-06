@@ -220,6 +220,14 @@ Rules for every package:
   log; I2-D4), and `AlertCode.LATE_MONEY_RECORDED` (C2). The ledger's late-success rule
   also takes money through a `not_sent` attempt of a `failed` gift (migration 0007;
   `ATTEMPT_TRANSITIONS` gains `not_sent -> succeeded`, made only by `move_gift`).
+  Fix round 3 (`build-notes/fix-round-3.md`) adds: `LedgerApi.money_held` (money naming a
+  gift was recorded as unmatched: never tried again; migration 0008's `gift_attempts_guard`
+  refuses the attempt), `StuckKind.MONEY_HELD` and `AlertCode.MONEY_HELD` (item 1);
+  `SchedulerApi.next_date_for_change` (the first date of new days; `change_schedule`
+  refuses any other start date; item 2); `LedgerApi.paid_breakdown` now puts a payout's
+  money in its arrival month (item 3); `Action.EXPLAIN_UNMATCHED_PAYMENT` (the steward's
+  only, reason and fresh code), `DepositsApi.explain_payment`, `ReconcileApi.unmatched_line`
+  and `recheck_payout`, `UnmatchedLine` (item 4).
 - **Builds on** `giving.ops.compose` (the one composition root: `open_services` in the web
   process and the command line) and `giving.ops.settings` (the one settings module).
 - **Must never:** make its own privacy decision; put a church id from a form into a query;
