@@ -26,9 +26,13 @@ The first time the program opens a database with a master key version, it checks
 opens every church key wrapped by that version and then stores the version's check value. From
 then on every command, and the web process, compares each master key it is given with that value
 **before doing anything**, and stops with `error: master key version 1 is not the key this
-database was set up with; nothing was done`. So a mistyped key during a restore or a key change
-cannot wrap a church's new keys under it. If you see that message, take the key from the
+database was set up with; nothing was done`. If you see that message, take the key from the
 password manager again; do not try other keys on the live system.
+
+A **new** version (a key change) wraps nothing yet, so opening the churches' keys proves
+nothing about it: the program refuses to start with it until you confirm it by hand, after
+checking the setting against the password manager's copy (below, "A new master key"). So a
+mistyped new key is never recorded, and cannot wrap a church's new keys.
 
 ## Where the commands come from
 
@@ -69,9 +73,12 @@ made under the old key are dropped (the person asks again).
 ## A new master key
 
 1. Make a new key (`configure.md`), give it the next number, and add it **in front of** the old
-   one: `GIVING_MASTER_KEYS=2:<new>,1:<old>`. Restart **both** the web process and the job
+   one: `GIVING_MASTER_KEYS=2:<new>,1:<old>`. Compare the setting character by character
+   with the password manager's copy, then record the new version:
+   `.venv/bin/python -m giving confirm-master-key 2`. Until then every command and the web
+   process refuse to start with it. Then restart **both** the web process and the job
    runner's timer (every process that runs the program reads the setting only at its start).
-   New data keys are now wrapped by version 2, and version 2's check value is recorded.
+   New data keys are now wrapped by version 2.
 2. For every church (`status` lists them): `.venv/bin/python -m giving rewrap-keys SLUG`. It
    prints how many keys it re-wrapped; run again, it re-wraps none.
 3. Only when every church shows `keys re-wrapped: 0`, remove the old key from the setting and

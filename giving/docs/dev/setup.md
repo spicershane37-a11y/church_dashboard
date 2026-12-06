@@ -61,9 +61,10 @@ export GIVING_DATABASE_URL='postgresql://giving_app:dev-app-FAKE@127.0.0.1:<port
 export GIVING_MASTER_KEYS="$(.venv/bin/python -c 'import base64, secrets; print("1:" + base64.b64encode(secrets.token_bytes(32)).decode())')"
 export GIVING_PUBLIC_BASE_URL='https://localhost:8443'
 export GIVING_MAIL_FILE=/tmp/giving-dev-mail.txt   # emails land here (outside the repository)
+export GIVING_OPERATOR_EMAIL='operator@example.test'   # create-church refuses it as a contact
 .venv/bin/python -m giving setup-database     # roles, database, hardening, migrations
 unset GIVING_ADMIN_DATABASE_URL
-.venv/bin/python -m giving create-church test-church --name 'Test Church' --time-zone America/New_York
+.venv/bin/python -m giving create-church test-church --name 'Test Church' --time-zone America/New_York --contact-email 'board@example.test'
 .venv/bin/python -m giving invite-officer test-church --name 'Test Officer 001' --email officer001@example.test
 .venv/bin/python -m giving serve --host 127.0.0.1 --port 8000
 .venv/bin/python -m giving run-due            # in another terminal, as often as you like

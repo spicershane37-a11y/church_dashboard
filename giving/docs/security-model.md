@@ -63,7 +63,10 @@ count belongs to. Per-column statistics, which could show values, are hidden fro
   email that cannot be turned back.
 - Stripe keys and webhook secrets: sealed the same way.
 - Webhook messages: only the event id, type and object reference; never the body.
-- Sign-in links and sessions: only a hash of the token. Authenticator codes work once.
+- Sign-in links, sessions and the "Stop this change" links: only a keyed MAC of the token,
+  under a key the key vault holds (migration 0012). A copy of the database cannot be used to
+  sign in, and a row written into it by someone without the master keys is not a session.
+  Authenticator codes work once.
 - The wording each giver agreed to (which names them and their bank): sealed, with its
   fingerprint. A bank's name: sealed.
 - Reasons ("why did the steward look?"): a code from a fixed list; anything a person typed
@@ -80,7 +83,8 @@ count belongs to. Per-column statistics, which could show values, are hidden fro
 ## Sign-in links (for the outside reviewer)
 
 **What is built.** A giver signs in with a link we email; a church user needs the link and
-an authenticator code, always. The link's token is 32 random bytes; we store only its hash.
+an authenticator code, always. The link's token is 32 random bytes; we store only its keyed
+MAC (a key the vault holds), never the token or a bare hash of it.
 It works once and for 15 minutes. Opening the link does nothing by itself: the page it opens
 shows a button, and only pressing that button (a form posted to us, with the token in the
 form) signs the person in. So a mail scanner or a link preview that fetches the address does
@@ -125,37 +129,82 @@ data; every emergency access recorded in the affected church's own log and the c
 Whoever controls what code runs could still read. A church that cannot accept that should
 run its own copy.
 
-### What the operator of a shared service can do (DRAFT, hardening fix A)
+### Who can do what alone (DRAFT, after the confirming review)
 
-This list is meant to be honest, not reassuring. The operator is whoever runs the server, holds
-the master key and can log in to the database as its owner or superuser.
+This list is meant to be honest, not reassuring. Five kinds of access are separate here; a
+person can hold more than one. The program's own rules are in the database (migrations 0009
+and 0012), so they bind whoever uses the screens; what they cannot bind is whoever can write
+the database or run other code.
 
-* **Read everything.** With the master key and the database, the operator can open every
-  sealed name, address and note, and read every gift. Nothing in the program stops this; only
-  the operator's own conduct and the law do.
-* **Run the operator commands.** Each command that touches a church (`verify-audit`, `checks`,
-  key rotation, `reset-authenticator`, `list-users`, `invite-officer`, `unmatched` and the
-  others) first writes an `operator.access` entry to that church's own record, which its officers can read.
-  A person who changes the program, or works in the database directly, leaves no such entry.
-* **Add an officer only to a church that has none.** `invite-officer` is refused while the
-  church has an active officer. For a church with none (all officers gone), the new officer
-  starts after 72 hours, and the church's contact address is emailed at once with a link that
-  cancels it.
-* **Reset an officer's authenticator**, as the recovery procedure in the runbooks describes;
-  the church's contact address and officers are told.
-* **Read the mail file.** Until real email is sent, every email (sign-in links, receipts,
-  alerts) is written to a file on the server, so the operator can read sign-in links and use
-  them. A church that cannot accept that should run its own copy.
-* **Change the record of who did what, but not unseen.** The database owner could rebuild the
-  chain; each entry the program writes also carries a keyed MAC under a key only the key vault
-  opens, and the head of the chain is emailed to officers every week. Someone with both the
-  database and the master key could still rebuild it with good MACs; the emailed head is then
-  the only check, and only for entries older than that email.
-* **Not move a church's money.** The processor key cannot refund, pay out or transfer
-  (`threat-model.md` T1). Pointing a church at another processor account needs two officers
-  and a wait, or a wait of 7 days with every officer and the contact address told (T19).
-* **Read a backup.** The backup login (`giving_backup`) reads every row and writes nothing;
-  a backup file holds sealed values still sealed, opened only with the master keys.
+**One officer, through the screens.** Cannot move the church's money quietly. A different
+payment account is used only after a second officer who is *not linked* to the proposer
+approves it (neither brought the other in, granted the other a role or reset the other's
+authenticator, directly or through anyone else, within 90 days), and then at least 72 hours
+after every officer, every officer removed in the last 30 days and the church's contact
+address have been emailed (7 days when no second officer could approve; 14 days if an officer
+was removed within 30 days; never while the contact address is being changed, nor within 30
+days of a change of it). Each of those emails carries a "Stop this change" link that works
+once, without signing in, until the change takes effect. An officer cannot remove, disable or
+lower another officer at once: that waits 24 hours after everyone (the officer too) was
+emailed, and anyone can stop it. The contact address never changes at once: 7 days after the
+old address is emailed with its stop link. **The church is told:** every step, by email to
+every officer and the contact address, which the church's own mail switch never holds back.
+
+**Two officers acting together.** Software cannot tell two accounts from two people. Two
+officers who are not linked in the record can move the money: it takes at least 72 hours after
+every officer and the contact address were emailed with stop links, and the givers of
+repeating gifts are asked to set them up again only 7 days after it took effect. **The church
+is told:** every step, at the contact address too, which is why that address should be read
+by someone who is not an officer (a board member). Stripe also emails the account's owner
+about payouts, and the church's bank deposits stop.
+
+**The program's database login (`giving_app`), without the master keys.** It can read every
+row the program can (sealed values stay sealed), and call the database's change functions in
+any officer's name. It **cannot**: make a session or a sign-in link (they are stored as keyed
+MACs); make an account active that the program will charge (the provider factory opens a key
+only with the activation MAC the change-applying job writes, under the church's key, after it
+has checked the MAC the mail sender wrote for every alert the wait counted); start a wait by
+marking alerts sent (the wait counts only deliveries the sender recorded with its MAC); or
+rewrite the record unseen (see below). It **can**: stop or delay changes, stop alerts from
+going out (which also stops the changes they announce), mark a gift's claim confirmed, change
+job state, and anything else the program's login may write. **The church would see:** changes
+that never take effect, a missing weekly digest, and (if it forges records) the officers and
+the contact address get "A payment account was refused" or "A change is waiting because an
+alert could not be proven sent".
+
+**The database owner or superuser, without the master keys.** Everything above, and it can
+write any table directly, including the record. It still **cannot** make the MACs above, so
+it cannot make gifts flow to another account and cannot forge a session. It can delete or cut
+the record of who did what, but not unseen: the newest MACed entry is anchored under a MAC
+(migration 0012), and `verify-audit`, the daily check and `restore-check` refuse a cut tail, a
+missing MAC or a bad anchor. **What it can still do:** keep an old copy of the anchor and
+everything up to it, and later put that back and cut everything after it; only the head and
+count in the weekly digest email (kept outside the server: `verify-audit --expect-head
+--expect-count`) show that. It can also stop the program, delete data, or stop mail.
+
+**The operator with the master keys (whoever runs the server).** This is inherent: with the
+master keys and the database, the operator can do everything the program can, so everything
+any officer can do, and more: read every name, address and gift; make sessions; compute any
+MAC; send or withhold any email; move the church's money to another account and erase the
+traces from the database. No software stops that; only their conduct, the law, choosing
+someone you trust, or running your own copy. **What the church would still see:** the
+emails already delivered (the contact address and the officers keep them); Stripe's own
+emails to the church about its account and its payouts; the bank deposits stopping or
+changing; givers' card statements naming the merchant. Until real email is sent, every email
+of this build lands in a file on the server, so "the church is told" means the operator
+passes it on: a church that cannot accept that should run its own copy.
+
+The operator's own commands are bounded too: `invite-officer` works only for a church with
+no officer account at all (none active and none invited), and for a church that had officers
+the new one starts after 72 hours with the contact address emailed a link that cancels it;
+`create-church` needs a contact address that is not the operator's own; every command that
+touches a church, including `backup`, `restore-check`, `run-job` and a resumed key rotation,
+writes `operator.access` to that church's record, which its officers can read. A person who
+changes the program, or works in the database directly, leaves no such entry.
+
+The backup login (`giving_backup`) reads every row and writes nothing; it cannot take the
+program's locks, is read only by default and may hold two connections. A backup file holds
+sealed values still sealed, opened only with the master keys.
 
 **What the operator could hand over if legally required (S16).** It follows from the list
 above: everything the database and the master keys hold. The exact list must be written here

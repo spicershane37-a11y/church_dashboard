@@ -52,9 +52,12 @@ export GIVING_BACKUP_DATABASE_URL='postgresql://giving_backup:<backup password>@
 export GIVING_MASTER_KEYS='1:<the key you made: configure.md, "Making a master key">'
 export GIVING_PUBLIC_BASE_URL='https://giving.example.test'
 export GIVING_MAIL_FILE=/var/lib/giving/mail.txt
+export GIVING_OPERATOR_EMAIL='operator@example.test'   # your own address: configure.md
 ```
 
-`setup-database` needs every one of them except the mail file; it reports a missing one by name.
+`setup-database` needs every one of them except the mail file and your own address; it reports
+a missing one by name. `create-church` needs `GIVING_OPERATOR_EMAIL`: it refuses to make a
+church whose contact address is yours.
 
 ## 3. Make the database (once)
 
@@ -96,12 +99,18 @@ the jobs have run once, because every job is overdue: that is expected now.
 ## 4. The first church
 
 ```sh
-.venv/bin/python -m giving create-church test-church --name 'Test Church' --time-zone America/New_York
+.venv/bin/python -m giving create-church test-church --name 'Test Church' --time-zone America/New_York --contact-email 'board@example.test'
 .venv/bin/python -m giving invite-officer test-church --name 'First Officer' --email 'officer@example.test'
 ```
 
-The first command prints the church's id; the church is `pending`. The second invites its first
-officer (their name and address are sealed at once; the command prints only an id).
+The first command prints the church's id; the church is `pending`. Its **contact address** is
+required: every change of where the church's gifts go, of its officers or of this address is
+always emailed there, with a link that stops it. Use an address of the church that someone
+other than its officers reads (a board member), never yours. The second command invites the
+church's first officer (their name and address are sealed at once; the command prints an id,
+when the role takes effect, the officer's sign-in address, and who was emailed: for a new
+church's first officer, nobody). It works only while the church has no officer account at all;
+after that, officers invite officers.
 
 **Words for the shell history.** The officer's name and address passed on the command line stay
 in your shell's history. Clear that line afterwards (`history -d`) or start the command with a
@@ -124,7 +133,10 @@ for example `https://giving.example.test/c/test-church/church/sign-in`. (The add
    says which key to make: a restricted **test** key in this version);
 6. invites a **second officer** on the People screen (`runbooks/officer-changing.md`): a
    church must never be left with one, and every privacy change needs a second officer;
-7. opens the church for giving on the settings screen, and checks the "Off switches" screen.
+7. opens the church for giving on the settings screen ("Open the church for giving");
+8. turns **Giving** on: on the **Off switches** screen, choose *On* under "Giving" and press
+   "Save the switches". A new church's giving is off until then, and its give page says
+   "Online giving is not available right now".
 
 ## 5. Start the web process and the jobs
 

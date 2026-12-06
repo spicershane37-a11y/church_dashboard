@@ -16,6 +16,7 @@ cannot quietly leave a default in place. Nothing secret is ever printed.
 | `GIVING_OWNER_DATABASE_URL` | for `setup-database` and `migrate` | the `giving_owner` login; only migrations use it. Leave it out of the running program's environment |
 | `GIVING_ADMIN_DATABASE_URL` | for `setup-database`, `restore`, `restore-check` | a superuser login; unset it afterwards |
 | `GIVING_BACKUP_DATABASE_URL` | for `setup-database` (to make the login) and `backup` | the read-only `giving_backup` login (`backup-restore.md`). Only in the backup timer's environment |
+| `GIVING_OPERATOR_EMAIL` | for `create-church` | your own email address, the operator's. A church's contact address may not be it: the contact address is the one place outside the officers that is always told of a change of where the gifts go, so it must not be yours |
 | `GIVING_PG_BIN` | no | the folder holding `pg_dump` and `pg_restore`, when they are not on the `PATH` |
 | `GIVING_POOL_MIN_SIZE`, `GIVING_POOL_MAX_SIZE` | no | database connections (default 1 and 10). The program uses at least two per job runner and two per web request handled at once |
 | `GIVING_MASTER_KEYS` | yes | the key vault's master keys: `1:<base64 of 32 random bytes>`, or several, `2:...,1:...`; the highest number wraps new keys. See `keys.md` |

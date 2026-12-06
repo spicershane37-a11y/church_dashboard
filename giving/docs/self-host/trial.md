@@ -41,6 +41,7 @@ Follow `install.md` section 1 (the code) first. Then, from the `giving/` folder:
    export GIVING_MASTER_KEYS='1:<the key you made>'
    export GIVING_PUBLIC_BASE_URL='https://localhost:8443'
    export GIVING_MAIL_FILE=/var/lib/giving/practice-mail.txt
+   export GIVING_OPERATOR_EMAIL='operator@example.test'
    ```
 
    The two logins' roles are shared by every database on the server: use the same passwords as
@@ -55,9 +56,12 @@ Follow `install.md` section 1 (the code) first. Then, from the `giving/` folder:
 3. **A church and its first officer.**
 
    ```sh
-   .venv/bin/python -m giving create-church practice-church --name 'Practice Church' --time-zone America/New_York
+   .venv/bin/python -m giving create-church practice-church --name 'Practice Church' --time-zone America/New_York --contact-email 'board@example.test'
    .venv/bin/python -m giving invite-officer practice-church --name 'Practice Officer' --email 'officer@example.test'
    ```
+
+   The church's contact address must not be yours (`GIVING_OPERATOR_EMAIL`): every change of
+   where its gifts go, or of its officers, is emailed there with a link that stops it.
 
 4. **Start the web process** (it also runs the jobs and the pretend processor in practice
    mode) behind an HTTPS proxy on `https://localhost:8443` (`run.md`):
@@ -67,17 +71,20 @@ Follow `install.md` section 1 (the code) first. Then, from the `giving/` folder:
    ```
 
 5. **Sign in as the officer** at `https://localhost:8443/c/practice-church/church/sign-in`. The
-   sign-in link arrives in `GIVING_MAIL_FILE` within a minute (practice mode sends no real
-   email). Set up an authenticator app with the key the page shows.
+   sign-in link arrives in `GIVING_MAIL_FILE` within about five minutes (the jobs send mail
+   every five minutes; practice mode sends no real email). Set up an authenticator app with
+   the key the page shows.
 6. **Set up the church** on the settings screen: fill in the profile, add a fund, then connect
    the pretend processor in three steps: press "Add the key" (the pretend key is filled in),
    press "Save the secret" (filled in), then "Check the key and use this account". Invite a
-   second officer (`officer-changing.md`), then open the church for giving.
+   second officer (`officer-changing.md`), then open the church for giving ("Open the church
+   for giving"). Then turn **Giving** on: on the **Off switches** screen, choose *On* under
+   "Giving" and press "Save the switches". A new church's giving is off until then.
 7. **Give.** Open `https://localhost:8443/c/practice-church/give`, choose an amount, review,
    and press the button. The pretend payment page opens: press "Pay with a pretend card" (or
    bank account). You come back to the thank-you page; the receipt arrives in the mail file.
-8. **Watch the money.** Within a day of pretend time the job runner pays the pretend balance
-   out; a bank gift settles after its days, as with a real processor. The Deposits screen shows
+8. **Watch the money.** Practice mode runs on the real clock: about a day later the job runner
+   pays the pretend balance out; a bank gift settles after its days, as with a real processor. The Deposits screen shows
    the pretend payout; do the Monthly Check runbook on it.
 9. **Practise the runbooks**: turn giving off and on, pause repeating gifts, send a statement
    again, sign off a month, an officer changing, something looking wrong.

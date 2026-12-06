@@ -34,6 +34,12 @@ login, `giving_backup`, which `setup-database` makes when `GIVING_BACKUP_DATABAS
 
 - it may read every row of every table (`SELECT` and `BYPASSRLS`) and nothing else: it cannot
   write, owns nothing, cannot make roles or databases;
+- it cannot take the program's locks (the advisory-lock functions are granted only to the
+  program's and the owner's logins), cannot lock a row, and can lock a table only in the mode
+  that blocks no read or write; it is read only by default, gives up waiting for a lock after
+  5 seconds, is cut off after 10 minutes idle inside a transaction, and may hold 2
+  connections. `setup-database` sets all of this, and run again it sets it on a database made
+  before these rules;
 - the program refuses to run as it (a login that bypasses row security is refused at start);
 - only the `backup` command uses it.
 
@@ -110,7 +116,10 @@ is not a backup.
    ```
 
    It refuses a database name that exists, checks every table's row count, and removes the new
-   database if anything fails. Roles it had to make have no login.
+   database if anything fails. It restores under the name `<name>_restoring` and gives the
+   database its name only when it is complete and checked, so the name never holds a half-made
+   copy; if the restore is killed part-way, run the same command again: it removes the
+   half-made `_restoring` database first. Roles it had to make have no login.
 3. Give the roles their passwords on that server. If the server is new, run `setup-database`
    there with the three URLs naming the new database (it sets the passwords and migrates). If
    the roles already exist on that server with the right passwords, there is nothing to do.

@@ -26,3 +26,18 @@ tested promise; read the release notes for anything that says otherwise.
 
 If step 4 fails, nothing was changed (each migration runs in one transaction): keep running the
 old release and report the message. Never edit a migration file to make it apply.
+
+## Upgrading to migration 0012 (the confirming review's fixes)
+
+Migration 0012 is **not** safe while the previous release runs: stop the web process and the
+timer before step 4, and start them only on the new code. Then:
+
+- run `setup-database` once more, with the URLs in use now and the superuser login (it sets
+  each login's password to the one in its URL, so use the ones in use): it takes the
+  program's locks away from every other login and limits the backup login
+  (`backup-restore.md`);
+- every sign-in link and session made before the upgrade stops working (they are now stored
+  under a key the key vault holds): everyone signs in again;
+- set `GIVING_OPERATOR_EMAIL` (`configure.md`) before the next `create-church`;
+- accounts already in use keep taking gifts (the migration lists them); every later change of
+  account goes through the new rules (`runbooks/change-the-account.md`).

@@ -267,6 +267,42 @@ Nothing has been released yet.
   one place, and two order-dependent tests made exact.
 - Migration 0011 (`gift_claims`; `gifts.payer_key`; `users.giver_email_bidx`).
 
+### Security (fixes after the confirming review, DRAFT)
+
+- Nobody can be the "second officer" on a change if they and the officer who asked for it
+  are linked in the last 90 days: either brought the other in, gave the other a role or
+  reset the other's authenticator, directly or through anyone else.
+- Every change of the account that receives a church's gifts waits at least 72 hours after
+  its emails have really been handed to the mail sender (7 days with no second officer, 14
+  days after an officer was removed, never while the contact address is changing or within
+  30 days of a change of it). The waits run on the database's clock, not the program's.
+- Every email announcing such a change, a change of the contact address, or the removal of
+  an officer carries a "Stop this change" link that works once, without signing in. The
+  contact address never changes at once: 7 days, the old address told.
+- Removing, disabling or lowering an officer waits 24 hours after every officer (that one
+  too) and the contact address are emailed; an officer leaving is at once and announced.
+  Officers removed in the last 30 days still hear of every change of account or contact.
+- Sessions and sign-in links are stored under a key the key vault holds; an account is
+  charged only if the program, not the database, made it active; deliveries are recorded
+  with a keyed MAC. The program's database password alone can no longer move the money.
+- The record of who did what is anchored under a keyed MAC: a cut tail or a missing MAC is
+  reported; the weekly digest (now also to the contact address) mails the head and the
+  sealed count, and `verify-audit --expect-head --expect-count` compares with it.
+- "This was not me" stops only that gift and blocks only the card it used; receipts in
+  someone's name are limited to 10 a day per address; statements say how many gifts wait
+  for confirmation.
+- `invite-officer` only for a church with no officer account at all; `create-church` needs
+  a contact address that is not the operator's (`GIVING_OPERATOR_EMAIL`); the commands say
+  who was told; backup, restore-check, run-job and a resumed key rotation are recorded in
+  every church they touch.
+- The backup login can no longer take the program's locks, and is read only by default.
+- Every church user's own gifts count as nobody toward the small-group rule.
+- Repeating givers are asked to set up again only 7 days after an account change.
+- A restore is renamed only when complete; a new master key version must be confirmed by
+  hand (`confirm-master-key`).
+- Guides: practice mode and the install guide now turn giving on; the practice walk-through
+  is run by a test from the guide itself.
+
 ### Being phased out
 
 Nothing yet.
