@@ -793,6 +793,12 @@ class DepositView:
     corrections_cents: SignedCents | None
     unexplained_cents: SignedCents | None
     total_only: bool = False
+    to_explain: bool = False
+    """The payout does not match the books (``reconcile_status`` ``mismatch``): something
+    on it is not explained yet. Only this flag is shown, never an amount, unless the split
+    is shown (whose ``unexplained_cents`` is then never a giver's money: a split is shown
+    only when every charge and correction on the payout is a recorded gift or correction,
+    follow-ups note). The steward sees the lines."""
 
 
 class DepositsApi(Protocol):

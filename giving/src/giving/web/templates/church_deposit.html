@@ -1,6 +1,9 @@
 {% extends "base.html" %}
 {% block content %}
 <p>Deposit arriving {{ view.arrival_date | day }}: {{ view.amount_cents | money }}.</p>
+{% if view.to_explain %}
+<p>Something in this deposit is not explained yet. Its amount is not shown here: only the giving steward sees the deposit line by line.</p>
+{% endif %}
 {% if view.total_only %}
 <p>Here only its total is shown, as the bank shows it. A deposit is shown by fund once the totals of its gifts are published, and only if that cannot tell what fewer than {{ threshold }} givers gave, alone or with the other deposits.</p>
 {% else %}

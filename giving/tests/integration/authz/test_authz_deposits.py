@@ -324,3 +324,25 @@ def test_a_deposit_from_the_real_reconciler(real_stack: RealStack) -> None:
         )
     assert view.funds == ()
     assert view.total_only  # no gift at all: fewer givers than the threshold
+
+
+def test_a_deposit_that_does_not_match_says_so_without_an_amount(
+    app_pool: Pool, clock: FakeClock
+) -> None:
+    """End-to-end tester, leak 2: what the books cannot explain may be one giver's second
+    payment. A total-only deposit shows only that something is to explain; a shown split's
+    "unexplained" holds no giver's money (a split is shown only when every money line is a
+    recorded gift or correction)."""
+    tid, pid, reconcile = payout(app_pool, clock)
+    with tenant_tx(app_pool, tid) as conn:
+        conn.execute("update payouts set reconcile_status = 'mismatch' where id = %s", (pid,))
+        hidden = deposits(app_pool, reconcile).view_deposit(
+            conn, church_user(tid, Role.OFFICER), str(pid), policy=POLICY, at=clock.now()
+        )
+    assert (hidden.total_only, hidden.to_explain, hidden.unexplained_cents) == (True, True, None)
+    decided(app_pool, tid, pid, Split.SHOWN_CORRECTIONS_APART, clock)
+    with tenant_tx(app_pool, tid) as conn:
+        shown = deposits(app_pool, reconcile).view_deposit(
+            conn, church_user(tid, Role.OFFICER), str(pid), policy=POLICY, at=clock.now()
+        )
+    assert (shown.total_only, shown.to_explain) == (False, True)

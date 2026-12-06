@@ -61,7 +61,7 @@ from __future__ import annotations
 import uuid
 from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime
 from enum import StrEnum
 from typing import TYPE_CHECKING, Final
@@ -250,9 +250,9 @@ def split_for(payout: Payout, k: int) -> Split:
 
     if (
         corrections
-        and len(_givers(corrections)) >= k
-        # Apart, a fund's gross row less its net total is its corrections: no small group
-        # either, cell by cell.
+        # Apart: the corrections from k givers in each cell (so from k givers in all; no
+        # separate count, removal proof D5), and fund by fund, since a fund's gross row less
+        # its net total is its corrections.
         and _parts_ok([*by_fund(gifts), corrections, *by_fund(corrections)], k)
     ):
         return Split.SHOWN_CORRECTIONS_APART
@@ -358,7 +358,7 @@ _DECIDE = (
     " values (%s, %s, %s, %s, %s)"
 )
 _SPLIT_OF = "select split, threshold from deposit_splits where payout_id = %s"
-_PAYOUT = "select arrival_date, amount_cents from payouts where id = %s"
+_PAYOUT = "select arrival_date, amount_cents, reconcile_status from payouts where id = %s"
 
 
 def read_entries(conn: Conn, zone: str) -> tuple[list[Entry], dict[str, str]]:
@@ -505,13 +505,15 @@ class Deposits:
                 corrections_cents=None,
                 unexplained_cents=None,
                 total_only=True,
+                to_explain=row[2] == "mismatch",
             )
         lines = [
             line
             for line in self._reconcile.deposit_lines(conn, payout)
             if line.category is not _C.PAYOUT
         ]
-        return split_view(str(payout), row[0], row[1], lines, Split(decided[0]), k=int(decided[1]))
+        view = split_view(str(payout), row[0], row[1], lines, Split(decided[0]), k=int(decided[1]))
+        return replace(view, to_explain=row[2] == "mismatch")
 
     def deposit_lines(
         self,

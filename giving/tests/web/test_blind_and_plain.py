@@ -79,7 +79,10 @@ def test_a_payment_that_is_no_gift_is_not_shown_to_officers(site: Site) -> None:
     site.fake().complete_checkout(found.group(1), method_kind=MethodKind.CARD, pay_twice=True)
     ((gift_id,),) = site.rows("select id::text from gifts")
     site.client.get(f"{site.base}/give/return/{gift_id}")  # the giver comes back: recorded
-    site.payout()
+    for n in (2, 3, 4):  # enough other givers that the deposit would be big enough
+        site.paid_gift(n, amount=AMOUNTS[n - 2])
+    payout = site.payout()
+    site.publish_totals()
     # The gift's own charge line is the gift's; the second payment's is no gift's (join
     # note item 9: without the return page, the gift was never recorded, so no line was).
     lines = site.rows(
@@ -87,13 +90,23 @@ def test_a_payment_that_is_no_gift_is_not_shown_to_officers(site: Site) -> None:
         " join payouts p on p.id = l.payout_id left join gifts g on g.id = l.gift_id"
         " where l.category = 'charge' and p.reconcile_status = 'mismatch' order by 1 nulls last"
     )
-    assert lines == [(gift_id, True), (None, None)]
+    assert (gift_id, True) in lines
+    assert lines[-1] == (None, None)  # exactly one line no gift explains
+    assert [line for line in lines if line[0] is None] == [(None, None)]
     site.sign_in_officer()
     site.step_up()
     page = site.client.get(f"{site.base}/church/explain")
     assert page.status_code == 200
     assert "64.37" not in page.text
     assert "A charge line" not in page.text
+    # The end-to-end tester's leak: the deposit showed the second payment as "not yet
+    # explained". It is never decided (money no gift explains): total only, and a flag.
+    page = site.client.get(f"{site.base}/church/deposits/{payout}")
+    assert page.status_code == 200
+    assert "only its total is shown" in page.text
+    assert "not explained yet" in page.text
+    assert "64.37" not in page.text
+    assert "Not yet explained" not in page.text
 
 
 def template_texts() -> dict[str, str]:

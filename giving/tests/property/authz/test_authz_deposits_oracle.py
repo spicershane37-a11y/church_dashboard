@@ -66,7 +66,7 @@ from giving.core.money import SignedCents
 
 EXAMPLES = 1500
 YEAR = 2026
-GIVERS = [GiverId(uuid.UUID(int=0x200 + n)) for n in range(8)]
+GIVERS = [GiverId(uuid.UUID(int=0x200 + n)) for n in range(12)]
 FUNDS = [FundId(uuid.UUID(int=0x100 + n)) for n in range(3)]
 PAYOUTS = [PayoutId(uuid.UUID(int=0x300 + n)) for n in range(6)]
 
@@ -74,7 +74,9 @@ PAYOUTS = [PayoutId(uuid.UUID(int=0x300 + n)) for n in range(6)]
 @dataclass(frozen=True)
 class Gift:
     """One gift or refund: who, which fund, which month, recorded before which run, its
-    amount (a refund is negative), and the payout it went out in (``None``: not yet)."""
+    amount (a refund is negative), and the payout it went out in (``None``: not yet). A
+    ``duplicate`` is one giver's money on a payout that the ledger holds as no gift: a charge
+    line with no fund (what the books cannot explain)."""
 
     giver: int
     fund: int
@@ -83,6 +85,7 @@ class Gift:
     cents: int
     payout: int | None
     refund: bool = False
+    duplicate: bool = False  # a second payment for a gift (two tabs): no gift's, in no total
 
 
 @dataclass(frozen=True)
@@ -137,7 +140,7 @@ def lines_of(world: World, payout: int) -> list[DepositLine]:
             gross_cents=SignedCents(g.cents),
             fee_cents=SignedCents(0),
             net_cents=SignedCents(g.cents),
-            fund_id=FUNDS[g.fund],
+            fund_id=None if g.duplicate else FUNDS[g.fund],
             giver_id=GIVERS[g.giver],
             acknowledged=False,
         )
@@ -158,7 +161,7 @@ def run_jobs(world: World, planner: Planner = plan_splits) -> Seen:
     since, seq = -1, 0
     window_of: dict[int, int] = {}  # entry index: snapshot seq that first covered it
     for run in range(world.runs):
-        recorded = [(i, g) for i, g in enumerate(world.gifts) if g.run <= run]
+        recorded = [(i, g) for i, g in enumerate(world.gifts) if g.run <= run and not g.duplicate]
         planned = plan_snapshot(
             previous=previous,
             cumulative=breakdown(g for _, g in recorded),
@@ -193,7 +196,8 @@ def run_jobs(world: World, planner: Planner = plan_splits) -> Seen:
             Payout(
                 PAYOUTS[p],
                 tuple(by_key[str(i)] for i, g in recorded if g.payout == p),
-                ready=True,
+                # P08's lines: a payout holding money the ledger has as no gift is not ready.
+                ready=not any(g.duplicate and g.payout == p for g in world.gifts),
             )
             for p, arrival in enumerate(world.arrivals)
             if arrival <= run
@@ -224,7 +228,9 @@ def figures_of(
     covers, from the view's shape only; each amount is checked against that sum."""
     members = [i for i, g in enumerate(world.gifts) if g.payout == p]
     apart = view.corrections_cents is not None
-    in_rows = [i for i in members if not (apart and world.gifts[i].refund)]
+    in_rows = [
+        i for i in members if not (apart and world.gifts[i].refund) and not world.gifts[i].duplicate
+    ]
     alone = {FUNDS.index(r.fund_id) for r in view.funds if r.fund_id is not None}
     figures: list[tuple[frozenset[int], frozenset[int] | None, int]] = []
     for row in view.funds:
@@ -236,10 +242,19 @@ def figures_of(
         covered = [i for i in in_rows if world.gifts[i].fund in funds]
         assert row.gross_cents == sum(world.gifts[i].cents for i in covered)
         figures.append((frozenset(in_rows), funds, row.gross_cents))
+    # A fund with no row says the deposit holds nothing of it: a figure too (zero).
+    others = frozenset(range(world.funds)) - alone
+    named = others if any(row.fund_id is None for row in view.funds) else frozenset()
+    for fund in sorted(others - named):
+        assert not any(world.gifts[i].fund == fund for i in in_rows)
+        figures.append((frozenset(in_rows), frozenset({fund}), 0))
     if apart:
         refunds = frozenset(i for i in members if world.gifts[i].refund)
         assert view.corrections_cents == sum(world.gifts[i].cents for i in refunds)
         figures.append((refunds, None, view.corrections_cents or 0))
+    unexplained = frozenset(i for i in members if world.gifts[i].duplicate)
+    assert view.unexplained_cents == sum(world.gifts[i].cents for i in unexplained)
+    figures.append((unexplained, None, view.unexplained_cents or 0))
     return figures
 
 
@@ -453,6 +468,21 @@ PER_FUND = World(
 )  # fmt: skip
 
 
+# The end-to-end tester's case, exact: givers 1-3 on day 1 and 5-7 on day 3 each in a
+# deposit shown by fund, giver 4 alone on day 2 total only, then one snapshot; fund 0's total
+# less the two rows was giver 4's gift (and so its fund: the church has two funds).
+TESTER = World(
+    (G(0), G(1), G(2), G(3, payout=1), G(4, payout=2), G(5, payout=2), G(6, payout=2),
+     G(7, fund=1, payout=3), G(8, fund=1, payout=3), G(9, fund=1, payout=3)),
+    arrivals=(0, 0, 0, 0), runs=1, funds=2,
+)  # fmt: skip
+# Paid twice in two tabs: the second payment is no gift's, and the deposit's "not yet
+# explained" figure would be exactly that one giver's amount.
+DUPLICATE = World(
+    (G(0), G(1), G(2), Gift(0, 0, 1, 0, 1_000, 0, duplicate=True)),
+    arrivals=(0,), runs=1, funds=1,
+)  # fmt: skip
+
 # Found by the soak: one deposit shown as a single "other funds" row (its fund 1 part from
 # two givers), the other deposit's fund 1 row shown: fund 1's total less that row is the
 # first deposit's fund 1 part. Hence rule 1 checks each fund on its own.
@@ -492,6 +522,8 @@ def worlds(draw: st.DrawFn) -> World:
                 payout=draw(st.sampled_from(options)),
             )
             gifts.append(gift)
+            if gift.payout is not None and draw(st.integers(0, 7)) == 0:
+                gifts.append(replace(gift, duplicate=True))  # paid twice, in two tabs
             if draw(st.integers(0, 3)) == 0:
                 later = draw(st.integers(run, runs - 1))
                 payouts = [p for p, a in enumerate(arrivals) if a >= later]
@@ -552,6 +584,8 @@ def busy_worlds(draw: st.DrawFn) -> World:
 @example(STRADDLE)
 @example(PER_FUND)
 @example(MERGED)
+@example(TESTER)
+@example(DUPLICATE)
 def test_nothing_an_officer_sees_isolates_a_small_group_through_the_deposits(
     world: World,
 ) -> None:
@@ -667,3 +701,30 @@ def test_the_rank_test_agrees_with_enumerating_every_sum_and_difference() -> Non
             if who and len(who) < world.k and rank([*known_, total]) > rank(known_):
                 found.add(frozenset(who))  # not already given by the totals and banks
         assert found
+
+
+def test_the_end_to_end_testers_fund_inference_is_closed() -> None:
+    """Exact under the join's design (fund-blind: giver 4's money in fund 0), closed under
+    ours: another deposit is hidden with the day-2 one, so each fund's total less the shown
+    rows is two deposits' money together (inequalities aside: follow-ups note)."""
+    assert any(p.startswith("blind") for p in checks(TESTER, show_everything_big))
+    assert checks(TESTER) == []
+    decided = run_jobs(TESTER).decided
+    assert decided[1] is Split.HIDDEN  # giver 4 alone
+    # The last of the big deposits is hidden with it (smallest first, then by id): the
+    # hidden group is four givers in two funds.
+    assert (decided[0], decided[2], decided[3]) == (Split.SHOWN, Split.SHOWN, Split.HIDDEN)
+
+
+def test_money_no_gift_explains_keeps_a_deposit_total_only() -> None:
+    """The end-to-end tester's second leak: a second payment for one gift. Under the join's
+    design the deposit was shown and its "not yet explained" figure was that one payment
+    (it alone isolates the giver); under ours the deposit is never ready, so total only."""
+    seen = run_jobs(DUPLICATE, show_everything_big)
+    unexplained = [f for f in seen.rows if f[0] == frozenset({3})]
+    assert unexplained == [(frozenset({3}), None, 1_000)]
+    found = leak(DUPLICATE, known(DUPLICATE), unexplained, [])
+    assert found is not None
+    assert 0 in found  # the giver who paid twice (with any other: groups of k-1)
+    assert run_jobs(DUPLICATE).decided == {}
+    assert checks(DUPLICATE) == []
