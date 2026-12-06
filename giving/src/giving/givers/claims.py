@@ -99,15 +99,14 @@ def record(
     if (gift_id is None) == (schedule_id is None):
         raise InvalidInput("a claim is about one gift or one repeating gift")
     status = ClaimStatus.CONFIRMED if confirmed else ClaimStatus.UNCONFIRMED
-    row = conn.execute(
+    rows = conn.execute(
         _INSERT,
         (
             tenant_id, giver_id, gift_id, schedule_id, status.value, at,
             at if confirmed else None, ClaimAnswer.SESSION.value if confirmed else None,
         ),
-    ).fetchone()  # fmt: skip
-    assert row is not None  # noqa: S101 - insert ... returning always returns the row
-    return _claim(row)
+    ).fetchall()  # fmt: skip
+    return _claim(rows[0])  # insert ... returning: exactly one row
 
 
 def parse_claim_id(text: str) -> UUID:
