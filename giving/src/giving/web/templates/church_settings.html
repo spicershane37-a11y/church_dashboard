@@ -67,7 +67,7 @@
 {% for account in accounts %}
 <p>Account {{ account.id }}: {{ account.processor }}, {{ account.mode }} mode, {{ account.status }}.</p>
 {% if account.status == "pending" %}
-{% if not account.has_secret %}
+{% if not account.has_webhook_secret %}
 <form method="post" action="{{ base }}/church/processor/{{ account.id }}/secret">
 <input type="hidden" name="csrf" value="{{ csrf }}">
 <label for="secret-{{ account.id }}">The signing secret the processor showed</label>

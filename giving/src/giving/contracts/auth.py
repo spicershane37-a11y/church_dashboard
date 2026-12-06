@@ -29,7 +29,7 @@ from typing import TYPE_CHECKING, Final, Protocol
 from giving.contracts.states import SubjectKind
 
 if TYPE_CHECKING:
-    from giving.contracts.authz import Principal
+    from giving.contracts.authz import Decision, Principal
     from giving.contracts.vault import KeyVault, Reindexer, Resealer
     from giving.core.ids import SessionId, TenantId, UserId
     from giving.db.pool import Conn
@@ -152,6 +152,13 @@ class AuthApi(Protocol):
         disabled user makes a **fresh** account (new id, no roles); the disabled one stays
         disabled for good (lead decision at the integration; migration 0003). The caller
         decided ``MANAGE_USERS`` and audits."""
+        ...
+
+    def user_names(self, conn: Conn, *, decision: Decision, vault: KeyVault) -> dict[UserId, str]:
+        """Every church user's name, opened (the people screen; join note item 7). Refuses
+        (``PermissionDenied``) unless ``decision`` allows ``MANAGE_USERS`` on this church's
+        users (``require_decision_for``); the caller wrote the audit entry for that decision
+        (``Guard.require``). Names only: never an email or anything still sealed."""
         ...
 
     def disable_user(self, conn: Conn, user_id: UserId, *, at: datetime) -> None:

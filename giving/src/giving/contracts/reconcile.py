@@ -47,6 +47,54 @@ class DepositLine:
     acknowledged: bool
 
 
+@dataclass(frozen=True, slots=True)
+class PayoutListing:
+    """One deposit in the officers' list (join note item 7): the bank deposit's own date,
+    amount and states; never anyone's gift."""
+
+    id: PayoutId
+    arrival_date: date
+    amount_cents: SignedCents
+    processor_status: str
+    reconcile_status: str
+
+
+@dataclass(frozen=True, slots=True)
+class LineToExplain:
+    """A processor line of a payout still waiting to be explained that is **no giver's**
+    (``NOT_A_GIFT``: reserves, the processor's adjustments, re-sent payouts, lump fees). A
+    charge, refund, dispute or return line is one giver's money and is never listed
+    (decision 13): only the steward sees those, through ``DepositsApi.deposit_lines``."""
+
+    id: PayoutLineId
+    payout_id: PayoutId
+    category: PayoutLineCategory
+    net_cents: SignedCents
+
+
+@dataclass(frozen=True, slots=True)
+class ChangeToExplain:
+    """A payout whose status changed after its month was signed, not yet acknowledged
+    (decision 8)."""
+
+    id: UUID
+    payout_id: PayoutId
+    from_status: str
+    to_status: str
+
+
+NOT_A_GIFT: Final = frozenset(
+    {
+        PayoutLineCategory.ADJUSTMENT,
+        PayoutLineCategory.RESERVE,
+        PayoutLineCategory.PAYOUT_REVERSAL,
+        PayoutLineCategory.FEE,
+        PayoutLineCategory.OTHER,
+    }
+)
+"""Line categories that are the processor's own, never one giver's gift or correction."""
+
+
 class ReconcileApi(Protocol):
     """P08. Errors: ``Conflict`` (a month that cannot be signed), ``InvalidInput``."""
 
@@ -131,6 +179,19 @@ class ReconcileApi(Protocol):
         """One payout's lines with the fund and giver each belongs to, for ``authz``'s
         ``DepositsApi`` only (which sums them by fund and never shows them to anyone but the
         steward)."""
+        ...
+
+    def list_payouts(self, conn: Conn, *, limit: int = 100) -> list[PayoutListing]:
+        """The church's deposits, newest first (the deposits screen; ``VIEW_DEPOSITS``)."""
+        ...
+
+    def lines_to_explain(self, conn: Conn) -> list[LineToExplain]:
+        """``LineToExplain`` rows of mismatched payouts not yet acknowledged, oldest first
+        (the explain screen; ``ACKNOWLEDGE_DEPOSIT_LINE``)."""
+        ...
+
+    def changes_to_explain(self, conn: Conn) -> list[ChangeToExplain]:
+        """Payout status changes not yet acknowledged, oldest first."""
         ...
 
     def sign_off_month(self, conn: Conn, month: date, *, by: UserId, at: datetime) -> int:

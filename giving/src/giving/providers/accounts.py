@@ -38,6 +38,7 @@ from typing import Final
 
 from giving.contracts.email import AlertCode, EnqueueEmail, Recipient, RecipientKind, TemplateKind
 from giving.contracts.provider import (
+    AccountStatus,
     BoundProvider,
     Capabilities,
     PaymentProvider,
@@ -237,6 +238,16 @@ class ProviderAccounts:
             self._store(conn, tenant_id, account_id, capabilities, account_ref, at)
             _stop_and_alert(conn, tenancy, enqueue_email, self._vault, tenant_id, account_id, at)
         return capabilities
+
+    def account_statuses(self, conn: Conn) -> list[AccountStatus]:
+        rows = conn.execute(
+            "select id, processor, mode, status, webhook_secret_sealed is not null"
+            " from provider_accounts where tenant_id = app_tenant_id() order by created_at, id"
+        ).fetchall()
+        return [
+            AccountStatus(ProviderAccountId(r[0]), str(r[1]), str(r[2]), str(r[3]), bool(r[4]))
+            for r in rows
+        ]
 
     def disable_account(self, conn: Conn, account_id: ProviderAccountId, *, at: datetime) -> None:
         """Disabling twice is not an error. If the church is active and this was its active

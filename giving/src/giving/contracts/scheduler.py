@@ -244,6 +244,22 @@ class DueDates(Protocol):
         ...
 
 
+@dataclass(frozen=True, slots=True)
+class GiverSchedule:
+    """One of a giver's repeating gifts as Manage My Giving lists it (join note item 7): ids,
+    cents, codes and dates only, nothing sealed."""
+
+    id: ScheduleId
+    fund_id: FundId
+    amount_cents: Cents
+    fee_cover_cents: Cents
+    cadence: str
+    next_due_date: date | None
+    status: str
+    payment_method_id: PaymentMethodId | None
+    method_kind: str | None
+
+
 class SchedulerApi(Protocol):
     """P06 (``giving.scheduler``). The only writer of ``schedules`` and ``scheduler_runs``.
 
@@ -326,6 +342,11 @@ class SchedulerApi(Protocol):
         blocks every schedule using it, revokes their authorizations and queues
         ``payment_method_blocked``. Its own side effects run in a savepoint: a refusal there
         never undoes the gift's move (R4, review webhooks F1)."""
+        ...
+
+    def schedules_for_giver(self, conn: Conn, giver_id: GiverId) -> list[GiverSchedule]:
+        """The giver's repeating gifts that were set up (not ``pending_setup``), newest first.
+        The caller has had ``decide`` allow ``VIEW_OWN_GIVING`` for this giver."""
         ...
 
     def pause_schedule(self, conn: Conn, schedule_id: ScheduleId, *, at: datetime) -> None: ...

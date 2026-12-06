@@ -53,7 +53,15 @@ from giving.contracts.auth import (
     USER_SESSION_LIFETIME,
     NewSession,
 )
-from giving.contracts.authz import Principal, PrincipalKind, Role
+from giving.contracts.authz import (
+    Action,
+    Decision,
+    Principal,
+    PrincipalKind,
+    ResourceKind,
+    Role,
+    require_decision_for,
+)
 from giving.contracts.email import AlertCode, Recipient, RecipientKind, TemplateKind
 from giving.contracts.ledger import GiverStatus
 from giving.contracts.ratelimit import LimitPurpose, address_key
@@ -94,6 +102,8 @@ QUEUE_BATCH: Final = 200
 _EMAIL_SHAPE: Final = re.compile(r"^[^@\s]+@[^@\s]+$")
 _CONTROL: Final = re.compile(r"[\x00-\x1f\x7f]")
 _PURGE_GRACE: Final = timedelta(days=1)
+_PEOPLE_ACTIONS: Final = frozenset({Action.MANAGE_USERS})
+_USER_IDENTITIES: Final = "select id, identity_sealed from users order by created_at, id"
 _PURPOSE_OF: Final = {
     SubjectKind.GIVER: LoginPurpose.GIVER_SIGN_IN,
     SubjectKind.USER: LoginPurpose.USER_SIGN_IN,
@@ -712,6 +722,25 @@ class AuthService:
         if user_id is None:
             raise Conflict("the church already has a user with this email")
         return user_id
+
+    def user_names(self, conn: Conn, *, decision: Decision, vault: KeyVault) -> dict[UserId, str]:
+        tenant_id = _church(conn)
+        require_decision_for(
+            decision, tenant_id=tenant_id, actions=_PEOPLE_ACTIONS, kind=ResourceKind.USER
+        )
+        names: dict[UserId, str] = {}
+        for user_id, sealed in conn.execute(_USER_IDENTITIES).fetchall():
+            identity = json.loads(
+                self._open(
+                    Sealed.decode(bytes(sealed)),
+                    tenant_id=tenant_id,
+                    purpose=SealPurpose.USER_IDENTITY,
+                    vault=vault,
+                    conn=conn,
+                )
+            )
+            names[UserId(user_id)] = str(identity["name"])
+        return names
 
     def disable_user(self, conn: Conn, user_id: UserId, *, at: datetime) -> None:
         tenant_id = _church(conn)

@@ -1105,6 +1105,19 @@ class ProviderFactory(Protocol):
         ...
 
 
+@dataclass(frozen=True, slots=True)
+class AccountStatus:
+    """A processor account as the set-up checklist shows it (join note item 7): its id,
+    processor, mode, status and whether its webhook secret is stored; never the key, the
+    secret or anything sealed."""
+
+    id: ProviderAccountId
+    processor: str
+    mode: str
+    status: str
+    has_webhook_secret: bool
+
+
 class ProviderAccountsApi(Protocol):
     """A church's processor accounts (P04, ``providers.accounts``): the only writer of
     ``provider_accounts``, except the catch-up columns ``events_cursor`` and
@@ -1162,6 +1175,10 @@ class ProviderAccountsApi(Protocol):
         own transactions and none open during the probe (R5). If it is no longer safe the
         account is set ``pending``, the church ``pending`` too, and the officers alerted
         (``AlertCode.PROVIDER_KEY_UNSAFE``)."""
+        ...
+
+    def account_statuses(self, conn: Conn) -> list[AccountStatus]:
+        """The church's accounts, oldest first (the settings screen, after ``decide``)."""
         ...
 
     def disable_account(self, conn: Conn, account_id: ProviderAccountId, *, at: datetime) -> None:

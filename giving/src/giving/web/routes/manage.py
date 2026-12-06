@@ -53,7 +53,7 @@ from giving.core.ids import (
 )
 from giving.core.money import Cents
 from giving.notify import repository as statements_repo
-from giving.web import reads, wording
+from giving.web import wording
 from giving.web.context import Church, church_tx, page, see_other, text_sha256, web_of
 from giving.web.forms import Form, checked_form
 from giving.web.money import money, parse_amount
@@ -132,7 +132,7 @@ def manage(request: Request, slug: str) -> Response:
             base=church.base,
             funds={str(k): v for k, v in funds.items()},
             gifts=gifts,
-            schedules=reads.schedules_for_giver(church.conn, giver_id),
+            schedules=services.scheduler.schedules_for_giver(church.conn, giver_id),
             methods={str(m.id): _method_label(m) for m in methods},
             statements=sorted(latest.values(), key=lambda s: s.year, reverse=True),
             gift_status=wording.GIFT_STATUS,

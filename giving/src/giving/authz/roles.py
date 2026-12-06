@@ -37,6 +37,7 @@ from typing import TYPE_CHECKING
 from giving.contracts.authz import (
     CHURCH_ROLES,
     STEWARD_GRANT_DELAY,
+    ChurchUserRoles,
     PendingGrant,
     Principal,
     PrincipalKind,
@@ -73,6 +74,8 @@ _OFFICER_MADE_BY = "select granted_by from user_roles where user_id = %s and rol
 _GRANT = "select role_grant(%s, %s, %s, %s, %s, %s, %s)"
 _REMOVE = "select role_remove(%s, %s, %s, %s, %s)"
 _ROLES_OF = "select role from user_roles where user_id = %s and effective_at <= %s"
+_CHURCH_USERS = "select id, status from users order by created_at, id"
+_ALL_GRANTS = "select user_id, role, effective_at from user_roles order by role"
 _PENDING = (
     "select user_id, role, granted_by, granted_at, effective_at from user_roles"
     " where effective_at > %s order by effective_at, user_id, role"
@@ -144,6 +147,25 @@ class Roles:
             )
             for user, role, by, granted_at, effective_at in conn.execute(_PENDING, (at,))
         ]
+
+    def church_users(self, conn: Conn, *, at: datetime) -> list[ChurchUserRoles]:
+        """Every church user, their roles at ``at`` and their grants still to come (ids
+        only; ``contracts.authz.RolesApi``)."""
+        grants: dict[object, list[tuple[Role, datetime]]] = {}
+        for user, role, effective_at in conn.execute(_ALL_GRANTS).fetchall():
+            grants.setdefault(user, []).append((Role(role), effective_at))
+        found: list[ChurchUserRoles] = []
+        for user, status in conn.execute(_CHURCH_USERS).fetchall():
+            mine = grants.get(user, [])
+            found.append(
+                ChurchUserRoles(
+                    user_id=UserId(user),
+                    status=str(status),
+                    roles=tuple(role for role, when in mine if when <= at),
+                    pending=tuple((role, when) for role, when in mine if when > at),
+                )
+            )
+        return found
 
     def grant_role(
         self, conn: Conn, user_id: UserId, role: Role, *, by: Principal, at: datetime

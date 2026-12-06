@@ -24,13 +24,13 @@ from fastapi import APIRouter, Request
 from fastapi.responses import Response
 
 from giving.contracts.audit import SubjectRef
-from giving.contracts.authz import Action, ChurchPolicy, ResourceKind
+from giving.contracts.authz import Action, ChurchPolicy, ResourceKind, Role
 from giving.contracts.settings import ChurchProfile, Limits
 from giving.contracts.states import ProcessorName, ProviderMode, TenantStatus
 from giving.core.errors import Conflict, InvalidInput, NotFound, PermissionDenied
 from giving.core.ids import FundId, ProviderAccountId, parse_id
 from giving.tenancy import SWITCH_OFF_WORDING
-from giving.web import reads, wording
+from giving.web import wording
 from giving.web.context import Church, church_tx, page, see_other, web_of
 from giving.web.money import parse_amount
 from giving.web.routes.officer import CheckedForm, allow, user
@@ -59,14 +59,14 @@ def home(request: Request, slug: str) -> Response:
 def _checklist(request: Request, church: Church) -> list[tuple[str, bool]]:
     services = web_of(request).services
     settings = services.tenancy.get_settings(church.conn)
-    accounts = reads.processor_accounts(church.conn)
-    people = reads.people(church.conn, at=church.at)
+    accounts = services.accounts.account_statuses(church.conn)
+    people = services.roles.church_users(church.conn, at=church.at)
     return [
         ("The church's details are complete", settings.profile.is_complete()),
         ("A payment account is connected and checked", any(a.status == "active" for a in accounts)),
         (
             "At least one officer has signed in",
-            any(p.status == "active" and "officer" in p.roles for p in people),
+            any(p.status == "active" and Role.OFFICER in p.roles for p in people),
         ),
         ("The church is open for giving", church.tenant.status is TenantStatus.ACTIVE),
         ("Giving is switched on", settings.giving_enabled),
@@ -87,7 +87,7 @@ def _settings_page(
         checklist=_checklist(request, church),
         settings=settings,
         status=church.tenant.status.value,
-        accounts=reads.processor_accounts(church.conn),
+        accounts=services.accounts.account_statuses(church.conn),
         funds=services.ledger.list_funds(church.conn, include_archived=True),
         switch_wording=SWITCH_OFF_WORDING,
         problem=problem,

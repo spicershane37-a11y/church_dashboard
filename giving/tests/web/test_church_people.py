@@ -51,10 +51,13 @@ def test_people_are_listed_and_invited_with_a_first_role(officer: Site) -> None:
     user_id = invite(officer, 801, "leader")
     page = officer.client.get(f"{officer.base}/church/people?done=1")
     assert user_id in page.text
+    assert "Test User 801" in page.text  # church users' names, through a decided read
+    assert "user801@example.test" not in page.text
     assert wording.SAVED in page.text
+    # Each showing of the names is written down (manage_users, "listed"), the invitation too.
     assert officer.rows(
-        "select data::jsonb->>'change' from audit_log where action = 'manage_users'"
-    ) == [("invited",)]
+        "select data::jsonb->>'change' from audit_log where action = 'manage_users' order by seq"
+    ) == [("listed",), ("invited",), ("listed",)]
 
 
 def test_an_invitation_that_is_not_right_is_refused(officer: Site) -> None:

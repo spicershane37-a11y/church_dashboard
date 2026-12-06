@@ -35,7 +35,7 @@ from giving.contracts.settings import FeeRate
 from giving.core.errors import Conflict, InvalidInput, NotFound
 from giving.core.ids import PayoutLineId, parse_id
 from giving.db.stuck import stuck_items
-from giving.web import reads, wording
+from giving.web import wording
 from giving.web.context import Church, church_tx, page, see_other, web_of
 from giving.web.money import parse_amount, parse_percent
 from giving.web.routes.officer import (
@@ -120,7 +120,11 @@ def deposits(request: Request, slug: str) -> Response:
     with church_tx(request, slug) as church:
         require(request, church, Action.VIEW_DEPOSITS, ResourceKind.DEPOSIT)
         return _page(
-            request, church, "church_deposits.html", "Deposits", payouts=reads.payouts(church.conn)
+            request,
+            church,
+            "church_deposits.html",
+            "Deposits",
+            payouts=web_of(request).services.reconciler.list_payouts(church.conn),
         )
 
 
@@ -163,8 +167,9 @@ def explain(request: Request, slug: str) -> Response:
         allow(request, church, Action.ACKNOWLEDGE_DEPOSIT_LINE, ResourceKind.DEPOSIT)
         return _page(
             request, church, "church_explain.html", "Explain a deposit line",
-            lines=reads.lines_to_explain(church.conn),
-            changes=reads.changes_to_explain(church.conn), codes=ACK_CODES,
+            lines=web_of(request).services.reconciler.lines_to_explain(church.conn),
+            changes=web_of(request).services.reconciler.changes_to_explain(church.conn),
+            codes=ACK_CODES,
             notice=wording.SAVED if request.query_params.get("done") else None,
         )  # fmt: skip
 

@@ -616,6 +616,23 @@ class RolesApi(Protocol):
         cancel button)."""
         ...
 
+    def church_users(self, conn: Conn, *, at: datetime) -> list[ChurchUserRoles]:
+        """Every church user with their status, the roles they hold at ``at`` and the grants
+        still to take effect, in the order they were invited. Ids only: no name (the names
+        are ``AuthApi.user_names``, behind a decision). The caller has had ``decide`` allow
+        ``MANAGE_USERS`` or ``MANAGE_SETTINGS`` (the set-up checklist)."""
+        ...
+
+
+@dataclass(frozen=True, slots=True)
+class ChurchUserRoles:
+    """One church user as the people screen and the set-up checklist read them."""
+
+    user_id: UserId
+    status: str
+    roles: tuple[Role, ...]
+    pending: tuple[tuple[Role, datetime], ...]
+
 
 @dataclass(frozen=True, slots=True)
 class PendingGrant:

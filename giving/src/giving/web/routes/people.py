@@ -19,6 +19,8 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+from datetime import datetime
 from typing import Final
 
 from fastapi import APIRouter, Request
@@ -29,12 +31,44 @@ from giving.contracts.audit import SubjectRef
 from giving.contracts.authz import Action, ResourceKind, Role
 from giving.core.errors import Conflict, InvalidInput, NotFound, PermissionDenied
 from giving.core.ids import GiverId, UserId, parse_id
-from giving.web import reads, wording
+from giving.web import wording
 from giving.web.context import Church, church_tx, page, see_other, web_of
-from giving.web.routes.officer import REASONS, CheckedForm, allow, reason_of, user
+from giving.web.routes.officer import REASONS, CheckedForm, allow, reason_of, require, user
 
 router = APIRouter()
 GRANTABLE: Final = tuple(role.value for role in Role if role is not Role.GIVER)
+
+
+@dataclass(frozen=True, slots=True)
+class Person:
+    """One row of the people screen: a church user's id, name, status and roles."""
+
+    id: str
+    name: str
+    status: str
+    roles: tuple[str, ...]
+    pending: tuple[tuple[str, datetime], ...]
+
+
+def _people(request: Request, church: Church) -> list[Person]:
+    """The church's users with their names, through a decided and audited read (join note
+    item 7): ``Guard.require`` decides ``MANAGE_USERS`` (a refusal logged) and writes
+    ``manage_users`` (``change`` ``listed``) before ``AuthApi.user_names`` checks that
+    decision and opens the names. Roles and statuses come from ``RolesApi.church_users``."""
+    services = web_of(request).services
+    decision = require(request, church, Action.MANAGE_USERS, ResourceKind.USER,
+                       data={"change": "listed"})  # fmt: skip
+    names = services.auth.user_names(church.conn, decision=decision, vault=services.vault)
+    return [
+        Person(
+            id=str(u.user_id),
+            name=names.get(u.user_id, ""),
+            status=u.status,
+            roles=tuple(r.value for r in u.roles),
+            pending=tuple((r.value, when) for r, when in u.pending),
+        )
+        for u in services.roles.church_users(church.conn, at=church.at)
+    ]
 
 
 def _people_page(
@@ -46,7 +80,7 @@ def _people_page(
         title="People and roles",
         church_name=church.tenant.display_name,
         base=church.base,
-        people=reads.people(church.conn, at=church.at),
+        people=_people(request, church),
         roles=GRANTABLE,
         me=str(user(church).user_id),
         problem=problem,
@@ -58,7 +92,6 @@ def _people_page(
 @router.get("/c/{slug}/church/people")
 def people(request: Request, slug: str) -> Response:
     with church_tx(request, slug) as church:
-        allow(request, church, Action.MANAGE_USERS, ResourceKind.USER)
         return _people_page(request, church)
 
 

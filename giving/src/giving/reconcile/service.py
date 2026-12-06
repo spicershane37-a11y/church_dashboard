@@ -48,7 +48,13 @@ from giving.contracts.provider import (
     ProviderFactory,
 )
 from giving.contracts.reasons import LineAcknowledgement
-from giving.contracts.reconcile import DepositLine
+from giving.contracts.reconcile import (
+    NOT_A_GIFT,
+    ChangeToExplain,
+    DepositLine,
+    LineToExplain,
+    PayoutListing,
+)
 from giving.contracts.scheduler import ADVISORY_TRY_LOCK, LockName, lock_text
 from giving.contracts.settings import FeeRate, RateCheck, fee_rate_for
 from giving.contracts.states import ReconcileStatus
@@ -57,6 +63,7 @@ from giving.contracts.tenancy import TenantSettings
 from giving.core.clock import Clock, local_date, zone
 from giving.core.errors import Conflict, GivingError, InvalidInput, NotFound
 from giving.core.ids import PayoutId, PayoutLineId, ProviderAccountId, TenantId, UserId
+from giving.core.money import SignedCents
 from giving.db.pool import Conn, Pool
 from giving.db.stuck import stuck_items
 from giving.db.tx import tenant_tx
@@ -612,6 +619,40 @@ class Reconciler:
         return repository.deposit_lines(conn, payout_id)
 
     # --- Month sign-off ---------------------------------------------------------------------
+
+    def list_payouts(self, conn: Conn, *, limit: int = 100) -> list[PayoutListing]:
+        rows = conn.execute(
+            "select id, arrival_date, amount_cents, processor_status, reconcile_status"
+            " from payouts order by arrival_date desc, id limit %s",
+            (limit,),
+        ).fetchall()
+        return [
+            PayoutListing(PayoutId(r[0]), r[1], SignedCents(r[2]), str(r[3]), str(r[4]))
+            for r in rows
+        ]
+
+    def lines_to_explain(self, conn: Conn) -> list[LineToExplain]:
+        rows = conn.execute(
+            "select l.id, l.payout_id, l.category, l.net_cents from payout_lines l"
+            " join payouts p on p.id = l.payout_id"
+            " where l.ack_code is null and l.gift_id is null and l.adjustment_id is null"
+            " and l.category = any(%s) and p.reconcile_status = 'mismatch'"
+            " order by l.created_at, l.id",
+            (sorted(c.value for c in NOT_A_GIFT),),
+        ).fetchall()
+        return [
+            LineToExplain(
+                PayoutLineId(r[0]), PayoutId(r[1]), PayoutLineCategory(r[2]), SignedCents(r[3])
+            )
+            for r in rows
+        ]
+
+    def changes_to_explain(self, conn: Conn) -> list[ChangeToExplain]:
+        rows = conn.execute(
+            "select id, payout_id, from_status, to_status from payout_status_changes"
+            " where ack_code is null order by seen_at, id"
+        ).fetchall()
+        return [ChangeToExplain(r[0], PayoutId(r[1]), str(r[2]), str(r[3])) for r in rows]
 
     def sign_off_month(self, conn: Conn, month: date, *, by: UserId, at: datetime) -> int:
         """Record ``by``'s sign-off of ``month``. ``Conflict`` if the month has not ended in

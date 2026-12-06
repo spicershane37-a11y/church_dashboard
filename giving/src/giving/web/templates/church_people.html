@@ -7,7 +7,7 @@
 <tbody>
 {% for p in people %}
 <tr>
-<td>{{ p.id }}{% if p.id == me %} (you){% endif %}</td>
+<td>{{ p.name }}{% if p.id == me %} (you){% endif %}<br><span class="quiet">{{ p.id }}</span></td>
 <td>{{ p.status }}</td>
 <td>{{ p.roles | join(", ") }}</td>
 <td>{% for role, when in p.pending %}{{ role }} from {{ when.date() | day }}

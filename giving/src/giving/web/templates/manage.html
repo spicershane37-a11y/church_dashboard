@@ -8,11 +8,11 @@
 <tbody>
 {% for s in schedules %}
 <tr>
-<td>{{ funds.get(s.fund_id, "") }}</td>
+<td>{{ funds.get(s.fund_id | string, "") }}</td>
 <td>{{ (s.amount_cents + s.fee_cover_cents) | money }}</td>
 <td>{{ frequency[s.cadence] }}</td>
 <td>{% if s.next_due_date and s.status == "active" %}{{ s.next_due_date | day }}{% endif %}</td>
-<td>{{ methods.get(s.payment_method_id or "", "") }}</td>
+<td>{{ methods.get(s.payment_method_id | string, "") }}</td>
 <td>{{ schedule_status[s.status] }}</td>
 <td>
 {% if s.status in ("active", "paused") %}
