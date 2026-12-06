@@ -179,6 +179,23 @@ def test_pause_and_resume_skip_the_dates_in_between(world: World) -> None:
     assert world.gifts(sid) == [(D, "succeeded"), (D + timedelta(days=21), "succeeded")]
 
 
+def test_the_fund_of_an_active_or_paused_schedule_is_not_archived(world: World) -> None:
+    """Decision 34 in the real ledger (join note item 6): a live repeating gift keeps its fund
+    open, whether it is active or paused; once it is cancelled the fund may close."""
+    sid = world.schedule(start=D)
+    for step in ("active", "paused"):
+        if step == "paused":
+            with world.tx() as conn:
+                world.scheduler.pause_schedule(conn, sid, at=world.clock.now())
+        assert _status(world, sid) == step
+        with world.tx() as conn, pytest.raises(Conflict, match="live repeating"):
+            world.stack.ledger.archive_fund(conn, world.fund_id, at=world.clock.now())
+    with world.tx() as conn:
+        world.scheduler.cancel_schedule(conn, sid, at=world.clock.now())
+        world.stack.ledger.archive_fund(conn, world.fund_id, at=world.clock.now())
+        assert world.stack.ledger.list_funds(conn) == []
+
+
 def test_resuming_on_a_day_already_charged_does_not_charge_it_again(world: World) -> None:
     sid = world.schedule(start=D, cadence=Cadence.WEEKLY)
     world.run()

@@ -47,6 +47,11 @@ INSERT_FUND: Final = (
 )
 FUND_STATUS_FOR_UPDATE: Final = "select status from funds where id = %s for update"
 ARCHIVE_FUND: Final = "update funds set status = 'archived', updated_at = %s where id = %s"
+LIVE_SCHEDULE_STATUSES: Final = ("pending_setup", "active", "paused")
+"""A schedule that may still take a gift (decision 34: its fund cannot be archived)."""
+FUND_HAS_LIVE_SCHEDULES: Final = (
+    "select exists (select 1 from schedules where fund_id = %s and status = any(%s))"
+)
 LIST_FUNDS: Final = (
     "select id, name, description, status, created_at from funds order by lower(name), id"
 )

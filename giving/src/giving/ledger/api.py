@@ -141,8 +141,19 @@ class Ledger:
         row = conn.execute(sql.FUND_STATUS_FOR_UPDATE, (fund_id,)).fetchone()
         if row is None:
             raise NotFound("no such fund")
-        if FundStatus(row[0]) is FundStatus.ACTIVE:
-            conn.execute(sql.ARCHIVE_FUND, (at, fund_id))
+        if FundStatus(row[0]) is not FundStatus.ACTIVE:
+            return
+        # Decision 34. The fund row is locked first: a schedule being written for it holds a
+        # key-share lock on it until it commits, so it is waited for and then seen here.
+        if self.fund_has_live_schedules(conn, fund_id):
+            raise Conflict("a fund with live repeating gifts cannot be archived")
+        conn.execute(sql.ARCHIVE_FUND, (at, fund_id))
+
+    def fund_has_live_schedules(self, conn: Conn, fund_id: FundId) -> bool:
+        row = conn.execute(
+            sql.FUND_HAS_LIVE_SCHEDULES, (fund_id, list(sql.LIVE_SCHEDULE_STATUSES))
+        ).fetchone()
+        return bool(row is not None and row[0])
 
     def list_funds(self, conn: Conn, *, include_archived: bool = False) -> list[FundRecord]:
         query = sql.LIST_FUNDS if include_archived else sql.LIST_ACTIVE_FUNDS

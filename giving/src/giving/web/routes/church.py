@@ -286,7 +286,9 @@ def archive_fund(request: Request, slug: str, fund: str, form: CheckedForm) -> R
             fund_id = FundId(parse_id(fund))
         except InvalidInput:
             raise NotFound("no such fund") from None
-        if reads.fund_has_live_schedules(church.conn, fund_id):  # decision 34
+        # Decision 34: asked first so the officer gets words, not an error page; the ledger
+        # refuses it too (LedgerApi.archive_fund), under its lock.
+        if services.ledger.fund_has_live_schedules(church.conn, fund_id):
             return _settings_page(
                 request,
                 church,

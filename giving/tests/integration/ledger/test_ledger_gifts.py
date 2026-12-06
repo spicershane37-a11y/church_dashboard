@@ -139,7 +139,9 @@ def test_a_schedule_takes_one_gift_per_date_even_on_an_archived_fund(world: Worl
         schedule = insert_schedule(
             conn, world.tenant_id, world.giver_id, world.fund_id, world.clock
         )
-        world.ledger.archive_fund(conn, world.fund_id, at=world.clock.now())
+        # A fund archived with a live schedule (before decision 34, or by hand): the ledger
+        # itself now refuses that (test_ledger_funds_and_totals), so it is set directly here.
+        conn.execute("update funds set status = 'archived' where id = %s", (world.fund_id,))
         first = world.new_gift(conn, schedule_id=schedule, due_date=START_DATE)
         assert (first.schedule_id, first.due_date) == (schedule, START_DATE)
         with pytest.raises(Conflict):

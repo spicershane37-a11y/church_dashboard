@@ -14,7 +14,7 @@ from giving.core.errors import Conflict, InvalidInput, NotFound
 from giving.core.ids import FundId, GiftId, GiverId, new_uuid
 from giving.core.money import Cents, SignedCents
 from giving.db.pool import Conn, Pool
-from tests.fixtures.factories import insert_giver
+from tests.fixtures.factories import insert_giver, insert_schedule
 from tests.integration.ledger.support import ZONE, World, card_payment, make_world
 
 
@@ -54,6 +54,25 @@ def test_funds_are_made_tidy_listed_by_name_and_archived_once(world: World) -> N
         ]
         with pytest.raises(NotFound):
             world.ledger.archive_fund(conn, FundId(new_uuid()), at=world.clock.now())
+
+
+def test_a_fund_with_a_repeating_gift_being_set_up_is_not_archived(world: World) -> None:
+    """Decision 34, in the ledger itself (join note item 6; the web asks first as well). Active
+    and paused schedules: ``tests/integration/scheduler/test_scheduler_schedules.py``."""
+    with world.tx() as conn:
+        insert_schedule(conn, world.tenant_id, world.giver_id, world.fund_id, world.clock)
+        assert world.ledger.fund_has_live_schedules(conn, world.fund_id)
+        with pytest.raises(Conflict, match="live repeating"):
+            world.ledger.archive_fund(conn, world.fund_id, at=world.clock.now())
+    with world.tx() as conn:
+        assert [f.id for f in world.ledger.list_funds(conn)] == [world.fund_id]  # still open
+        conn.execute(
+            "update schedules set status = 'cancelled', cancelled_at = %s where fund_id = %s",
+            (world.clock.now(), world.fund_id),
+        )
+        assert not world.ledger.fund_has_live_schedules(conn, world.fund_id)
+        world.ledger.archive_fund(conn, world.fund_id, at=world.clock.now())
+        assert world.ledger.list_funds(conn) == []
 
 
 @pytest.mark.parametrize(

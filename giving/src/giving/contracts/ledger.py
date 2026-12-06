@@ -501,7 +501,16 @@ class LedgerApi(Protocol):
     def create_fund(
         self, conn: Conn, *, name: str, description: str | None, at: datetime
     ) -> FundId: ...
-    def archive_fund(self, conn: Conn, fund_id: FundId, *, at: datetime) -> None: ...
+    def archive_fund(self, conn: Conn, fund_id: FundId, *, at: datetime) -> None:
+        """Archive an active fund (an archived one is left as it is). ``Conflict`` while it has
+        a live repeating gift, ``pending_setup``, ``active`` or ``paused`` (decision 34)."""
+        ...
+
+    def fund_has_live_schedules(self, conn: Conn, fund_id: FundId) -> bool:
+        """Whether a repeating gift that may still take a gift names the fund (decision 34;
+        the fund screen asks before offering to close it)."""
+        ...
+
     def list_funds(self, conn: Conn, *, include_archived: bool = False) -> list[FundRecord]: ...
 
     # Gifts.
