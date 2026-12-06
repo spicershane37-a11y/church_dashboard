@@ -144,7 +144,10 @@ def test_a_new_person_sets_up_their_authenticator_once(site: Site) -> None:
     from giving.web import qr
     from tests.web.test_qr import read
 
-    assert qr.svg(uri) in enrolled.text
+    picture = qr.drawing(uri)
+    assert f'd="{picture.path}"' in enrolled.text
+    assert f'viewBox="0 0 {picture.size} {picture.size}"' in enrolled.text
+    assert 'role="img"' in enrolled.text
     assert read(qr.encode(uri)) == uri
     assert "<img" not in enrolled.text
     assert "<script" not in enrolled.text

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""A small QR code encoder, drawn as inline SVG on our own page (no image library, no
+"""A small QR code encoder, drawn as inline SVG on our own page by a template (no image library, no
 script, no third-party address: the content policy stays ``default-src 'none'``).
 
 Used once: the authenticator set-up page shows the ``otpauth://`` address as a QR code
@@ -14,6 +14,7 @@ which is never cached (``Cache-Control: no-store`` on every page but the stylesh
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Final
 
 from giving.core.errors import InvalidInput
@@ -330,23 +331,26 @@ def encode(text: str, *, mask: int | None = None) -> list[list[bool]]:
     return symbol.dark
 
 
-def svg(text: str, *, scale: int = 4) -> str:
-    """``text`` as a QR code in inline SVG markup: one path of dark squares on a light
-    background, with a light border, and ``role="img"`` with a plain label. Built only
-    from numbers, so nothing in ``text`` reaches the markup."""
+@dataclass(frozen=True, slots=True)
+class Drawing:
+    """A QR code ready for the page's inline SVG (``templates/qr.html``): the side in
+    modules (border included), the size to draw it in pixels, and one SVG path of the dark
+    squares. Only digits and the letters ``M h v z``: the template autoescapes it anyway,
+    and nothing of the encoded text reaches the markup."""
+
+    size: int
+    pixels: int
+    path: str
+
+
+def drawing(text: str, *, scale: int = 4) -> Drawing:
+    """``text`` as a QR code to draw (module docstring)."""
     modules = encode(text)
     size = len(modules) + 2 * _QUIET
-    parts = []
-    for y, row in enumerate(modules):
-        for x, dark in enumerate(row):
-            if dark:
-                parts.append(f"M{x + _QUIET} {y + _QUIET}h1v1h-1z")
-    pixels = size * scale
-    return (
-        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {size} {size}"'
-        f' width="{pixels}" height="{pixels}" role="img"'
-        ' aria-label="QR code for setting up your authenticator app"'
-        ' shape-rendering="crispEdges">'
-        f'<rect width="{size}" height="{size}" fill="#ffffff"/>'
-        f'<path fill="#000000" d="{"".join(parts)}"/></svg>'
-    )
+    parts = [
+        f"M{x + _QUIET} {y + _QUIET}h1v1h-1z"
+        for y, row in enumerate(modules)
+        for x, dark in enumerate(row)
+        if dark
+    ]
+    return Drawing(size=size, pixels=size * scale, path="".join(parts))

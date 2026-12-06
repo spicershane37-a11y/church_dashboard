@@ -28,7 +28,6 @@ from urllib.parse import parse_qs, urlsplit
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import Response
-from markupsafe import Markup
 
 from giving.contracts.ratelimit import LimitPurpose
 from giving.contracts.states import SubjectKind
@@ -204,7 +203,7 @@ def enrol(request: Request, slug: str, form: CheckedForm) -> Response:
             step_up=False,
             enrol_uri=uri,
             enrol_key=_key_of(uri),
-            enrol_qr=Markup(qr.svg(uri)),  # noqa: S704 - built from numbers only (web.qr)
+            enrol_qr=qr.drawing(uri),
         )
 
 

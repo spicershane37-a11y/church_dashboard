@@ -268,12 +268,11 @@ def test_too_much_text_and_a_bad_mask_are_refused() -> None:
         qr.encode("a", mask=8)
 
 
-def test_the_svg_is_markup_of_numbers_only() -> None:
-    picture = qr.svg('<script>alert("x")</script>&')
-    assert picture.startswith('<svg xmlns="http://www.w3.org/2000/svg"')
-    for absent in ("script", "&", "style"):
-        assert absent not in picture
-    for present in ('role="img"', "aria-label"):
-        assert present in picture
-    modules = qr.encode('<script>alert("x")</script>&')
-    assert picture.count("h1v1h-1z") == sum(map(sum, modules))
+def test_the_drawing_is_numbers_and_path_letters_only() -> None:
+    text = '<script>alert("x")</script>&'
+    picture = qr.drawing(text, scale=3)
+    modules = qr.encode(text)
+    assert picture.size == len(modules) + 8  # four light modules on each side
+    assert picture.pixels == picture.size * 3
+    assert set(picture.path) <= set("0123456789 Mhvz-")
+    assert picture.path.count("h1v1h-1z") == sum(map(sum, modules))
