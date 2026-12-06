@@ -483,6 +483,15 @@ DUPLICATE = World(
     arrivals=(0,), runs=1, funds=1,
 )  # fmt: skip
 
+# Found by the soak: one window, two months; the deposit of month 1 is from three givers,
+# the other (month 2: one giver, and a second payment) never ready. The year's fund 1 total
+# less the shown deposit's empty fund 1 row is the lone month-2 gift's fund-1 part. Hence
+# rules 2 and 3 also take each whole window.
+WINDOW = World(
+    (G(2, payout=1), G(1, payout=1), G(0, payout=1), G(0, month=2),
+     Gift(0, 0, 2, 0, 1_000, 0, duplicate=True)),
+    arrivals=(0, 0), runs=1, funds=2,
+)  # fmt: skip
 # Found by the soak: one deposit shown as a single "other funds" row (its fund 1 part from
 # two givers), the other deposit's fund 1 row shown: fund 1's total less that row is the
 # first deposit's fund 1 part. Hence rule 1 checks each fund on its own.
@@ -584,6 +593,7 @@ def busy_worlds(draw: st.DrawFn) -> World:
 @example(STRADDLE)
 @example(PER_FUND)
 @example(MERGED)
+@example(WINDOW)
 @example(TESTER)
 @example(DUPLICATE)
 def test_nothing_an_officer_sees_isolates_a_small_group_through_the_deposits(

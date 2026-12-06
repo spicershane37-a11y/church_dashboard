@@ -37,6 +37,8 @@ only if, with it and every split shown before:
    merged row can come out by difference with the totals, which show each fund.)
 2. **what stays hidden in each cell it touches is no small group**: the entries of the cell
    (all funds together) not in a shown split come from at least *k* givers, or there are none;
+   and the same for each whole window it touches (the totals' quarter and year figures add a
+   window's months together; found by soaking the oracle);
 3. **nor in each of its fund-cells**: the entries of the cell in one fund not in a shown split,
    leaving out hidden deposits lying wholly inside that fund-cell (their bank amounts already
    are their part of it), come from at least *k* givers, or there are none.
@@ -60,7 +62,7 @@ from __future__ import annotations
 
 import uuid
 from collections import defaultdict
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import date, datetime
 from enum import StrEnum
@@ -302,20 +304,39 @@ def plan_splits(
             )
         )
 
+    def rest_ok(place: list[Entry], within: Callable[[Entry], bool], shown: set[str]) -> bool:
+        """Rules 2 and 3 for one place (a cell, or a whole window: the totals' quarter and
+        year figures add the months of a window together)."""
+        rest = [e for e in place if e.key not in shown]
+        if _small(_givers(rest), k):  # rule 2
+            return False
+        for fund in {e.fund for e in rest}:  # rule 3
+            crossing = [
+                e
+                for e in rest
+                if e.fund == fund
+                and not all(within(o) and o.fund == fund for o in homes[e.key].entries)
+            ]
+            if _small(_givers(crossing), k):
+                return False
+        return True
+
     def hidden_ok(cells: set[Cell], shown: set[str]) -> bool:
         for cell in cells:
-            rest = [e for e in by_cell[cell] if e.key not in shown]
-            if _small(_givers(rest), k):  # rule 2
+
+            def in_cell(o: Entry, c: Cell = cell) -> bool:
+                return o.cell == c
+
+            if not rest_ok(by_cell[cell], in_cell, shown):
                 return False
-            for fund in {e.fund for e in rest}:  # rule 3
-                crossing = [
-                    e
-                    for e in rest
-                    if e.fund == fund
-                    and not all(o.cell == cell and o.fund == fund for o in homes[e.key].entries)
-                ]
-                if _small(_givers(crossing), k):
-                    return False
+        for year, seq in {(c[0], c[1]) for c in cells}:
+            place = [e for c, found in by_cell.items() if c[:2] == (year, seq) for e in found]
+
+            def in_window(o: Entry, w: tuple[int, int] = (year, seq)) -> bool:
+                return o.cell is not None and o.cell[:2] == w
+
+            if not rest_ok(place, in_window, shown):
+                return False
         return True
 
     plan: dict[PayoutId, Split] = {}
