@@ -86,6 +86,7 @@ from giving.contracts.authz import (
     Principal,
     Resource,
     ResourceKind,
+    require_decision_for,
 )
 from giving.contracts.provider import PayoutLineCategory
 from giving.core.clock import zone as clock_zone
@@ -388,6 +389,11 @@ _DECIDE = (
     " values (%s, %s, %s, %s, %s)"
 )
 _SPLIT_OF = "select split, threshold from deposit_splits where payout_id = %s"
+_SHOWN = (
+    "select s.payout_id, s.split, s.threshold, p.arrival_date, p.amount_cents"
+    " from deposit_splits s join payouts p on p.id = s.payout_id"
+    " where s.split <> 'hidden' order by p.arrival_date, s.payout_id"
+)
 _PAYOUT = "select arrival_date, amount_cents, reconcile_status from payouts where id = %s"
 
 
@@ -553,6 +559,30 @@ class Deposits:
         ]
         view = split_view(str(payout), row[0], row[1], lines, Split(decided[0]), k=int(decided[1]))
         return replace(view, to_explain=row[2] == "mismatch")
+
+    def export_rows(self, conn: Conn, *, decision: Decision) -> list[DepositView]:
+        """Every deposit whose split was decided shown, as the deposit screen shows it (fund
+        rows, fees, corrections when apart), for the church export (fix-round-2 C5): never
+        a deposit shown total only, so the hiding rule holds in the download too.
+        ``decision`` is the export's own (``EXPORT_CHURCH_DATA`` on ``CHURCH_EXPORT``),
+        already logged."""
+        require_decision_for(
+            decision,
+            tenant_id=church_of(conn),
+            actions=frozenset({Action.EXPORT_CHURCH_DATA}),
+            kind=ResourceKind.CHURCH_EXPORT,
+        )
+        views = []
+        for payout, split, threshold, arrival, amount in conn.execute(_SHOWN).fetchall():
+            lines = [
+                line
+                for line in self._reconcile.deposit_lines(conn, PayoutId(payout))
+                if line.category is not _C.PAYOUT
+            ]
+            views.append(
+                split_view(str(payout), arrival, amount, lines, Split(split), k=int(threshold))
+            )
+        return views
 
     def deposit_lines(
         self,

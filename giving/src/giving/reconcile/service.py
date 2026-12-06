@@ -53,6 +53,7 @@ from giving.contracts.reconcile import (
     ChangeToExplain,
     DepositLine,
     LineToExplain,
+    MonthSignoff,
     PayoutListing,
 )
 from giving.contracts.scheduler import ADVISORY_TRY_LOCK, LockName, lock_text
@@ -626,6 +627,12 @@ class Reconciler:
         return repository.deposit_lines(conn, payout_id)
 
     # --- Month sign-off ---------------------------------------------------------------------
+
+    def signoffs(self, conn: Conn) -> list[MonthSignoff]:
+        rows = conn.execute(
+            "select month, signed_by, signed_at from month_signoffs order by month, signed_at, id"
+        ).fetchall()
+        return [MonthSignoff(r[0], UserId(r[1]), r[2]) for r in rows]
 
     def list_payouts(self, conn: Conn, *, limit: int = 100) -> list[PayoutListing]:
         rows = conn.execute(

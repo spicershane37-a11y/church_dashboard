@@ -16,9 +16,12 @@ import pytest
 
 from giving.authz import decide
 from giving.contracts.authz import Action, Resource, ResourceKind, Role
+from giving.contracts.ledger import AdjustmentKind
 from giving.contracts.ratelimit import RATE_LIMITS, LimitPurpose
 from giving.contracts.reasons import AccessReason
 from giving.core.errors import PermissionDenied
+from giving.core.ids import GiftId, parse_id
+from giving.core.money import SignedCents
 from giving.web.routes.export import csv_text
 from tests.fixtures.factories import giver_email, giver_name
 from tests.web.support import Site
@@ -26,7 +29,10 @@ from tests.web.support import Site
 pytestmark = pytest.mark.db
 
 REASON = {"reason": "board_review"}
-EVERYONE_GETS = {"church.csv", "funds.csv", "totals.csv", "deposits.csv"}
+EVERYONE_GETS = {
+    "church.csv", "funds.csv", "totals.csv", "deposits.csv", "deposit_funds.csv", "signoffs.csv",
+}  # fmt: skip
+STEWARD_ALSO_GETS = {"gifts.csv", "givers.csv", "schedules.csv", "adjustments.csv"}
 
 
 def _allow(site: Site, *roles: Role) -> None:
@@ -88,6 +94,14 @@ def test_officers_get_totals_level_files_with_no_giver(site: Site) -> None:
     assert "General Fund" in files["funds.csv"]
     assert files["totals.csv"].startswith("year,quarter,month,fund_id,net_cents,hidden\n")
     assert len(files["totals.csv"].splitlines()) > 1
+    # Fix-round-2 C5: the deposit shown by fund (three givers) is in the download by fund,
+    # with the deposit screen's own figures; sign-offs are listed (none yet).
+    ((payout, split),) = site.rows("select payout_id::text, split from deposit_splits")
+    assert split == "shown"
+    funds = files["deposit_funds.csv"].splitlines()
+    assert funds[0] == "deposit_id,fund_id,gross_cents,fees_cents,corrections_cents"
+    assert [line.split(",")[:3] for line in funds[1:]] == [[payout, str(site.fund_id), "15000"]]
+    assert files["signoffs.csv"] == "month,signed_by,signed_at\n"
     ((outcome, data),) = _entries(site)
     assert outcome == "export_church_data"
     assert '"names_included":false' in data
@@ -101,13 +115,53 @@ def test_the_steward_gets_each_gift_and_each_name(site: Site) -> None:
     steward = site.person(65, Role.STEWARD)
     steward.fresh_code()
     files = _files(steward.post(f"{site.base}/church/export", REASON))
-    assert set(files) == EVERYONE_GETS | {"gifts.csv", "givers.csv"}
+    assert set(files) == EVERYONE_GETS | STEWARD_ALSO_GETS
     for n in (1, 2):
         assert giver_name(n) in files["givers.csv"]
         assert giver_email(n) in files["givers.csv"]
     assert len(files["gifts.csv"].splitlines()) == 3
     ((_, data),) = _entries(site)
     assert '"names_included":true' in data
+
+
+def test_a_deposit_shown_total_only_has_no_fund_rows_in_the_download(site: Site) -> None:
+    """The hiding rule holds in the download: a deposit from one giver is total only on the
+    screen, so it has no row in ``deposit_funds.csv`` (it is in ``deposits.csv`` with its
+    bank amount, as on the bank statement)."""
+    site.paid_gift(1)
+    payout = site.payout()
+    site.publish_totals()
+    _allow(site, Role.OFFICER)
+    site.sign_in_officer()
+    site.step_up()
+    files = _files(site.post(f"{site.base}/church/export", REASON))
+    assert payout in files["deposits.csv"]
+    assert files["deposit_funds.csv"].splitlines()[1:] == []
+
+
+def test_the_steward_gets_schedules_and_corrections_without_payment_details(site: Site) -> None:
+    from tests.separation.support import monthly_gift
+
+    gift_id, schedule_id = monthly_gift(site, 1)
+    with site.tx() as conn:
+        site.stack.ledger.record_adjustment(
+            conn, GiftId(parse_id(gift_id)), kind=AdjustmentKind.REFUND,
+            amount_cents=SignedCents(-500), processor_ref="re_FAKE_export",
+            occurred_at=site.now(), zone="America/New_York", at=site.now(),
+        )  # fmt: skip
+    ((method,),) = site.rows("select payment_method_id::text from schedules")
+    _allow(site, Role.STEWARD)
+    steward = site.person(65, Role.STEWARD)
+    steward.fresh_code()
+    files = _files(steward.post(f"{site.base}/church/export", REASON))
+    schedules = files["schedules.csv"].splitlines()
+    assert schedules[0].startswith("schedule_id,giver_id,fund_id,amount_cents")
+    assert len(schedules) == 2
+    assert schedules[1].startswith(schedule_id)
+    assert method not in files["schedules.csv"]
+    adjustments = files["adjustments.csv"].splitlines()
+    assert len(adjustments) == 2
+    assert f"{gift_id},refund,-500" in adjustments[1]
 
 
 def test_an_erased_giver_has_no_name_in_the_export(site: Site) -> None:

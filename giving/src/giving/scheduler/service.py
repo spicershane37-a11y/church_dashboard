@@ -3,11 +3,11 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from giving.contracts.scheduler import GiverSchedule
 from giving.core.errors import Conflict
-from giving.core.ids import FundId, PaymentMethodId, ScheduleId
+from giving.core.ids import FundId, GiverId, PaymentMethodId, ScheduleId
 from giving.core.money import Cents
 from giving.scheduler import charging, resolver, runner, schedules, settle
 
@@ -16,6 +16,27 @@ _GIVER_SCHEDULES = (
     " payment_method_id, method_kind from schedules where giver_id = %s"
     " and status <> 'pending_setup' order by created_at desc, id"
 )
+_ALL_SCHEDULES = (
+    "select id, fund_id, amount_cents, fee_cover_cents, cadence, next_due_date, status,"
+    " payment_method_id, method_kind, giver_id from schedules"
+    " where status <> 'pending_setup' order by created_at, id"
+)
+
+
+def _schedule(r: tuple[Any, ...]) -> GiverSchedule:
+    return GiverSchedule(
+        id=ScheduleId(r[0]),
+        fund_id=FundId(r[1]),
+        amount_cents=Cents(r[2]),
+        fee_cover_cents=Cents(r[3]),
+        cadence=str(r[4]),
+        next_due_date=r[5],
+        status=str(r[6]),
+        payment_method_id=None if r[7] is None else PaymentMethodId(r[7]),
+        method_kind=None if r[8] is None else str(r[8]),
+    )
+
+
 _SET_SETUP_CHECKOUT = (
     "update schedules set setup_checkout_ref = %s, setup_provider_account_id = %s,"
     " updated_at = %s where id = %s and status = 'pending_setup'"
@@ -33,7 +54,6 @@ if TYPE_CHECKING:
         AttemptId,
         AuthorizationId,
         GiftId,
-        GiverId,
         ProviderAccountId,
         TenantId,
     )
@@ -50,20 +70,10 @@ class Scheduler:
         self.deps = deps
 
     def schedules_for_giver(self, conn: Conn, giver_id: GiverId) -> list[GiverSchedule]:
-        return [
-            GiverSchedule(
-                id=ScheduleId(r[0]),
-                fund_id=FundId(r[1]),
-                amount_cents=Cents(r[2]),
-                fee_cover_cents=Cents(r[3]),
-                cadence=str(r[4]),
-                next_due_date=r[5],
-                status=str(r[6]),
-                payment_method_id=None if r[7] is None else PaymentMethodId(r[7]),
-                method_kind=None if r[8] is None else str(r[8]),
-            )
-            for r in conn.execute(_GIVER_SCHEDULES, (giver_id,)).fetchall()
-        ]
+        return [_schedule(r) for r in conn.execute(_GIVER_SCHEDULES, (giver_id,)).fetchall()]
+
+    def all_schedules(self, conn: Conn) -> list[tuple[GiverId, GiverSchedule]]:
+        return [(GiverId(r[9]), _schedule(r)) for r in conn.execute(_ALL_SCHEDULES).fetchall()]
 
     def create_pending_schedule(
         self, conn: Conn, schedule: NewSchedule, *, at: datetime

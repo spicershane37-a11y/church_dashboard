@@ -9,11 +9,16 @@ makes, never a choice of this page:
 
 * **every holder** (officers, if the church allows them): ``church.csv`` (the church's own
   details), ``funds.csv``, ``totals.csv`` (exactly the published snapshots, hidden cells with
-  no figure) and ``deposits.csv`` (each bank deposit's date, amount and states). No giver,
-  no one person's gift;
+  no figure), ``deposits.csv`` (each bank deposit's date, amount and states),
+  ``deposit_funds.csv`` (the split by fund of each deposit **only where the hiding rule
+  shows it**: ``Deposits.export_rows``, the deposit screen's own figures) and
+  ``signoffs.csv`` (each month's sign-offs: who and when). No giver, no one person's gift;
 * **the steward** (decision 19), whose decision withholds nothing: also ``gifts.csv`` (gift
-  by gift, with the random giver id) and ``givers.csv`` (each giver's name and email, each
-  opened under its own decision on that giver's record, which ``read_identity`` checks).
+  by gift, with the random giver id), ``schedules.csv`` (each repeating gift's terms, with
+  the random giver id; no payment method), ``adjustments.csv`` (each refund, return or
+  dispute of a gift) and ``givers.csv`` (each giver's name and email, each opened under
+  its own decision on that giver's record, which ``read_identity`` checks). Fix-round-2
+  C5 added the deposit splits, sign-offs, schedules and adjustments.
 
 **Logged first.** ``Guard.export_church_data`` decides and writes the
 ``export_church_data`` entry (the files and whether names are in them), committed, before
@@ -121,10 +126,37 @@ def _files(
                 for p in services.reconciler.list_payouts(conn, limit=100_000)
             ],
         ),
+        "deposit_funds.csv": csv_text(
+            ("deposit_id", "fund_id", "gross_cents", "fees_cents", "corrections_cents"),
+            [
+                (v.payout_id, row.fund_id, row.gross_cents, v.fees_cents, v.corrections_cents)
+                for v in services.deposits.export_rows(conn, decision=decision)
+                for row in v.funds
+            ],
+        ),
+        "signoffs.csv": csv_text(
+            ("month", "signed_by", "signed_at"),
+            [
+                (s.month, s.signed_by, s.signed_at.isoformat())
+                for s in services.reconciler.signoffs(conn)
+            ],
+        ),
     }
     if decision.redact & {Field.GIVER_NAME, Field.INDIVIDUAL_AMOUNT}:
         return files
     gifts = services.ledger.all_gifts(conn)
+    files["schedules.csv"] = csv_text(
+        ("schedule_id", "giver_id", "fund_id", "amount_cents", "fee_cover_cents", "cadence",
+         "next_due_date", "status", "method"),
+        [(s.id, giver_id, s.fund_id, s.amount_cents, s.fee_cover_cents, s.cadence,
+          s.next_due_date, s.status, s.method_kind)
+         for giver_id, s in services.scheduler.all_schedules(conn)],
+    )  # fmt: skip
+    files["adjustments.csv"] = csv_text(
+        ("adjustment_id", "gift_id", "kind", "amount_cents", "effective_date"),
+        [(a.id, g.id, a.kind.value, a.amount_cents, a.effective_date)
+         for g in gifts for a in services.ledger.list_adjustments(conn, gift_id=g.id)],
+    )  # fmt: skip
     files["gifts.csv"] = csv_text(
         ("gift_id", "giver_id", "fund_id", "status", "amount_cents", "fee_cover_cents",
          "total_cents", "method", "due_date", "effective_date", "repeating"),

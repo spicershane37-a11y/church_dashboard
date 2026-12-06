@@ -60,6 +60,16 @@ class PayoutListing:
 
 
 @dataclass(frozen=True, slots=True)
+class MonthSignoff:
+    """One person's sign-off of one month (the church export, fix-round-2 C5): the month,
+    who (a church user's id) and when; not the totals it recorded."""
+
+    month: date
+    signed_by: UserId
+    signed_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
 class LineToExplain:
     """A processor line of a payout still waiting to be explained that is **no giver's**
     (``NOT_A_GIFT``: reserves, the processor's adjustments, re-sent payouts, lump fees). A
@@ -183,6 +193,10 @@ class ReconcileApi(Protocol):
 
     def list_payouts(self, conn: Conn, *, limit: int = 100) -> list[PayoutListing]:
         """The church's deposits, newest first (the deposits screen; ``VIEW_DEPOSITS``)."""
+        ...
+
+    def signoffs(self, conn: Conn) -> list[MonthSignoff]:
+        """Every month sign-off of the church, oldest month first (the church export)."""
         ...
 
     def lines_to_explain(self, conn: Conn) -> list[LineToExplain]:

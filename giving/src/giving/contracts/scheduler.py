@@ -349,6 +349,11 @@ class SchedulerApi(Protocol):
         The caller has had ``decide`` allow ``VIEW_OWN_GIVING`` for this giver."""
         ...
 
+    def all_schedules(self, conn: Conn) -> list[tuple[GiverId, GiverSchedule]]:
+        """Every schedule of the church set up (not ``pending_setup``), with its giver's
+        random id, oldest first: the steward's church export (fix-round-2 C5)."""
+        ...
+
     def pause_schedule(self, conn: Conn, schedule_id: ScheduleId, *, at: datetime) -> None: ...
     def resume_schedule(self, conn: Conn, schedule_id: ScheduleId, *, at: datetime) -> None:
         """Due dates that passed while paused are skipped (``CATCH_UP_MISSED_GIFTS``)."""
