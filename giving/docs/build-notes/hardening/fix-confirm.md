@@ -9,7 +9,11 @@ order of the brief.
 Commits (oldest first): `8a0dd21` (the review's defect tests become collected tests, renames
 only), `60a7d7b` (items 1, 2, 3), `a6dea2d` (item 4), `af60cae` (items 5 to 8), `8f9b27d`
 (item 9, N13), `f4d6b97` (item 10: guides, security model, practice walk-through test),
-`6d46f85` (older tests follow migration 0012; the waits each on their own), and this note.
+`6d46f85` (older tests follow migration 0012; the waits each on their own), `4ec5973` (the
+digest's verify-audit values; tests follow the digest to the contact address), `3794a2b`
+(removal proof 7's test), `1d3200a` (`test_fixed_edges.py`: every refusal and fallback
+of the new code; `ChurchRoles.remove_role` now refuses an officer in effect itself; code no
+path reached removed), and this note.
 
 ## 1. N1: who may be the second person; the account-change waits; stop links
 
@@ -57,7 +61,13 @@ officers (`recently_removed_officers()`, 30 days) keep getting account and conta
 with stop links. An account change within 30 days of a removal waits 14 days.
 
 Tests: `test_fixed_second_person.py` (removal waits and tells, refusals, self-removal,
-former officers told, 14-day wait).
+former officers told, 14-day wait), `test_fixed_edges.py` (each refusal; a former officer
+who came back gets one copy; a former officer whose address will not open is recorded).
+
+One behaviour note: a change of an at-once mode (a first account, a new key for the same
+account) is never left open by the program. One left open by calling the database's functions
+directly is now announced like any other by the change-applying job (before, it was skipped):
+that only tells more people.
 
 ## 3. N11, N12: waits from real delivery, on the database's clock
 
@@ -255,7 +265,10 @@ All removals, final result (the one-line removal is in `mutate.py`):
 
 ## Final check
 
-FINAL_CHECK
+`bash scripts/check.sh` on a fresh database (its own cluster), at `1d3200a`: ruff, format,
+`mypy --strict`, bandit, pip-audit clean; **6027 passed** in 26 min 29 s; coverage 100% line
+and branch overall (18450 statements, 4278 branches) and for `core/` and `db/` alone.
+"All checks passed." This note is the only change after it.
 
 ## CHANGELOG
 
