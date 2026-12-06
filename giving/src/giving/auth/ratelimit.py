@@ -30,6 +30,7 @@ from giving.core.errors import InvalidInput
 
 if TYPE_CHECKING:
     from giving.contracts.vault import BlindIndexFunction, KeyVault
+    from giving.core.ids import TenantId
     from giving.db.pool import Conn
 
 GLOBAL_KEY_PREFIX = b"giving-ratelimit-v1|"
@@ -67,23 +68,53 @@ class DbRateLimiter:
         start = window_start(now, limit.window)
         expired_before = start - limit.window
         if limit.scope is LimitScope.CHURCH:
-            tenant_id = repo.transaction_church(conn)
-            if tenant_id is None:
-                raise InvalidInput("a church rate limit needs the church's transaction")
-            key = self._blind_index(
-                f"{purpose.value}|{value}",
-                tenant_id=tenant_id,
-                purpose=IndexPurpose.RATE_LIMIT,
-                vault=vault,
-                conn=conn,
-            )
+            tenant_id, key = self._church_key(conn, purpose, value, vault)
             hits = repo.hit_church_bucket(conn, tenant_id, key, start, expired_before)
         else:
-            if not repo.is_service_transaction(conn):
-                raise InvalidInput("a rate limit across churches needs a service transaction")
-            key = global_bucket_key(purpose, value, vault)
+            key = self._global_key(conn, purpose, value, vault)
             hits = repo.hit_global_bucket(conn, key, start, expired_before)
         return hits <= limit.max_hits
+
+    def allows(
+        self,
+        conn: Conn,
+        purpose: LimitPurpose,
+        value: str,
+        *,
+        now: datetime,
+        vault: KeyVault,
+    ) -> bool:
+        limit = RATE_LIMITS[purpose]
+        start = window_start(now, limit.window)
+        if limit.scope is LimitScope.CHURCH:
+            tenant_id, key = self._church_key(conn, purpose, value, vault)
+            hits = repo.church_bucket_hits(conn, tenant_id, key, start)
+        else:
+            hits = repo.global_bucket_hits(
+                conn, self._global_key(conn, purpose, value, vault), start
+            )
+        return hits < limit.max_hits
+
+    def _church_key(
+        self, conn: Conn, purpose: LimitPurpose, value: str, vault: KeyVault
+    ) -> tuple[TenantId, bytes]:
+        tenant_id = repo.transaction_church(conn)
+        if tenant_id is None:
+            raise InvalidInput("a church rate limit needs the church's transaction")
+        key = self._blind_index(
+            f"{purpose.value}|{value}",
+            tenant_id=tenant_id,
+            purpose=IndexPurpose.RATE_LIMIT,
+            vault=vault,
+            conn=conn,
+        )
+        return tenant_id, key
+
+    @staticmethod
+    def _global_key(conn: Conn, purpose: LimitPurpose, value: str, vault: KeyVault) -> bytes:
+        if not repo.is_service_transaction(conn):
+            raise InvalidInput("a rate limit across churches needs a service transaction")
+        return global_bucket_key(purpose, value, vault)
 
     def purge(self, conn: Conn, *, at: datetime) -> int:
         """Delete old buckets of the transaction's scope (the church's in its ``tenant_tx``,

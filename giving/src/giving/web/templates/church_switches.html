@@ -1,0 +1,35 @@
+{% extends "base.html" %}
+{% block content %}
+<p>{{ switch_wording }}</p>
+
+<h2>For the whole service</h2>
+<p>These are set by the people who run this service, not from this screen.</p>
+<ul>
+<li>Giving everywhere: {{ "off" if service.all_giving_off else "on" }}</li>
+<li>Repeating gifts everywhere: {{ "paused" if service.recurring_runs_off else "running" }}</li>
+<li>Mail everywhere: {{ "paused" if service.outgoing_mail_off else "being sent" }}</li>
+</ul>
+
+<h2>For this church</h2>
+<p>Giving is {{ "on" if settings.giving_enabled else "off" }}. Repeating gifts are {{ "paused" if settings.recurring_paused else "running" }}. Mail from the church is {{ "paused" if settings.mail_paused else "being sent" }}.</p>
+<form method="post" action="{{ base }}/church/switches">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<fieldset>
+<legend>Giving</legend>
+<label class="choice"><input type="radio" name="giving" value="on"{% if settings.giving_enabled %} checked{% endif %}> On</label>
+<label class="choice"><input type="radio" name="giving" value="off"{% if not settings.giving_enabled %} checked{% endif %}> Off</label>
+</fieldset>
+<fieldset>
+<legend>Repeating gifts</legend>
+<label class="choice"><input type="radio" name="recurring" value="running"{% if not settings.recurring_paused %} checked{% endif %}> Running</label>
+<label class="choice"><input type="radio" name="recurring" value="paused"{% if settings.recurring_paused %} checked{% endif %}> Paused</label>
+</fieldset>
+<fieldset>
+<legend>Mail (receipts, notices and sign-in links)</legend>
+<label class="choice"><input type="radio" name="mail" value="sending"{% if not settings.mail_paused %} checked{% endif %}> Being sent</label>
+<label class="choice"><input type="radio" name="mail" value="paused"{% if settings.mail_paused %} checked{% endif %}> Paused</label>
+</fieldset>
+<button type="submit">Save the switches</button>
+</form>
+<p><a href="{{ base }}/church">Back</a></p>
+{% endblock %}

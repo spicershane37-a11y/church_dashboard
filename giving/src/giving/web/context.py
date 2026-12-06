@@ -234,6 +234,28 @@ def within_limits(web: Web, tenant: TenantRecord | None, *counts: tuple[LimitPur
         raise TooMany("a rate limit is full")
 
 
+def limits_allow(web: Web, tenant: TenantRecord, *counts: tuple[LimitPurpose, str]) -> bool:
+    """Whether one more hit of each ``(purpose, value)`` would be within its limit, counting
+    nothing (``RateLimiter.allows``), each scope in a short transaction of its own. For a
+    limit that counts only some requests, known after the work (``routes.hooks``)."""
+    at = web.now()
+    services = web.services
+    allowed = True
+    with tenant_tx(services.pool, tenant.id) as conn:
+        for purpose, value in counts:
+            if RATE_LIMITS[purpose].scope is LimitScope.CHURCH:
+                allowed &= services.limiter.allows(
+                    conn, purpose, value, now=at, vault=services.vault
+                )
+    with service_tx(services.pool) as conn:
+        for purpose, value in counts:
+            if RATE_LIMITS[purpose].scope is LimitScope.GLOBAL:
+                allowed &= services.limiter.allows(
+                    conn, purpose, value, now=at, vault=services.vault
+                )
+    return allowed
+
+
 def text_sha256(text: str) -> str:
     """The hex SHA-256 of exactly the text a page showed (posted back by the next form)."""
     return hashlib.sha256(text.encode("utf-8")).hexdigest()

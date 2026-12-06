@@ -2,8 +2,10 @@
 """Pages that belong to no church: health, readiness and the one stylesheet.
 
 ``/health`` answers as long as the process runs (it touches nothing). ``/ready`` answers 200
-only when the database answers in a ``service_tx``; otherwise 503. Neither says anything
-about any church.
+only when the operations layer's readiness holds (``ops.health.is_ready``, the same answer as
+``Health.ready`` in ``python -m giving health``): the database answers and its migrations are
+exactly the ones this program was built with. Otherwise 503. Neither says anything about any
+church, any job or any item waiting (those are for the operator's ``health`` and ``checks``).
 """
 
 from __future__ import annotations
@@ -11,11 +13,11 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Final
 
-import psycopg
 from fastapi import APIRouter, Request
 from fastapi.responses import PlainTextResponse, Response
 
-from giving.db import service_tx
+from giving.db.migrate import MIGRATIONS_DIR
+from giving.ops.health import is_ready
 from giving.web.context import web_of
 
 router = APIRouter()
@@ -30,10 +32,7 @@ def health() -> PlainTextResponse:
 
 @router.get("/ready")
 def ready(request: Request) -> PlainTextResponse:
-    try:
-        with service_tx(web_of(request).services.pool) as conn:
-            conn.execute("select 1")
-    except psycopg.Error:
+    if not is_ready(web_of(request).services, migrations_dir=MIGRATIONS_DIR):
         return PlainTextResponse("not ready", status_code=503)
     return PlainTextResponse("ready")
 

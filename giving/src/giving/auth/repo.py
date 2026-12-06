@@ -633,6 +633,23 @@ def hit_church_bucket(
     return int(_returned(row)[0])
 
 
+def church_bucket_hits(conn: Conn, tenant_id: TenantId, key: bytes, window_start: datetime) -> int:
+    row = conn.execute(
+        "select hits from rate_buckets where tenant_id = %s and bucket_key = %s"
+        " and window_start = %s",
+        (tenant_id, key, window_start),
+    ).fetchone()
+    return 0 if row is None else int(row[0])
+
+
+def global_bucket_hits(conn: Conn, key: bytes, window_start: datetime) -> int:
+    row = conn.execute(
+        "select hits from rate_buckets_global where bucket_key = %s and window_start = %s",
+        (key, window_start),
+    ).fetchone()
+    return 0 if row is None else int(row[0])
+
+
 def hit_global_bucket(
     conn: Conn, key: bytes, window_start: datetime, expired_before: datetime
 ) -> int:

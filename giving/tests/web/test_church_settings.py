@@ -42,7 +42,8 @@ def test_the_home_page_lists_the_screens(officer: Site) -> None:
 def test_the_set_up_checklist_of_a_ready_church_is_all_done(officer: Site) -> None:
     text = settings_of(officer)
     assert text.count("Done: ") == 5
-    assert SWITCH_OFF_WORDING in text
+    # Decision 35's wording is on the screen where the switches are turned (join item 8).
+    assert SWITCH_OFF_WORDING in officer.client.get(f"{officer.base}/church/switches").text
 
 
 def test_the_settings_screen_needs_the_settings_right(site: Site) -> None:
@@ -122,13 +123,45 @@ def test_an_unknown_settings_part_is_not_found(officer: Site) -> None:
 
 def test_the_off_switch_and_the_pause(officer: Site) -> None:
     form = {"giving": "off", "recurring": "paused"}
-    assert officer.post(f"{officer.base}/church/switches", form).status_code == 303
+    answer = officer.post(f"{officer.base}/church/switches", form)
+    assert answer.status_code == 303
+    assert answer.headers["location"] == f"{officer.base}/church/switches?done=1"
     text = settings_of(officer)
     assert "Giving is off" in text
     assert "Repeating gifts are paused" in text
+    assert "Mail from the church is being sent" in text  # no mail field: left as it was
     assert officer.client.get(f"{officer.base}/give").status_code == 503
     officer.post(f"{officer.base}/church/switches", {"giving": "on", "recurring": "running"})
     assert officer.client.get(f"{officer.base}/give").status_code == 200
+
+
+def test_the_switch_screen_shows_every_switch_and_pauses_the_churchs_mail(officer: Site) -> None:
+    """Join note item 8: the church's switches are turned here (audited ``switch.church``);
+    the service-wide ones are shown, never turned, from a church screen."""
+    page = officer.client.get(f"{officer.base}/church/switches")
+    assert page.status_code == 200
+    assert "Giving everywhere: on" in page.text
+    assert "Mail from the church is being sent" in page.text
+    assert "switch global" not in page.text
+    assert 'name="global' not in page.text
+    form = {"giving": "on", "recurring": "running", "mail": "paused"}
+    assert officer.post(f"{officer.base}/church/switches", form).status_code == 303
+    assert officer.rows("select mail_paused from tenant_settings") == [(True,)]
+    after = officer.client.get(f"{officer.base}/church/switches?done=1").text
+    assert "Mail from the church is paused" in after
+    assert officer.rows(
+        "select data from audit_log where action = 'switch.church' order by seq desc limit 1"
+    ) == [('{"giving_enabled":true,"mail_paused":true,"recurring_paused":false}',)]
+    officer.post(f"{officer.base}/church/switches", {**form, "mail": "sending"})
+    assert officer.rows("select mail_paused from tenant_settings") == [(False,)]
+
+
+def test_a_leader_may_not_see_or_turn_the_switches(site: Site) -> None:
+    leader = site.person(7, Role.LEADER)
+    assert leader.client.get(f"{site.base}/church/switches").status_code == 403
+    refused = leader.post(f"{site.base}/church/switches", {"giving": "off", "recurring": "paused"})
+    assert refused.status_code == 403
+    assert site.rows("select giving_enabled from tenant_settings") == [(True,)]
 
 
 def test_stepping_back_and_opening_the_church_again(officer: Site) -> None:

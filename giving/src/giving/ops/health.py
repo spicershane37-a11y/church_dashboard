@@ -90,6 +90,17 @@ def _job_health(job: Job, row: repo.JobStateRow | None, now: datetime) -> JobHea
     )
 
 
+def is_ready(s: Services, *, migrations_dir: Path = MIGRATIONS_DIR) -> bool:
+    """``Health.ready`` alone, cheaply, for the web's readiness page: the database answers and
+    its migrations are exactly the program's (no job table, no church visited). Never raises
+    for a database that is down."""
+    try:
+        with service_tx(s.pool) as conn:
+            return migrations_match(repo.applied_migrations(conn), migrations_dir)
+    except psycopg.Error:
+        return False
+
+
 def check_health(
     s: Services, *, jobs: Sequence[Job] = JOBS, migrations_dir: Path = MIGRATIONS_DIR
 ) -> Health:

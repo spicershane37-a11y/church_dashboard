@@ -168,19 +168,44 @@ def change_settings(request: Request, slug: str, part: str, form: CheckedForm) -
         return _saved(church)
 
 
+@router.get("/c/{slug}/church/switches")
+def switches_page(request: Request, slug: str) -> Response:
+    """The off switches: the church's own (giving, repeating gifts, its mail), which officers
+    turn here, and the service-wide ones, shown only: those are the operator's, from the
+    command line (``python -m giving switch global ...``), never from a church screen (S21)."""
+    services = web_of(request).services
+    with church_tx(request, slug) as church:
+        allow(request, church, Action.OPERATE_SWITCHES, ResourceKind.SWITCH)
+        return page(
+            request,
+            "church_switches.html",
+            title="Off switches",
+            church_name=church.tenant.display_name,
+            base=church.base,
+            settings=services.tenancy.get_settings(church.conn),
+            service=services.tenancy.switches(church.conn),
+            switch_wording=SWITCH_OFF_WORDING,
+            notice=wording.SAVED if request.query_params.get("done") else None,
+        )
+
+
 @router.post("/c/{slug}/church/switches")
 def switches(request: Request, slug: str, form: CheckedForm) -> Response:
-    """The church's own off switch and "pause all repeating gifts" (S21)."""
+    """The church's own off switch, "pause all repeating gifts" and "send no mail" (S21).
+    ``ChurchAdmin`` decides ``OPERATE_SWITCHES`` and writes ``switch.church``. A form without
+    the mail field leaves the mail switch as it is."""
     admin = web_of(request).services.church_admin
     with church_tx(request, slug) as church:
+        mail = form.get("mail")
         admin.set_church_switches(
             church.conn,
             user(church),
             at=church.at,
             giving_enabled=form.get("giving") == "on",
             recurring_paused=form.get("recurring") == "paused",
+            mail_paused=(mail == "paused") if mail else None,
         )
-        return _saved(church)
+        return see_other(church.base + "/church/switches?done=1")
 
 
 @router.post("/c/{slug}/church/status")

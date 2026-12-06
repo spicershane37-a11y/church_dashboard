@@ -132,3 +132,17 @@ class RateLimiter(Protocol):
         way. ``value`` is what is limited (an address, an email, a user id); it is only
         ever stored keyed and hashed."""
         ...
+
+    def allows(
+        self,
+        conn: Conn,
+        purpose: LimitPurpose,
+        value: str,
+        *,
+        now: datetime,
+        vault: KeyVault,
+    ) -> bool:
+        """True if one more hit would be within ``RATE_LIMITS[purpose]``; **counts nothing**.
+        For a limit on only some requests, known after the work (the webhook's unsigned posts,
+        decision 32): look first, then ``hit`` only for the requests it limits."""
+        ...

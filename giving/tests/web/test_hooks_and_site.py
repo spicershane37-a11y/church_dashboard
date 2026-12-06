@@ -6,14 +6,17 @@ same body; posts are rate limited; health says nothing about any church."""
 from __future__ import annotations
 
 import re
+import shutil
+from pathlib import Path
 
 import pytest
 from psycopg_pool import PoolTimeout
 
 from giving.contracts.provider import MethodKind
 from giving.contracts.ratelimit import RATE_LIMITS, LimitPurpose
+from giving.db.migrate import MIGRATIONS_DIR
 from giving.web.routes.hooks import REFUSED
-from tests.web.support import Site
+from tests.web.support import Site, browser
 
 pytestmark = pytest.mark.db
 
@@ -63,6 +66,45 @@ def test_webhook_posts_are_limited_per_address(site: Site) -> None:
     assert refused.text == "too many"
 
 
+def test_correctly_signed_posts_never_count_against_the_limits(site: Site) -> None:
+    """Join note item 8 (decision 32: unsigned posts are limited): the processor's own posts,
+    however many, leave the limit to the unsigned ones."""
+    answer = site.give()
+    ref = re.search(r"(cs_[A-Za-z0-9_]+)", answer.headers["location"])
+    assert ref is not None
+    site.fake().complete_checkout(ref.group(1), method_kind=MethodKind.CARD)
+    (event, *_) = site.fake().take_events()
+    limit = RATE_LIMITS[LimitPurpose.WEBHOOK_PER_ADDRESS].max_hits
+    for _ in range(limit + 5):  # the same signed event again and again: a repeat each time
+        reply = site.client.post(hook(site), content=event.body, headers=event.headers)
+        assert reply.status_code == 200
+    for _ in range(limit):  # the unsigned ones still have the whole limit
+        assert site.client.post(hook(site), content=b"{}").status_code == 400
+    assert site.client.post(hook(site), content=b"{}").status_code == 429
+    # Full now: even a signed post waits (it is retried; catch-up fetches what is missed),
+    # and nothing is opened or verified for it.
+    events = site.rows("select count(*) from provider_events")
+    full = site.client.post(hook(site), content=event.body, headers=event.headers)
+    assert full.status_code == 429
+    assert site.rows("select count(*) from provider_events") == events
+
+
+def test_unsigned_posts_to_one_church_are_limited_whatever_their_address(site: Site) -> None:
+    limit = RATE_LIMITS[LimitPurpose.WEBHOOK_PER_CHURCH].max_hits
+    per_address = RATE_LIMITS[LimitPurpose.WEBHOOK_PER_ADDRESS].max_hits
+    clients = [
+        browser(site.app, (f"198.51.100.{n}", 40000)) for n in range(1, limit // per_address + 2)
+    ]
+    sent = 0
+    for client in clients:
+        for _ in range(per_address):
+            if sent == limit:
+                break
+            assert client.post(hook(site), content=b"{}").status_code == 400
+            sent += 1
+    assert clients[-1].post(hook(site), content=b"{}").status_code == 429
+
+
 def test_a_webhook_body_that_is_too_large_is_refused(site: Site) -> None:
     assert site.client.post(hook(site), content=b"x" * 300_000).status_code == 413
 
@@ -78,6 +120,21 @@ def test_health_and_readiness(site: Site, monkeypatch: pytest.MonkeyPatch) -> No
     down = site.client.get("/ready")
     assert down.status_code == 503
     assert down.text == "not ready"
+
+
+def test_a_database_whose_migrations_differ_is_not_ready(
+    site: Site, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Join note item 8: readiness is the operations layer's (``ops.health.is_ready``): a
+    program must not serve a database it does not match."""
+    for path in MIGRATIONS_DIR.glob("*.sql"):
+        shutil.copy(path, tmp_path / path.name)
+    monkeypatch.setattr("giving.web.routes.site.MIGRATIONS_DIR", tmp_path)
+    assert site.client.get("/ready").text == "ready"
+    following = len(list(MIGRATIONS_DIR.glob("*.sql"))) + 1
+    (tmp_path / f"{following:04d}_future.sql").write_text("select 1;\n")
+    behind = site.client.get("/ready")
+    assert (behind.status_code, behind.text) == (503, "not ready")
     assert site.client.get("/health").status_code == 200
 
 

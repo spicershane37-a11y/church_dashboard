@@ -11,14 +11,19 @@
   whether a church or account exists.
 * **Rate limits** (decision 32): ``WEBHOOK_PER_ADDRESS`` (every church) and
   ``WEBHOOK_PER_CHURCH`` (keyed by the account id in the address, so a flood at one church
-  cannot exhaust another's) are counted before the post is verified. ``RateLimiter`` can only
-  count, not look, so every post counts, signed or not: stricter than the contract's "unsigned
-  posts only". The processor retries a 429, and the hourly catch-up fetches anything missed
-  (hand-back note, shared problem).
+  cannot exhaust another's) limit **unsigned** posts only. Each is looked at first, counting
+  nothing (``RateLimiter.allows``): a full one answers 429 before anything is opened or
+  verified, so a flood costs no key opening. Then the post is verified; only a post that was
+  not correctly signed (400, or 404 for an account that is not the church's) is counted, in
+  transactions of its own that commit. A correctly signed post never counts, so the
+  processor's own retries cannot fill the limit; while a flood keeps a limit full, its signed
+  posts are answered 429 too, and the processor retries them and the hourly catch-up fetches
+  anything missed (join note item 8).
 """
 
 from __future__ import annotations
 
+from contextlib import suppress
 from typing import Final
 
 from fastapi import APIRouter, Request
@@ -29,13 +34,16 @@ from giving.contracts.ratelimit import LimitPurpose
 from giving.core.errors import InvalidInput
 from giving.core.ids import ProviderAccountId, TenantId, parse_id
 from giving.db import service_tx
-from giving.web.context import Web, client_address, web_of, within_limits
+from giving.web.context import Web, client_address, limits_allow, web_of, within_limits
 from giving.web.errors import TooMany
 
 router = APIRouter()
 
 REFUSED: Final = "refused"
 _BODIES: Final = {200: "ok", 503: "try later", 429: "too many"}
+_NOT_SIGNED: Final = frozenset({400, 404})
+"""Answers of ``WebhookApi.receive`` to a post that was not correctly signed for that church
+and account: only these count against the limits."""
 
 
 def _answer(status: int) -> PlainTextResponse:
@@ -54,16 +62,18 @@ def _receive(
         tenant = web.services.tenancy.tenant_by_id(conn, tenant_id)
     if tenant is None:
         return 404
-    try:
-        within_limits(
-            web,
-            tenant,
-            (LimitPurpose.WEBHOOK_PER_ADDRESS, address),
-            (LimitPurpose.WEBHOOK_PER_CHURCH, str(account_id)),
-        )
-    except TooMany:
+    limits = (
+        (LimitPurpose.WEBHOOK_PER_ADDRESS, address),
+        (LimitPurpose.WEBHOOK_PER_CHURCH, str(account_id)),
+    )
+    if not limits_allow(web, tenant, *limits):
         return 429
-    return web.services.webhooks.receive(tenant_id, account_id, body, headers).status_code
+    status = web.services.webhooks.receive(tenant_id, account_id, body, headers).status_code
+    if status in _NOT_SIGNED:
+        # This post is answered already; once full, the next one is refused by the look.
+        with suppress(TooMany):
+            within_limits(web, tenant, *limits)
+    return status
 
 
 @router.post("/hooks/{tenant_id}/{account_id}")

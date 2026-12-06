@@ -16,22 +16,8 @@
 </form>
 
 <h2>The off switch</h2>
-<p>{{ switch_wording }}</p>
-<p>Giving is {{ "on" if settings.giving_enabled else "off" }}. Repeating gifts are {{ "paused" if settings.recurring_paused else "running" }}.</p>
-<form method="post" action="{{ base }}/church/switches">
-<input type="hidden" name="csrf" value="{{ csrf }}">
-<fieldset>
-<legend>Giving</legend>
-<label class="choice"><input type="radio" name="giving" value="on"{% if settings.giving_enabled %} checked{% endif %}> On</label>
-<label class="choice"><input type="radio" name="giving" value="off"{% if not settings.giving_enabled %} checked{% endif %}> Off</label>
-</fieldset>
-<fieldset>
-<legend>Repeating gifts</legend>
-<label class="choice"><input type="radio" name="recurring" value="running"{% if not settings.recurring_paused %} checked{% endif %}> Running</label>
-<label class="choice"><input type="radio" name="recurring" value="paused"{% if settings.recurring_paused %} checked{% endif %}> Paused</label>
-</fieldset>
-<button type="submit">Save the switches</button>
-</form>
+<p>Giving is {{ "on" if settings.giving_enabled else "off" }}. Repeating gifts are {{ "paused" if settings.recurring_paused else "running" }}. Mail from the church is {{ "paused" if settings.mail_paused else "being sent" }}.</p>
+<p><a href="{{ base }}/church/switches">Turn giving, repeating gifts or mail off or on</a></p>
 
 <h2>The church's details</h2>
 <p>Church details only: never a person's own name, phone or email.</p>
