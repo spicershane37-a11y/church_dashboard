@@ -160,7 +160,9 @@ def test_the_window_turns_on_the_clock_not_on_the_first_hit(kit: Kit) -> None:
 
 
 def test_purge_clears_old_buckets_of_its_own_scope_whatever_their_key(kit: Kit) -> None:
-    """Review auth L2: buckets whose key is never hit again are still cleared."""
+    """Review auth L2: buckets whose key is never hit again are still cleared, each after
+    two of its own limit's windows (fix-round-2 C3): the one-minute webhook bucket after two
+    minutes, the hourly sign-in bucket after two hours."""
     church = kit.church()
     limiter = _limiter()
     value = "198.51.100.250"
@@ -170,23 +172,56 @@ def test_purge_clears_old_buckets_of_its_own_scope_whatever_their_key(kit: Kit) 
     with service_tx(kit.pool) as conn:
         limiter.hit(conn, LimitPurpose.WEBHOOK_PER_ADDRESS, value, now=kit.now(), vault=kit.vault)
     key = global_bucket_key(LimitPurpose.WEBHOOK_PER_ADDRESS, value, kit.vault)
-    kit.clock.advance(timedelta(hours=1, minutes=59))
+
+    def global_left() -> object:
+        with service_tx(kit.pool) as conn:
+            limiter.purge(conn, at=kit.now())
+            return conn.execute(
+                "select count(*) from rate_buckets_global where bucket_key = %s", (key,)
+            ).fetchone()
+
+    kit.clock.advance(timedelta(minutes=1))
+    assert global_left() == (1,)  # its minute is the one before: kept
+    kit.clock.advance(timedelta(minutes=1, seconds=1))
+    assert global_left() == (0,)
+    kit.clock.advance(timedelta(hours=1, minutes=57))
     with tenant_tx(kit.pool, church.tenant_id) as conn:
         assert limiter.purge(conn, at=kit.now()) == 0  # two hours not yet passed
-    with service_tx(kit.pool) as conn:
-        limiter.purge(conn, at=kit.now())
-        assert conn.execute(
-            "select count(*) from rate_buckets_global where bucket_key = %s", (key,)
-        ).fetchone() == (1,)
     kit.clock.advance(timedelta(minutes=1, seconds=1))
     with tenant_tx(kit.pool, church.tenant_id) as conn:
         assert limiter.purge(conn, at=kit.now()) == 1
         assert conn.execute("select count(*) from rate_buckets").fetchone() == (0,)
-    with service_tx(kit.pool) as conn:
-        assert limiter.purge(conn, at=kit.now()) >= 1
-        assert conn.execute(
-            "select count(*) from rate_buckets_global where bucket_key = %s", (key,)
-        ).fetchone() == (0,)
+
+
+def test_a_daily_limit_keeps_its_own_buckets_two_days_and_no_other(kit: Kit) -> None:
+    """Fix-round-2 C3: the statement resend cap is three a day per giver; its bucket is kept
+    for two days, while an hourly bucket of the same church goes after two hours (before,
+    the one day window kept every bucket of the church two days). A bucket written before
+    migration 0007 (no ``keep_until``) goes by the old rule."""
+    church = kit.church()
+    limiter = _limiter()
+    daily = LimitPurpose.STATEMENT_RESEND_PER_GIVER
+    assert RATE_LIMITS[daily].window == timedelta(days=1)
+    assert RATE_LIMITS[daily].max_hits == 3
+    with tenant_tx(kit.pool, church.tenant_id) as conn:
+        for _ in range(3):
+            assert limiter.hit(conn, daily, "giver-1", now=kit.now(), vault=kit.vault)
+        limiter.hit(conn, LimitPurpose.SIGN_IN_ATTEMPT_PER_ADDRESS, "198.51.100.7",
+                    now=kit.now(), vault=kit.vault)  # fmt: skip
+        conn.execute(
+            "insert into rate_buckets (tenant_id, bucket_key, window_start, hits)"
+            " values (%s, %s, %s, 1)",
+            (church.tenant_id, b"old-bucket", kit.now() - timedelta(hours=1)),
+        )
+    kit.clock.advance(timedelta(hours=3))
+    with tenant_tx(kit.pool, church.tenant_id) as conn:
+        assert not limiter.hit(conn, daily, "giver-1", now=kit.now(), vault=kit.vault)
+        assert limiter.purge(conn, at=kit.now()) == 1  # the hourly one only
+        assert conn.execute("select count(*) from rate_buckets").fetchone() == (2,)
+    kit.clock.advance(timedelta(days=2))
+    with tenant_tx(kit.pool, church.tenant_id) as conn:
+        assert limiter.purge(conn, at=kit.now()) == 2  # the day's bucket and the old one
+        assert conn.execute("select count(*) from rate_buckets").fetchone() == (0,)
 
 
 def test_purge_needs_a_church_or_service_transaction(kit: Kit) -> None:

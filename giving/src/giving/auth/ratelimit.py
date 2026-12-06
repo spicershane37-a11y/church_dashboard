@@ -9,9 +9,13 @@ until the window turns. Bucket keys are never the raw value:
 * global scope: ``vault.service_mac(b"giving-ratelimit-v1|<purpose>|<value>")``, in a
   ``service_tx``.
 
-``purge`` deletes every bucket older than two of the longest windows of its scope, whatever
-its key (review auth L2): ``AuthService.purge_expired`` does the church's daily; I1 runs it
-in a ``service_tx`` daily for the buckets across churches.
+Each bucket is kept for two of **its own limit's** windows (``keep_until``, migration 0007;
+fix-round-2 C3): a hit clears its own key's older buckets, and ``purge`` deletes every
+bucket kept no longer, whatever its key (review auth L2). Before, a scope's buckets were all
+kept for two of its longest windows, so one daily limit kept every hourly bucket for two
+days; buckets written before 0007 are still cleared by that old rule.
+``AuthService.purge_expired`` does the church's daily; I1 runs it in a ``service_tx`` daily
+for the buckets across churches.
 
 A church-scope limit asked for outside a church's transaction, or a global one outside a
 ``service_tx``, is a programming error and raises ``InvalidInput``; it never silently
@@ -42,6 +46,9 @@ def _longest(scope: LimitScope) -> timedelta:
 
 KEEP_CHURCH_BUCKETS: Final = 2 * _longest(LimitScope.CHURCH)
 KEEP_GLOBAL_BUCKETS: Final = 2 * _longest(LimitScope.GLOBAL)
+"""How long a bucket written before migration 0007 (no ``keep_until``) is kept."""
+KEPT_WINDOWS: Final = 2
+"""A bucket is kept for this many of its own windows (the current and the one before)."""
 
 
 def global_bucket_key(purpose: LimitPurpose, value: str, vault: KeyVault) -> bytes:
@@ -67,12 +74,13 @@ class DbRateLimiter:
         limit = RATE_LIMITS[purpose]
         start = window_start(now, limit.window)
         expired_before = start - limit.window
+        keep_until = start + KEPT_WINDOWS * limit.window
         if limit.scope is LimitScope.CHURCH:
             tenant_id, key = self._church_key(conn, purpose, value, vault)
-            hits = repo.hit_church_bucket(conn, tenant_id, key, start, expired_before)
+            hits = repo.hit_church_bucket(conn, tenant_id, key, start, expired_before, keep_until)
         else:
             key = self._global_key(conn, purpose, value, vault)
-            hits = repo.hit_global_bucket(conn, key, start, expired_before)
+            hits = repo.hit_global_bucket(conn, key, start, expired_before, keep_until)
         return hits <= limit.max_hits
 
     def allows(
@@ -121,7 +129,7 @@ class DbRateLimiter:
         those across churches in a ``service_tx``); returns how many."""
         tenant_id = repo.transaction_church(conn)
         if tenant_id is not None:
-            return repo.delete_old_church_buckets(conn, tenant_id, at - KEEP_CHURCH_BUCKETS)
+            return repo.delete_old_church_buckets(conn, tenant_id, at, at - KEEP_CHURCH_BUCKETS)
         if not repo.is_service_transaction(conn):
             raise InvalidInput("purging buckets needs a church's or a service transaction")
-        return repo.delete_old_global_buckets(conn, at - KEEP_GLOBAL_BUCKETS)
+        return repo.delete_old_global_buckets(conn, at, at - KEEP_GLOBAL_BUCKETS)

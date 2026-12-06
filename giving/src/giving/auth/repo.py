@@ -618,17 +618,22 @@ def replace_email_index(
 
 
 def hit_church_bucket(
-    conn: Conn, tenant_id: TenantId, key: bytes, window_start: datetime, expired_before: datetime
+    conn: Conn,
+    tenant_id: TenantId,
+    key: bytes,
+    window_start: datetime,
+    expired_before: datetime,
+    keep_until: datetime,
 ) -> int:
     conn.execute(
         "delete from rate_buckets where tenant_id = %s and bucket_key = %s and window_start < %s",
         (tenant_id, key, expired_before),
     )
     row = conn.execute(
-        "insert into rate_buckets (tenant_id, bucket_key, window_start, hits)"
-        " values (%s, %s, %s, 1) on conflict (tenant_id, bucket_key, window_start)"
+        "insert into rate_buckets (tenant_id, bucket_key, window_start, hits, keep_until)"
+        " values (%s, %s, %s, 1, %s) on conflict (tenant_id, bucket_key, window_start)"
         " do update set hits = rate_buckets.hits + 1 returning hits",
-        (tenant_id, key, window_start),
+        (tenant_id, key, window_start, keep_until),
     ).fetchone()
     return int(_returned(row)[0])
 
@@ -651,30 +656,40 @@ def global_bucket_hits(conn: Conn, key: bytes, window_start: datetime) -> int:
 
 
 def hit_global_bucket(
-    conn: Conn, key: bytes, window_start: datetime, expired_before: datetime
+    conn: Conn, key: bytes, window_start: datetime, expired_before: datetime, keep_until: datetime
 ) -> int:
     conn.execute(
         "delete from rate_buckets_global where bucket_key = %s and window_start < %s",
         (key, expired_before),
     )
     row = conn.execute(
-        "insert into rate_buckets_global (bucket_key, window_start, hits)"
-        " values (%s, %s, 1) on conflict (bucket_key, window_start)"
+        "insert into rate_buckets_global (bucket_key, window_start, hits, keep_until)"
+        " values (%s, %s, 1, %s) on conflict (bucket_key, window_start)"
         " do update set hits = rate_buckets_global.hits + 1 returning hits",
-        (key, window_start),
+        (key, window_start, keep_until),
     ).fetchone()
     return int(_returned(row)[0])
 
 
-def delete_old_church_buckets(conn: Conn, tenant_id: TenantId, before: datetime) -> int:
-    """Every church bucket whose window started before ``before``, whatever its key (review
-    auth L2: keys an attacker chose are never hit again, so they are never cleared on a hit)."""
+def delete_old_church_buckets(
+    conn: Conn, tenant_id: TenantId, at: datetime, unmarked_before: datetime
+) -> int:
+    """Every church bucket kept no longer (its ``keep_until`` passed at ``at``), whatever
+    its key (review auth L2: keys an attacker chose are never hit again, so they are never
+    cleared on a hit); a bucket written before migration 0007 has no ``keep_until`` and goes
+    once its window started before ``unmarked_before``."""
     cur = conn.execute(
-        "delete from rate_buckets where tenant_id = %s and window_start < %s", (tenant_id, before)
+        "delete from rate_buckets where tenant_id = %s and (keep_until <= %s"
+        " or (keep_until is null and window_start < %s))",
+        (tenant_id, at, unmarked_before),
     )
     return cur.rowcount
 
 
-def delete_old_global_buckets(conn: Conn, before: datetime) -> int:
-    cur = conn.execute("delete from rate_buckets_global where window_start < %s", (before,))
+def delete_old_global_buckets(conn: Conn, at: datetime, unmarked_before: datetime) -> int:
+    cur = conn.execute(
+        "delete from rate_buckets_global where keep_until <= %s"
+        " or (keep_until is null and window_start < %s)",
+        (at, unmarked_before),
+    )
     return cur.rowcount

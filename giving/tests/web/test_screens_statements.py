@@ -84,14 +84,19 @@ def test_signed_out_or_a_church_user_is_not_found(site: Site) -> None:
     assert _resends(site) == 0
 
 
-def test_a_giver_is_limited_to_three_copies_an_hour(site: Site) -> None:
+def test_a_giver_is_limited_to_three_copies_a_day(site: Site) -> None:
+    """Fix-round-2 C3: a daily cap, as first intended (it was three an hour)."""
     ids = _statements(site)
     site.sign_in_giver(1)
-    limit = RATE_LIMITS[LimitPurpose.STATEMENT_RESEND_PER_GIVER].max_hits
-    for _ in range(limit):
+    limit = RATE_LIMITS[LimitPurpose.STATEMENT_RESEND_PER_GIVER]
+    assert (limit.max_hits, limit.window) == (3, timedelta(days=1))
+    for _ in range(limit.max_hits):
         assert site.post(f"{site.base}/manage/statements/{ids[1]}/resend").status_code == 303
     assert site.post(f"{site.base}/manage/statements/{ids[1]}/resend").status_code == 429
-    assert _resends(site) == limit
+    site.later(timedelta(hours=2))  # an hour window would have turned: a day's has not
+    site.sign_in_giver(1)
+    assert site.post(f"{site.base}/manage/statements/{ids[1]}/resend").status_code == 429
+    assert _resends(site) == limit.max_hits
 
 
 # --- The steward ---------------------------------------------------------------------------

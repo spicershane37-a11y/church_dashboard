@@ -149,3 +149,20 @@ create or replace function gift_attempts_guard() returns trigger
     return new;
   end
   $$;
+
+-- =======================================================================================
+-- 3. Rate-limit buckets kept for their own window (fix-round-2 C3)
+-- =======================================================================================
+
+-- When a bucket may be deleted: two of its own limit's windows after its window started
+-- (auth.ratelimit). Before, every bucket of a scope was kept for two of that scope's
+-- longest windows, so one daily limit kept every hourly bucket for two days. Buckets
+-- written before this migration have none and are kept as before.
+alter table rate_buckets add column keep_until timestamptz;
+alter table rate_buckets_global add column keep_until timestamptz;
+alter table rate_buckets add constraint rate_buckets_keep_after_start
+  check (keep_until is null or keep_until > window_start);
+alter table rate_buckets_global add constraint rate_buckets_global_keep_after_start
+  check (keep_until is null or keep_until > window_start);
+create index rate_buckets_keep_until on rate_buckets (tenant_id, keep_until);
+create index rate_buckets_global_keep_until on rate_buckets_global (keep_until);

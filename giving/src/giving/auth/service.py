@@ -804,7 +804,7 @@ class AuthService:
     def purge_expired(self, conn: Conn, *, at: datetime) -> int:
         """Delete expired links, sessions that ended more than a day ago, sign-in requests
         finished more than a day ago (or never processed and long stale), and rate-limit
-        buckets older than two of the longest windows, whatever their key (review L2)."""
+        buckets kept no longer (two of their own windows), whatever their key (review L2)."""
         tenant_id = _church(conn)
         return (
             repo.delete_expired_login_tokens(conn, tenant_id, at)
@@ -815,7 +815,7 @@ class AuthService:
                 finished_before=at - _PURGE_GRACE,
                 queued_before=at - SIGN_IN_REQUEST_LIFETIME - _PURGE_GRACE,
             )
-            + repo.delete_old_church_buckets(conn, tenant_id, at - KEEP_CHURCH_BUCKETS)
+            + repo.delete_old_church_buckets(conn, tenant_id, at, at - KEEP_CHURCH_BUCKETS)
         )
 
     # --- Key rotation (decision 24) --------------------------------------------------------
