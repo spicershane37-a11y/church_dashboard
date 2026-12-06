@@ -26,10 +26,10 @@ from giving.contracts.provider import MethodKind
 from giving.contracts.vault import Sealed, SealPurpose
 from giving.core.ids import FundId, TenantId, UserId
 from giving.db import tenant_tx
-from giving.vault import open_sealed
+from giving.ops.compose import Services, rotation_lists
+from giving.ops.settings import Settings, load_settings
+from giving.vault import LocalKeyVault, open_sealed
 from giving.web.app import create_app
-from giving.web.settings import WebSettings
-from giving.web.wiring import Services
 from tests.fixtures.factories import giver_email, giver_name, user_email, user_name
 from tests.fixtures.real_stack import BASE_URL, ReadyChurch, RealStack, ready_church
 
@@ -45,12 +45,28 @@ _LINK = re.compile(r"/c/([a-z0-9-]+)/sign-in/(giver|user)/([A-Za-z0-9_-]+)")
 
 
 def services_of(stack: RealStack) -> Services:
-    """The stack's own objects as the app's ``Services`` (the same wiring)."""
-    return Services(**{f.name: getattr(stack, f.name) for f in fields(Services)})
+    """The stack's own objects as the app's ``Services`` (the same wiring: a test in
+    ``tests/ops`` keeps ``ops.compose.build_services`` and ``real_stack`` equal)."""
+    resealers, reindexers = rotation_lists(stack.auth)
+    found = {f.name: getattr(stack, f.name) for f in fields(Services) if hasattr(stack, f.name)}
+    return Services(**found, resealers=resealers, reindexers=reindexers)
+
+
+def settings_for(base_url: str = BASE_URL, **more: str) -> Settings:
+    """The program's settings as ``load_settings`` reads them (no database is opened)."""
+    return load_settings(
+        {
+            "GIVING_ENVIRONMENT": "test",
+            "GIVING_DATABASE_URL": "postgresql://giving_app@127.0.0.1/unused",
+            "GIVING_MASTER_KEYS": LocalKeyVault.generate_spec(),
+            "GIVING_PUBLIC_BASE_URL": base_url,
+            **more,
+        }
+    )
 
 
 def app_for(stack: RealStack) -> FastAPI:
-    return create_app(services_of(stack), WebSettings(public_base_url=BASE_URL))
+    return create_app(services_of(stack), settings_for())
 
 
 def browser(app: FastAPI, address: tuple[str, int] = ADDRESS) -> TestClient:
@@ -88,6 +104,25 @@ class Site:
     def rows(self, sql: str, *args: object) -> list[tuple[Any, ...]]:
         with self.tx() as conn:
             return conn.execute(sql, args).fetchall()
+
+    def audited(self, action: str) -> list[tuple[str, str, str, str | None]]:
+        """Every entry for ``action`` in order, its refusals included: a refusal is an
+        ``access.denied`` entry naming the refused action in its data (migration 0004), shown
+        here as ``denied:<deny reason>``; a done action as ``done``. Each is ``(outcome,
+        subject kind, subject id, reason code)``."""
+        return [
+            (str(outcome), str(kind), str(subject), reason)
+            for outcome, kind, subject, reason in self.rows(
+                "select case when action = 'access.denied'"
+                " then 'denied:' || (data::jsonb ->> 'deny_reason') else 'done' end,"
+                " subject_kind, subject_id, reason_code from audit_log"
+                " where action = %s"
+                " or (action = 'access.denied' and data::jsonb ->> 'action' = %s)"
+                " order by seq",
+                action,
+                action,
+            )
+        ]
 
     # --- Forms ---------------------------------------------------------------------------
 

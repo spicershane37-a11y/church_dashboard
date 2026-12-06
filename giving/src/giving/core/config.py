@@ -37,11 +37,14 @@ KNOWN_VARIABLES: frozenset[str] = frozenset(
         "GIVING_OWNER_DATABASE_URL",
         "GIVING_POOL_MIN_SIZE",
         "GIVING_POOL_MAX_SIZE",
-        # Read by giving.ops.settings (I1): the key vault's master keys, the public address and
-        # the file the console mail sender writes to.
+        # Read by giving.ops.settings (I1), the one settings module of the program: the key
+        # vault's master keys, the public address, the file the console mail sender writes
+        # to, and the web process's request threads and job workers (they size its pool).
         "GIVING_MASTER_KEYS",
         "GIVING_PUBLIC_BASE_URL",
         "GIVING_MAIL_FILE",
+        "GIVING_WEB_THREADS",
+        "GIVING_JOB_WORKERS",
         # Read only by the operator's one-off ``setup-database`` command: a superuser login.
         "GIVING_ADMIN_DATABASE_URL",
         # Read only by the test suite (tests/conftest.py), never by the program.

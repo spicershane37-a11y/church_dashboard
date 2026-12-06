@@ -7,8 +7,13 @@ the pool) and adds what the running program needs on top:
 * ``GIVING_MASTER_KEYS``: the key vault's master keys, ``<version>:<base64 key>`` items
   separated by commas (``vault.LocalKeyVault.from_spec``). Required. Losing them makes every
   church's sealed data unreadable (ENGINEERING-STANDARDS S27): ``docs/self-host/keys.md``.
-* ``GIVING_PUBLIC_BASE_URL``: the address givers and officers use, ``https://`` with no
-  trailing slash (links in emails, the processor's return pages). Required.
+* ``GIVING_PUBLIC_BASE_URL``: the address givers and officers use, ``https://`` and a host
+  with no path and no trailing slash (links in emails, the processor's return pages, and the
+  origin every form of the web app must come from). Required.
+* ``GIVING_WEB_THREADS``: requests the web process handles at once (default 40, FastAPI's
+  thread pool); ``GIVING_JOB_WORKERS``: jobs sharing that process's pool (default 0). They
+  size the web process's database pool (``db.pool.pool_size_for``: two connections per
+  request, decision 15). The job runner and the command line use one job worker.
 * ``GIVING_MAIL_FILE``: the file the console mail sender appends each email to (decision
   D21: in this build no email leaves the machine). Optional; without it emails are recorded
   as sent and their text is discarded. Never the program's log and never standard output:
@@ -34,6 +39,11 @@ from giving.vault import LocalKeyVault
 MASTER_KEYS: str = "GIVING_MASTER_KEYS"
 PUBLIC_BASE_URL: str = "GIVING_PUBLIC_BASE_URL"
 MAIL_FILE: str = "GIVING_MAIL_FILE"
+WEB_THREADS: str = "GIVING_WEB_THREADS"
+JOB_WORKERS: str = "GIVING_JOB_WORKERS"
+
+DEFAULT_WEB_THREADS: int = 40
+"""The thread pool that runs FastAPI's plain (``def``) handlers holds 40 threads by default."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,6 +54,14 @@ class Settings:
     master_keys: str = field(repr=False)
     public_base_url: str
     mail_file: str | None = None
+    web_threads: int = DEFAULT_WEB_THREADS
+    job_workers: int = 0
+
+    @property
+    def origin(self) -> str:
+        """The scheme and host (and port) of ``public_base_url``, lower case: what a browser
+        sends as ``Origin`` with a form from our own pages."""
+        return self.public_base_url.lower()
 
     def vault(self) -> LocalKeyVault:
         """The key vault these settings describe (checked already by ``load_settings``)."""
@@ -59,13 +77,23 @@ def _base_url(value: str | None) -> str:
         or not parts.hostname
         or parts.username is not None
         or parts.password is not None
+        or parts.path
         or parts.query
         or parts.fragment
         or value.endswith("/")
         or any(ch.isspace() for ch in value)
     ):
-        raise ConfigError(f"{PUBLIC_BASE_URL} must be a plain https:// address with no trailing /")
+        raise ConfigError(f"{PUBLIC_BASE_URL} must be a plain https:// address with no path or /")
     return value
+
+
+def _count(env: Mapping[str, str], name: str, default: int, least: int) -> int:
+    raw = env.get(name)
+    if raw is None:
+        return default
+    if not raw.isdigit() or int(raw) < least:
+        raise ConfigError(f"{name} must be a whole number of at least {least}")
+    return int(raw)
 
 
 def load_settings(env: Mapping[str, str]) -> Settings:
@@ -87,4 +115,6 @@ def load_settings(env: Mapping[str, str]) -> Settings:
         master_keys=keys,
         public_base_url=_base_url(env.get(PUBLIC_BASE_URL)),
         mail_file=mail_file,
+        web_threads=_count(env, WEB_THREADS, DEFAULT_WEB_THREADS, 1),
+        job_workers=_count(env, JOB_WORKERS, 0, 0),
     )

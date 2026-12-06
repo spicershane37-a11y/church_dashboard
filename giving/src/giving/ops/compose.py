@@ -109,6 +109,19 @@ def quiet_processor_library() -> None:
     logging.getLogger(STRIPE_LOGGER).setLevel(logging.WARNING)
 
 
+def rotation_lists(auth: AuthService) -> tuple[tuple[Resealer, ...], tuple[Reindexer, ...]]:
+    """Every package's resealer and reindexer (the wiring map's key rotation lists), in the
+    order ``rotate-key`` and ``rotate-index-key`` run them."""
+    resealers: tuple[Resealer, ...] = (
+        *GIVER_RESEALERS,
+        *auth.resealers(),
+        *provider_resealers(seal=seal, open_sealed=open_sealed),
+        *outbox_resealers(seal=seal, open_sealed=open_sealed),
+        AckNoteResealer(seal=seal, open_sealed=open_sealed),
+    )
+    return resealers, (*GIVER_REINDEXERS, *auth.reindexers())
+
+
 def build_services(
     *,
     pool: Pool,
@@ -211,13 +224,7 @@ def build_services(
         enqueue_email=outbox,
         scheduler=scheduler,
     )
-    resealers: tuple[Resealer, ...] = (
-        *GIVER_RESEALERS,
-        *auth.resealers(),
-        *provider_resealers(seal=seal, open_sealed=open_sealed),
-        *outbox_resealers(seal=seal, open_sealed=open_sealed),
-        AckNoteResealer(seal=seal, open_sealed=open_sealed),
-    )
+    resealers, reindexers = rotation_lists(auth)
     return Services(
         pool=pool,
         clock=clock,
@@ -243,7 +250,7 @@ def build_services(
         totals=Totals(pool=pool, ledger=ledger, audit=audit, vault=vault),
         deposits=Deposits(pool=pool, reconcile=reconciler, audit=audit, vault=vault),
         resealers=resealers,
-        reindexers=(*GIVER_REINDEXERS, *auth.reindexers()),
+        reindexers=reindexers,
     )
 
 

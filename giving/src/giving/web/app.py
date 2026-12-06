@@ -2,10 +2,12 @@
 """The FastAPI app factory.
 
 ``create_app(services, settings)`` builds the app on services wired by
-``web.wiring.build_services`` (the one composition root). ``create_app_from_env(env)`` is the
-program's entry point: it reads the settings, opens the pool sized for the read log
-(``pool_size_for``: two connections per request handled at once, decision 15), builds the key
-vault and the services, and returns the app (``uvicorn 'giving.web.app:main' --factory``).
+``ops.compose.build_services`` (the program's one composition root, shared with the command
+line and the job runner). ``create_app_from_env(env)`` is the web process's entry point: it
+reads the settings (``ops.settings.load_settings``, the one settings module), opens the
+services with ``ops.compose.open_services`` (a pool sized for the read log,
+``pool_size_for``: two connections per request handled at once, decision 15) and returns the
+app (``uvicorn 'giving.web.app:main' --factory``).
 
 **Every error is one plain page** (``ERROR_PAGES``), the same words whoever asks, never the
 error's message and never a stack trace:
@@ -40,19 +42,17 @@ from giving.core.errors import (
     PermissionDenied,
     SwitchedOff,
 )
-from giving.db.pool import make_pool, pool_size_for
-from giving.vault import LocalKeyVault
+from giving.ops.compose import open_services
+from giving.ops.settings import load_settings
 from giving.web import wording
 from giving.web.context import TEMPLATES, Web, see_other
 from giving.web.errors import FormRefused, TooMany
 from giving.web.middleware import SafeEdges
 from giving.web.routes import church, giving, hooks, manage, money, people, signin, site
-from giving.web.settings import load_web_settings
-from giving.web.wiring import build_services
 
 if TYPE_CHECKING:
-    from giving.web.settings import WebSettings
-    from giving.web.wiring import Services
+    from giving.ops.compose import Services
+    from giving.ops.settings import Settings
 
 STEP_UP: Final = "step_up_required"
 
@@ -132,7 +132,7 @@ def _handlers() -> dict[int | type[Exception], Handler]:
     }
 
 
-def create_app(services: Services, settings: WebSettings) -> FastAPI:
+def create_app(services: Services, settings: Settings) -> FastAPI:
     """The app on ``services`` (module docstring). No documentation pages, no OpenAPI."""
     app = FastAPI(
         docs_url=None,
@@ -166,21 +166,14 @@ def route_table(app: FastAPI) -> list[tuple[str, str]]:
 
 
 def create_app_from_env(env: Mapping[str, str]) -> FastAPI:
-    """Settings from ``env``, the pool, the vault, the services, the app."""
-    config, settings = load_web_settings(env)
-    pool = make_pool(
-        config.database_url,
-        min_size=config.pool_min_size,
-        max_size=max(
-            config.pool_max_size, pool_size_for(settings.web_threads, settings.job_workers)
-        ),
-    )
-    services = build_services(
-        pool=pool,
+    """Settings from ``env``, the services (``open_services``), the app."""
+    settings = load_settings(env)
+    services = open_services(
+        settings,
         clock=SystemClock(),
-        vault=LocalKeyVault.from_spec(settings.master_keys),
-        public_base_url=settings.public_base_url,
-        outbox_stream=_Nowhere(),
+        mail_stream=_Nowhere(),
+        web_workers=settings.web_threads,
+        job_workers=settings.job_workers,
     )
     return create_app(services, settings)
 

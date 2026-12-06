@@ -142,12 +142,9 @@ def test_the_steward_opens_one_givers_record_and_the_look_is_written_first(site:
     assert page.status_code == 200
     assert giver_name(1) in page.text
     assert giver_email(1) in page.text
-    assert site.rows(
-        "select reason_code, subject_kind, subject_id from audit_log"
-        " where action = 'look_up_giver' order by seq"
-    ) == [  # the refusal without a fresh code, then the look itself
-        ("giver_asked", "denied", f"step_up_required:giver_record:{giver_id}"),
-        ("giver_asked", "giver", giver_id),
+    assert site.audited("look_up_giver") == [  # the refusal without a fresh code, then the look
+        ("denied:step_up_required", "giver_record", giver_id, "giver_asked"),
+        ("done", "giver", giver_id, "giver_asked"),
     ]
     assert steward.post(f"{site.base}/church/look-up", {**form, "giver": "x"}).status_code == 404
 
@@ -160,8 +157,8 @@ def test_an_officer_is_not_the_steward(officer: Site) -> None:
     )
     assert page.status_code == 403
     assert giver_name(1) not in page.text
-    assert officer.rows("select subject_kind from audit_log where action = 'look_up_giver'") == [
-        ("denied",)
+    assert [entry[:2] for entry in officer.audited("look_up_giver")] == [
+        ("denied:not_permitted", "giver_record")
     ]
 
 

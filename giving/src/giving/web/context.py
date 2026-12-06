@@ -46,8 +46,8 @@ if TYPE_CHECKING:
     from giving.contracts.authz import Principal
     from giving.contracts.tenancy import TenantRecord
     from giving.db.pool import Conn
-    from giving.web.settings import WebSettings
-    from giving.web.wiring import Services
+    from giving.ops.compose import Services
+    from giving.ops.settings import Settings
 
 TEMPLATES: Final = Path(__file__).parent / "templates"
 UNKNOWN_ADDRESS: Final = "unknown-address"
@@ -74,11 +74,11 @@ class Web:
     """The app's state: ``app.state.web``."""
 
     services: Services
-    settings: WebSettings
+    settings: Settings
     templates: Environment
 
     @classmethod
-    def build(cls, services: Services, settings: WebSettings) -> Web:
+    def build(cls, services: Services, settings: Settings) -> Web:
         return cls(services=services, settings=settings, templates=_environment())
 
     def now(self) -> datetime:

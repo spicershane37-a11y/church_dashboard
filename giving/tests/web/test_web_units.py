@@ -13,17 +13,16 @@ from starlette.requests import Request
 
 from giving.contracts.ratelimit import RATE_LIMITS, LimitPurpose
 from giving.core.errors import ConfigError, InvalidInput, NotFound, PermissionDenied
-from giving.core.ids import TenantId, new_uuid
+from giving.ops.compose import Services
+from giving.ops.settings import load_settings
 from giving.vault import LocalKeyVault
 from giving.web.app import STEP_UP, _handlers, create_app_from_env, plain_page, route_table
 from giving.web.context import UNKNOWN_ADDRESS, client_address, within_limits
 from giving.web.errors import TooMany
 from giving.web.middleware import SafeEdges
 from giving.web.money import money, parse_amount, parse_percent
-from giving.web.settings import WebSettings, load_web_settings
-from giving.web.wiring import PoolSlugs
 from tests.conftest import TestDatabase
-from tests.web.support import Site
+from tests.web.support import Site, settings_for
 
 BASE = "https://giving.example.test"
 
@@ -93,18 +92,17 @@ def test_typed_percentages_that_are_not_are_refused(typed: str) -> None:
 )
 def test_the_public_address_must_be_a_plain_https_host(base: str) -> None:
     with pytest.raises(ConfigError):
-        WebSettings(public_base_url=base)
+        settings_for(base)
 
 
 def test_the_public_origin_and_the_counts() -> None:
-    assert WebSettings(public_base_url="https://Giving.Example.test").origin == (
-        "https://giving.example.test"
-    )
+    assert settings_for("https://Giving.Example.test").origin == "https://giving.example.test"
     with pytest.raises(ConfigError):
-        WebSettings(public_base_url=BASE, web_threads=0)
+        settings_for(GIVING_WEB_THREADS="0")
     with pytest.raises(ConfigError):
-        WebSettings(public_base_url=BASE, job_workers=-1)
-    assert "master_keys" not in repr(WebSettings(public_base_url=BASE, master_keys="1:abc"))
+        settings_for(GIVING_JOB_WORKERS="-1")
+    shown = settings_for(GIVING_MASTER_KEYS=(spec := LocalKeyVault.generate_spec()))
+    assert spec.split(":", 1)[1] not in repr(shown)
 
 
 def env_for(url: str, **more: str) -> dict[str, str]:
@@ -118,12 +116,12 @@ def env_for(url: str, **more: str) -> dict[str, str]:
 
 
 def test_the_settings_are_read_from_the_environment() -> None:
-    config, settings = load_web_settings(
+    settings = load_settings(
         env_for("postgresql://h/db", GIVING_WEB_THREADS="8", GIVING_JOB_WORKERS="2")
     )
-    assert config.database_url == "postgresql://h/db"
+    assert settings.config.database_url == "postgresql://h/db"
     assert (settings.web_threads, settings.job_workers) == (8, 2)
-    _, defaults = load_web_settings(env_for("postgresql://h/db"))
+    defaults = load_settings(env_for("postgresql://h/db"))
     assert (defaults.web_threads, defaults.job_workers) == (40, 0)
 
 
@@ -133,6 +131,7 @@ def test_the_settings_are_read_from_the_environment() -> None:
         {"GIVING_PUBLIC_BASE_URL": None},
         {"GIVING_MASTER_KEYS": None},
         {"GIVING_WEB_THREADS": "many"},
+        {"GIVING_JOB_WORKERS": "1.5"},
         {"GIVING_TYPO": "1"},
     ],
 )
@@ -144,7 +143,7 @@ def test_settings_that_are_missing_or_wrong_stop_the_start(change: dict[str, str
         else:
             env[name] = value
     with pytest.raises(ConfigError):
-        load_web_settings(env)
+        load_settings(env)
 
 
 @pytest.mark.db
@@ -158,6 +157,7 @@ def test_the_program_starts_from_its_environment(test_db: TestDatabase) -> None:
         env_for(url, GIVING_WEB_THREADS="3", GIVING_POOL_MIN_SIZE="1", GIVING_POOL_MAX_SIZE="2")
     )
     services = app.state.web.services
+    assert type(services) is Services  # the program's one composition root (ops.compose)
     try:
         # Two connections per request handled at once (the read log, decision 15), whatever
         # smaller size the plain database setting asked for.
@@ -299,14 +299,6 @@ def test_a_limit_across_churches_alone_needs_no_church(site: Site) -> None:
         within_limits(web, None, (purpose, "198.51.100.99"))
     with pytest.raises(TooMany):
         within_limits(web, None, (purpose, "198.51.100.99"))
-
-
-@pytest.mark.db
-def test_the_slug_of_a_church_that_does_not_exist_is_a_lookup_error(site: Site) -> None:
-    slugs = PoolSlugs(site.stack.pool, site.stack.tenancy)
-    assert slugs.slug_for(site.church.tenant_id) == site.church.slug
-    with pytest.raises(LookupError):
-        slugs.slug_for(TenantId(new_uuid()))
 
 
 def test_a_refusal_for_a_fresh_code_outside_a_church_page_is_plain() -> None:

@@ -67,8 +67,8 @@ def test_a_leader_sees_totals_but_not_deposits(site: Site) -> None:
     assert leader.client.get(f"{site.base}/church/totals").status_code == 200
     page = leader.client.get(f"{site.base}/church/deposits")
     assert page.status_code == 403
-    assert site.rows("select subject_kind from audit_log where action = 'view_deposits'") == [
-        ("denied",)
+    assert [entry[:2] for entry in site.audited("view_deposits")] == [
+        ("denied:not_permitted", "deposit")
     ]  # the refusal itself is written down
 
 
@@ -112,9 +112,10 @@ def test_only_the_steward_opens_a_deposits_lines_with_a_reason(site: Site) -> No
     page = steward.post(f"{site.base}/church/deposits/{payout}/lines", form)
     assert page.status_code == 200
     assert "$50.00" in page.text
-    assert site.rows(
-        "select subject_kind from audit_log where action = 'view_deposit_lines' order by seq"
-    ) == [("denied",), ("payout",)]  # the officer's refusal, then the steward's look
+    assert [entry[:2] for entry in site.audited("view_deposit_lines")] == [
+        ("denied:not_permitted", "deposit"),
+        ("done", "payout"),
+    ]  # the officer's refusal, then the steward's look
     no_reason = steward.post(f"{site.base}/church/deposits/{payout}/lines", {"reason": "why"})
     assert no_reason.status_code == 400
     other = steward.post(f"{site.base}/church/deposits/{payout}/lines", {"reason": "other"})
