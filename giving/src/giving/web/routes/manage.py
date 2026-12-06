@@ -56,7 +56,7 @@ from giving.notify import repository as statements_repo
 from giving.web import reads, wording
 from giving.web.context import Church, church_tx, page, see_other, text_sha256, web_of
 from giving.web.forms import Form, checked_form
-from giving.web.money import parse_amount
+from giving.web.money import money, parse_amount
 
 if TYPE_CHECKING:
     from giving.checkout.repository import ScheduleRow
@@ -225,7 +225,7 @@ def _change_page(
 def change_form(request: Request, slug: str, schedule: str) -> Response:
     with church_tx(request, slug) as church:
         row = _schedule(request, church, schedule)
-        values = {"amount": f"{row.amount_cents // 100}.{row.amount_cents % 100:02d}"}
+        values = {"amount": money(row.amount_cents)}  # the one formatter; read back by parse_amount
         return _change_page(request, church, row, values)
 
 

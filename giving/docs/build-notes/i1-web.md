@@ -172,7 +172,67 @@ Runner `/tmp/claude-0/s/782697927357/scratchpad/i1web/mut/run.py` on a scratch c
 
 ### 6.1 Results
 
-(filled in below from the final run)
+**40 removals, all caught** in the end (`proofs-run3.txt` for the last two). Run 1 had 41: ten
+survived and were closed:
+
+* the four security headers survived because the test compared the response with the
+  module's own list; the test now writes the expected headers out;
+* "no cookie needed" and "declared size" survived because another protection gave the same
+  answer; each now has a test of its own (a field made for an empty cookie; a large declared
+  length with a small body, refused before the app runs);
+* the cross-church link limit survived because P09's per-church limit (5) hid it; the test now
+  asks at three churches;
+* "a gift's line listed to officers" survived because no test had a charge line that is no
+  gift's; a payment made twice (two tabs) now makes one, and the explain screen is checked;
+* the return page's second look under the lock survived twice. For a **gift** it is
+  redundant (completion is idempotent: "whichever comes second finds the work done") and was
+  **deleted**; for a **set-up** it keeps a stopped set-up from detaching its method inside the
+  transaction (R5), and a test now stops one between the fetch and the last transaction.
+
+| # | Protection removed | Result |
+|---|---|---|
+| 1 | forms: the anti-forgery field is not checked | caught |
+| 2 | forms: no cookie needed | caught (run 3) |
+| 3 | forms: the Origin is not checked | caught |
+| 4 | forms: Sec-Fetch-Site is not checked | caught |
+| 5 | forms: files and too many fields accepted | caught |
+| 6 | csrf cookie not HttpOnly/Strict | caught |
+| 7 | headers: no Content-Security-Policy | caught (run 2) |
+| 8 | headers: no HSTS | caught (run 2) |
+| 9 | headers: frames allowed | caught (run 2) |
+| 10 | headers: referrer sent | caught (run 2) |
+| 11 | headers: private pages may be cached | caught |
+| 12 | errors: the error's message is logged | caught |
+| 13 | errors: the stack trace is logged | caught |
+| 14 | log: the address, not the pattern | caught |
+| 15 | body: declared size not checked | caught (run 3) |
+| 16 | body: streamed size not checked | caught |
+| 17 | church screens: a giver counts as a church user | caught |
+| 18 | church screens: no session needed | caught |
+| 19 | church screens: decide's refusal ignored | caught |
+| 20 | manage: a church user counts as a giver | caught |
+| 21 | manage: another giver's record allowed | caught |
+| 22 | manage: a giver's change not written to the record | caught |
+| 23 | giving: starting gifts not limited | caught |
+| 24 | giving: return page not limited | caught |
+| 25 | sign-in: link use not limited | caught |
+| 26 | sign-in: the cross-church limit ignored | caught (run 2) |
+| 27 | sign-in: step-up returns anywhere | caught |
+| 28 | sign-in: a wrong code is rolled back | caught |
+| 29 | sign-out: the cookie is kept | caught |
+| 30 | session cookie readable by script | caught |
+| 31 | session cookie for every path | caught |
+| 32 | templates: no escaping | caught |
+| 33 | hooks: posts not limited | caught |
+| 34 | hooks: unknown and refused differ | caught |
+| 35 | funds: one with live schedules closed (decision 34) | caught |
+| 36 | pool: not sized for the read log | caught |
+| 37 | explain: a gift's line listed to officers | caught (run 2) |
+| 38 | R5: return page fetches the page inside a transaction | caught |
+| 39 | R5: return page fetches payment and method inside a transaction | caught |
+| 40 | R5: set-up return page does not look again under the lock | caught (run 2) |
+
+Not proved by removal (no single line to remove): the route-enumerated not-found and header checks themselves (they are the tests); the GET of a sign-in link using nothing (there is no redeem call to remove: proved by counting used tokens after three GETs).
 
 ## 7. Shared problems (not worked round silently)
 
@@ -197,8 +257,12 @@ Runner `/tmp/claude-0/s/782697927357/scratchpad/i1web/mut/run.py` on a scratch c
    ...)` in prose; the contract docstring is updated (the docstring is the rule).
 8. **The second-officer step for a sensitive policy change** (`check_policy_change(second=)`)
    has no screen: the change is refused with words saying a second officer is needed.
-9. **Settling an unknown gift** (`SETTLE_UNKNOWN`) and **resending a statement**
-   (`RESEND_STATEMENT`) have no screens yet.
+9. **Not built (not done):** settling an unknown gift (`SETTLE_UNKNOWN`), resending a
+   statement (`RESEND_STATEMENT`), a list of past officer alerts (they are emails; the stuck
+   screen shows what was set aside), the church data export (`EXPORT_CHURCH_DATA`), and a
+   QR code for authenticator set-up (the key is shown as text: no script, no image library).
+10. **A deposit's payout lines show `gift_id` null for a matched charge** in one test world
+    (a payment made twice): seen while writing the blind test, not investigated (P08).
 
 ## 8. What I2 and the ops builder must know
 

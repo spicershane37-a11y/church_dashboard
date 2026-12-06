@@ -89,7 +89,7 @@ def test_changing_the_amount_shows_the_new_permission_first(site: Site) -> None:
     site.sign_in_giver()
     form = site.client.get(f"{site.base}/manage/schedules/{schedule_id}/change")
     assert form.status_code == 200
-    assert 'value="50.00"' in form.text
+    assert 'value="$50.00"' in form.text
     method = re.search(r'<option value="([0-9a-f-]+)"', form.text)
     assert method is not None
     values = {"amount": "70.00", "method": method.group(1), "cover_fee": "yes"}
