@@ -92,7 +92,9 @@ def test_officers_get_totals_level_files_with_no_giver(site: Site) -> None:
     for giver in givers:
         assert giver not in everything
     assert "General Fund" in files["funds.csv"]
-    assert files["totals.csv"].startswith("deposit_year,deposit_quarter,deposit_month,fund_id,net_cents,hidden\n")
+    assert files["totals.csv"].startswith(
+        "deposit_year,deposit_quarter,deposit_month,fund_id,net_cents,hidden\n"
+    )
     assert len(files["totals.csv"].splitlines()) > 1
     # Fix-round-2 C5: the deposit shown by fund (three givers) is in the download by fund,
     # with the deposit screen's own figures; sign-offs are listed (none yet).

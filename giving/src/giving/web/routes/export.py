@@ -9,7 +9,8 @@ makes, never a choice of this page:
 
 * **every holder** (officers, if the church allows them): ``church.csv`` (the church's own
   details), ``funds.csv``, ``totals.csv`` (exactly the published snapshots, by the month
-  the money was deposited; hidden cells with no figure), ``deposits.csv`` (each bank deposit's date, amount and states),
+  the money was deposited; hidden cells with no figure), ``deposits.csv`` (each bank
+  deposit's date, amount and states),
   ``deposit_funds.csv`` (the split by fund of each deposit **only where the hiding rule
   shows it**: ``Deposits.export_rows``, the deposit screen's own figures) and
   ``signoffs.csv`` (each month's sign-offs: who and when). No giver, no one person's gift;

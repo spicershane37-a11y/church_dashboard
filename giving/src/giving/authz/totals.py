@@ -8,9 +8,10 @@ calendar month, only for money **paid out in a deposit already pulled** (fix-rou
 dated** (its arrival date; fix-round-3 item 3). A month's total means "the money that reached
 the bank in deposits dated in that month"; a deposit is never split across months or years,
 and a year's snapshots count only deposits dated in that year. (A giver's own year-end
-statement is still by the date of each gift, as the tax rules need.) Screens never see live figures: they see the latest
-**published snapshot** (``totals_snapshots``, ``totals_snapshot_cells``). There is no
-parameter for a date range, a tree, a root or a figure series: ``view_totals`` takes a year.
+statement is still by the date of each gift, as the tax rules need.) Screens never see
+live figures: they see the latest **published snapshot** (``totals_snapshots``,
+``totals_snapshot_cells``). There is no parameter for a date range, a tree, a root or a
+figure series: ``view_totals`` takes a year.
 
 **The shape is one tree**, the same in every snapshot::
 
