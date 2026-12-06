@@ -96,12 +96,22 @@ FetchKey = tuple[str, str]
 """What the service fetches for the applier: ``("event", object_ref)`` (the event's own
 object), ``("checkout", ref)``, ``("payment", ref)`` or ``("method", ref)`` (a completed
 page's saved method, read ahead for P05 so it asks the processor nothing in our transaction:
-R5)."""
+R5), or ``("cancel", ref)``: a failed payment canceled at the processor before its attempt is
+closed as failed (the payment's state afterwards, or ``CancelFailed``)."""
 
 EVENT_OBJECT: Final = "event"
 CHECKOUT: Final = "checkout"
 PAYMENT: Final = "payment"
 METHOD: Final = "method"
+CANCEL: Final = "cancel"
+
+
+@dataclass(frozen=True, slots=True)
+class CancelFailed:
+    """The processor did not confirm a cancel (its error code): the payment may still take
+    the money, so its attempt is held (lead decision after I1-ops; R3)."""
+
+    code: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -371,9 +381,16 @@ class EventApplier:
     def _apply_payment(
         self, ctx: _Ctx, gift: GiftRecord, payment: PaymentState
     ) -> tuple[ProviderEventOutcome, GiftRecord | None]:
+        if payment.status is PaymentStatus.CANCELED:
+            return (_O.APPLIED if self._close_canceled(ctx, gift, payment) else _O.IGNORED), gift
         target = _target_for(payment)
-        if target is None:
+        if target is None:  # pragma: no cover - every other status has a target
             return _O.IGNORED, gift
+        if target.gift_status is not gift.status and self._would_free(ctx, gift, payment):
+            closed = self._closed_first(ctx, payment, target)
+            if closed is None:
+                return _O.APPLIED, gift  # held as it is, and alerted
+            payment, target = closed
         changed = False
         if gift.status is not target.gift_status:
             attempt = self._finish_attempt(ctx, gift, payment, target.outcome)
@@ -402,8 +419,6 @@ class EventApplier:
                 )
                 changed = True
                 self._after_move(ctx, gift, target, attempt)
-        elif target.outcome.status is AttemptStatus.FAILED:
-            changed = self._close_waiting_attempt(ctx, gift, payment, target.outcome)
         if gift.status is GiftStatus.SUCCEEDED and payment.status is PaymentStatus.SUCCEEDED:
             changed = self._after_success(ctx, gift, payment) or changed
         return (_O.APPLIED if changed else _O.IGNORED), gift
@@ -434,21 +449,79 @@ class EventApplier:
         except Conflict:
             return None
 
-    def _close_waiting_attempt(
-        self, ctx: _Ctx, gift: GiftRecord, payment: PaymentState, outcome: AttemptOutcome
-    ) -> bool:
-        """A payment that needed the giver has finally failed. Its gift failed when the
-        attempt ended ``requires_action``; the attempt now records the failure too (migration
-        0004), so the two agree and the payment is spent. Nothing else changes: the giver
-        and the retry rules heard of the failure then. Only this gift's attempt, carrying
-        this very payment, is moved."""
-        attempt = self._ledger.get_attempt(ctx.conn, _attempt_id(payment))
+    def _would_free(self, ctx: _Ctx, gift: GiftRecord, payment: PaymentState) -> bool:
+        """Whether this event would close an open attempt of the gift as failed: a failed
+        payment, which is not final at the processor (it can still be confirmed and take the
+        money), naming an open attempt of this gift."""
+        if payment.status is not PaymentStatus.FAILED or payment.attempt_reference is None:
+            return False
+        try:
+            attempt = self._ledger.get_attempt(ctx.conn, _attempt_id(payment))
+        except NotFound:
+            return False  # not ready: the ordinary path answers "try later"
+        return attempt.gift_id == gift.id and attempt.status in OPEN_ATTEMPT_STATUSES
+
+    def _closed_first(
+        self, ctx: _Ctx, payment: PaymentState, target: _Target
+    ) -> tuple[PaymentState, _Target] | None:
+        """Lead decision after I1-ops: an attempt is closed as failed, freeing its gift for a
+        retry with a new payment, only once its payment is final and took no money. The
+        payment is canceled at the processor first (by the service, with no transaction
+        open: R5). Canceled: the failure stands. It took (or is taking) the money after all:
+        that state is applied (R4). Not shown canceled: the attempt is held and alerted (R1),
+        and nothing retries (R3): one not yet answered becomes ``requires_action`` (it blocks
+        a new attempt, ledger M2; its gift failed); one already ``processing`` (a bank debit)
+        stays so, with its gift, since its money may still arrive (``None``)."""
+        state = self._fetched_cancel(ctx, payment.payment_ref)
+        if isinstance(state, PaymentState):
+            if state.status is PaymentStatus.CANCELED:
+                return payment, target
+            if state.status in {PaymentStatus.SUCCEEDED, PaymentStatus.PROCESSING}:
+                return state, _present_target(state)
+        attempt_id = _attempt_id(payment)
+        self.alert(ctx.conn, AlertCode.ITEM_SET_ASIDE, str(attempt_id), at=ctx.now)
+        if self._ledger.get_attempt(ctx.conn, attempt_id).status is AttemptStatus.PROCESSING:
+            return None
+        held = AttemptOutcome(
+            AttemptStatus.REQUIRES_ACTION,
+            payment_ref=payment.payment_ref,
+            failure_code=payment.failure_code or FailureCode.OTHER,
+            processor_code=payment.processor_code,
+        )
+        return payment, _Target(GiftStatus.FAILED, held, GiftEventReason.PAYMENT_FAILED)
+
+    @staticmethod
+    def _fetched_cancel(ctx: _Ctx, ref: str) -> PaymentState | CancelFailed:
+        found = ctx.fetched.get((CANCEL, ref))
+        if found is None:
+            raise NeedsFetch((CANCEL, ref))
+        if not isinstance(found, PaymentState | CancelFailed):
+            raise Conflict("the processor returned another kind of object than asked for")
+        return found
+
+    def _close_canceled(self, ctx: _Ctx, gift: GiftRecord, payment: PaymentState) -> bool:
+        """The processor canceled a payment that needed the giver (or that we held): it can
+        never take money now, so its attempt, ended ``requires_action``, records the failure
+        it ended with (migration 0004), and the payment no longer blocks a retry. Its gift
+        failed then; nothing else changes. Only this gift's attempt, carrying this very
+        payment, is moved; any other canceled payment changes nothing."""
+        if payment.attempt_reference is None:
+            return False
+        try:
+            attempt = self._ledger.get_attempt(ctx.conn, _attempt_id(payment))
+        except NotFound:
+            return False
         if not (
             attempt.gift_id == gift.id
             and attempt.status is AttemptStatus.REQUIRES_ACTION
             and attempt.payment_ref == payment.payment_ref
         ):
             return False
+        outcome = AttemptOutcome(
+            AttemptStatus.FAILED,
+            payment_ref=payment.payment_ref,
+            failure_code=attempt.failure_code or FailureCode.OTHER,
+        )
         self._ledger.finish_attempt(
             ctx.conn, attempt.id, outcome, at=ctx.now, expect=AttemptStatus.REQUIRES_ACTION
         )
@@ -723,6 +796,13 @@ def _target_for(payment: PaymentState) -> _Target | None:
             )
         case _:  # PaymentStatus.CANCELED
             return None
+
+
+def _present_target(payment: PaymentState) -> _Target:
+    target = _target_for(payment)
+    if target is None:  # pragma: no cover - called only for a succeeded or processing payment
+        raise InvalidInput("no target for this payment")
+    return target
 
 
 def _attempt_id(payment: PaymentState) -> AttemptId:

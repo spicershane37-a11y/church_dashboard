@@ -946,6 +946,22 @@ class PaymentProvider(Protocol):
         """The current state of a payment, by ``payment_ref``."""
         ...
 
+    def cancel_payment(self, ref: str) -> PaymentState:
+        """Make a payment that has taken no money unable ever to take any, and return its
+        state (lead decision after I1-ops; Stripe: ``POST /v1/payment_intents/{id}/cancel``).
+
+        A payment that failed or needed the giver is **not** final at the processor: it can
+        still be confirmed and take the money later. Only ``canceled`` (and ``succeeded``) is
+        final. So an attempt is never closed as failed, freeing its gift for a retry with a
+        new payment, until this returned ``canceled`` (or the processor reported it so).
+
+        Idempotent: a payment already canceled comes back ``canceled``. One that has
+        succeeded or is processing cannot be canceled and comes back as it is: the caller
+        records that money (R4). Moves no money. Raises ``ProviderError`` when the processor
+        did not answer; whether it was canceled is then not known, so the caller treats the
+        payment as still able to take money (R3). Called with no transaction open (R5)."""
+        ...
+
     def find_payment_for_attempt(
         self, attempt_reference: str, *, customer_ref: str | None, created_after: datetime
     ) -> PaymentLookup:

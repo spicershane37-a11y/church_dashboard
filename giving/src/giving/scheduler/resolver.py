@@ -72,6 +72,7 @@ from giving.scheduler.charging import (
     ask_a_person,
     charge_request,
     check_wanted,
+    close_failed,
     email,
     error_code,
     giver,
@@ -343,8 +344,14 @@ class _Resolver:
         if resolution is Resolution.PAYMENT_FOUND:
             payment = present(lookup.payment)
             if payment_matches(payment, plan.gift, attempt):
-                self._apply(attempt, plan, _answer(payment))
-                return
+                answer: Answer | None = _answer(payment)
+                if payment.status is PaymentStatus.FAILED:
+                    # Not final at the processor: canceled first (no transaction open).
+                    answer = close_failed(plan.provider.provider, plan.gift, attempt,
+                                          present(answer).result)  # fmt: skip
+                if answer is not None:
+                    self._apply(attempt, plan, answer)
+                    return
             resolution = Resolution.NEEDS_PERSON  # it does not match: never guess
         if resolution is Resolution.NEVER_CONFIRMED:
             self._never_confirmed(attempt, plan)

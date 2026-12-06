@@ -173,7 +173,7 @@ ATTEMPT_TRANSITIONS: Final[frozenset[tuple[AttemptStatus, AttemptStatus]]] = fro
         (_A.PROCESSING, _A.FAILED),
         # Migration 0004 (integration-seams 6.2): an attempt that ended needing the giver,
         # carrying a payment, follows that payment once more: it took the money after all,
-        # or it finally failed.
+        # or the processor canceled it (only then is it failed).
         (_A.REQUIRES_ACTION, _A.SUCCEEDED),
         (_A.REQUIRES_ACTION, _A.FAILED),
     }

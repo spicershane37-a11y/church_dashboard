@@ -311,6 +311,7 @@ class ScriptedProvider:
     lookups_asked: list[datetime] = field(default_factory=list)
     before_call: Callable[[], None] | None = None
     processor_skew: timedelta = timedelta(0)  # the processor's clock minus ours
+    cancels_fail: int = 0
     _answers: dict[str, tuple[SavedChargeRequest, ChargeResult]] = field(default_factory=dict)
     _lock: threading.Lock = field(default_factory=threading.Lock)
     _numbers: Iterator[int] = field(default_factory=lambda: itertools.count(1))
@@ -390,6 +391,27 @@ class ScriptedProvider:
                 raise scripted("fetch failed")
             return scripted(state)
         return state
+
+    def cancel_payment(self, ref: str) -> PaymentState:
+        """As Stripe: a failed or waiting payment becomes canceled; any other is returned as
+        it is. ``cancels_fail`` (a count): the next cancels are not answered."""
+        if self.before_call is not None:
+            self.before_call()
+        self.calls.append(f"cancel_payment:{ref}")
+        if self.cancels_fail:
+            self.cancels_fail -= 1
+            raise ProviderUnavailable("the cancel was not answered")
+        (payment,) = [p for p in self.payments if p.ref == ref]
+        if payment.status in {PaymentStatus.FAILED, PaymentStatus.REQUIRES_ACTION}:
+            payment.status = PaymentStatus.CANCELED
+        return payment.state()
+
+    def confirm_later(self, ref: str) -> None:
+        """Someone confirms a payment that failed and was never canceled: it takes the money
+        (Stripe allows it until a payment is canceled)."""
+        (payment,) = [p for p in self.payments if p.ref == ref]
+        assert payment.status in {PaymentStatus.FAILED, PaymentStatus.REQUIRES_ACTION}
+        payment.status, payment.failure_code = PaymentStatus.SUCCEEDED, None
 
     def find_payment_for_attempt(
         self, attempt_reference: str, *, customer_ref: str | None, created_after: datetime

@@ -18,8 +18,9 @@
 
 -- contracts.ledger.ATTEMPT_TRANSITIONS (a test compares the two). New: requires_action ->
 -- succeeded (the giver authenticated late and the money was taken: the gift is recorded
--- succeeded and its attempt with it) and requires_action -> failed (that payment finally
--- failed). Integration-seams section 6 item 2.
+-- succeeded and its attempt with it), requires_action -> failed (the processor canceled that
+-- payment: it can never take money now). A payment that failed is not final at the processor
+-- (lead decision after I1-ops). Integration-seams section 6 item 2.
 create or replace function attempt_transition_allowed(from_status text, to_status text)
   returns boolean
   language sql immutable parallel safe

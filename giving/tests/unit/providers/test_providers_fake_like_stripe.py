@@ -626,3 +626,61 @@ def test_a_givers_customer_is_made_once_per_key_like_stripe(fake: FakeProvider) 
     assert first.startswith("cus_")
     with pytest.raises(ProviderError):
         fake.create_customer(reference="giver-3", idempotency_key="giver-1-customer")
+
+
+# --- A failed payment is not final until it is canceled (lead decision after I1-ops) ---------
+
+
+def test_a_failed_or_waiting_payment_can_still_succeed_until_it_is_canceled(
+    fake: FakeProvider,
+) -> None:
+    """As at Stripe: a declined or authentication-needing PaymentIntent goes back to waiting
+    and can be confirmed later; only ``canceled`` (and ``succeeded``) is final."""
+    fake.script_charges(ChargeScript(S.DECLINE, failure_code=FailureCode.GENERIC_DECLINE))
+    failed = fake.charge_saved(charge(), idempotency_key="k1")
+    assert failed.status is ChargeStatus.FAILED
+    assert failed.payment_ref is not None
+    late = fake.confirm_later(failed.payment_ref)
+    assert late.status is PaymentStatus.SUCCEEDED
+    assert late.failure_code is None
+    assert "payment_intent.succeeded" in event_types(fake)
+    with pytest.raises(Conflict, match="succeeded"):
+        fake.confirm_later(failed.payment_ref)
+    assert fake.cancel_payment(failed.payment_ref).status is PaymentStatus.SUCCEEDED
+
+
+def test_a_canceled_payment_never_succeeds_and_canceling_again_is_harmless(
+    fake: FakeProvider,
+) -> None:
+    fake.script_charges(ChargeScript(S.REQUIRES_ACTION))
+    waiting = fake.charge_saved(charge(), idempotency_key="k1")
+    ref = waiting.payment_ref
+    assert ref is not None
+    assert fake.cancel_payment(ref).status is PaymentStatus.CANCELED
+    assert "payment_intent.canceled" in event_types(fake)
+    assert fake.cancel_payment(ref).status is PaymentStatus.CANCELED
+    assert event_types(fake) == []  # nothing new the second time
+    with pytest.raises(Conflict, match="canceled"):
+        fake.confirm_later(ref)
+    assert fake.calls.count("cancel_payment") == 2
+
+
+def test_a_payment_taking_money_is_not_canceled(fake: FakeProvider) -> None:
+    fake.script_charges(ChargeScript(S.BANK_SETTLES))
+    processing = fake.charge_saved(charge(MethodKind.BANK), idempotency_key="k1")
+    assert processing.payment_ref is not None
+    assert fake.cancel_payment(processing.payment_ref).status is PaymentStatus.PROCESSING
+    with pytest.raises(Conflict):
+        fake.confirm_later(processing.payment_ref)
+
+
+def test_a_cancel_the_processor_does_not_answer_cancels_nothing(fake: FakeProvider) -> None:
+    fake.script_charges(ChargeScript(S.DECLINE, failure_code=FailureCode.GENERIC_DECLINE))
+    ref = fake.charge_saved(charge(), idempotency_key="k1").payment_ref
+    assert ref is not None
+    fake.inject(Fault.CANCEL_FAILS)
+    with pytest.raises(ProviderError):
+        fake.cancel_payment(ref)
+    assert fake.fetch_payment(ref).status is PaymentStatus.FAILED
+    with pytest.raises(ObjectGone):
+        fake.cancel_payment("pi_FAKE_none")

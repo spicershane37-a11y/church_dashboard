@@ -12,6 +12,7 @@ from typing import Any
 
 import pytest
 
+from giving.contracts.ledger import AttemptKind
 from giving.contracts.provider import (
     DisputeState,
     DisputeStatus,
@@ -24,6 +25,7 @@ from giving.contracts.provider import (
     RefundStatus,
 )
 from giving.core.errors import ConfigError, Conflict
+from giving.core.ids import new_uuid
 from giving.core.money import Cents
 from giving.db.tx import tenant_tx
 from giving.webhooks import WebhookService
@@ -243,23 +245,141 @@ def test_a_late_success_of_the_only_attempt_still_succeeds_the_gift(world: World
     assert world.unmatched() == []
 
 
-def test_a_payment_that_needed_the_giver_and_finally_fails_closes_its_attempt(
+def test_a_payment_that_needed_the_giver_stays_blocking_when_it_fails_and_closes_on_cancel(
     world: World,
 ) -> None:
-    """Migration 0004: the attempt that ended ``requires_action`` records its payment's final
-    failure; the gift (already failed) and the giver's emails are left as they were."""
+    """Lead decision after I1-ops: a failed payment is not final at the processor (it can
+    still be confirmed), so its ``requires_action`` attempt stays and keeps blocking a new
+    attempt; only the processor's ``canceled`` closes it as failed (migration 0004)."""
     gift = world.charged_gift(method=MethodKind.CARD, status="unknown")
     first = _pay(world, gift, PaymentStatus.REQUIRES_ACTION)
     world.receive(world.processor.emit("payment_intent.requires_action", first))
     alerts = world.outbox.alerts()
     failed = with_payment(first, status=PaymentStatus.FAILED, failure_code=FailureCode.OTHER)
-    delivery = world.processor.emit("payment_intent.payment_failed", failed)
+    assert world.receive(world.processor.emit("payment_intent.payment_failed", failed)).outcome == (
+        "ignored")  # fmt: skip
+    assert world.attempt_status(gift.attempt_id) == "requires_action"
+    canceled = with_payment(first, status=PaymentStatus.CANCELED)
+    delivery = world.processor.emit("payment_intent.canceled", canceled)
     assert world.receive(delivery).outcome == "applied"
     assert world.attempt_status(gift.attempt_id) == "failed"
+    assert world.one("select failure_code from gift_attempts where id = %s",
+                     gift.attempt_id) == "authentication_required"  # fmt: skip
     assert world.gift_status(gift.id) == "failed"
     assert world.outbox.alerts() == alerts
-    again = world.processor.emit("payment_intent.payment_failed", failed)
+    again = world.processor.emit("payment_intent.canceled", canceled)
     assert world.receive(again).outcome == "ignored"  # nothing left to close
+
+
+def test_a_canceled_payment_of_no_waiting_attempt_changes_nothing(world: World) -> None:
+    gift = world.charged_gift(method=MethodKind.CARD, status="processing")
+    canceled = _pay(world, gift, PaymentStatus.CANCELED)
+    assert world.receive(world.processor.emit("payment_intent.canceled", canceled)).outcome == (
+        "ignored")  # fmt: skip
+    nameless = with_payment(canceled, attempt_reference=None)
+    assert world.receive(world.processor.emit("payment_intent.canceled", nameless)).outcome == (
+        "ignored")  # fmt: skip
+    unknown = _pay(world, gift, PaymentStatus.CANCELED, attempt_id=new_uuid())
+    assert world.receive(world.processor.emit("payment_intent.canceled", unknown)).outcome == (
+        "ignored")  # fmt: skip
+    assert world.attempt_status(gift.attempt_id) == "processing"
+
+
+def test_a_failed_payment_is_canceled_before_its_attempt_closes(world: World) -> None:
+    gift = world.charged_gift(method=MethodKind.CARD, status="processing")
+    pay = _pay(world, gift, PaymentStatus.FAILED, failure_code=FailureCode.GENERIC_DECLINE)
+    assert world.receive(world.processor.emit("payment_intent.payment_failed", pay)).outcome == (
+        "applied")  # fmt: skip
+    assert world.processor.cancels == [pay.ref]
+    assert world.processor.fetch_payment(pay.ref).status is PaymentStatus.CANCELED
+    assert world.attempt_status(gift.attempt_id) == "failed"
+    assert world.gift_status(gift.id) == "failed"
+
+
+def test_a_failed_payment_that_cannot_be_canceled_holds_its_gift_and_a_late_success_counts_once(
+    world: World,
+) -> None:
+    """The protection proved by removal: had the attempt been closed as failed, its gift was
+    free for a retry with a new payment while this one could still be confirmed."""
+    gift = world.charged_gift(method=MethodKind.CARD, status="unknown")
+    pay = _pay(world, gift, PaymentStatus.FAILED, failure_code=FailureCode.GENERIC_DECLINE)
+    world.processor.cancel_fails = True
+    assert world.receive(world.processor.emit("payment_intent.payment_failed", pay)).outcome == (
+        "applied")  # fmt: skip
+    assert world.attempt_status(gift.attempt_id) == "requires_action"  # still blocking
+    assert world.gift_status(gift.id) == "failed"
+    assert ("item_set_aside", str(gift.attempt_id)) in world.outbox.alerts()
+    with tenant_tx(world.pool, world.tenant_id) as conn, pytest.raises(Conflict, match="earlier"):
+        world.ledger.start_attempt(conn, gift.id, kind=AttemptKind.SAVED_CHARGE,
+                                   at=world.clock.now())  # fmt: skip
+    late = with_payment(pay, status=PaymentStatus.SUCCEEDED, failure_code=None)
+    assert world.receive(world.processor.emit("payment_intent.succeeded", late)).outcome == (
+        "applied")  # fmt: skip
+    assert world.gift_status(gift.id) == "succeeded"
+    assert world.attempt_status(gift.attempt_id) == "succeeded"
+    assert world.unmatched() == []
+
+
+@pytest.mark.parametrize("now", [PaymentStatus.SUCCEEDED, PaymentStatus.PROCESSING])
+def test_a_cancel_that_finds_the_money_taken_records_it(world: World, now: PaymentStatus) -> None:
+    gift = world.charged_gift(method=MethodKind.CARD, status="processing")
+    pay = _pay(world, gift, PaymentStatus.FAILED, failure_code=FailureCode.GENERIC_DECLINE)
+    delivery = world.processor.emit("payment_intent.payment_failed", pay)
+    world.processor.put(with_payment(pay, status=now, failure_code=None))  # confirmed meanwhile
+    # The event's own read still saw the failure; the cancel finds the money.
+    world.processor.fetch_event_object = lambda event: pay  # type: ignore[method-assign]
+    taken = now is PaymentStatus.SUCCEEDED
+    assert world.receive(delivery).outcome == ("applied" if taken else "ignored")
+    assert world.gift_status(gift.id) == ("succeeded" if taken else "processing")
+    assert world.attempt_status(gift.attempt_id) == ("succeeded" if taken else "processing")
+
+
+def test_a_bank_debit_that_fails_but_is_not_shown_canceled_stays_processing(
+    world: World,
+) -> None:
+    """Its money may still arrive: the gift and attempt stay as they are (still blocking,
+    still unsettled for the statements) and the officers are told."""
+    gift = world.charged_gift(method=MethodKind.BANK, status="processing")
+    pay = _pay(world, gift, PaymentStatus.FAILED, method=MethodKind.BANK,
+               failure_code=FailureCode.INSUFFICIENT_FUNDS)  # fmt: skip
+    world.processor.cancel_fails = True
+    assert world.receive(world.processor.emit("payment_intent.payment_failed", pay)).outcome == (
+        "applied")  # fmt: skip
+    assert (world.gift_status(gift.id), world.attempt_status(gift.attempt_id)) == (
+        "processing", "processing")  # fmt: skip
+    assert ("item_set_aside", str(gift.attempt_id)) in world.outbox.alerts()
+
+
+def test_a_cancel_the_processor_did_not_carry_out_holds_the_attempt(world: World) -> None:
+    gift = world.charged_gift(method=MethodKind.CARD, status="unknown")
+    pay = _pay(world, gift, PaymentStatus.FAILED, failure_code=FailureCode.GENERIC_DECLINE)
+    world.processor.cancel_payment = (  # type: ignore[method-assign]
+        lambda ref_: world.processor.fetch_payment(ref_)  # answered, but still failed
+    )
+    assert world.receive(world.processor.emit("payment_intent.payment_failed", pay)).outcome == (
+        "applied")  # fmt: skip
+    assert world.attempt_status(gift.attempt_id) == "requires_action"
+
+
+def test_a_failed_payment_naming_an_attempt_we_do_not_have_is_not_canceled(
+    world: World,
+) -> None:
+    gift = world.charged_gift(method=MethodKind.CARD, status="unknown")
+    pay = _pay(world, gift, PaymentStatus.FAILED, attempt_id=new_uuid(),
+               failure_code=FailureCode.GENERIC_DECLINE)  # fmt: skip
+    world.receive(world.processor.emit("payment_intent.payment_failed", pay))
+    assert world.processor.cancels == []
+    assert world.attempt_status(gift.attempt_id) == "unknown"
+
+
+def test_a_cancel_answer_of_another_kind_is_refused() -> None:
+    from types import SimpleNamespace
+
+    from giving.webhooks.apply import CANCEL, EventApplier
+
+    ctx = SimpleNamespace(fetched={(CANCEL, "pi_FAKE1"): "not a payment"})
+    with pytest.raises(Conflict, match="kind"):
+        EventApplier._fetched_cancel(ctx, "pi_FAKE1")  # type: ignore[arg-type]
 
 
 # --- F10: an inquiry takes no money --------------------------------------------------------------

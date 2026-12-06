@@ -1308,3 +1308,47 @@ def test_a_customer_answer_without_an_id_is_refused(
     http.on("post /v1/customers", {"object": "customer"})
     with pytest.raises(ProviderError):
         provider.create_customer(reference="giver-1", idempotency_key="giver-1-customer")
+
+
+# --- cancel_payment (lead decision after I1-ops) -------------------------------------------------
+
+
+def test_a_failed_payment_is_canceled_through_the_one_door(
+    stripe: tuple[StripeProvider, StubHttp],
+) -> None:
+    provider, http = stripe
+    http.on("post /v1/payment_intents/pi_FAKE001/cancel", fx.payment_intent(status="canceled"))
+    state = provider.cancel_payment("pi_FAKE001")
+    assert state.status is PaymentStatus.CANCELED
+    sent = http.last("post /v1/payment_intents/pi_FAKE001/cancel")
+    assert sent.params == {"expand[0]": "latest_charge.balance_transaction"}
+    assert sent.headers["Idempotency-Key"] == "cancel-pi_FAKE001"
+    assert [s.path for s in http.sent] == ["/v1/payment_intents/pi_FAKE001/cancel"]
+
+
+def test_a_payment_stripe_will_not_cancel_is_read_back_as_it_is(
+    stripe: tuple[StripeProvider, StubHttp],
+) -> None:
+    provider, http = stripe
+    http.on(
+        "post /v1/payment_intents/pi_FAKE001/cancel",
+        error(400, "invalid_request_error", "payment_intent_unexpected_state"),
+        400,
+    )
+    http.on("get /v1/payment_intents/pi_FAKE001", fx.payment_intent())
+    assert provider.cancel_payment("pi_FAKE001").status is PaymentStatus.SUCCEEDED
+
+
+@pytest.mark.parametrize(
+    ("body", "status"),
+    [(error(404, "invalid_request_error", "resource_missing"), 404),
+     (error(500, "api_error"), 500)],
+)  # fmt: skip
+def test_a_cancel_without_a_clear_answer_is_an_error(
+    stripe: tuple[StripeProvider, StubHttp], body: Any, status: int
+) -> None:
+    provider, http = stripe
+    http.on("post /v1/payment_intents/pi_FAKE001/cancel", body, status)
+    with pytest.raises(ProviderError):
+        provider.cancel_payment("pi_FAKE001")
+    assert [s.path for s in http.sent] == ["/v1/payment_intents/pi_FAKE001/cancel"]

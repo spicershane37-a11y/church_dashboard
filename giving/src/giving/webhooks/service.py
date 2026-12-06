@@ -62,10 +62,12 @@ from giving.db.stuck import StuckItems
 from giving.db.tx import tenant_tx
 from giving.webhooks import repository
 from giving.webhooks.apply import (
+    CANCEL,
     CHECKOUT,
     EVENT_OBJECT,
     METHOD,
     NOT_READY_GRACE,
+    CancelFailed,
     EventApplier,
     FetchKey,
     MethodUnreadable,
@@ -283,6 +285,12 @@ class WebhookService:
                 fetched[key] = provider.fetch_event_object(event)
             elif kind == CHECKOUT:
                 fetched[key] = provider.fetch_checkout(ref)
+            elif kind == CANCEL:
+                try:
+                    fetched[key] = provider.cancel_payment(ref)
+                except ProviderError as exc:
+                    # Not known to be canceled: the payment may still take money (R3).
+                    fetched[key] = CancelFailed(type(exc).__name__.lower())
             elif kind == METHOD:
                 try:
                     fetched[key] = provider.fetch_payment_method(ref)

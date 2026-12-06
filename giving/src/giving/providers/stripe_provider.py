@@ -99,7 +99,8 @@ _OBJECT_PATHS: Final = {
 
 
 _WRITABLE: Final = re.compile(
-    r"/v1/(checkout/sessions|payment_intents|customers|payment_methods/[A-Za-z0-9_]+/detach)"
+    r"/v1/(checkout/sessions|payment_intents|customers|payment_methods/[A-Za-z0-9_]+/detach"
+    r"|payment_intents/[A-Za-z0-9_]+/cancel)"
 )
 """Every path ``StripeProvider`` may send anything but a GET to (``_send``)."""
 
@@ -355,6 +356,26 @@ class StripeProvider:
             shapes.payment_state,
             {"expand": list(_PAYMENT_EXPAND)},
         )
+
+    def cancel_payment(self, ref: str) -> PaymentState:
+        """``POST /v1/payment_intents/{id}/cancel``. Stripe refuses (400) to cancel a
+        PaymentIntent that succeeded, is processing or is already canceled: the intent is then
+        read back and returned as it is (the contract). Anything else is ``ProviderError``:
+        whether it was canceled is not known."""
+        # VERIFY-WITH-STRIPE: 26 - the restricted key's PaymentIntents write permission allows
+        # cancel; a failed (requires_payment_method) or requires_action intent can be
+        # canceled and then never succeeds; a succeeded, processing or canceled one answers
+        # 400 payment_intent_unexpected_state.
+        path = f"/v1/payment_intents/{_ref(ref)}/cancel"
+        try:
+            intent = self._send(
+                "post", path, {"expand": list(_PAYMENT_EXPAND)}, idempotency_key=f"cancel-{ref}"
+            )
+        except ApiFailure as failure:
+            if failure.kind is not FailureKind.INVALID_REQUEST or failure.status == 404:
+                raise _plain(failure) from None
+            return self.fetch_payment(ref)
+        return self._read(lambda: shapes.payment_state(intent))
 
     def find_payment_for_attempt(
         self, attempt_reference: str, *, customer_ref: str | None, created_after: datetime

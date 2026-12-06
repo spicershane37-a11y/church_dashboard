@@ -33,6 +33,7 @@ from giving.contracts.provider import (
     FailureCode,
     MethodKind,
     PaymentStatus,
+    ProviderError,
     SavedChargeRequest,
     saved_charge_description,
 )
@@ -235,6 +236,49 @@ class Answer:
 
     result: ChargeResult
     payment: PaymentState | None = None
+    held: bool = False
+    """The charge failed, but its payment could not be shown canceled at the processor, so it
+    may still take the money: recorded as ``requires_action`` (it blocks a new attempt, ledger
+    M2) and alerted, never freed for a retry (lead decision after I1-ops; R3)."""
+
+
+def close_failed(
+    provider: PaymentProvider, gift: GiftRecord, attempt: AttemptRecord, result: ChargeResult
+) -> Answer | None:
+    """The answer for a charge that failed. A failed payment is not final at the processor
+    (it can still be confirmed and take the money), so before the attempt is closed as
+    failed, which frees its gift for a retry with a new payment, the payment is canceled at
+    the processor, with no transaction open (R5). Canceled: the failure stands. It took the
+    money after all: that success is the answer (R4; ``None`` if it is not exactly the
+    payment asked for, so a person decides). It cannot be shown canceled: ``held``."""
+    ref = result.payment_ref
+    if ref is None:
+        return Answer(result)  # no payment was made: nothing can take money
+    try:
+        state = provider.cancel_payment(ref)
+    except ProviderError:
+        return _held(result)
+    if state.status is PaymentStatus.CANCELED:
+        return Answer(result)
+    if state.status is PaymentStatus.SUCCEEDED:
+        if not payment_matches(state, gift, attempt):
+            return None
+        return Answer(ChargeResult(ChargeStatus.SUCCEEDED, ref), state)
+    if state.status is PaymentStatus.PROCESSING:
+        return Answer(ChargeResult(ChargeStatus.PROCESSING, ref), state)
+    return _held(result)
+
+
+def _held(result: ChargeResult) -> Answer:
+    return Answer(
+        ChargeResult(
+            ChargeStatus.REQUIRES_ACTION,
+            result.payment_ref,
+            result.failure_code or FailureCode.OTHER,
+            result.processor_code,
+        ),
+        held=True,
+    )
 
 
 def payment_matches(payment: PaymentState, gift: GiftRecord, attempt: AttemptRecord) -> bool:
@@ -253,7 +297,10 @@ def read_answer(
     ``fetch_payment`` (a ``ChargeResult`` carries no time or amount; review L6) and is
     ``None`` unless that payment is exactly the one asked for: a person decides. Raises
     ``ProviderError`` when the payment cannot be read: the caller leaves the attempt
-    ``unknown`` for the resolver, which never charges with a new key."""
+    ``unknown`` for the resolver, which never charges with a new key. A failure is closed
+    at the processor first (``close_failed``)."""
+    if result.status is ChargeStatus.FAILED:
+        return close_failed(provider, gift, attempt, result)
     if result.status is not ChargeStatus.SUCCEEDED:
         return Answer(result)
     payment = provider.fetch_payment(present(result.payment_ref))
@@ -367,6 +414,9 @@ def record_answer(
         zone=place.zone,
         attempt_id=attempt_id,
     )
+    if answer.held:
+        # R1: the officers learn that this gift waits on a payment that may still be taken.
+        alert(deps, conn, AlertCode.ITEM_SET_ASIDE, attempt_id, place.today, at=at)
     after_failure(deps, conn, place, gift, attempt_id, method, code)
 
 
