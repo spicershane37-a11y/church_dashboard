@@ -90,9 +90,7 @@ RATE_LIMITS: Final[dict[LimitPurpose, RateLimit]] = {
         # Three copies of a statement a day per giver, as first intended (fix-round-2 C3: the
         # limiter keeps each bucket for its own window, so a day window no longer keeps the
         # hourly buckets for two days).
-        RateLimit(
-            LimitPurpose.STATEMENT_RESEND_PER_GIVER, LimitScope.CHURCH, 3, timedelta(days=1)
-        ),
+        RateLimit(LimitPurpose.STATEMENT_RESEND_PER_GIVER, LimitScope.CHURCH, 3, timedelta(days=1)),
         RateLimit(
             LimitPurpose.STATEMENT_RESEND_PER_USER, LimitScope.CHURCH, 20, timedelta(hours=1)
         ),
