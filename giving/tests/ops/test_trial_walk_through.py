@@ -25,7 +25,6 @@ from urllib.parse import parse_qs, urlparse
 import pytest
 
 from giving.auth import totp
-from giving.core.clock import FakeClock, SystemClock
 from giving.ops.cli import main
 from giving.ops.compose import open_services
 from giving.ops.jobs import JobRunner
@@ -34,6 +33,7 @@ from giving.ops.trial import PRACTICE_LINE
 from giving.vault import LocalKeyVault
 from giving.web.app import create_app
 from tests.conftest import TestDatabase
+from tests.fixtures.real_clock import TickingClock
 from tests.ops.conftest import as_url
 from tests.web.support import browser, csrf_of, settings_for
 
@@ -49,6 +49,7 @@ SCREEN_STEPS = (
     '"Add the key"',
     '"Save the secret"',
     '"Check the key and use this account"',
+    "Invite a second officer",
     '"Open the church for giving"',
     "**Off switches**",
     '"Save the switches"',
@@ -110,7 +111,9 @@ def test_the_walk_through_works_from_nothing(
         "GIVING_OPERATOR_EMAIL": "operator@example.test",
     }
     assert _exported() == set(env), "the guide's settings are not the ones the program needs"
-    clock = FakeClock(SystemClock().now())
+    # Real clocks (fix-integrity item 7; CONFIRM-2 X5): the program's ticks on its own, and
+    # this database's db_now() is the server's clock_timestamp(), as the guide installs it.
+    clock = TickingClock()
     commands = _commands()
     for argv in commands[:-1]:  # every command but serve, in the guide's order
         out = io.StringIO()
@@ -174,6 +177,10 @@ def test_the_walk_through_works_from_nothing(
         assert found is not None, "the pretend secret is not filled in"
         post(f"{base}/church/processor/{account.group(1)}/secret", {"secret": found.group(1)})
         assert post(f"{base}/church/processor/{account.group(1)}/activate").status_code == 303
+        invited = post(f"{base}/church/people", {"name": "Second Officer FAKE",
+                                                  "email": "second@example.test",
+                                                  "role": "officer"})  # fmt: skip
+        assert invited.status_code == 303, invited.text  # CONFIRM-2 X5: refused before
         assert post(f"{base}/church/status", {"status": "active"}).status_code == 303
         # Without the next step the give page says giving is not available (CONFIRM N9).
         assert client.get(f"{base}/give").status_code == 503

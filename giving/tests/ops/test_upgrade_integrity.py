@@ -1,0 +1,203 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""``giving upgrade-integrity`` (fix-integrity item 1, "Migration 0013"): a church's rows as
+a program before migration 0013 left them, made usable again, and every value sealed before
+it bound to its row where it can be rewritten.
+
+The church is set up by the program as now, then put back into the shape an older program
+left it in, by the database's superuser: every row MAC removed, the sealed values of the
+users and the outbox re-sealed in format 1 (church and purpose only) and listed where the
+migration would have found them, and the activation, delivery and anchor MACs written in
+migration 0012's form (``vault.church_mac``)."""
+
+from __future__ import annotations
+
+import io
+import secrets
+from typing import Any
+
+import psycopg
+import pytest
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+from giving.contracts.states import DataKeyKind
+from giving.contracts.vault import Sealed, SealPurpose, aad_for
+from giving.integrity.sweep import sweep
+from giving.ops.cli import main
+from giving.ops.upgrade import upgrade_integrity
+from giving.vault import open_sealed
+from giving.vault.church_mac import MacPurpose, _mac
+from giving.vault.keys import load_key
+from tests.conftest import TestDatabase
+from tests.fixtures.real_stack import ready_church
+from tests.hardening_confirm.conftest import open_change, propose_new_account, stop_links
+from tests.hardening_confirm.conftest import site as site
+from tests.ops.conftest import Ops
+from tests.ops.conftest import ops as ops
+from tests.web.support import Site, services_of
+
+pytestmark = pytest.mark.db
+
+_OLD = (
+    ("users", "identity_sealed", "id", SealPurpose.USER_IDENTITY),
+    ("users", "totp_secret_sealed", "id", SealPurpose.USER_TOTP_SEED),
+    ("outbox_emails", "recipient_sealed", "id", SealPurpose.OUTBOX_RECIPIENT),
+    ("outbox_emails", "params_sealed", "id", SealPurpose.OUTBOX_PARAMS),
+)
+
+
+def _format_one(site: Site, admin: Any) -> int:
+    """Every value of ``_OLD`` sealed again as before migration 0013, and listed."""
+    tid, vault = site.church.tenant_id, site.stack.vault
+    done = 0
+    admin.execute("set session_replication_role = replica")
+    with site.tx() as conn:
+        for table, column, key, purpose in _OLD:
+            for row_id, value in conn.execute(
+                f"select {key}, {column} from {table} where {column} is not null"  # noqa: S608
+            ).fetchall():
+                sealed = Sealed.decode(bytes(value))
+                plain = open_sealed(
+                    sealed, tenant_id=tid, purpose=purpose, vault=vault, conn=conn,
+                    bind=_place(table, column, row_id),
+                )  # fmt: skip
+                data_key = load_key(conn, tid, DataKeyKind.SEAL, sealed.key_version, vault=vault)
+                nonce = secrets.token_bytes(12)
+                aad = aad_for(tid, purpose, sealed.key_version)
+                old = Sealed(sealed.key_version, nonce, AESGCM(data_key).encrypt(nonce, plain, aad))
+                admin.execute(
+                    f"update {table} set {column} = %s where {key} = %s",  # noqa: S608
+                    (old.encode(), row_id),
+                )
+                admin.execute(
+                    "insert into sealed_before_0013 (tenant_id, tbl, col, row_ref, digest)"
+                    " values (%s, %s, %s, %s, sha256(%s))",
+                    (tid, table, column, str(row_id), old.encode()),
+                )
+                done += 1
+    admin.execute("set session_replication_role = origin")
+    return done
+
+
+def _place(table: str, column: str, row: object) -> Any:
+    from giving.contracts.vault import bind
+
+    return bind(table, column, row)
+
+
+def _as_before_0013(site: Site, admin: Any) -> None:
+    tid, vault = site.church.tenant_id, site.stack.vault
+    admin.execute("set session_replication_role = replica")  # past the append-only guards
+    for table, column in (
+        ("users", "row_mac"), ("user_roles", "row_mac"), ("stop_tokens", "row_mac"),
+        ("outbox_emails", "row_mac"), ("tenant_settings", "contact_mac"),
+        ("church_changes", "proposal_mac"), ("church_changes", "approval_mac"),
+        ("church_changes", "applied_mac"),
+    ):  # fmt: skip
+        admin.execute(f"update {table} set {column} = null where tenant_id = %s", (tid,))  # noqa: S608
+    with site.tx() as conn:
+        key = load_key(conn, tid, DataKeyKind.AUDIT, 1, vault=vault)
+        activations = conn.execute(
+            "select id, account_id, account_ref, change_id, activated_at from account_activations"
+        ).fetchall()
+        deliveries = conn.execute(
+            "select d.outbox_id, o.dedupe_key, d.sent_at from outbox_deliveries d"
+            " join outbox_emails o on o.id = d.outbox_id"
+        ).fetchall()
+        anchor = conn.execute("select seq, entry_hash, mac_count from audit_anchors").fetchone()
+    for row_id, account, ref, change, when in activations:
+        mac = _mac(key, MacPurpose.ACTIVATION, (tid, account, ref, change, when))
+        admin.execute(
+            "update account_activations set row_mac = null, key_version = 1, mac = %s"
+            " where id = %s",
+            (mac, row_id),
+        )
+    for outbox_id, dedupe, sent_at in deliveries:
+        mac = _mac(key, MacPurpose.DELIVERY, (tid, outbox_id, dedupe, sent_at))
+        admin.execute(
+            "update outbox_deliveries set row_mac = null, key_version = 1, mac = %s"
+            " where outbox_id = %s",
+            (mac, outbox_id),
+        )
+    seq, entry_hash, count = anchor
+    mac = _mac(key, MacPurpose.ANCHOR, (tid, seq, bytes(entry_hash), count))
+    admin.execute(
+        "update audit_anchors set row_mac = null, key_version = 1, mac = %s where tenant_id = %s",
+        (mac, tid),
+    )
+    admin.execute("set session_replication_role = origin")
+
+
+def _failing(site: Site) -> int:
+    with site.tx() as conn:
+        return sweep(conn, site.church.tenant_id, vault=site.stack.vault,
+                     report=lambda conn, bound: None)  # fmt: skip
+
+
+def test_an_older_churchs_rows_are_given_their_macs_and_its_values_bound(
+    site: Site, test_db: TestDatabase
+) -> None:
+    site.sign_in_officer()
+    site.step_up()
+    propose_new_account(site)
+    change, _, _ = open_change(site)
+    site.run_mail()
+    with psycopg.Connection.connect(test_db.admin_url, autocommit=True) as admin:
+        _as_before_0013(site, admin)
+        old = _format_one(site, admin)
+    assert old > 0
+    assert _failing(site) > 0  # an older church's rows are refused until the step is run
+    done = upgrade_integrity(services_of(site.stack), site.church.tenant_id)
+    assert done.refused == []
+    assert {"users", "user_roles", "church_changes", "outbox_emails", "account_activations",
+            "outbox_deliveries", "stop_tokens", "audit_anchors",
+            "tenant_settings"} <= set(done.sealed)  # fmt: skip
+    assert _failing(site) == 0
+    assert site.rows(
+        "select count(*) from users where get_byte(identity_sealed, 0) = 1"
+        " or get_byte(totp_secret_sealed, 0) = 1"
+    ) == [(0,)]
+    assert site.rows(
+        "select count(*) from outbox_emails where get_byte(recipient_sealed, 0) = 1"
+    ) == [(0,)]
+    # The church works as before: the officer signs in; the contact address stops the change.
+    site.sign_in_officer()
+    assert site.client.get(f"{site.base}/church/settings").status_code == 200
+    link = stop_links(site)["contact"][0]
+    from tests.hardening_confirm.conftest import use_stop_link
+
+    use_stop_link(site, link)
+    assert site.rows("select status from church_changes where id = %s", change) == [
+        ("cancelled",)
+    ]
+    again = upgrade_integrity(services_of(site.stack), site.church.tenant_id)
+    assert again.sealed == {}
+    assert again.refused == []
+
+
+def test_a_row_whose_older_mac_does_not_check_stays_refused(
+    site: Site, test_db: TestDatabase
+) -> None:
+    with psycopg.Connection.connect(test_db.admin_url, autocommit=True) as admin:
+        _as_before_0013(site, admin)
+        admin.execute("set session_replication_role = replica")
+        admin.execute("update account_activations set mac = %s", (bytes(32),))
+        admin.execute("set session_replication_role = origin")
+    done = upgrade_integrity(services_of(site.stack), site.church.tenant_id)
+    assert [ref.split(".")[0] for ref in done.refused] == ["account_activations"]
+
+
+def test_the_command_says_what_it_did(ops: Ops) -> None:
+    church = ready_church(ops.services)  # type: ignore[arg-type]
+    out = io.StringIO()
+    code = main(["upgrade-integrity", church.slug], env=ops.env(), out=out, clock=ops.clock)
+    assert (code, out.getvalue().splitlines()[-1]) == (
+        0, "rows trusted as they stand now; sessions and sign-in links end (people sign in again)"
+    )
+    with psycopg.Connection.connect(ops.db.admin_url, autocommit=True) as admin:
+        admin.execute("set session_replication_role = replica")
+        admin.execute("update audit_anchors set row_mac = null, key_version = 1, mac = %s",
+                      (bytes(32),))  # fmt: skip
+    out = io.StringIO()
+    code = main(["upgrade-integrity", church.slug], env=ops.env(), out=out, clock=ops.clock)
+    assert code == 1
+    assert "REFUSED, its older MAC does not check: audit_anchors" in out.getvalue()

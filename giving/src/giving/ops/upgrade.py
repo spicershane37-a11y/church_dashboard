@@ -68,7 +68,7 @@ _ACTIVATIONS: Final = (
 )
 _OUTBOX: Final = (
     "select id, kind, template_version, recipient_sealed, params_sealed, dedupe_key"
-    " from outbox_emails where row_mac is null and (status = 'queued' or kind = 'officer_alert')"
+    " from outbox_emails where row_mac is null"
 )
 _DELIVERIES: Final = (
     "select d.outbox_id, d.sent_at, d.key_version, d.mac, o.dedupe_key, o.row_mac"
