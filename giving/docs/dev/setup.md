@@ -43,6 +43,37 @@ Or one at a time:
 Coverage fails under 100% overall, and `scripts/check.sh` also checks `core/` and `db/` at
 100% line and branch on their own.
 
+## Run the app on your machine
+
+The program runs from `src/` (no package is installed), so set `PYTHONPATH=src`. With a
+throwaway PostgreSQL (`scripts/dev-postgres.sh start` prints its superuser URL; use its
+host and port below):
+
+```
+export PYTHONPATH=src GIVING_ENVIRONMENT=development
+export GIVING_ADMIN_DATABASE_URL='postgresql://postgres@127.0.0.1:<port>/postgres'
+export GIVING_OWNER_DATABASE_URL='postgresql://giving_owner:dev-owner-FAKE@127.0.0.1:<port>/giving_dev'
+export GIVING_DATABASE_URL='postgresql://giving_app:dev-app-FAKE@127.0.0.1:<port>/giving_dev'
+export GIVING_MASTER_KEYS="$(.venv/bin/python -c 'import base64, secrets; print("1:" + base64.b64encode(secrets.token_bytes(32)).decode())')"
+export GIVING_PUBLIC_BASE_URL='https://localhost:8443'
+export GIVING_MAIL_FILE=/tmp/giving-dev-mail.txt   # emails land here (outside the repository)
+.venv/bin/python -m giving setup-database     # roles, database, hardening, migrations
+unset GIVING_ADMIN_DATABASE_URL
+.venv/bin/python -m giving create-church test-church --name 'Test Church' --time-zone America/New_York
+.venv/bin/python -m giving invite-officer test-church --name 'Test Officer 001' --email officer001@example.test
+.venv/bin/uvicorn 'giving.web.app:main' --factory --host 127.0.0.1 --port 8000
+.venv/bin/python -m giving run-due            # in another terminal, as often as you like
+.venv/bin/python -m giving health
+```
+
+`/health` and `/ready` answer over plain HTTP, but the sign-in and session cookies are
+`Secure`: to click through the screens, put a local HTTPS proxy on `localhost:8443` in front
+of port 8000 (any you trust), or use the test client as `tests/web/support.py` does. A
+development database has no real processor: `fake` accounts work only in test mode, so the
+give page answers 503 until a church has an active account (the tests use
+`FakeProviderRegistry`). These commands were run as written at the join of I1-web and I1-ops
+(`docs/build-notes/join-web-ops.md`).
+
 ## The test database
 
 The tests need a PostgreSQL 16 server where they can act as a superuser. They:

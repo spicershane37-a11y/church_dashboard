@@ -18,6 +18,11 @@ python3 -m venv .venv
 
 `--require-hashes` refuses any package whose fingerprint differs from the lock file.
 
+The program is run from its source folder; nothing is installed as a package. Every
+command in these guides is run from the `giving/` folder with `PYTHONPATH=src` set
+(`export PYTHONPATH=src`, or `Environment=PYTHONPATH=src` in a systemd unit whose working
+directory is `giving/`). Without it, `python -m giving` answers "No module named giving".
+
 ## 2. Make the database (once, as a PostgreSQL superuser)
 
 Every database is made in three steps, in this order:
@@ -69,15 +74,15 @@ The first command prints the church's id; the church is `pending`. The second in
 first officer (their name and address are sealed at once; the command prints only an id).
 The officer then asks for a sign-in link on the church's page, enrols an authenticator app,
 fills in the church's profile, connects the processor account (three steps on the settings
-screen) and switches the church on. Those screens are the web layer's; until it is built,
-the steps exist only as the program's functions (`docs/dev/package-contracts.md`, "Per
-church").
+screen), opens the church for giving there, and checks the switches on the "Off switches"
+screen. The web process must be running for that (`run.md`, "The web process").
 
 **Words for the shell history.** The officer's name and address passed on the command line
 stay in your shell's history. Clear that line afterwards (`history -d`) or start the
 command with a space where your shell is set to skip those.
 
-## 5. Start the jobs
+## 5. Start the web process and the jobs
 
-See `run.md`. In short: run `python -m giving run-due` every minute from a timer (systemd
-or cron). It runs each job only when it is due.
+See `run.md`. In short: run the web process (`uvicorn 'giving.web.app:main' --factory`
+behind your HTTPS proxy), and run `python -m giving run-due` every minute from a timer
+(systemd or cron); it runs each job only when it is due.

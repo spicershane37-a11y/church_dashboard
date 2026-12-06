@@ -84,6 +84,38 @@ Nothing has been released yet.
   twice or abandoned; one failing email no longer stops the others; officers' emails show the
   record check; an alert to a church with no officer goes to its contact address.
 
+### Added in the integration (the web pages and operations)
+
+- Web: the first working pages. Givers give once or repeatedly by bank or card on the
+  processor's own page, review the exact permission first, and manage their own gifts,
+  repeating gifts and statements after signing in by emailed link. Church officers sign in
+  with a link and an authenticator code and see totals, deposits by fund, month sign-off, the
+  nonprofit rate, items set aside, people and roles, the off switches and the record of who
+  did what; only the giving steward may open one giver's record, with a reason, and every
+  look is written down first. Every page carries strict security headers and an
+  anti-forgery check; any page of another church is simply "not found". The checkout return
+  page no longer holds a database transaction while it asks the processor. All wording is a
+  draft.
+- Operations: `python -m giving` sets up the database, creates churches, invites officers,
+  rotates keys (resumably), checks audit chains, runs the jobs (each church isolated, one
+  runner per job, failures set aside and alerted) and turns giving, recurring charges or
+  mail off for one church or all, every change written to the church's own log. A payment
+  that needed the giver and later succeeds or fails now moves its attempt too, and the daily
+  check flags any gift and attempt that disagree. Refusals are logged as `access.denied`.
+  Jobs know when a church first became active. A charge that failed is canceled at the
+  processor before its gift may be tried again with a new payment; one that cannot be shown
+  canceled keeps the gift from being retried and alerts the officers. Self-host guide and
+  DRAFT runbooks written.
+- Joined: the web pages and the command line share one set of settings and one wiring. A
+  checkout page whose payment failed is canceled at the processor before its gift is marked
+  failed for good, and money taken after all is recorded. A gift held because its payment
+  could not be shown canceled is listed among the items that need a person and counted by
+  the daily check until the processor settles it. A deposit from fewer givers than the
+  church's privacy threshold shows only its bank total, so no single gift can be read from
+  it. A fund with live repeating gifts cannot be closed. Officers see church users' names on
+  the people screen (each showing is written down), and have an off-switch screen. The
+  processor's correctly signed messages no longer count against the webhook rate limit.
+
 ### Being phased out
 
 Nothing yet.

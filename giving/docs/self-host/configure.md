@@ -13,14 +13,16 @@ cannot quietly leave a default in place. Nothing secret is ever printed.
 | `GIVING_ADMIN_DATABASE_URL` | for `setup-database` | a superuser login, used once to make the roles and the database; unset it afterwards |
 | `GIVING_POOL_MIN_SIZE`, `GIVING_POOL_MAX_SIZE` | no | database connections (default 1 and 10). The program uses at least two per job runner and two per web request handled at once |
 | `GIVING_MASTER_KEYS` | yes | the key vault's master keys: `1:<base64 of 32 random bytes>`, or several, `1:...,2:...`; the highest number wraps new keys. See `keys.md` |
-| `GIVING_PUBLIC_BASE_URL` | yes | the address people use, `https://` and no trailing `/`, for example `https://giving.example.test` |
+| `GIVING_PUBLIC_BASE_URL` | yes | the address people use, `https://` and a host with no path and no trailing `/`, for example `https://giving.example.test`. Every form must come from this origin |
+| `GIVING_WEB_THREADS` | no | requests the web process handles at once (default 40). Its pool holds at least two connections for each |
+| `GIVING_JOB_WORKERS` | no | jobs sharing the web process's pool (default 0: the job runner is its own process) |
 | `GIVING_MAIL_FILE` | no | an absolute path: where this build's console mail sender writes each email. Without it the text of each email is discarded (it is still recorded as sent) |
 
 ## Things that are refused on purpose
 
 - A database login that is a superuser, can bypass row security, can make roles or
   databases, owns anything, belongs to another role or carries stored settings.
-- A public address that is not plain `https://`.
+- A public address that is not plain `https://` with a host and nothing after it.
 - Master keys that are not valid (wrong length, repeated version, not base64).
 - The processor library's debug log (`STRIPE_LOG`): it would write request bodies.
 

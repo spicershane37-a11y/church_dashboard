@@ -115,7 +115,13 @@ Rules for every package:
 - **Must never:** trust the return URL; hold a transaction open across `create_checkout`; let a
   refusal after money was taken undo the gift; offer two methods on a checkout that covers the
   fee; use a rate other than `fee_rate_for`'s; store authorization text other than what was
-  shown.
+  shown; close an attempt as failed on a payment that is not final (a `failed` payment is
+  canceled first, with no transaction open; one not shown canceled holds its attempt).
+- **The return page** is `complete_from_return(tenant_id, *, reference, checkout_ref, at)`: it
+  takes the church id, not a connection, and opens its own transactions (R5): a short one
+  reads the gift or schedule and binds its account; then, with none open, the page, its payment
+  (canceled first if it reads `failed`) and its method are fetched; then a new one takes the
+  completion lock, looks again and records. `checkout_ref` from the address is a hint only.
 
 ### P06 Scheduler (`scheduler/`)
 
@@ -188,7 +194,14 @@ Rules for every package:
 ### I1 Web and operations (`web/`, `ops/`)
 
 - **May call:** every `*Api` above; `TenancyApi.tenant_by_slug`/`tenant_by_id`;
-  `AuthApi.principal_for`; `decide` before showing anything.
+  `AuthApi.principal_for`; `decide` before showing anything. The screens' lists come from
+  their owners' read methods (join note item 7): `SchedulerApi.schedules_for_giver`,
+  `ReconcileApi.list_payouts`/`lines_to_explain`/`changes_to_explain`,
+  `ProviderAccountsApi.account_statuses`, `RolesApi.church_users`, `LedgerApi.
+  fund_has_live_schedules`, and `AuthApi.user_names` (only for a `MANAGE_USERS` decision,
+  which `Guard.require` audits as `manage_users` `listed` first).
+- **Builds on** `giving.ops.compose` (the one composition root: `open_services` in the web
+  process and the command line) and `giving.ops.settings` (the one settings module).
 - **Must never:** make its own privacy decision; put a church id from a form into a query;
   reach the database except through the packages; send a redirect before `start` returned.
 
@@ -337,7 +350,9 @@ probes with no transaction open, R5) → `set_church_status(active)` (needs an a
 → `set_church_switches(giving_enabled=True)`.
 
 The program builds this graph in one place, `giving.ops.compose.build_services` (I1-ops,
-`build-notes/i1-ops.md`); `real_stack.py` stays the test copy and
+`build-notes/i1-ops.md`), used by the web app (`web.app.create_app_from_env` through
+`open_services`) and the command line alike; there is no other wiring (the web's own was
+removed at the join, `build-notes/join-web-ops.md`). `real_stack.py` stays the test copy and
 `tests/ops/test_settings_and_compose.py` keeps the two equal. `WebhookService(scheduler=)`
 and `AuthService(vault=)` are required (migration 0004 follow-ups).
 
@@ -364,9 +379,10 @@ officer needs a sign-in link):
 | Statements | `statements.issue_year`, `reissue_for_giver` | `charging=False` | January / daily |
 | Rotation | `rotate_seal_key` → `reseal_all(resealers)`; `rotate_index_key(reindexers)` (the wiring above) | on demand | |
 
-Route-level (I1): the webhook route reads raw bytes, caps the body, counts
-`WEBHOOK_PER_CHURCH` and `WEBHOOK_PER_ADDRESS` for unsigned posts, answers 400 and 404 with
-identical bodies; the return page counts `RETURN_PAGE_PER_ADDRESS` and shows thanks only for
+Route-level (I1): the webhook route reads raw bytes, caps the body, looks at
+`WEBHOOK_PER_CHURCH` and `WEBHOOK_PER_ADDRESS` first without counting (`RateLimiter.allows`;
+a full one is 429 before anything is verified), then counts only posts that were not
+correctly signed (400 and 404), and answers 400 and 404 with identical bodies; the return page counts `RETURN_PAGE_PER_ADDRESS` and shows thanks only for
 `ReturnOutcome.COMPLETED`; the session cookie is `HttpOnly; Secure; SameSite=Lax;
 Path=/c/<slug>`; a sign-in link GET never redeems; per-address limits key IPv6 by /64
 (`address_key`).

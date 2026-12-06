@@ -242,11 +242,15 @@ checkout = CheckoutService(
 * Every call takes the church's `tenant_tx` connection and an `at` from the `Clock`.
 * `HttpsReturnUrls` needs an `https://` base with no trailing slash; it makes
   `/c/<slug>/give/return/<reference>` and `/c/<slug>/give/cancelled/<reference>`. I1
-  serves both. The return page calls `complete_from_return(conn, reference=...,
-  checkout_ref=..., at=...)`; `checkout_ref` is the processor's checkout id if the provider
-  appends it to the success address (Stripe: `{CHECKOUT_SESSION_ID}`), else `None` (then a
-  set-up is finished by the webhook). Show "thank you" from the returned `Completed`, never
-  from the address.
+  serves both. The return page calls `complete_from_return(tenant_id, reference=...,
+  checkout_ref=..., at=...)` (changed by I1-web for R5: it takes the church id and opens its
+  own transactions, none open while the processor is asked; `build-notes/i1-web.md`
+  section 4). `checkout_ref` from the address is a hint only and is never trusted: the page
+  completed is the one stored with the gift or schedule. Show "thank you" only for the
+  returned `ReturnOutcome.COMPLETED`, never from the address. A completed page whose payment
+  reads `failed` is canceled at the processor (no transaction open) before its attempt may be
+  closed as failed; a cancel that is not confirmed holds the attempt (join note,
+  `build-notes/join-web-ops.md` item 3).
 * Before `start`: I1 calls the `RateLimiter` (`checkout_per_address`, and the global one in a
   `service_tx`), shows `authorization_text(conn, request, at=...)` in the authorization box
   for a repeating gift (escaped) and `cover_fee_offer(...)` in the cover-the-fee box. Call

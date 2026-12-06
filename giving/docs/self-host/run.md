@@ -1,5 +1,23 @@
 # Run
 
+Run everything from the `giving/` folder with `PYTHONPATH=src` and the settings of
+`configure.md` in the environment (`install.md`, section 1).
+
+## The web process
+
+```sh
+PYTHONPATH=src .venv/bin/uvicorn 'giving.web.app:main' --factory \
+  --host 127.0.0.1 --port 8000 --proxy-headers --forwarded-allow-ips=127.0.0.1
+```
+
+Put it behind an HTTPS proxy that serves `GIVING_PUBLIC_BASE_URL` (the pages' cookies are
+`Secure`, so a browser sends them only over HTTPS) and give uvicorn that proxy's address in
+`--forwarded-allow-ips`, so the per-address limits see the real client. It reads the same
+settings as the command line (`giving.ops.settings`) and builds the same services
+(`giving.ops.compose`). It runs no job and sends no email: those are the job runner's.
+`/health` answers while the process runs; `/ready` answers `ready` only when the database
+answers and its migrations are exactly the program's (otherwise 503).
+
 ## The command line
 
 Every operator action is a command: `.venv/bin/python -m giving <command>`. Each prints
