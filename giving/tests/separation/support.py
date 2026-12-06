@@ -19,6 +19,7 @@ from giving.contracts.authz import Role
 from giving.contracts.provider import MethodKind
 from giving.db import service_tx
 from giving.ops.jobs import JobRunner
+from tests.e2e.support import own_address
 from tests.fixtures.real_stack import RealStack, ready_church
 from tests.web.support import Site, browser, make_site, services_of
 
@@ -93,6 +94,7 @@ def snapshot(site: Site, *, skip: frozenset[str] = frozenset()) -> dict[str, str
 def two_churches(stack: RealStack) -> tuple[ChurchA, ChurchB]:
     stack.clock.set(datetime(2026, 12, 10, 17, tzinfo=UTC))
     a = make_site(stack)
+    a.client = browser(a.app, own_address())
     gift_id, schedule_id = monthly_gift(a, 1)
     a.paid_gift(2)
     a.paid_gift(3)

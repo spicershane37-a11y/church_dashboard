@@ -19,6 +19,7 @@ pages, the webhook address and the job runner, and only read the database and th
 
 from __future__ import annotations
 
+import itertools
 import re
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
@@ -256,8 +257,19 @@ class MoneyFacts:
         assert len(attempts) == len(set(attempts)), attempts
 
 
+_addresses = itertools.count(1)
+
+
+def own_address() -> tuple[str, int]:
+    """A client address of its own for each world (198.18.0.0/15, the benchmarking range),
+    so the per-address limits of one test never meet another's in the shared database."""
+    n = next(_addresses)
+    return (f"198.18.{n // 250}.{n % 250 + 1}", 50000)
+
+
 def make_world(stack: RealStack) -> World:
     site = make_site(stack)
+    site.client = browser(site.app, own_address())
     return World(
         site=site,
         runner=JobRunner(services_of(stack)),
