@@ -261,3 +261,18 @@ def test_items_set_aside_are_listed_by_id_and_code_only(officer: Site) -> None:
     page = officer.client.get(f"{officer.base}/church/stuck")
     assert "gift-x" in page.text
     assert "provider_error" in page.text
+
+
+def test_an_explanation_that_is_too_long_is_refused(site: Site) -> None:
+    site.paid_gift(1)
+    site.fake().add_reserve(-500)
+    site.payout()
+    site.sign_in_officer()
+    site.step_up()
+    ((line_id,),) = site.rows("select id::text from payout_lines where category = 'reserve'")
+    page = site.post(
+        f"{site.base}/church/explain/line/{line_id}",
+        {"code": "processor_reserve", "note": "x" * 2001},
+    )
+    assert page.status_code == 400
+    assert site.rows("select ack_code from payout_lines where id = %s", line_id) == [(None,)]

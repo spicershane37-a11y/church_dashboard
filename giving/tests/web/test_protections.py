@@ -207,7 +207,7 @@ def test_a_session_of_one_church_opens_nothing_at_another(site: Site) -> None:
 
 
 def test_one_churchs_records_are_not_found_at_another(site: Site) -> None:
-    from tests.web.test_manage_pages import monthly_gift  # noqa: PLC0415
+    from tests.web.test_manage_pages import monthly_gift
 
     schedule_id = monthly_gift(site, 1)
     payout = site.payout()
@@ -216,7 +216,7 @@ def test_one_churchs_records_are_not_found_at_another(site: Site) -> None:
         other_fund = site.stack.ledger.create_fund(
             conn, name="General", description=None, at=site.now()
         )
-    from tests.web.support import Site as SiteType  # noqa: PLC0415
+    from tests.web.support import Site as SiteType
 
     other = SiteType(
         stack=site.stack, church=other_church, fund_id=other_fund, app=site.app,

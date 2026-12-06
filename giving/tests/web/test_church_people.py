@@ -180,7 +180,7 @@ def test_the_record_is_shown_a_page_at_a_time_and_the_look_is_in_it(officer: Sit
 
 def test_the_records_download_needs_the_right_and_a_reason(site: Site) -> None:
     with site.tx() as conn:
-        from dataclasses import replace  # noqa: PLC0415
+        from dataclasses import replace
 
         policy = site.stack.tenancy.get_policy(conn)
         site.stack.tenancy.update_settings(

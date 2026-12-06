@@ -209,3 +209,18 @@ def test_an_officers_session_ends_when_idle(site: Site) -> None:
     site.sign_in_officer()
     site.later(SESSION_IDLE_LIMIT + timedelta(minutes=1))
     assert site.client.get(f"{site.base}/church").status_code == 404
+
+
+def test_the_church_sign_in_page_asks_for_an_address(site: Site) -> None:
+    page = site.client.get(f"{site.base}/church/sign-in")
+    assert page.status_code == 200
+    assert f'action="{site.base}/church/sign-in"' in page.text
+
+
+def test_links_for_one_address_are_limited_across_churches(site: Site) -> None:
+    limit = RATE_LIMITS[LimitPurpose.SIGN_IN_LINK_PER_EMAIL_ALL_CHURCHES].max_hits
+    for _ in range(limit + 2):
+        page = site.post(f"{site.base}/sign-in", {"email": giver_email(9)})
+        assert wording.LINK_SENT in page.text  # the same words whatever happened
+    queued = site.rows("select count(*) from sign_in_requests")
+    assert queued[0][0] <= limit

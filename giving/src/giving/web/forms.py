@@ -64,9 +64,6 @@ class Form:
         """The field exactly as sent (for text whose spaces matter, such as a reason note)."""
         return self.fields.get(name, "")
 
-    def has(self, name: str) -> bool:
-        return name in self.fields
-
 
 def _from_our_site(request: Request, origin: str) -> bool:
     sent_origin = request.headers.get("origin")

@@ -236,3 +236,10 @@ def test_a_fund_with_repeating_gifts_cannot_be_closed(officer: Site) -> None:
     page = officer.post(f"{officer.base}/church/funds/{officer.fund_id}/archive")
     assert page.status_code == 400
     assert "still has repeating gifts" in page.text
+
+
+def test_a_change_without_a_fresh_code_asks_for_one(site: Site) -> None:
+    site.sign_in_officer()  # signed in, but no fresh code
+    answer = site.post(f"{site.base}/church/settings/profile", {"legal_name": "Test Church X"})
+    assert answer.status_code == 303
+    assert answer.headers["location"] == f"{site.base}/church/step-up?next={site.base}/church"

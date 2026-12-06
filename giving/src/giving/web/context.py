@@ -94,15 +94,8 @@ def web_of(request: Request) -> Web:
 
 
 def _csrf_cookie(request: Request) -> str:
-    """The browser's anti-forgery cookie, or a new one made once for this request."""
-    found = request.cookies.get(CSRF_COOKIE)
-    if found:
-        return found
-    made: str | None = getattr(request.state, "new_csrf", None)
-    if made is None:
-        made = new_csrf_cookie()
-        request.state.new_csrf = made
-    return made
+    """The browser's anti-forgery cookie, or a new one (a request renders one page)."""
+    return request.cookies.get(CSRF_COOKIE) or new_csrf_cookie()
 
 
 def page(
