@@ -89,7 +89,18 @@ def _check_login(conn: Connection[TupleRow]) -> None:
         raise MigrationError("run migrations as giving_owner, not as a superuser")
 
 
-def migrate(conninfo: str, clock: Clock, directory: Path = MIGRATIONS_DIR) -> list[int]:
+LOCK_TIMEOUT = "60s"
+"""How long one migration waits for a table another session holds (CONFIRM-2 X9: a backup
+login that lifted its own time limits and held a lock stalled ``migrate`` without end)."""
+
+
+def migrate(
+    conninfo: str,
+    clock: Clock,
+    directory: Path = MIGRATIONS_DIR,
+    *,
+    lock_timeout: str = LOCK_TIMEOUT,
+) -> list[int]:
     """Apply every pending migration in ``directory`` to the database at ``conninfo``.
 
     ``conninfo`` is the ``giving_owner`` login. Returns the versions applied by this call
@@ -122,12 +133,21 @@ def migrate(conninfo: str, clock: Clock, directory: Path = MIGRATIONS_DIR) -> li
                     continue
                 try:
                     with conn.transaction():
+                        conn.execute(
+                            "select set_config('lock_timeout', %s, true)", (lock_timeout,)
+                        )
                         conn.execute(migration.sql)
                         conn.execute(
                             "insert into schema_migrations (version, name, sha256, applied_at)"
                             " values (%s, %s, %s, %s)",
                             (migration.version, migration.name, migration.sha256, clock.now()),
                         )
+                except psycopg.errors.LockNotAvailable as exc:
+                    raise MigrationError(
+                        f"migration {migration.version:04d}_{migration.name} waited {lock_timeout}"
+                        " for a table another session holds (a backup still running?) and was"
+                        " rolled back; nothing changed: stop that session and run it again"
+                    ) from exc
                 except psycopg.Error as exc:
                     raise MigrationError(
                         f"migration {migration.version:04d}_{migration.name} failed and was"

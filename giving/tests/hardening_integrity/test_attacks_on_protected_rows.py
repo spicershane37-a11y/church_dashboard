@@ -21,6 +21,7 @@ import pytest
 from giving.auth.tokens import token_mac
 from giving.contracts.authz import Role
 from giving.ops.jobs import StepFailed, check_integrity
+from tests.fixtures.factories import restricted_key, user_email
 from tests.hardening_confirm.conftest import open_change, propose_new_account
 from tests.hardening_integrity.conftest import (
     as_church,
@@ -30,7 +31,6 @@ from tests.hardening_integrity.conftest import (
     run_job,
     second_officer,
 )
-from tests.fixtures.factories import restricted_key, user_email
 from tests.web.support import Site, browser, csrf_of, services_of
 
 __all__ = ["owner"]

@@ -59,13 +59,16 @@ count belongs to. Per-column statistics, which could show values, are hidden fro
   and whether a card is debit or credit.
 - Givers' names and emails: sealed (encrypted) with a key that belongs to that church, which
   is itself locked by a master key held outside the database. A sealed value copied to
-  another church will not open. Looking a giver up by email uses a keyed scramble of the
-  email that cannot be turned back.
+  another church, or to another table, column or row of the same church, will not open
+  (migration 0013; a value sealed before it opens only where the migration found it).
+  Looking a giver up by email uses a keyed scramble of the email that cannot be turned back.
 - Stripe keys and webhook secrets: sealed the same way.
 - Webhook messages: only the event id, type and object reference; never the body.
 - Sign-in links, sessions and the "Stop this change" links: only a keyed MAC of the token,
-  under a key the key vault holds (migration 0012). A copy of the database cannot be used to
-  sign in, and a row written into it by someone without the master keys is not a session.
+  under a key the key vault holds (migration 0012), and the row itself carries a MAC binding
+  the church, whose it is, what kind, its times and its step-up state (migration 0013). A
+  copy of the database cannot be used to sign in, and a row written, changed or moved by
+  someone without the master keys is not a session.
   Authenticator codes work once.
 - The wording each giver agreed to (which names them and their bank): sealed, with its
   fingerprint. A bank's name: sealed.
@@ -129,70 +132,40 @@ data; every emergency access recorded in the affected church's own log and the c
 Whoever controls what code runs could still read. A church that cannot accept that should
 run its own copy.
 
-### Who can do what alone (DRAFT, after the confirming review)
+### Who can do what alone (DRAFT, after the integrity round)
 
-This list is meant to be honest, not reassuring. Five kinds of access are separate here; a
-person can hold more than one. The program's own rules are in the database (migrations 0009
-and 0012), so they bind whoever uses the screens; what they cannot bind is whoever can write
-the database or run other code.
+This list is meant to be honest, not reassuring. It claims only what a test shows; each row
+names its tests (paths under `giving/tests/`). Five kinds of access are separate here; a
+person can hold more than one.
 
-**One officer, through the screens.** Cannot move the church's money quietly. A different
-payment account is used only after a second officer who is *not linked* to the proposer
-approves it (neither brought the other in, granted the other a role or reset the other's
-authenticator, directly or through anyone else, within 90 days), and then at least 72 hours
-after every officer, every officer removed in the last 30 days and the church's contact
-address have been emailed (7 days when no second officer could approve; 14 days if an officer
-was removed within 30 days; never while the contact address is being changed, nor within 30
-days of a change of it). Each of those emails carries a "Stop this change" link that works
-once, without signing in, until the change takes effect. An officer cannot remove, disable or
-lower another officer at once: that waits 24 hours after everyone (the officer too) was
-emailed, and anyone can stop it. The contact address never changes at once: 7 days after the
-old address is emailed with its stop link. **The church is told:** every step, by email to
-every officer and the contact address, which the church's own mail switch never holds back.
+**How the program stops someone who can write the database (migration 0013).** Every fact a
+security decision depends on carries a keyed MAC that only the key vault can make
+(`vault.integrity.row_mac`): sessions, sign-in and stop links, each user's status, each role,
+the contact address, every proposed change and each of its steps (who proposed and approved
+it, in which session, who had to be told then, that it took effect), every queued email and
+the proof it was handed to the mail sender, account activations and the record's anchor.
+The program checks it every time it uses the row; a row that fails is refused, recorded and
+alerted. Every sealed value is bound to its table, column and row, so a value copied to
+another row does not open. The change-applying job works out by itself who had to be told,
+counts the wait from proven deliveries to each of them, and checks the whole record first.
 
-**Two officers acting together.** Software cannot tell two accounts from two people. Two
-officers who are not linked in the record can move the money: it takes at least 72 hours after
-every officer and the contact address were emailed with stop links, and the givers of
-repeating gifts are asked to set them up again only 7 days after it took effect. **The church
-is told:** every step, at the contact address too, which is why that address should be read
-by someone who is not an officer (a board member). Stripe also emails the account's owner
-about payouts, and the church's bank deposits stop.
+| Who | Can alone | Cannot (shown by) | What the church would see |
+|---|---|---|---|
+| One officer, through the screens | Propose any change; stop or cancel any change; leave | Move the money at once or unseen (`web/test_account_change.py`, `real_clocks/test_flows_on_real_clocks.py::test_a_new_account_takes_effect_after_its_wait`); remove, disable or reset another officer at once, or take anyone out of the emails (`hardening_confirm2/test_fixed_reset_and_stop.py::test_resetting_the_other_officer_does_not_leave_them_out`, `hardening_integrity/test_reset_and_stop_links.py`, `hardening_confirm/test_fixed_second_person.py`) | Every step, by email to every officer (recent former and reset ones too) and the contact address, with stop links |
+| Anyone on the internet | Post made-up stop tokens | Make a real stop link answer "too many tries" (`hardening_confirm2/test_fixed_reset_and_stop.py::test_the_contact_address_can_stop_a_change_whatever_others_post`, `hardening_integrity/test_reset_and_stop_links.py::test_a_real_token_works_whatever_was_posted_before`) | Nothing: wrong tokens get the same page |
+| Whoever reads the contact mailbox | Pause any change, as often as it likes, while the church has one officer | Stop a change for good once two unlinked officers approved it three times (`hardening_integrity/test_contact_stops.py`) | "The church's contact address stopped a change"; after the third, "will take effect in 30 days" every week |
+| Two officers acting together, not linked in the record | Move the money 72 hours after every officer and the contact address were proven told | Do it unseen or sooner (`web/test_account_change.py`) | Every step, at the contact address too; Stripe's own emails; deposits stop |
+| The program's database login (`giving_app`), no master keys | Read every row (sealed values stay sealed); stop or delay changes; withhold mail; refuse service (for example by writing a data key the vault cannot open, which stops every MAC) | Make a session, sign-in link or stop link, from scratch or by copying or changing a row (`hardening_confirm2/test_fixed_db_login.py::test_a_giver_session_moved_onto_an_officer_is_no_session`, `hardening_integrity/test_attacks_on_protected_rows.py`); make a role, a proposal, an approval, a delivery or an activation the program accepts (same files, and `hardening_confirm2/test_fixed_db_login.py::test_the_database_login_cannot_send_a_changes_alerts_to_itself`); get an email sent that the program did not queue, or to an address copied from another row (`...::test_an_email_row_written_round_the_program_is_never_sent`, `unit/vault/test_vault_crypto.py::test_a_sealed_value_will_not_open_in_another_table_column_or_row`); call the change functions without it showing: the entry has no MAC and every change of the church is held (`hardening_confirm2/test_fixed_clock_and_record.py::test_an_entry_written_round_the_program_is_seen`) | "A record failed its check and was refused"; changes that never take effect; a missing weekly digest |
+| The database owner or superuser, no master keys | All of the above; write any table; replace `db_now()`; put back an older complete copy of a row that changes over time (a user's status, the contact address, a session that was signed out), MAC and all, where nothing else contradicts it; keep an old copy of the record and its anchor and later put it back | Make any MAC; insert, copy or change a protected row unseen (`hardening_integrity/test_attacks_on_protected_rows.py`, the `owner` cases); reopen a cancelled change (`...::test_a_cancelled_change_put_back_by_the_owner_stays_closed`); cut the record unseen (`hardening_confirm2/test_fixed_clock_and_record.py::test_a_cut_of_entries_the_database_wrote_is_seen`); shorten a wait by replacing `db_now()` (the program's own clock must agree: `tenancy/changes.py`, shown by the attack tests' waits) | The alerts above; `verify-audit`, the daily check and `restore-check` refuse a cut; only the weekly digest email (kept outside the server) shows a record put back to an older copy |
+| The operator with the master keys | Everything (inherent) | Nothing software can stop | Emails already delivered; Stripe's emails; the bank |
 
-**The program's database login (`giving_app`), without the master keys.** It can read every
-row the program can (sealed values stay sealed), and call the database's change functions in
-any officer's name. It **cannot**: make a session or a sign-in link (they are stored as keyed
-MACs); make an account active that the program will charge (the provider factory opens a key
-only with the activation MAC the change-applying job writes, under the church's key, after it
-has checked the MAC the mail sender wrote for every alert the wait counted); start a wait by
-marking alerts sent (the wait counts only deliveries the sender recorded with its MAC); or
-rewrite the record unseen (see below). It **can**: stop or delay changes, stop alerts from
-going out (which also stops the changes they announce), mark a gift's claim confirmed, change
-job state, and anything else the program's login may write. **The church would see:** changes
-that never take effect, a missing weekly digest, and (if it forges records) the officers and
-the contact address get "A payment account was refused" or "A change is waiting because an
-alert could not be proven sent".
-
-**The database owner or superuser, without the master keys.** Everything above, and it can
-write any table directly, including the record. It still **cannot** make the MACs above, so
-it cannot make gifts flow to another account and cannot forge a session. It can delete or cut
-the record of who did what, but not unseen: the newest MACed entry is anchored under a MAC
-(migration 0012), and `verify-audit`, the daily check and `restore-check` refuse a cut tail, a
-missing MAC or a bad anchor. **What it can still do:** keep an old copy of the anchor and
-everything up to it, and later put that back and cut everything after it; only the head and
-count in the weekly digest email (kept outside the server: `verify-audit --expect-head
---expect-count`) show that. It can also stop the program, delete data, or stop mail.
-
-**The operator with the master keys (whoever runs the server).** This is inherent: with the
-master keys and the database, the operator can do everything the program can, so everything
-any officer can do, and more: read every name, address and gift; make sessions; compute any
-MAC; send or withhold any email; move the church's money to another account and erase the
-traces from the database. No software stops that; only their conduct, the law, choosing
-someone you trust, or running your own copy. **What the church would still see:** the
-emails already delivered (the contact address and the officers keep them); Stripe's own
-emails to the church about its account and its payouts; the bank deposits stopping or
-changing; givers' card statements naming the merchant. Until real email is sent, every email
-of this build lands in a file on the server, so "the church is told" means the operator
-passes it on: a church that cannot accept that should run its own copy.
+What is inherent and stated plainly: whoever runs the server with the master keys can do
+anything the program can, compute any MAC and erase the traces in the database. A church with
+**one officer** whose contact mailbox is lost or hostile cannot get a change past the contact
+address's stops without the operator (`runbooks/officer-changing.md`). Someone with the
+database who holds a cookie or link they once legitimately had can put back that session or
+link's row after it was signed out or used (its MAC was right then); without the token, a
+copied row is nothing.
 
 The operator's own commands are bounded too: `invite-officer` works only for a church with
 no officer account at all (none active and none invited), and for a church that had officers

@@ -131,7 +131,7 @@ def test_a_real_token_works_whatever_was_posted_before(site: Site) -> None:
                 vault=site.stack.vault,
             )  # fmt: skip
     assert _press(site, made_up, "198.51.100.41") == 429
-    for n in range(12):  # and this address's own
+    for _ in range(12):  # and this address's own
         _press(site, made_up, "198.51.100.42")
     assert _press(site, stop_links(site)["contact"][0], "198.51.100.42") == 200
     assert site.rows("select status from church_changes where id = %s", change) == [

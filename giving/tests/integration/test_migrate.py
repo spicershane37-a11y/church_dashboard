@@ -106,6 +106,22 @@ def test_a_failing_migration_is_rolled_back_and_reported(
         assert conn.execute("select to_regclass('half_done')").fetchone() == (None,)
 
 
+def test_a_table_held_by_another_session_stops_a_migration_soon_not_never(
+    empty_database: TestDatabase, tmp_path: Path
+) -> None:
+    """CONFIRM-2 X9: a session holding a table (the backup login can lift its own time limits
+    and keep a transaction open) used to stall ``migrate`` without end; now the migration
+    waits ``lock_timeout``, is rolled back, and says why."""
+    directory = copy_migrations(tmp_path)
+    migrate(empty_database.owner_url, FakeClock(EPOCH), directory)
+    (directory / "0014_scratch.sql").write_text("alter table funds add column scratch int;\n")
+    with psycopg.Connection.connect(empty_database.admin_url) as holder:
+        holder.execute("lock table funds in access share mode")  # an open transaction
+        with pytest.raises(MigrationError, match="another session holds"):
+            migrate(empty_database.owner_url, FakeClock(EPOCH), directory, lock_timeout="1s")
+    assert 14 not in migrate(empty_database.owner_url, FakeClock(EPOCH), MIGRATIONS_DIR)
+
+
 def test_the_runner_refuses_to_run_as_a_superuser(empty_database: TestDatabase) -> None:
     with pytest.raises(MigrationError, match="not as a superuser"):
         migrate(empty_database.admin_url, FakeClock(EPOCH))

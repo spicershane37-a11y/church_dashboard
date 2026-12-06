@@ -303,6 +303,38 @@ Nothing has been released yet.
 - Guides: practice mode and the install guide now turn giving on; the practice walk-through
   is run by a test from the guide itself.
 
+### Security (integrity round, after the second confirming review, DRAFT)
+
+- Every fact security depends on now carries a keyed MAC only the key vault can make, bound to
+  its church, purpose, row and every field that matters, and is checked each time it is used:
+  sessions, sign-in links, stop links, each user's status, each role, the contact address,
+  every proposed change and each of its steps, every queued email and the proof it was sent,
+  account activations and the record's anchor. A row written, changed, copied or put back by
+  someone with the database but not the master keys is refused, recorded and alerted to
+  every officer and the contact address; a daily job checks them all. (CONFIRM-2 X1, X2.)
+- Every sealed value is bound to its table, column and row: one copied elsewhere does not
+  open. Values sealed before are opened only where migration 0013 found them, and are
+  re-sealed by the new one-time command `upgrade-integrity`.
+- The job that makes changes take effect works out by itself who had to be told (every
+  officer and the contact address when proposed and now, and officers removed, disabled or
+  reset in the last 30 days), queues the alerts anyone is missing, and counts the wait from
+  proven delivery to each of them; both the program's and the database's clock must agree.
+- Every entry of the record carries the program's MAC, the database's own too; nothing takes
+  effect while the record does not verify. (X6.)
+- Resetting another officer's authenticator is a change like a removal: 24 hours, everyone
+  told, stoppable; a reset officer is still told of everything. (X3.)
+- A stop link's token is checked first; a real one is never refused, whatever others posted.
+  Only posts that stop nothing are limited, per address and across every church. (X4.)
+- A stop from the contact address pauses a change. The same change approved by two unlinked
+  officers and stopped from the contact address three times is held 30 days instead, with a
+  weekly email; the officer-changing runbook says how to recover. (X7.)
+- An officer can invite an officer again on a real server: the database sets the start time
+  from its own clock. A new test tier runs the sensitive flows on real clocks. (X5.)
+- `backup` refuses a table it cannot read in plain words; `migrate` stops after a minute
+  instead of waiting for ever on a table another session holds. (X11, X9 in part.)
+- Guides corrected (X10); `keys.md` says exactly which links die when the lowest master key is
+  dropped (X8).
+
 ### Being phased out
 
 Nothing yet.
