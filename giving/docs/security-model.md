@@ -1,7 +1,8 @@
 # Security model, in plain words
 
-**Status:** a first version written with the foundations. It describes what the design
-does; most of it is not built yet, and none of it has been independently reviewed.
+**Status:** describes what the program does now. Everything here is built and tested against a
+pretend processor only; none of it has been independently reviewed, and nothing has run
+against real Stripe. Not ready for real money: an outside human review (Gate A) comes first.
 
 ## What we promise, and what we do not
 
@@ -17,6 +18,10 @@ security", "fully audited" or "nobody can ever see your giving".
   that the key cannot refund, pay out, transfer or change the bank account before a church
   can go live. The database refuses to mark an account active otherwise.
 - Refunds are made by a church officer in Stripe's own dashboard, never by this program.
+- In this version every live key and every account in live mode is refused (ADR 0041). The
+  probe and the refusals have been tested only against imitations of Stripe's answers.
+- What the key may do, and what a stolen key could still do (charge saved methods to the
+  church's account, read names on Stripe's pages): `self-host/processor-key.md`.
 
 ## Keeping churches apart
 
@@ -63,7 +68,14 @@ count belongs to. Per-column statistics, which could show values, are hidden fro
   fingerprint. A bank's name: sealed.
 - Reasons ("why did the steward look?"): a code from a fixed list; anything a person typed
   is sealed. The record of who did what holds ids and codes, never names or sentences.
-- A stolen copy of the database should show no usable keys and no names.
+- A stolen copy of the database should show no usable keys and no names. It still shows each
+  pseudonymous giver's gifts (amounts, funds, dates), the church profiles and the processor's
+  references.
+- Master keys are never used directly: wrapping, the cross-church counters and the key check
+  each use a key derived under its own label. A wrong master key is refused before anything is
+  done (`self-host/keys.md`).
+- Backups hold the sealed values sealed; reading them needs the master keys, kept apart. The
+  backup login can read every row and write nothing (`self-host/backup-restore.md`).
 
 ## Sign-in links (for the outside reviewer)
 
@@ -113,8 +125,14 @@ data; every emergency access recorded in the affected church's own log and the c
 Whoever controls what code runs could still read. A church that cannot accept that should
 run its own copy.
 
-What the operator could hand over if legally required will be listed here, exactly, before
-the shared service exists (ENGINEERING-STANDARDS S16). Not yet written.
+<!-- OPERATOR SECTION: hardening fix builder A writes what the operator can do alone, the
+notices churches get, and what needs a second officer. Fix builder B left this place for it. -->
+
+**What the operator could hand over if legally required (S16): not yet written.** It must be
+listed here, exactly, before any shared service exists. Today, for a self-hosted copy: the
+database and its backups (gifts by pseudonymous id, church profiles, processor references,
+sealed values), the master keys (which open every sealed value), the mail file (every email's
+text, including names and sign-in links) and the program's log (ids and codes only).
 
 ## Reporting a problem
 

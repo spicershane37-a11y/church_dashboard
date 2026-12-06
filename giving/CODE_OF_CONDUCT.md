@@ -10,9 +10,13 @@ This project serves churches, and its contributors include people of every faith
   post giving data, real or realistic.
 - Security problems go through `SECURITY.md`, not public threads.
 
-If someone's behaviour worries you, contact the maintainers privately through the
-repository's owner on GitHub. Reports are handled in confidence. The maintainers may remove
-content or contributors that break these rules.
+If someone's behaviour worries you, contact the maintainers privately:
+
+> **TO BE SET BY THE MAINTAINER BEFORE PUBLISHING:** a conduct contact address, read by
+> someone other than the person a report may be about where possible.
+
+Reports are handled in confidence. The maintainers may remove content or contributors that
+break these rules.
 
 **Status:** a short first version. A fuller code of conduct (for example the Contributor
 Covenant) may replace it once the project has more than one maintainer.

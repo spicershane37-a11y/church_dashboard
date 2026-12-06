@@ -43,6 +43,10 @@ Or one at a time:
 Coverage fails under 100% overall, and `scripts/check.sh` also checks `core/` and `db/` at
 100% line and branch on their own.
 
+**How long.** The whole suite takes about 20 minutes on a laptop-class machine (more with
+coverage). It sits near one third for ten minutes or more: that is an exhaustive check of who
+may see which deposit (`tests/property/authz/`), not a hang.
+
 ## Run the app on your machine
 
 The program runs from `src/` (no package is installed), so set `PYTHONPATH=src`. With a
@@ -69,9 +73,9 @@ unset GIVING_ADMIN_DATABASE_URL
 `/health` and `/ready` answer over plain HTTP, but the sign-in and session cookies are
 `Secure`: to click through the screens, put a local HTTPS proxy on `localhost:8443` in front
 of port 8000 (any you trust), or use the test client as `tests/web/support.py` does. A
-development database has no real processor: `fake` accounts work only in test mode, so the
-give page answers 503 until a church has an active account (the tests use
-`FakeProviderRegistry`). These commands were run as written at the join of I1-web and I1-ops
+development database has no processor of its own: to click through giving with pretend money,
+use practice mode instead (`GIVING_ENVIRONMENT=trial` on a database of its own;
+`docs/self-host/trial.md`). A database first opened in one mode refuses the other. These commands were run as written at the join of I1-web and I1-ops
 (`docs/build-notes/join-web-ops.md`).
 
 ## The test database
@@ -112,7 +116,15 @@ scripts/dev-postgres.sh stop      # stops it and deletes the directory
 so the script runs the server as an unprivileged user, `postgres` by default
 (`GIVING_PG_USER=someone` to change it). That user must exist; on Debian and Ubuntu the
 PostgreSQL package creates it. The script records its state in
-`$TMPDIR/giving-dev-postgres.state` (`GIVING_PG_STATE_FILE` to change it).
+`$TMPDIR/giving-dev-postgres.state` (`GIVING_PG_STATE_FILE` to change it). On a shared
+machine another person's state file may already be there: `start` then refuses, so point
+`GIVING_PG_STATE_FILE` at a file of your own. The port is chosen free each time; to use a
+fixed one, start your own server and set `GIVING_TEST_DATABASE_URL` instead.
+
+**Leftovers and shared roles.** An interrupted run can leave a `giving_test_*` database behind;
+drop it by hand (`dropdb`). The tests reset the passwords of the cluster-wide roles
+`giving_owner`, `giving_app` and `giving_backup`: never point the tests at a server that also
+holds a database you care about, even a development one.
 
 **With Docker instead:**
 

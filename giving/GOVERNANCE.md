@@ -3,12 +3,17 @@
 **Status: a stub.** The project has one maintainer and no operating organization yet. This
 page says honestly where things stand and what will go here.
 
+## Maintainers
+
+> **TO BE SET BY THE MAINTAINER BEFORE PUBLISHING:** the maintainers' names (or public handles) and a contact address
+> for the project. Until then the project has one maintainer, its founder.
+
 ## Who decides today
 
-- Shane, the project's founder, decides product and policy questions.
-- Design decisions for the build are made by the reviewing model (Fable) on Shane's
-  instruction and recorded in `docs/adr/`. Shane can change any of them before the code is
-  public.
+- The project's founder, its one maintainer, decides product and policy questions.
+- The code was written by AI builders and checked by AI reviewers. Design decisions for the
+  build were proposed by an AI reviewing model on the founder's instruction and recorded in
+  `docs/adr/`; the founder can change any of them before the code is public.
 - Each church decides its own matters: its policy on who may see what, its wording, its
   Stripe account. The software ships neutral defaults.
 

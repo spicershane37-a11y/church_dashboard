@@ -1,6 +1,8 @@
 # 0002. Licence: AGPL-3.0-or-later
 
-Status: Accepted, 2026-12-05 (D2 in `docs/giving/BUILD.md` section 1).
+Status: Accepted, 2026-12-05 (D2 in `docs/giving/BUILD.md` section 1). **Amended by 0042**:
+the licence line is on every Python, SQL and script file; the HTML templates, the stylesheet
+and the documents are covered by `NOTICE` instead.
 
 ## Context
 
