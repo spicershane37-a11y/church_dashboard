@@ -22,9 +22,9 @@ pytestmark = pytest.mark.db
 
 def _statements(site: Site) -> dict[int, str]:
     """Givers 1 and 2 each give once in 2026; the 2026 statements are made in January."""
-    site.paid_gift(1)
+    site.confirmed_gift(1)
     site.later(timedelta(minutes=5))
-    site.paid_gift(2)
+    site.confirmed_gift(2)
     site.stack.clock.set(datetime(2027, 1, 5, 12, tzinfo=UTC))
     with site.tx() as conn:
         site.stack.statements.issue_year(conn, 2026, vault=site.stack.vault, at=site.now())
@@ -170,7 +170,7 @@ def test_a_statement_of_another_giver_or_a_bad_id_is_not_found(site: Site) -> No
 
 
 def test_a_giver_with_no_statement_shows_none(site: Site) -> None:
-    site.paid_gift(1)
+    site.confirmed_gift(1)
     steward = site.person(60, Role.STEWARD)
     steward.later(SIGN_IN_CODE_STEP_UP)  # past the minute the sign-in code counts (fix A)
     steward.fresh_code()
@@ -193,9 +193,9 @@ def test_the_steward_is_limited_per_giver_too(site: Site) -> None:
 
 
 def test_the_steward_is_limited_per_steward(site: Site) -> None:
-    site.paid_gift(1)
+    site.confirmed_gift(1)
     for n in range(2, 9):
-        site.paid_gift(n)
+        site.confirmed_gift(n)
     site.stack.clock.set(datetime(2027, 1, 5, 12, tzinfo=UTC))
     with site.tx() as conn:
         site.stack.statements.issue_year(conn, 2026, vault=site.stack.vault, at=site.now())

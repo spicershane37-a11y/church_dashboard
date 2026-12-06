@@ -36,7 +36,7 @@ if TYPE_CHECKING:
         PaymentState,
     )
     from giving.contracts.scheduler import ScheduleChange
-    from giving.core.ids import AuthorizationId, FundId, GiftId, ScheduleId, TenantId
+    from giving.core.ids import AuthorizationId, FundId, GiftId, GiverId, ScheduleId, TenantId
     from giving.db.pool import Conn
 
 
@@ -53,7 +53,11 @@ class GiftRequest:
     ``shown_text_sha256``: the SHA-256 of the authorization text the giver was shown (our page
     posts it back); ``start`` refuses (``Conflict``, "please review again") when its own
     rendering differs, so the stored authorization is always the text the giver saw (review
-    checkout F5). ``None`` only for a one-time card gift, which has no authorization text."""
+    checkout F5). ``None`` only for a one-time card gift, which has no authorization text.
+
+    ``signed_in_giver``: the giver of the session the page was given in, if any (R3 F6). The
+    gift is confirmed as theirs at once only when the address belongs to that giver; otherwise
+    it is attached to the address as unconfirmed (``ClaimStatus``)."""
 
     fund_id: FundId
     amount_cents: Cents
@@ -64,6 +68,7 @@ class GiftRequest:
     cadence: Cadence | None = None
     start_date: date | None = None
     shown_text_sha256: bytes | None = None
+    signed_in_giver: GiverId | None = None
 
     def __post_init__(self) -> None:
         if self.cover_fee and self.method_kind is None:

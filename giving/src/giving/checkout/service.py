@@ -426,7 +426,8 @@ class CheckoutService:
             method_kind=request.method_kind,
         )
         if plan.recurring is None or terms is None or text is None:
-            return self._open_payment(conn, tenant, settings, bound, new_gift, fund, customer, at)
+            opened = self._open_payment(conn, tenant, settings, bound, new_gift, fund, customer, at)
+            return self._claimed(conn, tenant_id, found.id, request, opened, at)
         schedule_id = self._scheduler.create_pending_schedule(
             conn,
             NewSchedule(
@@ -457,15 +458,40 @@ class CheckoutService:
         )
         if plan.recurring.first_gift_now:
             first = replace(new_gift, schedule_id=schedule_id, due_date=terms.start_date)
-            return self._open_payment(conn, tenant, settings, bound, first, fund, customer, at)
+            opened = self._open_payment(conn, tenant, settings, bound, first, fund, customer, at)
+            return self._claimed(conn, tenant_id, found.id, request, opened, at)
         schedule = self._schedule(conn, schedule_id)
-        return _Opened(
+        opened = _Opened(
             bound=bound,
             request=self._setup_request(tenant, settings, schedule, fund.name, customer),
             key=setup_idempotency_key_for(schedule_id),
             gift_id=None,
             schedule_id=schedule_id,
         )
+        return self._claimed(conn, tenant_id, found.id, request, opened, at)
+
+    def _claimed(
+        self,
+        conn: Conn,
+        tenant_id: TenantId,
+        giver_id: GiverId,
+        request: GiftRequest,
+        opened: _Opened,
+        at: datetime,
+    ) -> _Opened:
+        """R3 F6: the gift (or repeating gift) is attached to the address's giver as
+        unconfirmed, unless that giver was signed in when it was set up. Written in the same
+        transaction as the gift, so no gift is ever attached without its claim."""
+        del tenant_id  # the giver's church is the transaction's
+        self._givers.record_claim(
+            conn,
+            giver_id,
+            gift_id=None if opened.schedule_id is not None else opened.gift_id,
+            schedule_id=opened.schedule_id,
+            confirmed=request.signed_in_giver == giver_id,
+            at=at,
+        )
+        return opened
 
     def _open_payment(
         self,
@@ -733,6 +759,7 @@ class CheckoutService:
             amount_cents=payment.amount_cents,
             funding=payment.funding if kind is MethodKind.CARD else None,
             card_brand=payment.card_brand if kind is MethodKind.CARD else None,
+            fingerprint=payment.fingerprint,
         )
         failure = None
         if attempt_to is AttemptStatus.FAILED:

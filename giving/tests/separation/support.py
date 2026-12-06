@@ -16,7 +16,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from giving.contracts.authz import Role
-from giving.contracts.email import invite_cancel_mac
+from giving.contracts.email import ClaimLink, claim_mac, invite_cancel_mac
 from giving.contracts.provider import MethodKind
 from giving.db import service_tx
 from giving.ops.jobs import JobRunner
@@ -97,6 +97,9 @@ def two_churches(stack: RealStack) -> tuple[ChurchA, ChurchB]:
     a = make_site(stack)
     a.client = browser(a.app, own_address())
     gift_id, schedule_id = monthly_gift(a, 1)
+    # R3 F6: giver 1 says the monthly gift is theirs (in a browser of their own), so it is on
+    # their statement; giver 2's gift below stays unconfirmed, and its claim is A's to probe.
+    replace(a, client=browser(a.app, ("203.0.113.250", 1))).confirm_gifts(1)
     a.paid_gift(2)
     a.paid_gift(3)
     # A new year: last year's statements are made by the real job.
@@ -123,6 +126,9 @@ def two_churches(stack: RealStack) -> tuple[ChurchA, ChurchB]:
             conn, a.church.officer_principal(), "office-moved@example.test", at=a.now()
         )
     proof = invite_cancel_mac(stack.vault, a.church.tenant_id, str(a.church.officer))
+    # R3 F6: A's monthly gift is attached to its address as unconfirmed; its receipt's link.
+    ((claim,),) = a.rows("select id::text from gift_claims where status = 'unconfirmed' limit 1")
+    mac = claim_mac(stack.vault, a.church.tenant_id, str(claim), ClaimLink.CONFIRM)
     ((attempt,),) = a.rows("select id::text from gift_attempts where gift_id = %s limit 1", gift_id)
     # A sign-in link of A's giver, not used.
     a.post(f"{a.base}/sign-in", {"email": "giver001@example.test"})
@@ -147,6 +153,8 @@ def two_churches(stack: RealStack) -> tuple[ChurchA, ChurchB]:
         "attempt": attempt,
         "change": str(change.id),
         "proof": proof,
+        "claim": str(claim),
+        "mac": mac,
     }
     # Church B: an officer (fresh code), a steward (fresh code) and a giver, all signed in.
     officer = other_site(a, ("198.51.100.61", 1))

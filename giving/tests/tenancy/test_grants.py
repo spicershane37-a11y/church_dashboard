@@ -116,6 +116,8 @@ EXPECTED: dict[str, tuple[set[str], str | set[str]]] = {
     # migration 0010 (fix B; service scope only, written once)
     "master_key_checks": ({S, INS}, set()),
     "installation": ({S, INS}, set()),
+    # migration 0011 (join of fixes A and B; R3 F6)
+    "gift_claims": ({S, INS}, {"status", "decided_at", "decided_by"}),
 }
 
 APPEND_ONLY = {

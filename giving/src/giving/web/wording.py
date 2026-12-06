@@ -204,7 +204,7 @@ SETTLE_KIND: Final[dict[str, str]] = {
 SETTLE_OUTCOME: Final[dict[str, str]] = {
     "taken": "The processor says the money was taken. The gift is now recorded, and the giver"
     " will get a receipt.",
-    "not_taken": "The processor says this payment was canceled and nothing was taken. It is"
+    "not_taken": "The processor says this payment was cancelled and nothing was taken. It is"
     " now closed.",
     "no_answer": "The processor could not answer just now. Nothing was changed. Please try"
     " again later.",
@@ -242,3 +242,33 @@ SCHEDULE_STATUS: Final[dict[str, str]] = {
     "blocked": "Stopped: the payment method no longer works",
 }
 METHOD_KIND: Final[dict[str, str]] = {"bank": "Bank account", "card": "Card"}
+
+# R3 F6: a gift given under an address its owner has not confirmed (web.routes.claims). DRAFT.
+CLAIM_TITLE: Final = "A gift given in your name"
+CLAIM_ASK: Final[dict[str, str]] = {
+    "confirm": (
+        "Someone gave a gift using this email address. If it was you, press the button. The"
+        " gift will then show in Manage My Giving and on your year-end statement."
+    ),
+    "not-mine": (
+        "Someone gave a gift using this email address. If it was not you, press the button."
+        " The gift will be taken off your giving, and if it repeats, it will stop. Nothing"
+        " is taken from you."
+    ),
+}
+CLAIM_BUTTON: Final[dict[str, str]] = {
+    "confirm": "Yes, this gift is mine",
+    "not-mine": "This was not me",
+}
+CLAIM_DONE: Final[dict[str, str]] = {
+    "confirm": "Thank you. The gift now shows in Manage My Giving and on your statement.",
+    "not-mine": (
+        "Thank you. The gift is no longer linked to you, and if it repeated, it has stopped."
+        " The church has been told, without your name."
+    ),
+}
+CLAIM_ANSWERED: Final = "This question was already answered. Nothing else changed."
+CLAIM_PROMPT: Final = (
+    "Is this yours? Someone gave these gifts using your email address. Until you say they"
+    " are yours, they are not on your statement and cannot be changed here."
+)

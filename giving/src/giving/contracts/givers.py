@@ -22,7 +22,7 @@ if TYPE_CHECKING:
     from giving.contracts.authz import Decision
     from giving.contracts.provider import PaymentMethodState
     from giving.contracts.vault import KeyVault
-    from giving.core.ids import GiverId, PaymentMethodId
+    from giving.core.ids import GiftId, GiverId, PaymentMethodId, ScheduleId
     from giving.db.pool import Conn
 
 
@@ -93,6 +93,21 @@ class GiversApi(Protocol):
     def set_customer_ref(self, conn: Conn, giver_id: GiverId, customer_ref: str) -> None:
         """Store the processor customer the provider created (review M9). Set once; the
         same value again is not an error; a different one is ``Conflict``."""
+        ...
+
+    def record_claim(
+        self,
+        conn: Conn,
+        giver_id: GiverId,
+        *,
+        gift_id: GiftId | None,
+        schedule_id: ScheduleId | None,
+        confirmed: bool,
+        at: datetime,
+    ) -> None:
+        """R3 F6: attach a gift (one-time) or a repeating gift (its schedule) set up on the
+        give page to the address's giver, as ``unconfirmed`` unless that giver was signed in
+        (``confirmed``). Exactly one of ``gift_id`` and ``schedule_id``. ``givers.claims``."""
         ...
 
     def forget_processor_customers(self, conn: Conn, *, at: datetime) -> int:

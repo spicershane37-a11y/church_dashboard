@@ -10,7 +10,6 @@ officer does the same and types the code their authenticator would show.
 from __future__ import annotations
 
 import re
-import warnings
 from dataclasses import dataclass, fields
 from datetime import timedelta
 from typing import Any
@@ -18,7 +17,6 @@ from urllib.parse import parse_qs, urlparse
 
 from fastapi import FastAPI
 from httpx import Response
-from starlette.exceptions import StarletteDeprecationWarning
 
 from giving.auth import totp
 from giving.contracts.authz import (
@@ -28,6 +26,7 @@ from giving.contracts.authz import (
     PrincipalKind,
     Role,
 )
+from giving.contracts.email import ClaimLink, claim_mac
 from giving.contracts.provider import MethodKind
 from giving.contracts.vault import Sealed, SealPurpose
 from giving.core.ids import FundId, TenantId, UserId
@@ -37,14 +36,9 @@ from giving.ops.jobs import publish_totals
 from giving.ops.settings import Settings, load_settings
 from giving.vault import LocalKeyVault, open_sealed
 from giving.web.app import create_app
+from tests.fixtures.client import TestClient
 from tests.fixtures.factories import giver_email, giver_name, user_email, user_name
 from tests.fixtures.real_stack import BASE_URL, ReadyChurch, RealStack, ready_church
-
-with warnings.catch_warnings():
-    # Starlette 1.x asks for "httpx2", a library this project does not use (decision D6);
-    # the test client works the same with the locked httpx.
-    warnings.simplefilter("ignore", StarletteDeprecationWarning)
-    from starlette.testclient import TestClient
 
 ADDRESS = ("203.0.113.9", 50000)
 _CSRF = re.compile(r'name="csrf" value="([^"]+)"')
@@ -227,6 +221,39 @@ class Site:
         self.post(f"{self.base}/sign-in", {"email": giver_email(n)})
         answer = self.use_link(self.last_link())
         assert answer.status_code == 303, answer.text
+
+    def confirm_by_link(self, gift_id: str) -> None:
+        """The owner of the address presses "Yes, this gift is mine" in the gift's receipt,
+        in a browser of their own, with no sign-in (R3 F6; ``web.routes.claims``)."""
+        ((claim,),) = self.rows(
+            "select c.id::text from gift_claims c join gifts g on c.gift_id = g.id"
+            " or (g.schedule_id is not null and c.schedule_id = g.schedule_id) where g.id = %s",
+            gift_id,
+        )
+        mac = claim_mac(self.stack.vault, self.church.tenant_id, str(claim), ClaimLink.CONFIRM)
+        link = f"{self.base}/claim/{claim}/confirm/{mac}"
+        reader = browser(self.app, ("203.0.113.251", 1))
+        answer = reader.post(link, data={"csrf": csrf_of(reader.get(link))})
+        assert answer.status_code == 200, answer.text
+
+    def confirmed_gift(self, n: int = 1, **changes: str) -> str:
+        """``paid_gift``, then its giver confirms it from the receipt (R3 F6): a gift that is
+        theirs, on their page and their statement."""
+        gift = self.paid_gift(n, **changes)
+        self.confirm_by_link(gift)
+        return gift
+
+    def confirm_gifts(self, n: int = 1) -> int:
+        """Giver ``n`` signs in and answers "Yes, this is mine" for every gift given under
+        their address that they have not answered yet (R3 F6: a gift given signed out is
+        theirs only once they say so). Returns how many were confirmed."""
+        self.sign_in_giver(n)
+        page = self.client.get(f"{self.base}/manage").text
+        asked = re.findall(r'/manage/claims/([0-9a-f-]{36})/confirm"', page)
+        for claim in asked:
+            answer = self.post(f"{self.base}/manage/claims/{claim}/confirm")
+            assert answer.status_code == 303, answer.text
+        return len(asked)
 
     def officer_code(self, user_id: UserId | None = None, offset: int = 0) -> str:
         user = user_id or self.church.officer

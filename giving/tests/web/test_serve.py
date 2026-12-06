@@ -27,7 +27,6 @@ from pathlib import Path
 import httpx
 import pytest
 import uvicorn
-from fastapi.testclient import TestClient
 
 from giving.core.errors import ConfigError
 from giving.web import app as web_app
@@ -37,6 +36,7 @@ from giving.web.serve import (
     server_config,
     silence_access_log,
 )
+from tests.fixtures.client import TestClient
 from tests.fixtures.real_stack import RealStack
 from tests.web.support import make_site
 

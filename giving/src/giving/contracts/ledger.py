@@ -11,7 +11,7 @@ allowed moves is generated from ``GIFT_TRANSITIONS`` and compared by a test.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime
 from enum import StrEnum
 from typing import TYPE_CHECKING, Final, Protocol
@@ -261,6 +261,25 @@ class GiverStatus(StrEnum):
     ERASED = "erased"  # identity removed on request; gift rows remain for the church's books
 
 
+class ClaimStatus(StrEnum):
+    """Whether the owner of the address a gift was given under confirmed it (R3 F6;
+    ``gift_claims``, migration 0011). A gift or repeating gift set up on the give page with
+    no signed-in session of that giver starts ``unconfirmed``: charged and receipted, shown
+    to the giver only as "Is this yours?", unchangeable from their page and left off their
+    year-end statement until confirmed. ``not_mine`` detaches it from that giver for good."""
+
+    UNCONFIRMED = "unconfirmed"
+    CONFIRMED = "confirmed"
+    NOT_MINE = "not_mine"
+
+
+class ClaimAnswer(StrEnum):
+    """How a claim was answered (``gift_claims.decided_by``)."""
+
+    LINK = "link"  # the link in the receipt, no sign-in
+    SESSION = "session"  # signed in (or signed in when the gift was set up)
+
+
 class PaymentMethodStatus(StrEnum):
     PENDING_VERIFICATION = "pending_verification"  # a bank account awaiting micro-deposits
     ACTIVE = "active"
@@ -443,6 +462,10 @@ class PaymentFacts:
       (``Conflict``) unless it equals the gift's ``total_cents`` (decision 6, review ledger M7);
       the caller then records an unmatched payment (``UnmatchedReason.AMOUNT_DIFFERS``) and
       alerts.
+    * ``fingerprint``: the processor's fingerprint of the card or bank account
+      (``PaymentState.fingerprint``), or ``None``. The ledger stores only its keyed hash
+      (``gifts.payer_key``, ``vault.payer_key_for``; R3 F5), with the move to ``succeeded``,
+      never changed; the small-group rule counts people by it (``authz.people``).
     """
 
     payment_ref: str
@@ -453,6 +476,7 @@ class PaymentFacts:
     payment_method_id: PaymentMethodId | None = None
     funding: Funding | None = None
     card_brand: CardBrand | None = None
+    fingerprint: str | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True, slots=True)

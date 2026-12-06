@@ -53,16 +53,18 @@ from giving.contracts.audit import ZERO_HASH
 from giving.contracts.auth import LOGIN_LINK_LIFETIME
 from giving.contracts.email import (
     AlertCode,
+    ClaimLink,
     EmailSender,
     OutboxStatus,
     OutgoingEmail,
     Recipient,
     RecipientKind,
     TemplateKind,
+    claim_mac,
     dedupe_key_for,
     invite_cancel_mac,
 )
-from giving.contracts.ledger import GiftStatus
+from giving.contracts.ledger import ClaimStatus, GiftStatus
 from giving.contracts.provider import FailureCode
 from giving.contracts.settings import ChurchProfile
 from giving.contracts.states import SubjectKind
@@ -82,6 +84,7 @@ from giving.core.ids import (
 from giving.db.pool import Conn, Pool
 from giving.db.stuck import stuck_items
 from giving.db.tx import tenant_tx
+from giving.givers import claims
 from giving.notify import repository as repo
 from giving.notify import templates as t
 from giving.notify.deps import NotifyDeps
@@ -576,7 +579,11 @@ class Delivery:
                 raise t.RenderProblem("gift_not_succeeded", final=True)
             view = t.GiftView(gift.total_cents, fund, gift.effective_date, gift.method_kind)
             display_name = self._deps.tenancy.get_tenant(conn).display_name
-            out = t.gift_receipt(profile, view, manage, display_name=display_name)
+            claim = claims.of_subject(conn, gift_id=gift.id, schedule_id=gift.schedule_id)
+            out = t.gift_receipt(
+                profile, view, manage, display_name=display_name,
+                claim=self._claim_links(tenant_id, claim),
+            )  # fmt: skip
         elif kind is T.GIFT_FAILED:
             view = t.GiftView(
                 gift.total_cents, fund, gift.due_date, gift.method_kind, gift.next_attempt_on
@@ -586,6 +593,19 @@ class Delivery:
             view = t.GiftView(gift.total_cents, fund, gift.due_date, gift.method_kind)
             out = t.gift_not_confirmed(profile, view, manage)
         return _Ready(out.subject, out.text)
+
+    def _claim_links(self, tenant_id: TenantId, claim: claims.Claim | None) -> t.ClaimLinks | None:
+        """R3 F6: the receipt's two links while the address's owner has not answered
+        (``web.routes.claims``); none once the gift is confirmed (or has no claim)."""
+        if claim is None or claim.status is not ClaimStatus.UNCONFIRMED:
+            return None
+        base = self._deps.links.manage_giving(tenant_id).removesuffix("/manage")
+
+        def link(what: ClaimLink) -> str:
+            mac = claim_mac(self._vault, tenant_id, str(claim.id), what)
+            return f"{base}/claim/{claim.id}/{what.value}/{mac}"
+
+        return t.ClaimLinks(confirm=link(ClaimLink.CONFIRM), not_mine=link(ClaimLink.NOT_MINE))
 
     def _schedule_view(self, conn: Conn, schedule: repo.ScheduleRow) -> t.ScheduleView:
         return t.ScheduleView(
@@ -622,9 +642,11 @@ class Delivery:
             if schedule.payment_method_id is not None:
                 record = self._deps.givers.get_payment_method(conn, schedule.payment_method_id)
                 method = t.MethodView(record.kind, record.card_brand, record.last4)
+            claim = claims.of_subject(conn, schedule_id=schedule.id)
             out = t.schedule_confirmation(
-                profile, view, text, manage, changed=kind is T.SCHEDULE_CHANGED, method=method
-            )
+                profile, view, text, manage, changed=kind is T.SCHEDULE_CHANGED, method=method,
+                claim=self._claim_links(tenant_id, claim),
+            )  # fmt: skip
         return _Ready(out.subject, out.text)
 
     def _statement(

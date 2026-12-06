@@ -28,7 +28,7 @@ from unittest import mock
 import pytest
 
 from giving.contracts.authz import Decision, DenyReason, Effect
-from giving.contracts.ledger import PaymentMethodStatus
+from giving.contracts.ledger import ClaimAnswer, ClaimStatus, PaymentMethodStatus
 from giving.contracts.provider import CardBrand, PaymentMethodState
 from giving.contracts.states import DataKeyKind
 from giving.contracts.vault import Sealed, SealPurpose, WrappedKey
@@ -37,7 +37,7 @@ from giving.core.errors import InvalidInput
 from giving.core.ids import GiverId, PaymentMethodId, TenantId
 from giving.db.pool import Conn, Pool
 from giving.db.tx import service_tx, tenant_tx
-from giving.givers import GIVER_REINDEXERS, Givers
+from giving.givers import GIVER_REINDEXERS, Givers, claims
 from giving.givers.identity import check_last4, check_ref, clean_email, clean_name, parse_identity
 from giving.vault import (
     LocalKeyVault,
@@ -302,7 +302,34 @@ CHECK = "_check_method_state"
 STATUS = "set_payment_method_status"
 ACTIVE, BLOCKED = PaymentMethodStatus.ACTIVE, PaymentMethodStatus.BLOCKED
 
+GC = "givers/claims.py"
+
 TRIGGERS: dict[str, tuple[Site, Trigger]] = {
+    # givers/claims.py (R3 F6, migration 0011)
+    "claim-without-a-subject": (
+        (GC, "record", "a claim is about one gift or one repeating gift"),
+        _in_church(
+            lambda w, c: claims.record(
+                c, tenant_id=w.tenant, giver_id=w.giver, confirmed=False, at=w.now()
+            )
+        ),
+    ),
+    "claim-answered-unconfirmed": (
+        (GC, "answer", "an answer confirms a claim or says it is not theirs"),
+        _in_church(
+            lambda w, c: claims.answer(
+                c, uuid.uuid4(), ClaimStatus.UNCONFIRMED, by=ClaimAnswer.LINK, at=w.now()
+            )
+        ),
+    ),
+    "claim-answered-twice": (
+        (GC, "answer", "this gift was already confirmed or disowned"),
+        _in_church(
+            lambda w, c: claims.answer(
+                c, uuid.uuid4(), ClaimStatus.CONFIRMED, by=ClaimAnswer.LINK, at=w.now()
+            )
+        ),
+    ),
     # givers/api.py
     "service-transaction": (
         (A, "church_of", "this is not one church's transaction"),

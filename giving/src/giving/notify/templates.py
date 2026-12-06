@@ -526,6 +526,12 @@ ALERT_WORDS: Final[Mapping[AlertCode, tuple[str, str]]] = {
         " who can approve it, so it takes effect in 7 days unless an officer withdraws it on"
         " the settings page. If you did not expect it, act now.",
     ),
+    AlertCode.GIFT_NOT_MINE: (
+        "A gift was not given by its address's owner",
+        "Someone gave a gift using another person's email address, and that person said it"
+        " was not theirs. It is no longer linked to them, and if it repeated, it has stopped."
+        " The money stays with the church. Nothing else is needed unless the payer asks.",
+    ),
 }
 """What each officer alert says (a test checks that none is missing)."""
 
@@ -569,10 +575,39 @@ def describe_method(method: MethodView) -> str:
 # --- The templates -------------------------------------------------------------------------
 
 
+@dataclass(frozen=True, slots=True)
+class ClaimLinks:
+    """The two links in a receipt for a gift given under an address its owner has not
+    confirmed (R3 F6): "this is mine" and "this was not me"."""
+
+    confirm: str
+    not_mine: str
+
+
+def claim_lines(links: ClaimLinks | None) -> list[str]:
+    """The lines a receipt adds for an unconfirmed gift (none when it is confirmed)."""
+    if links is None:
+        return []
+    return [
+        "",
+        "This gift was given using your email address. If it was you, please confirm it, so"
+        " it shows in Manage My Giving and on your year-end statement:",
+        links.confirm,
+        "",
+        f"This was not me: {links.not_mine}",
+    ]
+
+
 def gift_receipt(
-    profile: ChurchProfile, gift: GiftView, manage_url: str, *, display_name: str | None
+    profile: ChurchProfile,
+    gift: GiftView,
+    manage_url: str,
+    *,
+    display_name: str | None,
+    claim: ClaimLinks | None = None,
 ) -> Rendered:
-    """PLAN 4.4: opens with the church's common name; ``Paid by: bank`` or ``card``."""
+    """PLAN 4.4: opens with the church's common name; ``Paid by: bank`` or ``card``. With
+    ``claim``, the gift is not yet confirmed by the address's owner (R3 F6)."""
     require_complete(profile)
     if gift.day is None:
         raise RenderProblem("gift_not_succeeded", final=True)
@@ -584,6 +619,7 @@ def gift_receipt(
             f"Date: {format_date(gift.day)}. Amount: {format_cents(gift.amount_cents)}. "
             f"Fund: {clean(gift.fund_name)}. Paid by: {_paid_by(gift.method_kind)}.",
             RECEIPT_SENTENCE,
+            *claim_lines(claim),
             "",
             f"See or change your giving: {manage_url}",
             contact_footer(profile),
@@ -681,6 +717,7 @@ def schedule_confirmation(
     *,
     changed: bool,
     method: MethodView | None,
+    claim: ClaimLinks | None = None,
 ) -> Rendered:
     """The confirmation of a new (or changed) repeating gift, with a copy of exactly what
     the giver agreed to (PLAN 4.2: "A copy is emailed and can be printed"), naming the card
@@ -705,6 +742,7 @@ def schedule_confirmation(
             AUTHORIZATION_START,
             authorization_text.rstrip("\n"),
             AUTHORIZATION_END,
+            *claim_lines(claim),
             "",
             f"To stop or change this gift, use Manage My Giving: {manage_url}",
             f"You can ask for a paper copy. Call {clean(profile.phone or '')}.",

@@ -74,10 +74,15 @@ from giving.web.context import (
 )
 from giving.web.forms import Form, checked_form
 from giving.web.money import money, parse_amount
+from giving.web.routes.claims import Standing, standing
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from giving.checkout.repository import ScheduleRow
     from giving.contracts.givers import PaymentMethodRecord
+    from giving.contracts.ledger import GiftRecord
+    from giving.contracts.scheduler import GiverSchedule
     from giving.core.ids import GiverId
 
 router = APIRouter()
@@ -161,8 +166,21 @@ def manage(request: Request, slug: str) -> Response:
         funds = {
             f.id: f.name for f in services.ledger.list_funds(church.conn, include_archived=True)
         }
-        gifts = services.ledger.gifts_for_giver(church.conn, giver_id, PageRequest(limit=100)).items
-        methods = services.givers.list_payment_methods(church.conn, giver_id)
+        # R3 F6: what was given under this address but not confirmed as theirs is shown only
+        # as a question, and its card or bank account is not offered.
+        stands = standing(church.conn, giver_id)
+        every_gift = services.ledger.gifts_for_giver(
+            church.conn, giver_id, PageRequest(limit=100)
+        ).items
+        gifts = [g for g in every_gift if stands.shows_gift(g.id, g.schedule_id)]
+        every_schedule = services.scheduler.schedules_for_giver(church.conn, giver_id)
+        schedules = [s for s in every_schedule if stands.shows_schedule(s.id)]
+        methods = [
+            m
+            for m in services.givers.list_payment_methods(church.conn, giver_id)
+            if m.id not in stands.unclaimed_methods
+        ]
+        asks = _asks(stands, every_gift, every_schedule)
         latest: dict[int, statements_repo.StatementRecord] = {}
         for statement in statements_repo.statements_for_giver(church.conn, giver_id):
             latest[statement.year] = statement
@@ -174,7 +192,10 @@ def manage(request: Request, slug: str) -> Response:
             base=church.base,
             funds={str(k): v for k, v in funds.items()},
             gifts=gifts,
-            schedules=services.scheduler.schedules_for_giver(church.conn, giver_id),
+            schedules=schedules,
+            asks=asks,
+            claim_prompt=wording.CLAIM_PROMPT,
+            claim_buttons=wording.CLAIM_BUTTON,
             methods={str(m.id): _method_label(m) for m in methods},
             statements=sorted(latest.values(), key=lambda s: s.year, reverse=True),
             gift_status=wording.GIFT_STATUS,
@@ -191,7 +212,10 @@ def manage(request: Request, slug: str) -> Response:
 
 
 def _schedule(request: Request, church: Church, raw: str) -> ScheduleRow:
-    """The giver's own schedule named in the address, or "not found"."""
+    """The giver's own schedule named in the address, or "not found". A repeating gift
+    given under the giver's address that they have not confirmed as theirs is "not found"
+    too: it cannot be changed, paused or stopped from their page, only confirmed or
+    disowned (R3 F6)."""
     _giver(church)
     try:
         schedule_id = ScheduleId(parse_id(raw))
@@ -201,7 +225,30 @@ def _schedule(request: Request, church: Church, raw: str) -> ScheduleRow:
     if row is None:
         raise NotFound("no such schedule")
     _own(request, church, Action.MANAGE_OWN_GIVING, ResourceKind.SCHEDULE, row.giver_id, raw)
+    if not standing(church.conn, row.giver_id).shows_schedule(row.id):
+        raise NotFound("no such schedule")
     return row
+
+
+def _asks(
+    stands: Standing, gifts: Sequence[GiftRecord], schedules: Sequence[GiverSchedule]
+) -> list[dict[str, object]]:
+    """The "Is this yours?" questions: each unanswered claim, with what was given."""
+    by_gift = {g.id: g for g in gifts}
+    by_schedule = {s.id: s for s in schedules}
+    asks: list[dict[str, object]] = []
+    for claim in stands.asks:
+        if claim.schedule_id is not None and claim.schedule_id in by_schedule:
+            s = by_schedule[claim.schedule_id]
+            asks.append({"id": str(claim.id), "fund_id": str(s.fund_id),
+                         "amount": s.amount_cents + s.fee_cover_cents,
+                         "how": wording.GIFT_FREQUENCY[s.cadence]})  # fmt: skip
+        elif claim.gift_id is not None and claim.gift_id in by_gift:
+            g = by_gift[claim.gift_id]
+            once = wording.GIFT_FREQUENCY["once"]
+            asks.append({"id": str(claim.id), "fund_id": str(g.fund_id),
+                         "amount": g.total_cents, "how": once})  # fmt: skip
+    return asks
 
 
 def _record(request: Request, church: Church, schedule_id: ScheduleId, change: str) -> None:
@@ -243,7 +290,8 @@ def _usable_methods(
     request: Request, church: Church, row: ScheduleRow
 ) -> list[PaymentMethodRecord]:
     methods = web_of(request).services.givers.list_payment_methods(church.conn, row.giver_id)
-    return [m for m in methods if m.status is PaymentMethodStatus.ACTIVE]
+    unclaimed = standing(church.conn, row.giver_id).unclaimed_methods
+    return [m for m in methods if m.status is PaymentMethodStatus.ACTIVE and m.id not in unclaimed]
 
 
 def _change_page(

@@ -33,7 +33,7 @@ from giving.core.clock import local_date
 from giving.ops.jobs import JobReport, JobRunner
 from giving.providers.fake import FakeProvider
 from tests.fixtures.real_stack import RealStack
-from tests.web.support import Site, browser, make_site, services_of
+from tests.web.support import Site, browser, csrf_of, make_site, services_of
 
 PROCESSOR_ADDRESS = ("192.0.2.80", 443)
 """Where the processor's webhook posts come from (a documentation address)."""
@@ -123,6 +123,30 @@ class World:
             "select id::text from schedules where setup_checkout_ref = %s", checkout_ref
         )
         return str(schedule_id)
+
+    def confirm_from_receipt(
+        self, gift_id: str | None = None, schedule_id: str | None = None
+    ) -> None:
+        """R3 F6: the owner of the address opens the receipt (or confirmation) email the outbox
+        sent for this gift (or repeating gift), follows "confirm it" and presses the button,
+        in a browser of their own: it is theirs from then on."""
+        ((claim,),) = (
+            self.rows("select id::text from gift_claims where schedule_id = %s", schedule_id)
+            if schedule_id is not None
+            else self.rows(
+                "select c.id::text from gift_claims c join gifts g on c.gift_id = g.id"
+                " or (g.schedule_id is not null and c.schedule_id = g.schedule_id)"
+                " where g.id = %s",
+                gift_id,
+            )
+        )
+        self.jobs("outbox")
+        links = re.findall(rf"https://\S+(/c/\S+/claim/{claim}/confirm/[0-9a-f]{{64}})",
+                           self.stack.sent.getvalue())  # fmt: skip
+        assert links, "the receipt carries no confirm link"
+        reader = browser(self.site.app, ("203.0.113.252", 1))
+        answer = reader.post(links[-1], data={"csrf": csrf_of(reader.get(links[-1]))})
+        assert answer.status_code == 200, answer.text
 
     def schedule_reference(self, checkout_ref: str) -> str:
         """What the return page is named by: the gift paid on the page, or, for a set-up

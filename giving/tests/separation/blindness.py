@@ -75,6 +75,8 @@ CHANGE_POSTS: frozenset[str] = frozenset(
         "/c/{slug}/church/settings/proposals/{seq}/{what}",
         "/c/{slug}/church/changes/{change}/{what}",  # hardening fix A
         "/c/{slug}/church/invite/{person}/{proof}",  # hardening fix A
+        "/c/{slug}/manage/claims/{claim}/{answer}",  # R3 F6 (join of fixes A and B)
+        "/c/{slug}/claim/{claim}/{answer}/{mac}",  # R3 F6
         "/c/{slug}/church/settle/{attempt}",
         "/c/{slug}/manage/statements/{statement}/resend",
         "/c/{slug}/church/look-up/{giver}/statements/{statement}/resend",

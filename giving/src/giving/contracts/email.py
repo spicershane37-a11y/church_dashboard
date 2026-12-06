@@ -186,6 +186,9 @@ class AlertCode(StrEnum):
     CONTACT_CHANGE_PROPOSED = "contact_change_proposed"  # the contact address may change
     CONTACT_CHANGED = "contact_changed"  # the contact address changed
     POLICY_WAITING = "policy_waiting"  # a privacy change with no second officer: 7 days
+    # Added at the join of fixes A and B (R3 F6): the owner of an address said a gift given
+    # under it was not theirs. No amount, no name: the claim's id only.
+    GIFT_NOT_MINE = "gift_not_mine"
 
 
 class AlertState(StrEnum):
@@ -291,6 +294,25 @@ def invite_cancel_mac(vault: KeyVault, tenant_id: TenantId, user_id: str) -> str
     owner can cancel without signing in. It cancels only a grant that has not yet taken
     effect, and does nothing else."""
     message = f"giving-cancel-officer-invite-v1|{tenant_id}|{_canonical(user_id)}".encode()
+    return vault.service_mac(message).hex()
+
+
+class ClaimLink(StrEnum):
+    """What the link in a receipt for an unconfirmed gift does (R3 F6)."""
+
+    CONFIRM = "confirm"
+    NOT_MINE = "not-mine"
+
+
+def claim_mac(vault: KeyVault, tenant_id: TenantId, claim_id: str, what: ClaimLink) -> str:
+    """The proof in the receipt's links for a gift given under an address its owner has not
+    confirmed (R3 F6): "this is mine" and "this was not me". The receipt goes only to that
+    address, so whoever reads it may answer for the address without signing in. The MAC is
+    the service key's (only the program can make one) over the church, the claim and the
+    answer, so a link answers only its own claim, and only in its own way."""
+    message = (
+        f"giving-gift-claim-v1|{tenant_id}|{_canonical(claim_id)}|{ClaimLink(what).value}"
+    ).encode()
     return vault.service_mac(message).hex()
 
 

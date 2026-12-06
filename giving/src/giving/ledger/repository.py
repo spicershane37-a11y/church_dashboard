@@ -145,6 +145,9 @@ MOVE_GIFT: Final = (
     " succeeded_at = %s, effective_date = %s where id = %s"
 )
 GIFT_PAID_BY: Final = "select funding, card_brand from gifts where id = %s"
+SET_PAYER_KEY: Final = (
+    "update gifts set payer_key = %s, payer_key_version = %s where id = %s and payer_key is null"
+)
 
 
 def gift_record(row: Row) -> GiftRecord:
@@ -407,6 +410,8 @@ select g.id, g.effective_date, g.fund_id,
 from gifts g
 where g.giver_id = %(giver)s and g.status = 'succeeded'
   and g.effective_date >= %(start)s and g.effective_date < %(end)s
+  -- R3 F6 (migration 0011): only gifts the address's owner has confirmed as theirs.
+  and gift_claim_status(g.id) = 'confirmed'
 order by g.effective_date, g.created_at, g.id
 """
 

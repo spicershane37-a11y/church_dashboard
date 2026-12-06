@@ -44,7 +44,7 @@ from giving.contracts.settings import (
 )
 from giving.contracts.states import RateState
 from giving.core.errors import Conflict, InvalidInput, SwitchedOff
-from giving.core.ids import FundId, new_uuid
+from giving.core.ids import FundId, GiverId, new_uuid
 from giving.core.money import BasisPoints, Cents, fee_for
 from tests.conftest import EPOCH
 from tests.unit.checkout.fakes import World, person, profile_without_phone, set_rate
@@ -755,3 +755,26 @@ def test_two_starts_at_once_make_one_customer_at_the_processor(world: World) -> 
     made = {customer for _, customer in world.provider.customers.values()}
     assert len(made) == 1
     assert {s.request.customer_ref for s in world.provider.sessions.values()} == made
+
+
+# --- R3 F6: every gift set up here is attached to its address as unconfirmed ----------------
+
+
+def test_a_gift_is_attached_to_its_address_as_unconfirmed_with_the_gift(world: World) -> None:
+    """``start`` records the claim of a one-time gift on the gift, of a repeating gift on its
+    schedule, unconfirmed: the page was given with no session of that address's giver."""
+    world.service.start(world.tenant_id, one_time(world), at=EPOCH)
+    (gift,) = world.ledger.gifts.values()
+    assert world.givers.claims == [(gift.giver_id, gift.id, None, False)]
+    world.service.start(world.tenant_id, monthly(world, start=TODAY + timedelta(days=3)), at=EPOCH)
+    (schedule_id,) = world.scheduler.rows
+    assert world.givers.claims[1] == (gift.giver_id, None, schedule_id, False)
+
+
+def test_a_gift_given_signed_in_under_ones_own_address_is_confirmed(world: World) -> None:
+    world.service.start(world.tenant_id, one_time(world), at=EPOCH)
+    (gift,) = world.ledger.gifts.values()
+    other = GiverId(new_uuid())
+    world.service.start(world.tenant_id, one_time(world, signed_in_giver=gift.giver_id), at=EPOCH)
+    world.service.start(world.tenant_id, one_time(world, signed_in_giver=other), at=EPOCH)
+    assert [c[3] for c in world.givers.claims] == [False, True, False]

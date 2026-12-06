@@ -43,6 +43,7 @@ def monthly(world: World, start: date, kind: MethodKind = MethodKind.CARD, n: in
     world.pay(ref, kind, ChargeScript())
     world.come_back(world.schedule_reference(ref), ref)
     world.deliver()
+    world.confirm_from_receipt(schedule_id=world.schedule_of(ref))  # R3 F6: theirs
     return world.schedule_of(ref)
 
 

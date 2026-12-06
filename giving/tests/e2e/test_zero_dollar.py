@@ -118,6 +118,8 @@ def journeys(world: World) -> None:
     world.pay(bank, MethodKind.BANK)
     world.come_back(world.gift_of(bank), bank)
     world.deliver()
+    world.confirm_from_receipt(schedule_id=world.schedule_of(card))  # R3 F6: theirs
+    world.confirm_from_receipt(schedule_id=world.schedule_of(bank))
     world.site.sign_in_giver(3)
     ((bank_method,),) = world.rows(
         "select payment_method_id::text from schedules where id = %s", world.schedule_of(bank)

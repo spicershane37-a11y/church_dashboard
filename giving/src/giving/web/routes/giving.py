@@ -23,7 +23,7 @@ pages the processor sends the giver back to (PLAN 4.1 to 4.3).
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 from typing import Annotated
 
@@ -31,6 +31,7 @@ from fastapi import APIRouter, Depends, Request
 from fastapi.responses import Response
 
 from giving.checkout.service import REVIEW_AGAIN
+from giving.contracts.authz import PrincipalKind
 from giving.contracts.checkout import GiftRequest, ReturnOutcome
 from giving.contracts.ledger import Cadence, FundStatus
 from giving.contracts.provider import MethodKind, ProviderError
@@ -209,6 +210,11 @@ def start(request: Request, slug: str, form: CheckedForm) -> Response:
         with church_tx(request, slug) as church:
             settings = web.services.tenancy.get_settings(church.conn)
             asked = gift_request(values, church.today(settings.time_zone), shown)
+            # R3 F6: a gift is confirmed as the giver's at once only when they gave signed
+            # in, under their own address; otherwise the address's owner is asked.
+            signed_in = church.principal
+            if signed_in is not None and signed_in.kind is PrincipalKind.GIVER:
+                asked = replace(asked, signed_in_giver=signed_in.giver_id)
         redirect = web.services.checkout.start(tenant.id, asked, at=web.now())
     except Conflict:
         with church_tx(request, slug) as church:

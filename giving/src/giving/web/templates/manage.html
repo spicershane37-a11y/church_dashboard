@@ -1,5 +1,32 @@
 {% extends "base.html" %}
 {% block content %}
+{% if asks %}
+<h2>Is this yours?</h2>
+<p>{{ claim_prompt }}</p>
+<table>
+<caption>Gifts given using your email address</caption>
+<thead><tr><th scope="col">Fund</th><th scope="col">Amount</th><th scope="col">How often</th><th scope="col">Your answer</th></tr></thead>
+<tbody>
+{% for a in asks %}
+<tr>
+<td>{{ funds.get(a.fund_id, "") }}</td>
+<td>{{ a.amount | money }}</td>
+<td>{{ a.how }}</td>
+<td>
+<form class="inline" method="post" action="{{ base }}/manage/claims/{{ a.id }}/confirm">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<button type="submit">{{ claim_buttons["confirm"] }}</button>
+</form>
+<form class="inline" method="post" action="{{ base }}/manage/claims/{{ a.id }}/not-mine">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<button type="submit" class="quiet">{{ claim_buttons["not-mine"] }}</button>
+</form>
+</td>
+</tr>
+{% endfor %}
+</tbody>
+</table>
+{% endif %}
 <h2>Your repeating gifts</h2>
 {% if schedules %}
 <table>

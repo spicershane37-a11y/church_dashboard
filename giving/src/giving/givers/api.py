@@ -53,8 +53,9 @@ from giving.contracts.provider import CardBrand, Funding, MethodKind, PaymentMet
 from giving.contracts.states import DataKeyKind
 from giving.contracts.vault import IndexPurpose, KeyVault, Sealed, SealPurpose
 from giving.core.errors import Conflict, InvalidInput, NotFound
-from giving.core.ids import GiverId, PaymentMethodId, TenantId
+from giving.core.ids import GiftId, GiverId, PaymentMethodId, ScheduleId, TenantId
 from giving.db.pool import Conn
+from giving.givers import claims
 from giving.givers.identity import (
     ERASED_IDENTITY,
     check_last4,
@@ -290,6 +291,21 @@ class Givers:
                 )
         except UniqueViolation:
             raise Conflict("that processor customer belongs to another giver") from None
+
+    def record_claim(
+        self,
+        conn: Conn,
+        giver_id: GiverId,
+        *,
+        gift_id: GiftId | None,
+        schedule_id: ScheduleId | None,
+        confirmed: bool,
+        at: datetime,
+    ) -> None:
+        claims.record(
+            conn, tenant_id=church_of(conn), giver_id=giver_id, gift_id=gift_id,
+            schedule_id=schedule_id, confirmed=confirmed, at=at,
+        )  # fmt: skip
 
     def forget_processor_customers(self, conn: Conn, *, at: datetime) -> int:
         """The church changed its processor account (hardening fix A item 1): every giver's

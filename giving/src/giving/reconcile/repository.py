@@ -395,10 +395,12 @@ def acknowledge_line(
 
 def deposit_lines(conn: Conn, payout_id: PayoutId) -> list[DepositLine]:
     """One payout's lines with the fund and giver of the gift each explains (directly, or
-    through the adjustment it explains)."""
+    through the adjustment it explains). A gift the owner of its address said was not theirs
+    (R3 F6, migration 0011) names no giver: it is detached from them."""
     rows = conn.execute(
         "select l.id, l.category, l.gross_cents, l.fee_cents, l.net_cents, g.fund_id,"
-        " g.giver_id, l.ack_code is not null"
+        " case when gift_claim_status(g.id) = 'not_mine' then null else g.giver_id end,"
+        " l.ack_code is not null"
         " from payout_lines l left join adjustments a on a.id = l.adjustment_id"
         " left join gifts g on g.id = coalesce(l.gift_id, a.gift_id)"
         " where l.payout_id = %s order by l.created_at, l.processor_ref",

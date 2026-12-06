@@ -533,6 +533,7 @@ CHURCH_TABLES_WITH_GIVER_KEYS = {
     ("schedules", "authorizations"),
     ("gifts", "schedules"),
     ("gifts", "payment_methods"),
+    ("gift_claims", "schedules"),  # migration 0011 (R3 F6)
 }
 
 

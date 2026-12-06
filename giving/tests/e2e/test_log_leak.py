@@ -97,6 +97,7 @@ def test_a_whole_journey_and_every_job_leave_nothing_personal_or_secret_anywhere
     world.come_back(world.gift_of(monthly), monthly)
     world.deliver()
     schedule_id = world.schedule_of(monthly)
+    world.confirm_from_receipt(schedule_id=schedule_id)  # R3 F6: the giver says it is theirs
     world.advance(timedelta(days=5))
     world.deliver()
     # The giver signs in, changes and stops the repeating gift.

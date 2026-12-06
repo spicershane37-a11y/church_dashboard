@@ -47,7 +47,11 @@ from giving.core.ids import (
 from giving.db.pool import Conn, Pool
 from giving.db.tx import service_tx, tenant_tx
 
-_church_numbers = itertools.count(1)
+# Church numbers start far above every person number a test uses (``user_email(n)``, up to
+# a few thousand): a church's first officer is ``user_email(<church number>)``, and a test's
+# own person of the same number would otherwise collide with them once the session had made
+# that many churches (the order-dependent steward test the hardening reviews saw).
+_church_numbers = itertools.count(100_001)
 _person_numbers = itertools.count(1)
 _ref_numbers = itertools.count(1)
 
@@ -685,6 +689,11 @@ def populate_church(pool: Pool, clock: FakeClock) -> PopulatedChurch:
             (now, fake_ref("pi"), attempt),
         )
         move_gift(conn, gift_id, "succeeded", clock, attempt_id=attempt)
+        conn.execute(  # migration 0011 (R3 F6): the schedule was given under the address
+            "insert into gift_claims (tenant_id, giver_id, schedule_id, status, created_at)"
+            " values (%s, %s, %s, 'unconfirmed', %s)",
+            (tid, giver_id, schedule.schedule_id, now),
+        )
         adjustment = conn.execute(
             "insert into adjustments (tenant_id, gift_id, kind, amount_cents, processor_ref,"
             " occurred_at, recorded_at, effective_date)"

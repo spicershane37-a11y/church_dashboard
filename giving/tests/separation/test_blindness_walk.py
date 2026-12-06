@@ -127,6 +127,9 @@ def ids_of(world: World) -> dict[str, list[str]]:
         "person": [NOWHERE],  # hardening fix A: the operator's officer, cancelled by link
         "proof": ["0" * 64],
         "change": [NOWHERE],
+        "claim": [NOWHERE],  # R3 F6: a gift given under an address (join of fixes A and B)
+        "answer": ["confirm", "not-mine"],
+        "mac": ["0" * 64],
     }
 
 

@@ -33,6 +33,7 @@ def monthly_gift(site: Site, n: int = 1) -> str:
         "select id, schedule_id::text from gifts where checkout_ref = %s", ref.group(1)
     )
     assert "Thank you" in site.client.get(f"{site.base}/give/return/{gift_id}").text
+    site.confirm_by_link(str(gift_id))  # R3 F6: the giver says it is theirs
     return schedule_id
 
 
@@ -233,6 +234,7 @@ def test_each_cadence_offers_its_own_days(
         "select id, schedule_id::text from gifts where checkout_ref = %s", ref.group(1)
     )
     site.client.get(f"{site.base}/give/return/{gift_id}")
+    site.confirm_by_link(str(gift_id))  # R3 F6: the giver says it is theirs
     site.sign_in_giver()
     form = site.client.get(f"{site.base}/manage/schedules/{schedule_id}/change")
     for label in labels:

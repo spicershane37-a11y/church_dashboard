@@ -290,6 +290,9 @@ AUDIT_ACTIONS: Final[Mapping[str, AuditActionSpec]] = {
     "sign_in.code_confirmed": _spec("auth"),
     "user.authenticator_reset": _spec("auth", "by_operator"),
     "schedule.changed": _spec("web", "schedule_id", "change"),
+    # R3 F6 (migration 0011): the owner of an address answered for a gift given under it.
+    "gift.claim_confirmed": _spec("givers", "claim_id", "subject", "by"),
+    "gift.claim_not_mine": _spec("givers", "claim_id", "subject", "by", "stopped"),
     "payout.reopened": _spec("reconcile", "payout_id", "month", "from_status", "to_status"),
     "payout.status_change_acknowledged": _spec("reconcile", "payout_id", "change_id", "ack_code"),
     "audit.head_sent": _spec("notify", "head_seq"),

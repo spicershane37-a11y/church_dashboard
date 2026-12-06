@@ -27,6 +27,7 @@ def set_up_monthly(world: World, n: int, kind: MethodKind, **changes: str) -> tu
     world.pay(ref, kind)
     assert "Thank you" in world.come_back(gift, ref).text
     world.deliver(EventOrder.EACH_TWICE)
+    world.confirm_from_receipt(gift)  # R3 F6: the giver says it is theirs
     return world.schedule_of(ref), gift
 
 
@@ -190,6 +191,7 @@ def test_the_year_end_statement_after_a_year_of_gifts(world: World) -> None:
     world.pay(one_time)
     world.deliver()
     world.come_back(world.gift_of(one_time), one_time)
+    world.confirm_from_receipt(world.gift_of(one_time))
     # Into January: the January gift is charged; December's two go on the 2026 statement.
     for _ in range(40):
         world.advance(timedelta(days=1))

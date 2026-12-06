@@ -148,6 +148,16 @@ ROUTES: dict[tuple[str, str], RouteSpec] = {
     ),
     ("GET", "/c/{slug}/church/invite/{person}/{proof}"): RouteSpec(public=True),  # fix A 3
     ("POST", "/c/{slug}/church/invite/{person}/{proof}"): RouteSpec(public=True),
+    # R3 F6 (join of fixes A and B): answering for a gift given under one's address.
+    ("POST", "/c/{slug}/manage/claims/{claim}/{answer}"): RouteSpec(
+        words={"answer": ("confirm", "not-mine")}
+    ),
+    ("GET", "/c/{slug}/claim/{claim}/{answer}/{mac}"): RouteSpec(
+        public=True, words={"answer": ("confirm", "not-mine")}
+    ),
+    ("POST", "/c/{slug}/claim/{claim}/{answer}/{mac}"): RouteSpec(
+        public=True, words={"answer": ("confirm", "not-mine")}
+    ),
     ("GET", "/c/{slug}/church/deposits/{payout}"): RouteSpec(),
     ("POST", "/c/{slug}/church/deposits/{payout}/lines"): RouteSpec(form=REASON),
     ("POST", "/c/{slug}/church/deposits/{payout}/lines/{line}/explain"): RouteSpec(

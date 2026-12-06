@@ -207,6 +207,7 @@ class FakeGivers:
         self.identities: dict[GiverId, tuple[str, str]] = {}
         self.methods: dict[PaymentMethodId, PaymentMethodRecord] = {}
         self.bank_names: dict[PaymentMethodId, str | None] = {}
+        self.claims: list[tuple[GiverId, object, object, bool]] = []
 
     def find_or_create_by_email(
         self, conn: object, *, email: str, name: str, vault: object, at: datetime
@@ -225,6 +226,21 @@ class FakeGivers:
 
     def set_status(self, giver_id: GiverId, status: GiverStatus) -> None:
         self.givers[giver_id] = replace(self.givers[giver_id], status=status)
+
+    def record_claim(
+        self,
+        conn: object,
+        giver_id: GiverId,
+        *,
+        gift_id: object,
+        schedule_id: object,
+        confirmed: bool,
+        at: datetime,
+    ) -> None:
+        """R3 F6: a strict record of each claim (exactly one subject, for a known giver)."""
+        if (gift_id is None) == (schedule_id is None) or giver_id not in self.givers:
+            raise AssertionError("a claim is for one gift or one schedule of a known giver")
+        self.claims.append((giver_id, gift_id, schedule_id, confirmed))
 
     def get_giver(self, conn: object, giver_id: GiverId) -> GiverRecord:
         return self.givers[giver_id]
