@@ -32,14 +32,15 @@ from giving.contracts.reasons import SwitchReason
 from giving.contracts.states import DataKeyKind
 from giving.core.clock import SystemClock
 from giving.core.errors import ConfigError, GivingError
-from giving.core.ids import UserId, parse_id
-from giving.db import service_tx, tenant_tx
+from giving.core.ids import TenantId, UserId, parse_id
+from giving.db import make_pool, service_tx, tenant_tx
 from giving.db.stuck import stuck_items
 from giving.ops import backup, commands, switches
 from giving.ops.compose import Services, open_services
 from giving.ops.health import check_health
 from giving.ops.jobs import JOBS, Churches, JobReport, JobRunner, error_code
 from giving.ops.settings import Settings, load_settings, open_mail_file
+from giving.vault.keycheck import check_master_keys
 from giving.vault.keys import current_version
 from giving.web.serve import run_server, serve_config
 
@@ -91,6 +92,11 @@ def _parser() -> argparse.ArgumentParser:
     p = sub.add_parser("restore", help="restore a backup into a NEW database (superuser)")
     p.add_argument("--file", required=True, help="the backup file")
     p.add_argument("--database", required=True, help="the new database's name")
+    p = sub.add_parser(
+        "confirm-master-key",
+        help="record a NEW master key version, after checking it against the password manager",
+    )
+    p.add_argument("version", type=int)
     p = sub.add_parser("restore-check", help="restore into scratch, check it, drop it")
     p.add_argument("--file", required=True, help="the backup file")
     p.add_argument("--keep", action="store_true", help="keep the scratch copy afterwards")
@@ -210,11 +216,15 @@ def main(
                 # CONFIRM N10: a backup and a restore check read every church's sealed
                 # values; each church's record says so (after, as the backup login itself
                 # writes nothing).
-                with ExitStack() as stack:
-                    services = connector(settings, clock, stack)
-                    told = commands.record_access_everywhere(
-                        services, args.command.replace("-", "_"), ["all"]
-                    )
+                try:
+                    with ExitStack() as stack:
+                        services = connector(settings, clock, stack)
+                        told = commands.record_access_everywhere(
+                            services, args.command.replace("-", "_"), ["all"]
+                        )
+                except (ConfigError, GivingError) as exc:
+                    _say(f"NOT recorded in the churches' records: {exc}", file=out)
+                    return EXIT_PROBLEMS
                 _say(f"recorded in each church's record: {len(told)} churches", file=out)
             return code
         if args.command == "migrate":
@@ -255,6 +265,28 @@ def _backup(
         return EXIT_PROBLEMS
     _say(f"backup: {args.file}", f"tables: {len(counts)}, rows: {sum(counts.values())}",
          "checked: every table's rows are in the file", file=out)  # fmt: skip
+    return EXIT_OK
+
+
+def _confirm_master_key(
+    settings: Settings, env: Mapping[str, str] | None, args: argparse.Namespace, out: TextIO,
+    clock: Clock,
+) -> int:  # fmt: skip
+    """CONFIRM N13: a new master key version that wraps nothing yet is recorded only here,
+    by hand, so a mistyped one is never kept for good the first time it is seen."""
+    vault = settings.vault()
+    if args.version not in vault.versions:
+        raise ConfigError("GIVING_MASTER_KEYS does not hold that version")
+    pool = make_pool(settings.config.database_url, min_size=1, max_size=2)
+    try:
+        with service_tx(pool) as conn:
+            churches = [TenantId(r[0]) for r in conn.execute("select id from tenants")]
+        recorded = check_master_keys(
+            pool, vault, churches, at=clock.now(), confirmed=frozenset({args.version})
+        )
+    finally:
+        pool.close()
+    _say(f"recorded: {', '.join(str(v) for v in recorded) or 'nothing new'}", file=out)
     return EXIT_OK
 
 
@@ -627,7 +659,12 @@ _NO_SERVICES: Final[
         str,
         Callable[[Settings, Mapping[str, str] | None, argparse.Namespace, TextIO, Clock], int],
     ]
-] = {"backup": _backup, "restore": _restore, "restore-check": _restore_check}
+] = {
+    "backup": _backup,
+    "restore": _restore,
+    "restore-check": _restore_check,
+    "confirm-master-key": _confirm_master_key,
+}
 
 _COMMANDS: Final[Mapping[str, Callable[[Services, argparse.Namespace, TextIO], int]]] = {
     "create-church": _create_church,

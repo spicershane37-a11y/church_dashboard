@@ -96,13 +96,21 @@ def test_church_keys_under_a_master_key_not_given_are_refused(pool: Pool, clock:
     assert _checks(pool) == []
 
 
-def test_a_new_master_version_is_recorded_once_it_is_added(pool: Pool, clock: FakeClock) -> None:
+def test_a_new_master_version_is_recorded_only_once_the_operator_confirms_it(
+    pool: Pool, clock: FakeClock
+) -> None:
+    """CONFIRM N13: a new version that wraps nothing yet proves nothing by opening the
+    churches' keys: it is refused until confirmed by hand (``confirm-master-key``)."""
     spec1 = LocalKeyVault.generate_spec(1)
     tenant = _church(pool, clock, LocalKeyVault.from_spec(spec1))
     check_master_keys(pool, LocalKeyVault.from_spec(spec1), [tenant], at=clock.now())
     both = LocalKeyVault.from_spec(f"{LocalKeyVault.generate_spec(2)},{spec1}")
-    assert check_master_keys(pool, both, [tenant], at=clock.now()) == (2,)
+    with pytest.raises(WrongMasterKey, match="confirm-master-key 2"):
+        check_master_keys(pool, both, [tenant], at=clock.now())
+    assert [v for v, _ in _checks(pool)] == [1]
+    assert check_master_keys(pool, both, [tenant], at=clock.now(), confirmed=frozenset({2})) == (2,)
     assert [v for v, _ in _checks(pool)] == [1, 2]
+    assert check_master_keys(pool, both, [tenant], at=clock.now()) == ()  # known from now on
 
 
 def test_two_programs_recording_different_new_keys_at_once_the_second_is_refused(

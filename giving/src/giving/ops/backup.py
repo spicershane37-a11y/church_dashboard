@@ -251,14 +251,18 @@ def backup(url: str, dest: Path, tools: PgTools) -> TableCounts:
 def restore(admin_url: str, dump: Path, name: str, tools: PgTools) -> TableCounts:
     """Restore ``dump`` into the new database ``name`` (module docstring); its counts."""
     expected = dump_counts(tools, dump)
+    staging = staging_name(name)
     with Connection.connect(admin_url, autocommit=True) as admin:
         if database_exists(admin, name):
             raise BackupRefused(
                 "a database of that name already exists: a restore goes only into a new one"
             )
+        # CONFIRM N13: a restore is made under a name of its own and renamed only once
+        # complete and checked. One killed part-way left that name behind: removed here.
+        drop_database(admin, staging)
         restore_roles(admin)
-        create_database(admin, name)
-    db_url = make_conninfo(admin_url, dbname=name)
+        create_database(admin, staging)
+    db_url = make_conninfo(admin_url, dbname=staging)
     try:
         with Connection.connect(db_url, autocommit=True) as conn:
             harden_database(conn)
@@ -274,11 +278,26 @@ def restore(admin_url: str, dump: Path, name: str, tools: PgTools) -> TableCount
         differ = _differences(expected, got)
         if differ:
             raise BackupFailed("the restored copy does not hold every row: " + "; ".join(differ))
+        with Connection.connect(admin_url, autocommit=True) as admin:
+            admin.execute(
+                sql.SQL("alter database {} rename to {}").format(
+                    sql.Identifier(staging), sql.Identifier(name)
+                )
+            )
     except BaseException:
         with Connection.connect(admin_url, autocommit=True) as admin:
-            drop_database(admin, name)
+            drop_database(admin, staging)
         raise
     return got
+
+
+STAGING_SUFFIX = "_restoring"
+
+
+def staging_name(name: str) -> str:
+    """The name a restore into ``name`` is made under until it is complete (a database name
+    holds at most 63 characters, so a long name is cut to fit)."""
+    return name[: 63 - len(STAGING_SUFFIX)] + STAGING_SUFFIX
 
 
 @dataclass

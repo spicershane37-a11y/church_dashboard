@@ -23,6 +23,7 @@ import pytest
 
 from giving.audit import verify_chain
 from giving.audit.verify import Problem
+from giving.contracts.audit import SubjectRef
 from tests.web.support import Site
 
 pytestmark = pytest.mark.db
@@ -64,15 +65,15 @@ def test_entries_cut_with_their_macs_are_caught(officer: Site, superuser: Any) -
     cut = _verify(officer)
     assert (cut.ok, cut.problem) == (False, Problem.ANCHOR_CUT)
     # The program cannot re-seal the cut: its next entry would move the anchor backwards.
-    with pytest.raises(psycopg.errors.RaiseException, match="only moves forward"):
-        with officer.tx() as conn:
-            officer.stack.audit(
-                conn, actor=officer.church.officer_principal(), action="settings.update",
-                subject=__import__("giving.contracts.audit", fromlist=["SubjectRef"]).SubjectRef(
-                    kind="settings", id=str(tenant)),
-                data={"changed": ["profile"]}, occurred_at=officer.now(),
-                vault=officer.stack.vault,
-            )  # fmt: skip
+    with (
+        pytest.raises(psycopg.errors.RaiseException, match="only moves forward"),
+        officer.tx() as conn,
+    ):
+        officer.stack.audit(
+            conn, actor=officer.church.officer_principal(), action="settings.update",
+            subject=SubjectRef(kind="settings", id=str(tenant)), data={"changed": ["profile"]},
+            occurred_at=officer.now(), vault=officer.stack.vault,
+        )  # fmt: skip
     assert not _verify(officer).ok
 
 
@@ -149,7 +150,6 @@ def test_verify_audit_compares_with_the_digest(ops: Any) -> None:
     from tests.fixtures.real_stack import ready_church
 
     church = ready_church(ops.services)
-    out = io.StringIO()
 
     def run(*extra: str) -> tuple[int, str]:
         buffer = io.StringIO()
@@ -159,10 +159,8 @@ def test_verify_audit_compares_with_the_digest(ops: Any) -> None:
 
     code, said = run()
     assert code == 0, said
-    with ops.services.pool.connection() as conn:
-        del conn
-    head = [line for line in said.splitlines() if line.startswith("head:")][0].split()[1]
-    count = [line for line in said.splitlines() if line.startswith("sealed entries:")][0]
+    head = next(line for line in said.splitlines() if line.startswith("head:")).split()[1]
+    count = next(line for line in said.splitlines() if line.startswith("sealed entries:"))
     seq, short = head.split(":")
     code, said = run("--expect-head", f"{seq}:{short}", "--expect-count", count.split()[-1])
     assert code == 0, said
@@ -170,4 +168,3 @@ def test_verify_audit_compares_with_the_digest(ops: Any) -> None:
     assert code == 1, said
     code, said = run("--expect-count", "99999")
     assert code == 1, said
-    del out

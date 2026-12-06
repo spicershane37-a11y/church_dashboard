@@ -103,3 +103,50 @@ def test_the_command_says_who_was_told(ops: Ops) -> None:
     )  # fmt: skip
     assert code == 3
     assert "officer account" in out.getvalue()
+
+
+def _accesses(ops: Ops, church: object) -> list[str]:
+    with tenant_tx(ops.services.pool, church) as conn:  # type: ignore[arg-type]
+        return [
+            str(r[0])
+            for r in conn.execute(
+                "select data::jsonb ->> 'command' from audit_log"
+                " where action = 'operator.access' order by seq"
+            )
+        ]
+
+
+def test_every_operator_command_that_touches_a_church_is_recorded(ops: Ops) -> None:
+    """CONFIRM N10: a job run for one church, and a resumed key rotation, leave
+    ``operator.access`` in the church's record (backup and restore-check: tests/ops)."""
+    church = _church(ops, "touched")
+    env = ops.env(GIVING_OPERATOR_EMAIL=OPERATOR)
+    for argv in (["run-job", "outbox", "touched"], ["run-scheduler", "touched"],
+                 ["rotate-key", "touched", "--resume"]):  # fmt: skip
+        out = io.StringIO()
+        cli.main(argv, env=env, out=out, clock=ops.clock, connector=lambda *a: ops.services)
+    said = _accesses(ops, church)
+    for command in ("run_job_outbox", "run_job_daily_run", "rotate_seal_key_resume"):
+        assert command in said, (command, said)
+
+
+def test_a_new_master_key_version_is_confirmed_by_hand(ops: Ops) -> None:
+    """CONFIRM N13: a new version that wraps nothing yet is refused at start until the
+    operator confirms it with ``confirm-master-key``."""
+    _church(ops, "keys")
+    from giving.vault import LocalKeyVault
+
+    out = io.StringIO()  # the database records version 1 the first time it starts
+    assert cli.main(["list-users", "keys"], env=ops.env(), out=out, clock=ops.clock) == 0
+    both = f"{LocalKeyVault.generate_spec(2)},{ops.spec}"
+    env = ops.env(GIVING_MASTER_KEYS=both)
+    out = io.StringIO()
+    assert cli.main(["list-users", "keys"], env=env, out=out, clock=ops.clock) == 2
+    assert "confirm-master-key 2" in out.getvalue()
+    out = io.StringIO()
+    assert cli.main(["confirm-master-key", "3"], env=env, out=out, clock=ops.clock) == 2
+    out = io.StringIO()
+    assert cli.main(["confirm-master-key", "2"], env=env, out=out, clock=ops.clock) == 0
+    assert "recorded: 2" in out.getvalue()
+    out = io.StringIO()
+    assert cli.main(["list-users", "keys"], env=env, out=out, clock=ops.clock) == 0

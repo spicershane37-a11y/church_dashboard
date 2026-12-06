@@ -30,6 +30,7 @@ from giving.core.errors import ConfigError
 from giving.db.bootstrap import (
     APP_ROLE,
     BACKUP_ROLE,
+    create_database,
     database_exists,
     drop_database,
     ensure_backup_role,
@@ -327,6 +328,31 @@ def test_a_restore_that_fails_or_does_not_hold_every_row_is_removed(
         assert not database_exists(admin, name)
 
 
+def test_a_restore_killed_part_way_is_cleaned_up_by_the_next(
+    seeded: Seeded, tmp_path: Path
+) -> None:
+    """CONFIRM N13: a restore is made under a name of its own and renamed only once complete;
+    a killed one (here: its half-made database left behind) is removed by the next, and the
+    name asked for never holds a half-made copy."""
+    dump = tmp_path / "giving.dump"
+    backup.backup(seeded.backup_url, dump, TOOLS)
+    name = f"giving_test_{secrets.token_hex(6)}"
+    left = backup.staging_name(name)
+    with admin_connect(seeded.server_admin) as admin:
+        create_database(admin, left)  # what a SIGKILL during pg_restore leaves
+    try:
+        restore(seeded.server_admin, dump, name, TOOLS)
+        with admin_connect(seeded.server_admin) as admin:
+            assert database_exists(admin, name)
+            assert not database_exists(admin, left)
+    finally:
+        with admin_connect(seeded.server_admin) as admin:
+            drop_database(admin, name)
+            drop_database(admin, left)
+    assert backup.staging_name("x" * 63).endswith("_restoring")
+    assert len(backup.staging_name("x" * 63)) == 63
+
+
 def test_the_tools_are_found_or_named(tmp_path: Path) -> None:
     assert PgTools.find(None).pg_dump.endswith("pg_dump")
     with pytest.raises(ConfigError, match="pg_dump was not found"):
@@ -346,6 +372,11 @@ def test_the_backup_login_reads_everything_and_changes_nothing(seeded: Seeded) -
             "insert into job_state (job, last_started_at) values ('x', now())",
         )
         for statement in statements:
+            # Refused twice over: no privilege, and read only by default (CONFIRM N7).
+            with pytest.raises((errors.InsufficientPrivilege, errors.ReadOnlySqlTransaction)):
+                conn.execute(statement)
+            conn.rollback()
+            conn.execute("set transaction read write")
             with pytest.raises(errors.InsufficientPrivilege):
                 conn.execute(statement)
             conn.rollback()
@@ -371,11 +402,19 @@ def _env(seeded: Seeded, **more: str) -> dict[str, str]:
 def test_the_commands_back_up_restore_and_check(seeded: Seeded, tmp_path: Path) -> None:
     dump = tmp_path / "nightly.dump"
     out = io.StringIO()
-    env = _env(seeded, GIVING_BACKUP_DATABASE_URL=seeded.backup_url)
+    keys = _spec_of(seeded.stack.vault)
+    env = _env(seeded, GIVING_BACKUP_DATABASE_URL=seeded.backup_url, GIVING_MASTER_KEYS=keys)
     assert main(["backup", "--file", str(dump)], env=env, out=out) == EXIT_OK
     lines = out.getvalue().splitlines()
     assert lines[0] == f"backup: {dump}"
     assert lines[2] == "checked: every table's rows are in the file"
+    assert lines[3] == "recorded in each church's record: 1 churches"  # CONFIRM N10
+    # With master keys that are not the database's, the backup is made but the command says
+    # it could not be recorded, and fails.
+    out = io.StringIO()
+    wrong = {**env, "GIVING_MASTER_KEYS": LocalKeyVault.generate_spec()}
+    assert main(["backup", "--file", str(tmp_path / "b2.dump")], env=wrong, out=out) == 1
+    assert "NOT recorded in the churches' records" in out.getvalue()
     out = io.StringIO()
     assert main(["backup", "--file", str(dump)], env=env, out=out) == 3
     assert out.getvalue() == "refused: that backup file already exists: choose a new name\n"
@@ -400,7 +439,18 @@ def test_the_commands_back_up_restore_and_check(seeded: Seeded, tmp_path: Path) 
     good = {**admin_env, "GIVING_MASTER_KEYS": _spec_of(seeded.stack.vault)}
     out = io.StringIO()
     assert main(["restore-check", "--file", str(dump)], env=good, out=out) == EXIT_OK
-    assert out.getvalue().endswith("(removed)\nresult: ok\n")
+    assert "(removed)\nresult: ok\n" in out.getvalue()
+    # CONFIRM N10: the check read every church's sealed values; each church's record says so.
+    assert out.getvalue().endswith("recorded in each church's record: 1 churches\n")
+    with admin_connect(seeded.db.admin_url) as admin:
+        commands = [
+            r[0]
+            for r in admin.execute(
+                "select data::jsonb ->> 'command' from audit_log"
+                " where action = 'operator.access' order by seq"
+            )
+        ]
+    assert commands[-1] == "restore_check"
     assert "Test Giver" not in text + out.getvalue()
 
 

@@ -32,6 +32,7 @@ from giving.authz import Deposits, Guard, Roles, Totals, decide
 from giving.checkout import CheckoutService, HttpsReturnUrls, PgCheckoutReads
 from giving.contracts.vault import Reindexer, Resealer
 from giving.core.errors import NotFound
+from giving.core.ids import TenantId
 from giving.db import make_pool, service_tx
 from giving.db.pool import pool_size_for
 from giving.givers import GIVER_REINDEXERS, GIVER_RESEALERS, Givers
@@ -56,7 +57,6 @@ if TYPE_CHECKING:
     from giving.contracts.email import EmailSender
     from giving.contracts.vault import KeyVault
     from giving.core.clock import Clock
-    from giving.core.ids import TenantId
     from giving.db.pool import Pool
     from giving.ops.settings import Settings
 
@@ -303,8 +303,8 @@ def open_services(
             practice=settings.trial,
         )
         check_installation(pool, trial=settings.trial, at=clock.now())
-        with service_tx(pool) as conn:
-            churches = services.tenancy.churches_for_mail(conn)
+        with service_tx(pool) as conn:  # every church, whatever its status (CONFIRM N13)
+            churches = [TenantId(r[0]) for r in conn.execute("select id from tenants")]
         check_master_keys(pool, vault, churches, at=clock.now())
     except BaseException:
         pool.close()
