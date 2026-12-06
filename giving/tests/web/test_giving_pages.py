@@ -189,6 +189,8 @@ def test_starting_gifts_is_limited_per_address(site: Site) -> None:
     page = other.get(f"{site.base}/give")
     from tests.web.support import csrf_of
 
+    # Another giver's address: this one's own limit (CONFIRM N5) is reached too.
+    form = site.reviewed(2)
     assert (
         other.post(f"{site.base}/give/start", data={**form, "csrf": csrf_of(page)}).status_code
         == 303

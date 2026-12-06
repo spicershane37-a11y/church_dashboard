@@ -322,7 +322,8 @@ def test_an_alert_reaches_the_real_officer_with_the_real_chain_head(
         ).fetchone()  # type: ignore[misc]
         (action,) = conn.execute("select action from audit_log where seq = %s", (seq,)).fetchone()  # type: ignore[misc]
     assert action == "audit.head_sent"  # the real writer accepts notify's entry
-    assert real_stack.delivery.deliver_due(real_stack.pool, church.tenant_id).sent == 2
+    # The alert to the officer; the digest to the officer and the contact address (CONFIRM N4).
+    assert real_stack.delivery.deliver_due(real_stack.pool, church.tenant_id).sent == 3
     out = real_stack.sent.getvalue()
     assert "To: o***@example.test" in out
     assert f"the latest entry is number {seq}, fingerprint {bytes(digest).hex()[:16]}" in out

@@ -38,7 +38,7 @@ GOOD: dict[TemplateKind, dict[str, Any]] = {
     T.GIFT_NOT_CONFIRMED: {"gift_id": ID, "attempt_id": ID},
     T.GIFT_SKIPPED: {"schedule_id": ID, "day": "2026-12-01"},
     T.STATEMENT_RESEND: {"statement_id": ID, "audit_seq": 3},
-    T.AUDIT_DIGEST: {"week": "2026-W49", "head_seq": 0, "head_hash": "0" * 64},
+    T.AUDIT_DIGEST: {"week": "2026-W49", "head_seq": 0, "head_hash": "0" * 64, "sealed_count": 0},
     T.SCHEDULE_PAUSED: {"schedule_id": ID, "day": "2026-12-01"},
 }
 
@@ -56,7 +56,10 @@ def test_every_kind_has_a_recipient_kind_and_good_parameters() -> None:
     [
         (T.GIFT_RECEIPT, {"gift_id": "giver001@example.test"}),
         (T.GIFT_RECEIPT, {"gift_id": 12}),
-        (T.AUDIT_DIGEST, {"week": "2026-W54", "head_seq": 0, "head_hash": "0" * 64}),
+        (
+            T.AUDIT_DIGEST,
+            {"week": "2026-W54", "head_seq": 0, "head_hash": "0" * 64, "sealed_count": 0},
+        ),
         (T.GIFT_RECEIPT, {"gift_id": ID, "note": "thanks"}),
         (T.GIFT_FAILED, {"failure_code": "Your card is bad"}),
         (T.OFFICER_ALERT, {"alert": "anything"}),

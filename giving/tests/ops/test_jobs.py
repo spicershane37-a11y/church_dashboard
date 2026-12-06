@@ -220,7 +220,8 @@ def test_the_mail_jobs_honour_both_mail_switches(ops: Ops) -> None:
     report = runner.run("outbox")
     assert report.ok
     assert report.skipped == []
-    assert _queued_kinds(ops, quiet.tenant_id) == ["audit_digest"]  # the alert went out
+    # The alert went out; the digest (to the officer and the contact address) is held.
+    assert _queued_kinds(ops, quiet.tenant_id) == ["audit_digest", "audit_digest"]
     assert _queued(ops, loud.tenant_id) == 0
     switches.set_church(ops.services, loud.tenant_id, SwitchName.MAIL, off=False, at=now)
     switches.set_global(ops.services, SwitchName.MAIL, off=True, reason=SwitchReason.TEST, at=now)

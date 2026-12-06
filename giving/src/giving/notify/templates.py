@@ -1036,9 +1036,10 @@ def audit_digest(
             "If the record you see when you sign in has a lower number, or another fingerprint",
             "for this number, please tell the other officers at once.",
             f"To check the record, sign in: {church_url}",
-            "The person who runs the service can check it against this email with:",
-            f"verify-audit <church> --expect-head {head_seq}:{head_hash}"
-            f" --expect-count {sealed_count}",
+            "The person who runs the service can check it against this email with one command,",
+            "verify-audit, given these two lines after the church's name:",
+            f"--expect-count {sealed_count}",
+            f"--expect-head {head_seq}:{head_hash}",
             "",
             head_line(head),
         ],

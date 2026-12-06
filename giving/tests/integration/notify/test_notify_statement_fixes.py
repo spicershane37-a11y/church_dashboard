@@ -464,12 +464,15 @@ def test_the_weekly_digest_sends_the_head_once_a_week_and_records_it(env: Env) -
     assert [(e.action, dict(e.data)) for e in audit.entries] == [
         ("audit.head_sent", {"head_seq": seq})
     ]
-    assert env.deliver().sent == 2
+    assert env.deliver().sent == 3
     for msg in env.sender.sent:
         assert msg.kind is T.AUDIT_DIGEST
         assert f"Latest entry number: {seq}." in msg.text_body
         assert bytes(digest).hex() in msg.text_body
-    assert {m.to_address for m in env.sender.sent} == {f.user_email(1), f.user_email(2)}
+    # The officers and the contact address (CONFIRM N4: a copy outside the officers' hands).
+    assert {m.to_address for m in env.sender.sent} == {
+        f.user_email(1), f.user_email(2), env.tenancy.profile.contact_email
+    }  # fmt: skip
 
 
 def test_an_empty_record_gives_a_digest_of_zero(env: Env) -> None:
