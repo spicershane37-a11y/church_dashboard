@@ -35,8 +35,6 @@ from dataclasses import dataclass
 from datetime import timedelta
 from typing import TYPE_CHECKING, Final
 
-from psycopg import Error as DatabaseError
-
 from giving.contracts.email import AlertCode, TemplateKind
 from giving.contracts.ledger import AttemptKind, AttemptOutcome, AttemptStatus, GiftStatus
 from giving.contracts.provider import (
@@ -58,7 +56,7 @@ from giving.contracts.reasons import GiftEventReason
 from giving.contracts.scheduler import ADVISORY_TRY_LOCK, ADVISORY_UNLOCK, LockName, lock_text
 from giving.contracts.stuck import StuckKind
 from giving.core.clock import local_date
-from giving.core.errors import GivingError, SwitchedOff
+from giving.core.errors import SwitchedOff
 from giving.db.tx import tenant_tx
 from giving.scheduler import repository as repo
 from giving.scheduler.charging import (
@@ -161,7 +159,7 @@ class _Resolver:
                 continue  # a hosted checkout is settled by checkout and webhooks
             try:
                 self._one(attempt)
-            except (GivingError, DatabaseError) as exc:  # R2: one stuck attempt never blocks
+            except Exception as exc:  # noqa: BLE001 - R2: any error of one attempt (fix A 8)
                 self._failed(attempt, exc)
         self._stranded()
         return self.report

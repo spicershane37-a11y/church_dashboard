@@ -26,6 +26,7 @@ from typing import Final
 from fastapi import APIRouter, Request
 from fastapi.responses import PlainTextResponse, Response
 
+from giving.audit import chain_head, last_digest_head
 from giving.authz import with_reason
 from giving.contracts.audit import SubjectRef
 from giving.contracts.authz import Action, ResourceKind, Role
@@ -276,10 +277,13 @@ def audit_log(request: Request, slug: str) -> Response:
             church.conn, principal, services.tenancy.get_policy(church.conn), at=church.at,
             after_seq=after, limit=50,
         )  # fmt: skip
+        # Read after the viewing was decided and written (fix A item 7): the newest entry and
+        # the one the last weekly digest email named, to compare with that email.
         return page(
             request, "church_audit.html", title="The record of who did what",
             church_name=church.tenant.display_name, base=church.base, entries=entries,
-            after=after, reasons=REASONS,
+            after=after, reasons=REASONS, head=chain_head(church.conn),
+            digest_head=last_digest_head(church.conn),
         )  # fmt: skip
 
 

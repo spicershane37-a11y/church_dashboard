@@ -60,7 +60,7 @@ def test_the_database_refuses_a_steward_who_takes_effect_within_a_day(
         officer = insert_user(conn, church.tenant_id, clock)
         other = insert_user(conn, church.tenant_id, clock)
         grant_role_row(conn, officer, "officer", clock)
-    now = clock.now()
+    now = clock.now() + timedelta(days=8)  # fix A (0009): the granter an officer of a week
     for early in (timedelta(hours=1), timedelta(hours=23, minutes=59)):
         with (
             pytest.raises(psycopg.errors.CheckViolation, match="steward_waits_a_day"),

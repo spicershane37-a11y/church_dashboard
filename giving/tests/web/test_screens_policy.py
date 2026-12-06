@@ -12,7 +12,7 @@ from datetime import timedelta
 import psycopg
 import pytest
 
-from giving.contracts.authz import Action, ChurchPolicy, Role
+from giving.contracts.authz import Action, ChurchPolicy, Principal, PrincipalKind, Role
 from giving.core.errors import Conflict, InvalidInput, NotFound, PermissionDenied
 from giving.tenancy.admin import PROPOSAL_LIFETIME, PROPOSER_CANNOT_APPROVE
 from giving.web import wording
@@ -25,10 +25,19 @@ pytestmark = pytest.mark.db
 LOWER = {"threshold": "3", "signoffs": "1", "reviewer": ""}
 
 
+ELIGIBLE = timedelta(days=31)
+"""Hardening fix A item 2: a second officer may approve once an officer for 7 days and, if
+the proposer brought them in, 30 days after that."""
+
+_SECONDS: dict[int, Site] = {}
+
+
 @pytest.fixture
 def first(site: Site) -> Site:
     """The church's officer, with a fresh code, after raising the threshold to 5 (a change
-    that hides more needs no second officer)."""
+    that hides more needs no second officer). A second officer (63), whom the first made a
+    month ago, is eligible to approve (fix A)."""
+    _SECONDS[id(site)] = site.person(63, Role.OFFICER, settle=ELIGIBLE)
     site.sign_in_officer()
     site.step_up()
     raised = site.post(f"{site.base}/church/settings/policy", {**LOWER, "threshold": "5"})
@@ -57,8 +66,19 @@ def _alerts(site: Site, code: str) -> int:
     return int(count)
 
 
-def _second(site: Site, n: int = 63) -> Site:
-    other = site.person(n, Role.OFFICER)
+def _second(site: Site, n: int = 63, by: Site | None = None) -> Site:
+    """The eligible second officer (63) with a fresh code; or a new officer ``n`` made now
+    by ``by`` (not eligible to approve for a month)."""
+    if n == 63:
+        other = _SECONDS[id(site)]
+    else:
+        granter = None
+        if by is not None:
+            granter = Principal(
+                kind=PrincipalKind.USER, tenant_id=site.church.tenant_id, user_id=by.user_id,
+                roles=frozenset({Role.OFFICER}), stepped_up=True,
+            )  # fmt: skip
+        other = site.person(n, Role.OFFICER, by=granter)
     other.fresh_code()
     return other
 
@@ -69,7 +89,7 @@ def test_lowering_the_threshold_is_proposed_then_approved_by_another_officer(fir
     assert wording.PROPOSED in _text(proposed)
     assert _threshold(first) == "5"  # nothing changed yet
     seq = _seq(first)
-    assert _alerts(first, "policy_proposed") == 1  # the one officer so far
+    assert _alerts(first, "policy_proposed") == 2  # both officers
     page = _text(first.client.get(f"{first.base}/church/settings"))
     assert "Hide any total from fewer than this many givers: from 5 to 3" in page
     assert "You proposed this change." in page
@@ -228,7 +248,7 @@ def test_widening_who_may_download_the_churchs_data_needs_a_second_officer(
 def test_approving_needs_a_fresh_code_and_the_officer_role(first: Site) -> None:
     first.post(f"{first.base}/church/settings/policy", LOWER)
     seq = _seq(first)
-    second = first.person(63, Role.OFFICER)
+    second = _SECONDS[id(first)]
     second.later(timedelta(minutes=30))
     answer = second.post(f"{first.base}/church/settings/proposals/{seq}/approve")
     assert answer.status_code == 303
@@ -352,7 +372,7 @@ def test_an_approval_needs_the_proposer_still_an_active_officer(first: Site) -> 
         f"{first.base}/church/people/{first.church.officer}/remove", {"role": "officer"}
     )
     assert removed.status_code in {200, 303}, removed.text
-    third = _second(first, 64)
+    third = _second(first, 64, by=second)
     answer = third.post(f"{first.base}/church/settings/proposals/{seq}/approve")
     assert wording.PROPOSAL_REFUSED in _text(answer)
     assert _threshold(first) == "5"

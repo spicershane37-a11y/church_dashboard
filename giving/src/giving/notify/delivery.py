@@ -60,6 +60,7 @@ from giving.contracts.email import (
     RecipientKind,
     TemplateKind,
     dedupe_key_for,
+    invite_cancel_mac,
 )
 from giving.contracts.ledger import GiftStatus
 from giving.contracts.provider import FailureCode
@@ -470,6 +471,13 @@ class Delivery:
             return self._gift(conn, profile, kind, params, tenant_id)
         if kind in {T.SCHEDULE_CONFIRMATION, T.SCHEDULE_CHANGED, T.SCHEDULE_CANCELLED}:
             return self._schedule(conn, profile, kind, params, tenant_id)
+        if kind is T.SCHEDULE_PAUSED:
+            out = t.schedule_paused(
+                profile,
+                self._schedule_view(conn, repo.get_schedule(conn, _id(params, "schedule_id"))),
+                links.manage_giving(tenant_id),
+            )
+            return _Ready(out.subject, out.text)
         if kind is T.GIFT_SKIPPED:
             out = t.gift_skipped(
                 profile,
@@ -509,13 +517,20 @@ class Delivery:
         church_url = self._deps.links.church_pages(tenant_id)
         head = self._head(conn)
         if kind is T.OFFICER_ALERT:
+            alert = AlertCode(str(params["alert"]))
+            subject_id = str(params["subject_id"])
+            cancel = None
+            if alert is AlertCode.OFFICER_ADDED_BY_OPERATOR:
+                mac = invite_cancel_mac(self._vault, tenant_id, subject_id)
+                cancel = f"{church_url}/invite/{subject_id}/{mac}"
             out = t.officer_alert(
                 profile,
-                AlertCode(str(params["alert"])),
-                str(params["subject_id"]),
+                alert,
+                subject_id,
                 date.fromisoformat(str(params["day"])),
                 church_url,
                 head,
+                cancel_url=cancel,
             )
         elif kind in {T.AUDIT_MONTHLY_SUMMARY, T.AUDIT_DIGEST}:
             render = t.audit_digest if kind is T.AUDIT_DIGEST else t.audit_monthly_summary

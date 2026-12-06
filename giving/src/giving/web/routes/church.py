@@ -21,21 +21,34 @@ and ``ChurchAdmin.approve_policy`` refuses them anyway.
 
 from __future__ import annotations
 
+import hmac
 from dataclasses import replace
-from typing import TYPE_CHECKING, Final
+from datetime import datetime
+from typing import TYPE_CHECKING, Final, cast
+from uuid import UUID
 
 from fastapi import APIRouter, Request
 from fastapi.responses import Response
 
 from giving.authz import describe_policy_change
+from giving.checkout.wording import format_date
 from giving.contracts.audit import SubjectRef
-from giving.contracts.authz import Action, ChurchPolicy, ResourceKind, Role, TotalsCadence
+from giving.contracts.authz import (
+    Action,
+    ChurchPolicy,
+    Principal,
+    PrincipalKind,
+    ResourceKind,
+    Role,
+    TotalsCadence,
+)
+from giving.contracts.email import invite_cancel_mac
 from giving.contracts.settings import ChurchProfile, Limits
 from giving.contracts.states import ProcessorName, ProviderMode, TenantStatus
 from giving.core.errors import Conflict, InvalidInput, NotFound, PermissionDenied
-from giving.core.ids import FundId, ProviderAccountId, parse_id
+from giving.core.ids import FundId, ProviderAccountId, UserId, parse_id
 from giving.tenancy import SWITCH_OFF_WORDING
-from giving.tenancy.admin import PROPOSER_CANNOT_APPROVE, PolicyProposal
+from giving.tenancy.admin import NOT_ELIGIBLE, PROPOSER_CANNOT_APPROVE, ChurchChange, PolicyProposal
 from giving.web import wording
 from giving.web.context import Church, church_tx, page, see_other, web_of
 from giving.web.money import parse_amount
@@ -86,9 +99,12 @@ def _settings_page(
     services = web_of(request).services
     settings = services.tenancy.get_settings(church.conn)
     pending = services.church_admin.pending_policy(church.conn, at=church.at)
+    changes = services.church_admin.open_changes(church.conn, at=church.at)
     return page(
         request,
         "church_settings.html",
+        changes=[_change_view(church, change) for change in changes],
+        changing={change.account_id for change in changes if change.account_id is not None},
         proposal=None if pending is None else _proposal_view(church, settings.policy, pending),
         export_officer=Action.EXPORT_CHURCH_DATA in settings.policy.permissions(Role.OFFICER),
         export_steward=Action.EXPORT_CHURCH_DATA in settings.policy.permissions(Role.STEWARD),
@@ -196,7 +212,67 @@ def _proposal_view(
         "mine": mine,
         "proposed_on": proposal.proposed_at.date(),
         "lapses_on": proposal.expires_at.date(),
+        "waits": proposal.mode == "wait",
+        "effective_on": None if proposal.effective_at is None else proposal.effective_at.date(),
     }
+
+
+def _change_view(church: Church, change: ChurchChange) -> dict[str, object]:
+    """One open change to where the money goes or to the contact address, in plain words."""
+    principal = church.principal
+    mine = principal is not None and principal.user_id == change.proposed_by
+    account = change.kind == "processor_account"
+    title = wording.ACCOUNT_CHANGE_TITLE if account else wording.CONTACT_CHANGE_TITLE
+    what = (
+        wording.ACCOUNT_CHANGE_WHAT.format(account=change.account_id)
+        if account
+        else wording.CONTACT_CHANGE_WHAT.format(address=change.contact_email)
+    )
+    if change.status == "approved":
+        when = wording.CHANGE_APPROVED_WHEN.format(day=_day(change.effective_at))
+    elif change.mode == "wait":
+        when = wording.CHANGE_WAITS_WHEN.format(day=_day(change.effective_at))
+    elif mine:
+        when = wording.CHANGE_YOURS_WHEN.format(day=_day(change.expires_at))
+    else:
+        when = wording.CHANGE_NEEDS_SECOND_WHEN.format(day=_day(change.expires_at))
+    return {
+        "id": str(change.id),
+        "title": title,
+        "what": what,
+        "when": when,
+        "can_approve": change.status == "pending" and change.mode == "two_officer" and not mine,
+    }
+
+
+def _day(when: datetime | None) -> str:
+    """A change's date (every date shown here is set for the change's state)."""
+    return format_date(cast("datetime", when).date())
+
+
+def _change_profile(request: Request, church: Church, profile: ChurchProfile) -> Response:
+    """Save the church's details. A contact address already set changes only by the change
+    rules (fix A item 2: a second officer or a 7-day wait, the old address told): the other
+    details are saved and the new address proposed."""
+    admin = web_of(request).services.church_admin
+    actor = user(church)
+    old = web_of(request).services.tenancy.get_profile(church.conn).contact_email
+    if old is None or profile.contact_email == old:
+        admin.change_settings(church.conn, actor, at=church.at, profile=profile)
+        return _saved(church)
+    new = profile.contact_email
+    with church.conn.transaction():  # the right is checked first; a refusal undoes the save
+        admin.change_settings(
+            church.conn, actor, at=church.at, profile=replace(profile, contact_email=old)
+        )
+        if new is None:
+            raise InvalidInput("the contact address cannot be removed")
+    try:
+        with church.conn.transaction():
+            admin.propose_contact(church.conn, actor, new, at=church.at)
+    except Conflict:
+        return _settings_page(request, church, problem=wording.CHANGE_WAITING)
+    return _settings_page(request, church, notice=wording.CONTACT_PROPOSED)
 
 
 @router.post("/c/{slug}/church/settings/{part}")
@@ -208,8 +284,8 @@ def change_settings(request: Request, slug: str, part: str, form: CheckedForm) -
         actor = user(church)
         try:
             if part == "profile":
-                admin.change_settings(church.conn, actor, at=church.at, profile=_profile(form))
-            elif part == "limits":
+                return _change_profile(request, church, _profile(form))
+            if part == "limits":
                 limits = Limits(
                     min_gift_cents=parse_amount(form.get("min")),
                     max_gift_cents=parse_amount(form.get("max")),
@@ -221,10 +297,12 @@ def change_settings(request: Request, slug: str, part: str, form: CheckedForm) -
                 policy = _policy(current, form)
                 if describe_policy_change(current, policy).needs_second_officer:
                     try:
-                        admin.propose_policy(church.conn, actor, policy, at=church.at)
+                        made = admin.propose_policy(church.conn, actor, policy, at=church.at)
                     except Conflict:
                         return _settings_page(request, church, problem=wording.PROPOSAL_WAITING)
-                    return _settings_page(request, church, notice=wording.PROPOSED)
+                    waits = made.mode == "wait"
+                    notice = wording.PROPOSED_WAITS if waits else wording.PROPOSED
+                    return _settings_page(request, church, notice=notice)
                 admin.change_settings(church.conn, actor, at=church.at, policy=policy)
             else:
                 raise NotFound("no such settings")
@@ -255,6 +333,43 @@ def decide_proposal(
         except Conflict:
             return _settings_page(request, church, problem=wording.PROPOSAL_REFUSED)
         except PermissionDenied as exc:
+            if str(exc) == NOT_ELIGIBLE:
+                return _settings_page(request, church, problem=wording.NOT_ELIGIBLE)
+            if str(exc) != PROPOSER_CANNOT_APPROVE:
+                raise
+            return _settings_page(request, church, problem=wording.OWN_PROPOSAL)
+        return _settings_page(request, church, notice=notice)
+
+
+@router.post("/c/{slug}/church/changes/{change}/{what}")
+def decide_change(
+    request: Request, slug: str, change: str, what: str, form: CheckedForm
+) -> Response:
+    """A second, eligible officer approves a change to where the money goes or to the
+    contact address; any officer cancels one (``ChurchAdmin.approve_change``,
+    ``cancel_change``; both need a fresh code and are recorded; everyone is told)."""
+    del form
+    admin = web_of(request).services.church_admin
+    if what not in {"approve", "cancel"}:
+        raise NotFound("no such change")
+    try:
+        change_id = UUID(change)
+    except ValueError:
+        raise NotFound("no such change") from None
+    with church_tx(request, slug) as church:
+        actor = user(church)
+        try:
+            if what == "approve":
+                admin.approve_change(church.conn, actor, change_id, at=church.at)
+                notice = wording.CHANGE_APPROVED
+            else:
+                admin.cancel_change(church.conn, actor, change_id, at=church.at)
+                notice = wording.CHANGE_CANCELLED
+        except Conflict:
+            return _settings_page(request, church, problem=wording.CHANGE_REFUSED)
+        except PermissionDenied as exc:
+            if str(exc) == NOT_ELIGIBLE:
+                return _settings_page(request, church, problem=wording.NOT_ELIGIBLE)
             if str(exc) != PROPOSER_CANNOT_APPROVE:
                 raise
             return _settings_page(request, church, problem=wording.OWN_PROPOSAL)
@@ -365,18 +480,82 @@ def processor_activate(request: Request, slug: str, account: str, form: CheckedF
     with church_tx(request, slug) as church:
         actor = user(church)
         tenant = church.tenant
-    connected = web.services.church_admin.activate_processor(
-        web.services.pool, tenant.id, actor, account_id, at=web.now()
-    )
+    try:
+        connected = web.services.church_admin.activate_processor(
+            web.services.pool, tenant.id, actor, account_id, at=web.now()
+        )
+    except Conflict:
+        with church_tx(request, slug) as church:
+            return _settings_page(request, church, problem=wording.CHANGE_WAITING)
     with church_tx(request, slug) as church:
-        if not connected.active:
+        if connected.state == "unusable":
             return _settings_page(
                 request,
                 church,
                 problem="That key can do more than take gifts, so it was not used. Please make"
                 " a restricted key that can only take gifts.",
             )
+        if connected.state == "proposed":
+            return _settings_page(request, church, notice=wording.ACCOUNT_PROPOSED)
         return _saved(church)
+
+
+@router.get("/c/{slug}/church/invite/{person}/{proof}")
+def invite_cancel_page(request: Request, slug: str, person: str, proof: str) -> Response:
+    """The page the church's contact address reaches from the operator's notice that an
+    officer is being added (fix A item 3): a button, so a mail scanner that fetches the
+    address cancels nothing. No sign-in: the church has no active officer to sign in."""
+    with church_tx(request, slug) as church:
+        _invite(request, church, person, proof)
+        return page(
+            request, "invite_cancel.html", title=wording.INVITE_CANCEL_TITLE,
+            church_name=church.tenant.display_name, action=request.url.path,
+            words=wording.INVITE_CANCEL,
+        )  # fmt: skip
+
+
+@router.post("/c/{slug}/church/invite/{person}/{proof}")
+def invite_cancel(
+    request: Request, slug: str, person: str, proof: str, form: CheckedForm
+) -> Response:
+    """Cancel the operator's officer grant while it has not taken effect: removed through
+    ``role_remove`` (``role.grant_cancelled``), by the church's contact address (recorded as
+    the ``contact`` actor). After it took effect, nothing is done."""
+    del form
+    services = web_of(request).services
+    with church_tx(request, slug) as church:
+        user_id = _invite(request, church, person, proof)
+        pending = {
+            g.user_id
+            for g in services.roles.pending_grants(church.conn, at=church.at)
+            if g.role is Role.OFFICER
+        }
+        words = wording.INVITE_NOTHING
+        if user_id in pending:
+            contact = Principal(
+                kind=PrincipalKind.SYSTEM, tenant_id=church.tenant.id, label="contact"
+            )
+            services.roles.remove_role(church.conn, user_id, Role.OFFICER, by=contact,
+                                       at=church.at)  # fmt: skip
+            words = wording.INVITE_CANCELLED
+        return page(
+            request, "invite_cancel.html", title=wording.INVITE_CANCEL_TITLE,
+            church_name=church.tenant.display_name, action=None, words=words,
+        )  # fmt: skip
+
+
+def _invite(request: Request, church: Church, person: str, proof: str) -> UserId:
+    """The church user the link names, if its proof is the service's own (constant time);
+    anything else is "not found"."""
+    vault = web_of(request).services.vault
+    try:
+        user_id = UserId(parse_id(person))
+    except InvalidInput:
+        raise NotFound("no such link") from None
+    expected = invite_cancel_mac(vault, church.tenant.id, str(user_id))
+    if not hmac.compare_digest(expected.encode(), proof.encode()):
+        raise NotFound("no such link")
+    return user_id
 
 
 @router.post("/c/{slug}/church/funds")
@@ -406,15 +585,16 @@ def archive_fund(request: Request, slug: str, fund: str, form: CheckedForm) -> R
             raise NotFound("no such fund") from None
         # Decision 34: asked first so the officer gets words, not an error page; the ledger
         # refuses it too (LedgerApi.archive_fund), under its lock.
+        # The answer tells the officer whether anyone gives to the fund every month, so each
+        # refusal is written to the record (hardening fix A item 9, review R3 F10).
         if services.ledger.fund_has_live_schedules(church.conn, fund_id):
-            return _settings_page(
-                request,
-                church,
-                problem=wording.FUND_STILL_GIVEN_TO,
-            )
+            _fund_audit(request, church, fund_id, "close_refused")
+            return _settings_page(request, church, problem=wording.FUND_STILL_GIVEN_TO)
         try:
-            services.ledger.archive_fund(church.conn, fund_id, at=church.at)
+            with church.conn.transaction():
+                services.ledger.archive_fund(church.conn, fund_id, at=church.at)
         except Conflict:  # a repeating gift was set up on it meanwhile (fix-round-2 C7)
+            _fund_audit(request, church, fund_id, "close_refused")
             return _settings_page(request, church, problem=wording.FUND_STILL_GIVEN_TO)
         _fund_audit(request, church, fund_id, "archived")
         return _saved(church)

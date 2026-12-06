@@ -182,15 +182,23 @@ def test_connecting_a_processor_in_three_steps_through_the_real_accounts(
         stack.church_admin.set_processor_webhook_secret(
             conn, actor, added.account_id, webhook_secret=webhook_secret(n), at=stack.clock.now()
         )
+    # A new key for the account the church already uses is made active at once (hardening fix
+    # A; another account waits for the change rules, tests/web/test_account_change.py).
+    old_ref = stack.fakes.get(church.tenant_id, church.account_id).account_ref
+    stack.fakes.provider(
+        church.tenant_id, added.account_id, webhook_secret=None, account_ref=old_ref
+    )
     outcome = stack.church_admin.activate_processor(
         stack.pool, church.tenant_id, actor, added.account_id, at=stack.clock.now()
     )
     with tenant_tx(stack.pool, church.tenant_id) as conn:
         actions = [action for action, _ in logged(conn)]
     assert outcome.active
-    assert actions[-4:] == [
+    assert actions[-6:] == [
         "manage_processor",
         "manage_processor",
         "provider.key_opened",
+        "change.proposed",
+        "change.applied",
         "processor.connect",
     ]

@@ -95,6 +95,11 @@ class GiversApi(Protocol):
         same value again is not an error; a different one is ``Conflict``."""
         ...
 
+    def forget_processor_customers(self, conn: Conn, *, at: datetime) -> int:
+        """Forget every giver's processor customer: the church's processor account changed,
+        and each customer belongs to the old one (hardening fix A item 1). Returns how many."""
+        ...
+
     def erase(self, conn: Conn, giver_id: GiverId, *, vault: KeyVault, at: datetime) -> None:
         """On request: replace the sealed identity with a sealed empty object, set
         ``erased``. Gift rows stay for the church's books (they carry no identity). Locks the

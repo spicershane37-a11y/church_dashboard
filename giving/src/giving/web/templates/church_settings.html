@@ -1,5 +1,27 @@
 {% extends "base.html" %}
 {% block content %}
+{% if changes %}
+<section aria-labelledby="changes-heading" class="notice">
+<h2 id="changes-heading">Changes waiting</h2>
+{% for change in changes %}
+<div>
+<h3>{{ change.title }}</h3>
+<p>{{ change.what }}</p>
+<p>{{ change.when }}</p>
+{% if change.can_approve %}
+<form method="post" action="{{ base }}/church/changes/{{ change.id }}/approve" class="inline">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<button type="submit">Approve this change</button>
+</form>
+{% endif %}
+<form method="post" action="{{ base }}/church/changes/{{ change.id }}/cancel" class="inline">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<button type="submit" class="quiet">Cancel this change</button>
+</form>
+</div>
+{% endfor %}
+</section>
+{% endif %}
 <h2>Set-up checklist</h2>
 <ul>
 {% for item, done in checklist %}
@@ -55,14 +77,20 @@
 <h2>Privacy</h2>
 {% if proposal %}
 <section aria-labelledby="proposal-heading" class="notice">
+{% if proposal.waits %}
+<h3 id="proposal-heading">A change that takes effect on {{ proposal.effective_on | day }}</h3>
+<p>Proposed on {{ proposal.proposed_on | day }}. The church has no other officer who can approve it (an officer for at least 7 days, not brought in by the officer who proposed it within 30 days), so it waits 7 days. Every officer and the church's contact address were told. Any officer can withdraw it before then.</p>
+{% else %}
 <h3 id="proposal-heading">A change waiting for a second officer</h3>
 <p>Proposed on {{ proposal.proposed_on | day }}. It lapses on {{ proposal.lapses_on | day }} unless a different officer approves it.</p>
+{% endif %}
 <ul>
 {% for line in proposal.lines %}
 <li>{{ line }}</li>
 {% endfor %}
 </ul>
-{% if proposal.mine %}
+{% if proposal.waits %}
+{% elif proposal.mine %}
 <p>You proposed this change. A different officer must approve it.</p>
 {% else %}
 <form method="post" action="{{ base }}/church/settings/proposals/{{ proposal.seq }}/approve" class="inline">
@@ -95,9 +123,11 @@
 </form>
 
 <h2>Payment account</h2>
+<p>Changing the account that receives the church's gifts is the most sensitive change there is. The church's first account is used at once. A new key for the same account is used at once. A different account needs a second officer (an officer for at least 7 days, not brought in by you within 30 days) and then waits 72 hours; if the church has no such officer, it waits 7 days. Every officer and the church's contact address are told at each step, and any officer can cancel it. Until it takes effect, gifts still go to the account you have now.</p>
+<p>The church's contact address is told about these changes. Changing that address is itself a change of this kind, and the old address is told.</p>
 {% for account in accounts %}
 <p>Account {{ account.id }}: {{ account.processor }}, {{ account.mode }} mode, {{ account.status }}.</p>
-{% if account.status == "pending" %}
+{% if account.status == "pending" and account.id not in changing %}
 {% if not account.has_webhook_secret %}
 <form method="post" action="{{ base }}/church/processor/{{ account.id }}/secret">
 <input type="hidden" name="csrf" value="{{ csrf }}">

@@ -17,7 +17,7 @@ from typing import Any
 
 import pytest
 
-from giving.audit import AuditWriter
+from giving.audit import AuditWriter, seal_entry
 from giving.authz import decide
 from giving.contracts.authz import Action, Principal, PrincipalKind, Resource, ResourceKind, Role
 from giving.contracts.email import Recipient, RecipientKind, TemplateKind
@@ -283,6 +283,7 @@ def test_a_receipt_through_the_real_neighbours(real_stack: RealStack) -> None:
 def test_a_giver_erased_by_p02_is_sent_nothing_queued_before(real_stack: RealStack) -> None:
     """Review N6 (E4) with P02's real ``erase``."""
     church = ready_church(real_stack)
+    before = real_stack.sent.getvalue()  # the set-up's own emails
     w = World(real_stack, church, real_stack.statements, real_stack.delivery)
     with w.tx() as conn:
         g = giver(w, conn, 8)
@@ -295,7 +296,7 @@ def test_a_giver_erased_by_p02_is_sent_nothing_queued_before(real_stack: RealSta
         real_stack.givers.erase(conn, g, vault=real_stack.vault, at=w.now())
     report = real_stack.delivery.deliver_due(real_stack.pool, church.tenant_id)
     assert (report.sent, report.cancelled, report.codes) == (0, 1, ["giver_erased"])
-    assert real_stack.sent.getvalue() == ""
+    assert real_stack.sent.getvalue() == before
 
 
 def test_an_alert_reaches_the_real_officer_with_the_real_chain_head(
@@ -310,7 +311,7 @@ def test_an_alert_reaches_the_real_officer_with_the_real_chain_head(
                           at=w.now())  # fmt: skip
         keys = [k for k, _ in repo.keys_like(conn, "officer_alert:deposit_mismatch:po_FAKE1")]
     assert keys == [f"officer_alert:deposit_mismatch:po_FAKE1:2026-12-01:{church.officer}"]
-    audit = AuditWriter(seal=seal)
+    audit = AuditWriter(seal=seal, mac=seal_entry)
     with w.tx() as conn:
         queue_weekly_digest(real_stack.outbox, conn, "2026-W49", audit=audit,
                             vault=real_stack.vault, at=w.now())  # fmt: skip
@@ -368,7 +369,9 @@ def test_a_value_that_will_not_open_is_skipped_and_the_run_finishes(real_stack: 
                               at=w.now())  # fmt: skip
         damaged = seal(b"{}", tenant_id=church.tenant_id, purpose=SealPurpose.OUTBOX_RECIPIENT,
                        vault=real_stack.vault, conn=conn)  # fmt: skip
-        first = conn.execute("select id from outbox_emails order by id limit 1").fetchone()
+        first = conn.execute(
+            "select id from outbox_emails where kind = 'gift_receipt' order by id limit 1"
+        ).fetchone()
         assert first is not None
         conn.execute(
             "update outbox_emails set params_sealed = %s where id = %s",
@@ -381,7 +384,10 @@ def test_a_value_that_will_not_open_is_skipped_and_the_run_finishes(real_stack: 
     with w.tx() as conn:
         versions = sorted(
             int(r[0])
-            for r in conn.execute("select sealed_key_version(params_sealed) from outbox_emails")
+            for r in conn.execute(
+                "select sealed_key_version(params_sealed) from outbox_emails"
+                " where kind = 'gift_receipt'"
+            )
         )
     assert versions == [new - 1, new]
     assert resealer.skipped == {church.tenant_id: {first[0]}}

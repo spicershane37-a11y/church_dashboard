@@ -461,6 +461,71 @@ ALERT_WORDS: Final[Mapping[AlertCode, tuple[str, str]]] = {
         " gift, so the giver is not charged twice. A steward must look at it, and refund the"
         " giver in the processor's site if they paid twice.",
     ),
+    # Added in hardening fix A: each goes to every officer and the church's contact address.
+    AlertCode.ACCOUNT_CONNECTED: (
+        "A payment account was connected",
+        "An officer connected the payment account that receives your church's gifts. It is"
+        " in use now. If you did not expect this, call the other officers at once.",
+    ),
+    AlertCode.ACCOUNT_KEY_REPLACED: (
+        "The payment account's key was replaced",
+        "An officer gave a new key for the same payment account. Your church's gifts still go"
+        " to the same account. Check that you expected it.",
+    ),
+    AlertCode.ACCOUNT_CHANGE_PROPOSED: (
+        "The account that receives your church's gifts is about to change",
+        "An officer asked to send your church's gifts to a different payment account. Until"
+        " the change takes effect, gifts still go to the account you have now. Another"
+        " officer must approve it, and then it waits 72 hours; if the church has no other"
+        " officer who can approve, it waits 7 days. Any officer can cancel it on the"
+        " settings page before then. If you did not expect this, act now.",
+    ),
+    AlertCode.ACCOUNT_CHANGE_APPROVED: (
+        "The account that receives your church's gifts will change in 72 hours",
+        "A second officer approved sending your church's gifts to a different payment"
+        " account. It takes effect in 72 hours. Until then gifts still go to the account you"
+        " have now, and any officer can cancel it on the settings page.",
+    ),
+    AlertCode.ACCOUNT_CHANGED: (
+        "The account that receives your church's gifts has changed",
+        "Your church's gifts now go to a different payment account. Repeating gifts saved"
+        " with the old account are paused, and their givers were asked to set them up again."
+        " If you did not expect this, call the other officers and the processor at once.",
+    ),
+    AlertCode.CHANGE_CANCELLED: (
+        "A change was cancelled",
+        "A change to where your church's gifts go, or to its contact address, was cancelled."
+        " Nothing was changed.",
+    ),
+    AlertCode.OFFICER_GRANTED: (
+        "Someone is being made an officer",
+        "An officer made someone an officer of your church. It takes effect in 24 hours. Any"
+        " officer can cancel it on the people page before then. If you did not expect this,"
+        " act now.",
+    ),
+    AlertCode.OFFICER_ADDED_BY_OPERATOR: (
+        "The service operator is adding an officer",
+        "Your church has no active officer, so the person who runs the giving service is"
+        " adding one at someone's request. It takes effect in 72 hours.",
+    ),
+    AlertCode.CONTACT_CHANGE_PROPOSED: (
+        "Your church's contact address may change",
+        "An officer asked to change the church's contact address, where notices like this one"
+        " go. Another officer must approve it; if the church has no other officer who can"
+        " approve, it waits 7 days. Any officer can cancel it on the settings page. If you"
+        " did not expect this, act now.",
+    ),
+    AlertCode.CONTACT_CHANGED: (
+        "Your church's contact address changed",
+        "The church's contact address was changed. Notices like this one now go to the new"
+        " address.",
+    ),
+    AlertCode.POLICY_WAITING: (
+        "A privacy change will take effect in 7 days",
+        "An officer proposed a change to who may see what. The church has no other officer"
+        " who can approve it, so it takes effect in 7 days unless an officer withdraws it on"
+        " the settings page. If you did not expect it, act now.",
+    ),
 }
 """What each officer alert says (a test checks that none is missing)."""
 
@@ -648,6 +713,30 @@ def schedule_confirmation(
     )
 
 
+def schedule_paused(profile: ChurchProfile, schedule: ScheduleView, manage_url: str) -> Rendered:
+    """Hardening fix A item 1: the church changed the processor account that receives its
+    gifts. A saved card or bank account belongs to the old account, so it cannot be charged
+    on the new one without the giver's new permission: the repeating gift is paused."""
+    require_complete(profile)
+    return _email(
+        "Your repeating gift is paused",
+        [
+            f"Your repeating gift of {format_cents(schedule.amount_cents)} to"
+            f" {clean(schedule.fund_name)} is paused. No more gifts will be taken from the"
+            " card or bank account you saved.",
+            "The church changed the payment account that receives its gifts. Your saved card"
+            " or bank account was saved with the old account, so we will not charge it on the"
+            " new one.",
+            "If you want to keep giving, please set up your repeating gift again on the"
+            " church's giving page. Gifts already made are not changed.",
+            "If you did not expect this, please call the church.",
+            "",
+            f"Manage My Giving: {manage_url}",
+            contact_footer(profile),
+        ],
+    )
+
+
 def schedule_cancelled(profile: ChurchProfile, schedule: ScheduleView, manage_url: str) -> Rendered:
     require_complete(profile)
     return _email(
@@ -736,13 +825,21 @@ def officer_alert(
     day: date,
     church_url: str,
     head: ChainHead,
+    *,
+    cancel_url: str | None = None,
 ) -> Rendered:
     title, sentence = ALERT_WORDS[alert]
+    cancel = (
+        []
+        if cancel_url is None
+        else ["", "If you did not ask for this, cancel it here before then:", cancel_url]
+    )
     return _email(
         f"Giving alert: {title}",
         [
             sentence,
             f"About: {clean(subject_id)}. Day: {format_date(day)}.",
+            *cancel,
             "",
             f"Sign in to see more: {church_url}",
             f"This alert is for {church_name(profile)}.",

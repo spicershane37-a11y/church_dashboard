@@ -211,13 +211,13 @@ def test_the_service_is_never_built_without_the_key_vault(kit: Kit) -> None:
 def test_an_officer_role_not_yet_in_effect_does_not_count(kit: Kit) -> None:
     """Decision 16: a role counts from its ``effective_at``."""
     church = kit.church()
-    kit.signed_in_user(church)
+    first = kit.signed_in_user(church)
     target = kit.signed_in_user(church, roles=("bookkeeper",))
     later = kit.signed_in_user(church, roles=("bookkeeper",))
     with tenant_tx(kit.pool, church.tenant_id) as conn:
-        conn.execute(
-            "select role_grant(%s, 'officer', null, 'system', 'tests', %s, %s)",
-            (later.user_id, kit.now() + timedelta(hours=1), kit.now()),
+        conn.execute(  # granted by the first officer, a day's wait (fix A)
+            "select role_grant(%s, 'officer', %s, 'system', 'tests', %s, %s)",
+            (later.user_id, first.user_id, kit.now() + timedelta(days=1), kit.now()),
         )
     with pytest.raises(PermissionDenied):
         _reset(kit, church, target.user_id, _officer(church, later))

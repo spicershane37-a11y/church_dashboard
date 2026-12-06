@@ -10,9 +10,10 @@ from datetime import timedelta
 
 import pytest
 
+from giving.contracts.auth import SIGN_IN_CODE_STEP_UP
 from giving.contracts.authz import Role
 from giving.web import wording
-from tests.fixtures.factories import giver_email, giver_name
+from tests.fixtures.factories import agreed_policy, giver_email, giver_name
 from tests.web.support import Site
 
 pytestmark = pytest.mark.db
@@ -72,7 +73,10 @@ def test_an_invitation_that_is_not_right_is_refused(officer: Site) -> None:
 
 
 def test_a_steward_starts_a_day_later_and_can_be_cancelled_before(officer: Site) -> None:
-    user_id = invite(officer, 803, "leader")
+    # Someone this officer did not bring in (hardening fix A: an officer does not make a
+    # steward of a person they invited or gave a role within 30 days; see the next test).
+    user_id = str(officer.person(803, Role.LEADER).user_id)
+    officer.step_up()
     granted = officer.post(f"{officer.base}/church/people/{user_id}/grant", {"role": "steward"})
     assert granted.status_code == 303
     page = officer.client.get(f"{officer.base}/church/people")
@@ -85,6 +89,14 @@ def test_a_steward_starts_a_day_later_and_can_be_cancelled_before(officer: Site)
     )
     # the first officer's, the new person's leader role, the steward, its cancel
     assert actions == [("role.granted",)] * 3 + [("role.grant_cancelled",)]
+
+
+def test_an_officer_does_not_make_a_steward_of_someone_they_just_invited(officer: Site) -> None:
+    user_id = invite(officer, 804, "leader")
+    page = officer.post(f"{officer.base}/church/people/{user_id}/grant", {"role": "steward"})
+    assert page.status_code == 400
+    assert wording.REFUSED_CHANGE in page.text
+    assert officer.rows("select count(*) from user_roles where role = 'steward'") == [(0,)]
 
 
 def test_nobody_makes_themselves_steward_and_the_last_officer_stays(officer: Site) -> None:
@@ -136,6 +148,7 @@ def test_the_steward_opens_one_givers_record_and_the_look_is_written_first(site:
     site.paid_gift(1)
     ((giver_id,),) = site.rows("select id::text from givers")
     steward = site.person(810, Role.STEWARD)
+    steward.later(SIGN_IN_CODE_STEP_UP)  # past the minute the sign-in code counts (fix A)
     assert "Giver number" in steward.client.get(f"{site.base}/church/look-up").text
     form = {"giver": giver_id, "reason": "giver_asked", "note": ""}
     asked = steward.post(f"{site.base}/church/look-up", form)
@@ -183,9 +196,8 @@ def test_the_records_download_needs_the_right_and_a_reason(site: Site) -> None:
         from dataclasses import replace
 
         policy = site.stack.tenancy.get_policy(conn)
-        site.stack.tenancy.update_settings(
-            conn, at=site.now(), policy=replace(policy, reviewer_enabled=True)
-        )
+    # Turning the reviewer on shows more, so two officers agree it (hardening fix A).
+    agreed_policy(site.church.tenant_id, replace(policy, reviewer_enabled=True))
     site.sign_in_officer()
     site.step_up()
     refused = site.post(f"{site.base}/church/audit/export", {"reason": "board_review"})

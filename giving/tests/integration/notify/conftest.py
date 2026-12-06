@@ -133,7 +133,10 @@ class Env:
         assert row is not None
         user_id = UserId(row[0])
         if officer:
+            waits = conn.execute("select church_had_officer()").fetchone() == (True,)
             f.grant_role_row(conn, user_id, "officer", self.clock)
+            if waits:  # migration 0009: a second officer takes effect a day later
+                self.clock.advance(timedelta(days=1, minutes=1))
         return user_id
 
     def login_token(

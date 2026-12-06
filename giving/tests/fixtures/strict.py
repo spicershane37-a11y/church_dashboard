@@ -128,7 +128,10 @@ class StrictOutbox:
     ) -> OutboxEmailId | None:
         check_params(kind, params)
         key = dedupe_key_for(kind, params)
-        if kind is TemplateKind.OFFICER_ALERT and recipient.kind is not RecipientKind.OFFICERS:
+        if kind is TemplateKind.OFFICER_ALERT and recipient.kind not in {
+            RecipientKind.OFFICERS,
+            RecipientKind.OFFICERS_AND_CONTACT,  # hardening fix A
+        }:
             raise InvalidInput("an officers' alert goes to the officers")
         if at.tzinfo is None or (send_after is not None and send_after.tzinfo is None):
             raise InvalidInput("times are aware")

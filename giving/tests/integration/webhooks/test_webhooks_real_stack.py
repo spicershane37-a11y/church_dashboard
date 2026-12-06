@@ -114,7 +114,9 @@ def test_a_one_time_card_gift_completes_in_any_order_through_the_real_packages(
     taken = fake.fetch_payment(payment_ref).succeeded_at
     assert taken is not None  # decision 1: the processor's own time
     assert _one(stack, church, "select succeeded_at from gifts where id = %s", gift_id) == taken
-    assert _all(stack, church, "select kind from outbox_emails") == ["gift_receipt"]
+    assert _all(stack, church, "select kind from outbox_emails where kind <> 'officer_alert'") == [
+        "gift_receipt"
+    ]
     assert "failed" not in _all(stack, church, "select outcome from provider_events")
 
 

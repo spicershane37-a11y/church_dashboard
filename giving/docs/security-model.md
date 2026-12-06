@@ -113,8 +113,38 @@ data; every emergency access recorded in the affected church's own log and the c
 Whoever controls what code runs could still read. A church that cannot accept that should
 run its own copy.
 
-What the operator could hand over if legally required will be listed here, exactly, before
-the shared service exists (ENGINEERING-STANDARDS S16). Not yet written.
+### What the operator of a shared service can do (DRAFT, hardening fix A)
+
+This list is meant to be honest, not reassuring. The operator is whoever runs the server, holds
+the master key and can log in to the database as its owner or superuser.
+
+* **Read everything.** With the master key and the database, the operator can open every
+  sealed name, address and note, and read every gift. Nothing in the program stops this; only
+  the operator's own conduct and the law do.
+* **Run the operator commands.** Each command that touches a church (`verify-audit`, `checks`,
+  key rotation, `reset-authenticator`, `invite-officer`, `unmatched` and the others) first
+  writes an `operator.access` entry to that church's own record, which its officers can read.
+  A person who changes the program, or works in the database directly, leaves no such entry.
+* **Add an officer only to a church that has none.** `invite-officer` is refused while the
+  church has an active officer. For a church with none (all officers gone), the new officer
+  starts after 72 hours, and the church's contact address is emailed at once with a link that
+  cancels it.
+* **Reset an officer's authenticator**, as the recovery procedure in the runbooks describes;
+  the church's contact address and officers are told.
+* **Read the mail file.** Until real email is sent, every email (sign-in links, receipts,
+  alerts) is written to a file on the server, so the operator can read sign-in links and use
+  them. A church that cannot accept that should run its own copy.
+* **Change the record of who did what, but not unseen.** The database owner could rebuild the
+  chain; each entry the program writes also carries a keyed MAC under a key only the key vault
+  opens, and the head of the chain is emailed to officers every week. Someone with both the
+  database and the master key could still rebuild it with good MACs; the emailed head is then
+  the only check, and only for entries older than that email.
+* **Not move a church's money.** The processor key cannot refund, pay out or transfer
+  (`threat-model.md` T1). Pointing a church at another processor account needs two officers
+  and a wait, or a wait of 7 days with every officer and the contact address told (T19).
+
+What the operator could hand over if legally required follows from the list above: everything
+the database and the master key hold.
 
 ## Reporting a problem
 

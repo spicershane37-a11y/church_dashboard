@@ -46,6 +46,7 @@ from giving.core.ids import ProviderAccountId, TenantId
 from giving.core.money import Cents, SignedCents
 
 if TYPE_CHECKING:
+    from giving.contracts.authz import Principal
     from giving.db.pool import Conn, Pool
 
 Currency = Literal["usd"]
@@ -1158,14 +1159,24 @@ class ProviderAccountsApi(Protocol):
         open**. Nothing about the account is stored; ``activate_probed`` does that."""
         ...
 
-    def activate_probed(self, conn: Conn, probed: ProbedAccount, *, at: datetime) -> Capabilities:
+    def activate_probed(
+        self,
+        conn: Conn,
+        probed: ProbedAccount,
+        *,
+        at: datetime,
+        by: Principal | None = None,
+    ) -> Capabilities:
         """Step two, in the caller's ``tenant_tx`` of the same church: lock the account, check
-        it is still ``pending``, store the probe's result (and the probed ``account_ref``), and
-        make the account ``active`` (disabling the previous active one in the same
-        transaction) only if ``Capabilities.is_usable`` and the mode matches; the database
-        checks the same. Refuses (``InvalidInput``) a ``ProbedAccount`` that ``probe`` did not
-        make, or one for another church. ``credential_version`` stays 1: one restricted key
-        per account (decision D36)."""
+        it is still ``pending``, store the probe's result (and the probed ``account_ref``).
+        If ``Capabilities.is_usable`` and the mode matches, make the account ``active``
+        (disabling the previous active one in the same transaction) **only** when that may
+        be done at once: the church's first account ever, or a new key for the processor
+        account it already uses (hardening fix A item 1; migration 0009 refuses anything
+        else). Otherwise the account stays ``pending`` for the change rules
+        (``tenancy.changes``). Refuses (``InvalidInput``) a ``ProbedAccount`` that ``probe``
+        did not make, or one for another church. ``credential_version`` stays 1: one
+        restricted key per account (decision D36). ``by``: the officer who asked."""
         ...
 
     def reprobe(

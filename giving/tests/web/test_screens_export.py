@@ -23,7 +23,7 @@ from giving.core.errors import PermissionDenied
 from giving.core.ids import GiftId, parse_id
 from giving.core.money import SignedCents
 from giving.web.routes.export import csv_text
-from tests.fixtures.factories import giver_email, giver_name
+from tests.fixtures.factories import agreed_policy, giver_email, giver_name
 from tests.web.support import Site
 
 pytestmark = pytest.mark.db
@@ -40,7 +40,7 @@ def _allow(site: Site, *roles: Role) -> None:
     with site.tx() as conn:
         policy = site.stack.tenancy.get_policy(conn)
         widen = {role: frozenset({Action.EXPORT_CHURCH_DATA}) for role in roles}
-        site.stack.tenancy.update_settings(conn, at=site.now(), policy=replace(policy, widen=widen))
+    agreed_policy(site.church.tenant_id, replace(policy, widen=widen))
 
 
 def _files(response: Any) -> dict[str, str]:

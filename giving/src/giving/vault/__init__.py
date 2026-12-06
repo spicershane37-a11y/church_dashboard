@@ -16,7 +16,13 @@ The only writer of ``tenant_keys``. Calls nothing outside ``contracts``, ``core`
 
 from giving.contracts.vault import Reindexer, Resealer
 from giving.vault.crypto import SealedValueDoesNotOpen
-from giving.vault.keys import NoDataKey, ensure_church_keys, first_church_keys, rewrap_church_keys
+from giving.vault.keys import (
+    NoDataKey,
+    audit_key,
+    ensure_church_keys,
+    first_church_keys,
+    rewrap_church_keys,
+)
 from giving.vault.local import LocalKeyVault, WrappedKeyDoesNotOpen
 from giving.vault.rotation import (
     reseal_all,
@@ -34,6 +40,7 @@ __all__ = [
     "Resealer",
     "SealedValueDoesNotOpen",
     "WrappedKeyDoesNotOpen",
+    "audit_key",
     "blind_index",
     "blind_index_versioned",
     "ensure_church_keys",

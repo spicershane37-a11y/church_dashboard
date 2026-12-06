@@ -20,7 +20,7 @@ from giving.db.pool import make_pool
 from giving.ops.compose import Services, build_services
 from giving.providers.factory import FakeProviderRegistry
 from giving.vault import LocalKeyVault
-from tests.conftest import EPOCH, TestDatabase
+from tests.conftest import EPOCH, TestDatabase, relax_audit_clock
 from tests.fixtures.real_stack import BASE_URL
 
 pytestmark = pytest.mark.db
@@ -64,6 +64,7 @@ def as_url(conninfo: str) -> str:
 @pytest.fixture
 def ops(empty_database: TestDatabase) -> Iterator[Ops]:
     migrate(empty_database.owner_url, FakeClock(EPOCH))
+    relax_audit_clock(empty_database.admin_url)
     clock = FakeClock(EPOCH)
     pool = make_pool(empty_database.app_url, min_size=1, max_size=8)
     spec = LocalKeyVault.generate_spec()

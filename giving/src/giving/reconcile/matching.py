@@ -68,6 +68,7 @@ from giving.contracts.provider import (
     PayoutLineCategory,
     PayoutStatus,
 )
+from giving.contracts.reasons import UnmatchedResolution
 from giving.contracts.settings import FeeRate
 from giving.contracts.states import ReconcileStatus, UnmatchedStatus
 from giving.core.ids import AdjustmentId, GiftId
@@ -132,10 +133,19 @@ class AdjustmentFacts:
 
 @dataclass(frozen=True, slots=True)
 class UnmatchedFacts:
-    """A payment the ledger recorded as no gift's (``unmatched_payments``)."""
+    """A payment the ledger recorded as no gift's (``unmatched_payments``), and how it was
+    resolved (``None`` while open)."""
 
     status: UnmatchedStatus
     amount_cents: Cents
+    resolution: UnmatchedResolution | None = None
+
+
+REFUNDED: Final = frozenset(
+    {UnmatchedResolution.REFUNDED_BY_CHURCH, UnmatchedResolution.REFUND_SEEN}
+)
+"""Resolutions under which the payment's refund line is explained by the payment itself
+(hardening fix A item 4): the refund of a payment that was no gift has no adjustment."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -166,6 +176,10 @@ class LedgerView(Protocol):
     def unmatched_charge_before(self, payment_ref: str, line_ref: str) -> bool:
         """Another charge line of this unmatched payment was recorded before ``line_ref``
         (by when it was recorded, then by its reference): that one is the line it explains."""
+        ...
+
+    def unmatched_refund_before(self, payment_ref: str, line_ref: str) -> bool:
+        """The same, for a refund line of this unmatched payment (fix A item 4)."""
         ...
 
     def payout(self, payout_ref: str) -> FailedPayoutFacts | None:
@@ -243,6 +257,7 @@ class _Matcher:
         self.gifts: set[GiftId] = set()
         self.adjustments: set[AdjustmentId] = set()
         self.unmatched: set[str] = set()
+        self.unmatched_refunds: set[str] = set()
         self.reversals: set[str] = set()
 
     def _unmatched_charge(self, line: PayoutLine) -> LineMatch:
@@ -258,6 +273,24 @@ class _Matcher:
         if payment in self.unmatched or self.view.unmatched_charge_before(payment, ref):
             return LineMatch(ref, problem=LineProblem.COUNTED_TWICE)
         self.unmatched.add(payment)
+        return LineMatch(ref)
+
+    def _unmatched_refund(self, line: PayoutLine, kind: AdjustmentKind | None) -> LineMatch | None:
+        """A refund line of a payment that was no gift's, resolved as refunded (by the
+        steward, or by the program on seeing this very line: fix A item 4): explained by the
+        payment itself when it refunds the whole amount, once. ``None``: not that case."""
+        payment = line.payment_ref
+        if kind is not AdjustmentKind.REFUND or payment is None:
+            return None
+        facts = self.view.unmatched_payment(payment)
+        if facts is None or facts.resolution not in REFUNDED:
+            return None
+        ref = line.line_ref
+        if int(facts.amount_cents) != -int(line.gross_cents):
+            return LineMatch(ref, problem=LineProblem.AMOUNT_DIFFERS)
+        if payment in self.unmatched_refunds or self.view.unmatched_refund_before(payment, ref):
+            return LineMatch(ref, problem=LineProblem.COUNTED_TWICE)
+        self.unmatched_refunds.add(payment)
         return LineMatch(ref)
 
     def _fee_differs(self, line: PayoutLine, gift: GiftFacts) -> bool:
@@ -293,7 +326,9 @@ class _Matcher:
         if kind is not None and processor_ref is not None:
             found = self.view.adjustment(kind, processor_ref)
         if found is None:
-            return LineMatch(ref, problem=LineProblem.NO_ADJUSTMENT)
+            return self._unmatched_refund(line, kind) or LineMatch(
+                ref, problem=LineProblem.NO_ADJUSTMENT
+            )
         if found.amount_cents != line.gross_cents:
             return LineMatch(ref, problem=LineProblem.AMOUNT_DIFFERS)
         if line.payment_ref != found.gift_payment_ref:

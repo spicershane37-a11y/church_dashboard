@@ -11,7 +11,7 @@ real rows, so the database's own checks apply; the real P04 is used in the real-
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from typing import cast
 
@@ -42,6 +42,7 @@ from giving.db.pool import Conn, Pool
 from giving.tenancy import SWITCH_OFF_WORDING, ChurchAdmin, ProcessorAdded, Tenancy
 from tests.fixtures.factories import (
     SAFE_CAPABILITIES,
+    activate_first_account,
     church_profile,
     fake_sealed,
     make_church,
@@ -149,7 +150,17 @@ class StrictAccounts:
             raise Conflict("only a pending account with its webhook signing secret is probed")
         return ProbedAccount(tenant_id, account_id, self.probe_result, None, self.proof)
 
-    def activate_probed(self, conn: Conn, probed: ProbedAccount, *, at: datetime) -> Capabilities:
+    def activate_probed(
+        self,
+        conn: Conn,
+        probed: ProbedAccount,
+        *,
+        at: datetime,
+        by: Principal | None = None,
+    ) -> Capabilities:
+        """Active at once only for the church's first account (migration 0009: the only
+        immediate way here, the stand-in's probe names no processor account)."""
+        del by
         if probed.proof is not self.proof:
             raise InvalidInput("not a probe of this package")
         caps, account_id = probed.capabilities, probed.account_id
@@ -160,15 +171,14 @@ class StrictAccounts:
             raise Conflict("only a pending account is activated")
         conn.execute(
             "update provider_accounts set capabilities = %s, capabilities_probed_at = %s,"
-            " status = %s, updated_at = %s where id = %s",
-            (
-                json.dumps(caps.to_json()),
-                at,
-                "active" if caps.is_usable() else "pending",
-                at,
-                account_id,
-            ),
+            " updated_at = %s where id = %s",
+            (json.dumps(caps.to_json()), at, at, account_id),
         )
+        first = conn.execute(
+            "select not exists (select 1 from provider_accounts where activated_at is not null)"
+        ).fetchone()
+        if caps.is_usable() and first == (True,):
+            activate_first_account(conn, account_id, at)
         return caps
 
     def disable_account(self, conn: Conn, account_id: ProviderAccountId, *, at: datetime) -> None:
@@ -262,6 +272,11 @@ def test_an_officer_changes_settings_and_it_is_recorded(
     app_pool: Pool, clock: FakeClock, admin: ChurchAdmin, audit: StrictAudit
 ) -> None:
     church = make_church(app_pool, clock)
+    # The contact address stays: once set it changes only by the change rules (fix A).
+    new_profile = replace(
+        church_profile(church.number + 1),
+        contact_email=church_profile(church.number).contact_email,
+    )
     with tenant_tx(app_pool, church.tenant_id) as conn:
         settings = admin.change_settings(
             conn,
@@ -269,15 +284,12 @@ def test_an_officer_changes_settings_and_it_is_recorded(
             at=clock.now(),
             limits=NEW_LIMITS,
             time_zone="America/Denver",
-            profile=church_profile(church.number + 1),
+            profile=new_profile,
             features=Features(bank=False),
         )
     assert settings.limits == NEW_LIMITS
     assert settings.time_zone == "America/Denver"
-    assert (settings.profile, settings.features) == (
-        church_profile(church.number + 1),
-        Features(bank=False),
-    )
+    assert (settings.profile, settings.features) == (new_profile, Features(bank=False))
     assert entries(audit) == [
         (
             "settings.update",
@@ -291,20 +303,27 @@ def test_an_officer_changes_settings_and_it_is_recorded(
 def test_a_policy_and_fee_rate_change_records_what_changed(
     app_pool: Pool, clock: FakeClock, admin: ChurchAdmin, audit: StrictAudit, outbox: StrictOutbox
 ) -> None:
-    """Review T8: a widening, or a new fee rate, is visible in the log as codes. Widening who
-    may open names takes a second officer (review authz F11) and alerts the officers."""
+    """Review T8: a widening, or a new fee rate, is visible in the log as codes, and a policy
+    change alerts the officers. Widening who may open names goes only through a proposal
+    and a second officer's approval since migration 0009 (hardening fix A, R2 F2): even with
+    a ``second`` principal, ``change_settings`` cannot make it (the database refuses)."""
     church = make_church(app_pool, clock)
-    widened = ChurchPolicy(widen={Role.LEADER: frozenset({Action.LOOK_UP_GIVER})})
+    widened = ChurchPolicy(widen={Role.LEADER: frozenset({Action.VIEW_DEPOSITS})})
     rates = FeeRates(card=FeeRate(BasisPoints(220), Cents(30)))
     with tenant_tx(app_pool, church.tenant_id) as conn:
         admin.change_settings(
             conn, officer(church.tenant_id), at=clock.now(), policy=widened, fee_rates=rates,
-            second=officer(church.tenant_id),
         )  # fmt: skip
     assert [data for _, _, data in entries(audit)] == [
-        '{"changed":["policy.widen.leader+look_up_giver","fee_rates.card.pct_bp:290>220"]}'
+        '{"changed":["policy.widen.leader+view_deposits","fee_rates.card.pct_bp:290>220"]}'
     ]
     assert outbox.alerts() == [("policy_changed", str(church.tenant_id))]
+    names = ChurchPolicy(widen={Role.LEADER: frozenset({Action.LOOK_UP_GIVER})})
+    with pytest.raises(PermissionDenied), tenant_tx(app_pool, church.tenant_id) as conn:
+        admin.change_settings(
+            conn, officer(church.tenant_id), at=clock.now(), policy=names,
+            second=officer(church.tenant_id),
+        )  # fmt: skip
 
 
 def test_widening_who_sees_names_alone_is_refused_and_changes_nothing(

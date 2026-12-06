@@ -350,19 +350,47 @@ def test_one_bad_schedule_does_not_stop_the_others(world: World) -> None:
     assert all(world.gifts(s) == [(D, "succeeded")] for s in sids)
 
 
-def test_an_unexpected_error_marks_the_run_failed_and_is_raised(world: World) -> None:
+def test_an_unexpected_error_outside_any_item_marks_the_run_failed_and_is_raised(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import giving.scheduler.runner as runner
+
+    world.schedule(start=D)
+
+    def broken(conn: object) -> list[object]:
+        raise RuntimeError("bug")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(runner.repo, "waiting_gifts", broken)
+        with pytest.raises(RuntimeError):
+            world.run()
+    assert world.one("select outcome, error_code from scheduler_runs") == (
+        "failed",
+        "error.runtimeerror",
+    )
+    # The lock and the run row were let go: the next run works.
+    world.clock.advance(timedelta(minutes=5))
+    assert world.run().outcome is Outcome.COMPLETED
+
+
+def test_an_unexpected_error_in_one_item_marks_the_run_failed_and_sets_it_down(
+    world: World,
+) -> None:
+    """Hardening fix A item 8 (R2 F5): any error of one item, a bug included, is that item's
+    alone: it is recorded in ``stuck_items``, the run goes on and reports itself failed."""
     world.schedule(start=D)
 
     def broken() -> None:
         raise RuntimeError("bug")
 
     world.provider.before_call = broken
-    with pytest.raises(RuntimeError):
-        world.run()
+    report = world.run()
+    assert (report.outcome, report.error_code) == (Outcome.FAILED, "item_failed")
     assert world.one("select outcome, error_code from scheduler_runs") == (
         "failed",
-        "error.runtimeerror",
+        "item_failed",
     )
+    assert world.one("select last_error_code from stuck_items") == "error.runtimeerror"
     # The lock and the run row were let go: the next run works and finds the attempt.
     world.provider.before_call = None
     world.clock.advance(timedelta(minutes=5))

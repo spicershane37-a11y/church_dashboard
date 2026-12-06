@@ -44,11 +44,13 @@ from enum import StrEnum
 from typing import TYPE_CHECKING, Final
 
 from giving.audit.log import AuditRow, iter_rows
+from giving.audit.macs import MacChecker
 from giving.contracts.audit import ZERO_HASH, audit_hash
 from giving.core.errors import InvalidInput
 from giving.core.ids import TenantId
 
 if TYPE_CHECKING:
+    from giving.contracts.vault import KeyVault
     from giving.db.pool import Conn
 
 
@@ -64,6 +66,8 @@ class Problem(StrEnum):
     HASH = "hash"
     ANCHOR_MISSING = "anchor_missing"
     ANCHOR_DIFFERS = "anchor_differs"
+    MAC = "mac"  # an entry's keyed MAC does not check (fix A item 7)
+    MAC_BEYOND_END = "mac_beyond_end"  # a MAC names an entry the chain no longer has
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,13 +95,16 @@ class Verification:
     """The verifier's answer. ``checked``: entries whose hash was recomputed and found
     right. ``head``: the last good entry (``None`` for an empty chain). ``problem`` and
     ``bad_seq``: the first fault, if any. ``time_skewed``: the checked entries dated more
-    than ``TIME_ALLOWANCE`` away from when the database recorded them (module notes)."""
+    than ``TIME_ALLOWANCE`` away from when the database recorded them (module notes).
+    ``sealed_through``: the highest checked entry whose keyed MAC was checked and right, so
+    entries 1 to it are vouched for by the key vault (``None``: MACs not checked, or none)."""
 
     checked: int
     head: ChainHead | None
     problem: Problem | None = None
     bad_seq: int | None = None
     time_skewed: tuple[int, ...] = ()
+    sealed_through: int | None = None
 
     @property
     def ok(self) -> bool:
@@ -105,13 +112,19 @@ class Verification:
 
 
 def verify_rows(
-    rows: Iterable[AuditRow], *, tenant_id: TenantId, anchor: ChainHead | None = None
+    rows: Iterable[AuditRow],
+    *,
+    tenant_id: TenantId,
+    anchor: ChainHead | None = None,
+    macs: MacChecker | None = None,
 ) -> Verification:
-    """Verify a whole chain from ``seq`` 1, given its rows in ``seq`` order."""
+    """Verify a whole chain from ``seq`` 1, given its rows in ``seq`` order; with ``macs``,
+    every stored keyed MAC too (``audit.macs``)."""
     expected_seq, prev = 1, ZERO_HASH
     head: ChainHead | None = None
     anchor_seen = False
     skewed: list[int] = []
+    sealed: int | None = None
 
     def fail(problem: Problem, seq: int) -> Verification:
         return Verification(
@@ -120,6 +133,7 @@ def verify_rows(
             problem=problem,
             bad_seq=seq,
             time_skewed=tuple(skewed),
+            sealed_through=sealed,
         )
 
     for row in rows:
@@ -135,6 +149,12 @@ def verify_rows(
             if row.hash != anchor.hash:
                 return fail(Problem.ANCHOR_DIFFERS, row.seq)
             anchor_seen = True
+        if macs is not None:
+            right = macs.check(row.seq, row.hash)
+            if right is False:
+                return fail(Problem.MAC, row.seq)
+            if right:
+                sealed = row.seq
         if row.recorded_at is not None and abs(row.recorded_at - row.occurred_at) > (
             TIME_ALLOWANCE
         ):
@@ -143,14 +163,40 @@ def verify_rows(
         expected_seq += 1
     if anchor is not None and not anchor_seen:
         return fail(Problem.ANCHOR_MISSING, anchor.seq)
-    return Verification(checked=expected_seq - 1, head=head, time_skewed=tuple(skewed))
+    beyond = None if macs is None else macs.highest()
+    if beyond is not None and beyond >= expected_seq:
+        return fail(Problem.MAC_BEYOND_END, beyond)
+    return Verification(
+        checked=expected_seq - 1, head=head, time_skewed=tuple(skewed), sealed_through=sealed
+    )
 
 
 def verify_chain(
-    conn: Conn, *, tenant_id: TenantId, anchor: ChainHead | None = None
+    conn: Conn,
+    *,
+    tenant_id: TenantId,
+    anchor: ChainHead | None = None,
+    vault: KeyVault | None = None,
 ) -> Verification:
-    """Verify the church's whole chain in the database (``conn`` is its ``tenant_tx``)."""
-    return verify_rows(iter_rows(conn), tenant_id=tenant_id, anchor=anchor)
+    """Verify the church's whole chain in the database (``conn`` is its ``tenant_tx``); with
+    ``vault``, every keyed MAC as well (hardening fix A item 7: ``verify-audit``, the daily
+    self-check)."""
+    macs = None if vault is None else MacChecker(conn, tenant_id, vault=vault)
+    return verify_rows(iter_rows(conn), tenant_id=tenant_id, anchor=anchor, macs=macs)
+
+
+def last_digest_head(conn: Conn) -> ChainHead | None:
+    """The chain head as the latest weekly digest sent it (``audit.head_sent``), read back
+    from the chain itself (``None``: no digest yet, or it named no entry). Shown on the
+    record's page beside the current head, so an officer can compare it with the email."""
+    row = conn.execute(
+        "select a.seq, a.hash from audit_log a where a.seq = ("
+        " select (d.data::jsonb ->> 'head_seq')::bigint from audit_log d"
+        " where d.action = 'audit.head_sent' order by d.seq desc limit 1)"
+    ).fetchone()
+    if row is None:
+        return None
+    return ChainHead(seq=int(row[0]), hash=bytes(row[1]))
 
 
 def chain_head(conn: Conn) -> ChainHead | None:

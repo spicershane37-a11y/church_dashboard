@@ -42,6 +42,7 @@ and ``audit_hash`` agree. The verifier walks a church's rows in ``seq`` order an
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import re
 from collections.abc import Mapping
@@ -169,6 +170,20 @@ def audit_hash(prev_hash: bytes, payload: bytes) -> bytes:
     return hashlib.sha256(HASH_DOMAIN + prev_hash + payload).digest()
 
 
+MAC_DOMAIN: Final = b"giving-audit-mac-v1"
+
+
+def audit_mac(key: bytes, *, tenant_id: TenantId, seq: int, entry_hash: bytes) -> bytes:
+    """HMAC-SHA256, under the church's ``audit`` data key, of one entry's place and hash
+    (hardening fix A item 7). The hash chains back to the first entry, so a right MAC on an
+    entry vouches for every entry up to it; someone with the database but not the key vault
+    cannot rebuild the chain with MACs that check."""
+    if len(entry_hash) != 32:
+        raise InvalidInput("an entry hash is 32 bytes")
+    message = b"|".join((MAC_DOMAIN, str(tenant_id).encode(), str(seq).encode(), entry_hash))
+    return hmac.new(key, message, hashlib.sha256).digest()
+
+
 class AuditFunction(Protocol):
     """The signature of ``audit.audit`` (BUILD.md 4.5). Built by P10; every package calls it.
 
@@ -249,6 +264,15 @@ AUDIT_ACTIONS: Final[Mapping[str, AuditActionSpec]] = {
     "policy.proposed": _spec("tenancy", "policy", "base_hash", "expires_at", "changed"),
     "policy.approved": _spec("tenancy", "proposal_seq"),
     "policy.withdrawn": _spec("tenancy", "proposal_seq"),
+    # Hardening fix A (migration 0009), written by the database functions themselves: a
+    # privacy change left to wait taking effect; a change to where the money goes or to the
+    # contact address, proposed, approved, cancelled (``reason`` when the program dropped
+    # it) and taking effect.
+    "policy.applied": _spec("db", "proposal_seq"),
+    "change.proposed": _spec("db", "change_id", "kind", "mode"),
+    "change.approved": _spec("db", "change_id", "kind"),
+    "change.cancelled": _spec("db", "change_id", "kind", "reason"),
+    "change.applied": _spec("db", "change_id", "kind", "mode"),
     # Written by ``tenancy`` for an officer, and by ``ops`` for the operator's command.
     "switch.church": _spec("tenancy", "giving_enabled", "recurring_paused", "mail_paused"),
     "church.status": _spec("tenancy", "from_status", "to_status"),
@@ -269,6 +293,9 @@ AUDIT_ACTIONS: Final[Mapping[str, AuditActionSpec]] = {
     "payout.reopened": _spec("reconcile", "payout_id", "month", "from_status", "to_status"),
     "payout.status_change_acknowledged": _spec("reconcile", "payout_id", "change_id", "ack_code"),
     "audit.head_sent": _spec("notify", "head_seq"),
+    # Hardening fix A item 4: an unmatched payment the processor's own refund line in a
+    # deposit shows refunded in full, resolved by the program (the subject is the payment).
+    "unmatched.refund_seen": _spec("reconcile", "payout_id"),
     # A refusal of an audited action (review F14; integration-seams 7, P10 shared problem 3):
     # the subject is the thing asked for, ``action`` the refused action's value and
     # ``deny_reason`` the ``DenyReason``. Before migration 0004 a refusal was written under

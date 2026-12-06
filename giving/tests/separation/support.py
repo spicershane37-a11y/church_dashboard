@@ -16,6 +16,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from giving.contracts.authz import Role
+from giving.contracts.email import invite_cancel_mac
 from giving.contracts.provider import MethodKind
 from giving.db import service_tx
 from giving.ops.jobs import JobRunner
@@ -116,6 +117,12 @@ def two_churches(stack: RealStack) -> tuple[ChurchA, ChurchB]:
             conn, a.church.officer_principal(), replace(policy, reviewer_enabled=True),
             at=a.now(),
         )  # fmt: skip
+        # Hardening fix A: a pending change of A's contact address, and the proof a link
+        # to cancel an officer the operator added would carry for A's officer.
+        change = stack.church_admin.propose_contact(
+            conn, a.church.officer_principal(), "office-moved@example.test", at=a.now()
+        )
+    proof = invite_cancel_mac(stack.vault, a.church.tenant_id, str(a.church.officer))
     ((attempt,),) = a.rows("select id::text from gift_attempts where gift_id = %s limit 1", gift_id)
     # A sign-in link of A's giver, not used.
     a.post(f"{a.base}/sign-in", {"email": "giver001@example.test"})
@@ -138,6 +145,8 @@ def two_churches(stack: RealStack) -> tuple[ChurchA, ChurchB]:
         "method": method,
         "seq": str(proposal.seq),
         "attempt": attempt,
+        "change": str(change.id),
+        "proof": proof,
     }
     # Church B: an officer (fresh code), a steward (fresh code) and a giver, all signed in.
     officer = other_site(a, ("198.51.100.61", 1))

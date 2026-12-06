@@ -154,6 +154,8 @@ class LockName(StrEnum):
     #                                 ``lock_text_for_ref`` with ``<giver id>:<year>``)
     TOTALS_SNAPSHOT = "giving.totals_snapshot"  # P10: one snapshot publisher (xact)
     SIGN_IN_QUEUE = "giving.sign_in_queue"  # P09: one sign-in queue worker (session)
+    TOTP_CHECK = "giving.totp_check"  # P09: one code check per user at a time (xact; key
+    #                                   ``lock_text_for_ref`` with the user id; fix A item 9)
     CUSTOMER = "giving.customer"  # P05: one processor customer per giver (xact; key
     #                               ``lock_text_for_ref`` with the giver id; decision 5)
     OPS_JOB = "giving.ops.job"  # I1: one runner of each operations job across all churches

@@ -34,13 +34,15 @@ from giving.core.errors import InvalidInput
 from giving.core.ids import TenantId
 from giving.db import tenant_tx
 from giving.db.pool import Conn, Pool
-from giving.vault import open_sealed
+from giving.vault import LocalKeyVault, open_sealed
 from tests.conftest import TestDatabase
 from tests.fixtures.factories import make_church
 from tests.fixtures.real_stack import RealStack, ready_church
-from tests.integration.audit.fakes import NOTE, FakeSeal, FakeVault, church_user, system
+from tests.integration.audit.fakes import NOTE, FakeSeal, church_user, system
 
-VAULT = FakeVault()
+# A real vault: ``giving.audit.audit`` makes the church's ``audit`` key and MACs each entry
+# (hardening fix A item 7), so it wraps and unwraps that one key.
+VAULT = LocalKeyVault.from_spec(LocalKeyVault.generate_spec())
 SUBJECT = SubjectRef(kind="settings", id="church")
 
 

@@ -57,6 +57,27 @@ def test_refused_and_unknown_posts_get_the_same_body(site: Site) -> None:
     assert site.rows("select count(*) from provider_events") == [(0,)]
 
 
+def test_a_signature_header_sent_twice_is_refused(site: Site) -> None:
+    """Review R2 F11 (hardening fix A item 9): two ``Stripe-Signature`` lines used to be merged
+    into one (the last winning) before the signature check looked for ambiguity. A good
+    signature beside a junk one is now refused as unsigned, and counted against the limits."""
+    answer = site.give()
+    ref = re.search(r"(cs_[A-Za-z0-9_]+)", answer.headers["location"])
+    assert ref is not None
+    site.fake().complete_checkout(ref.group(1), method_kind=MethodKind.CARD)
+    (event, *_) = site.fake().take_events()
+    good = next(v for k, v in event.headers.items() if k.lower() == "stripe-signature")
+    others = [(k, v) for k, v in event.headers.items() if k.lower() != "stripe-signature"]
+    for pair in (["t=1,v1=00", good], [good, "t=1,v1=00"], [good, good]):
+        lines = others + [("Stripe-Signature", value) for value in pair]
+        reply = site.client.post(hook(site), content=event.body, headers=lines)
+        assert reply.status_code == 400
+        assert reply.text == REFUSED
+    assert site.rows("select count(*) from provider_events") == [(0,)]
+    alone = site.client.post(hook(site), content=event.body, headers=event.headers)
+    assert alone.status_code == 200  # the same event, signed once, is applied
+
+
 def test_webhook_posts_are_limited_per_address(site: Site) -> None:
     limit = RATE_LIMITS[LimitPurpose.WEBHOOK_PER_ADDRESS].max_hits
     for _ in range(limit):

@@ -84,6 +84,7 @@ GIVER_KINDS: Final[frozenset[TemplateKind]] = frozenset(
         T.GIFT_NOT_CONFIRMED,
         T.GIFT_SKIPPED,
         T.STATEMENT_RESEND,
+        T.SCHEDULE_PAUSED,
     }
 )
 OFFICER_KINDS: Final[frozenset[TemplateKind]] = frozenset(
@@ -108,7 +109,13 @@ GIFT_KINDS: Final[frozenset[TemplateKind]] = frozenset(
     {T.GIFT_RECEIPT, T.GIFT_FAILED, T.GIFT_NOT_CONFIRMED}
 )
 SCHEDULE_KINDS: Final[frozenset[TemplateKind]] = frozenset(
-    {T.SCHEDULE_CONFIRMATION, T.SCHEDULE_CHANGED, T.SCHEDULE_CANCELLED, T.GIFT_SKIPPED}
+    {
+        T.SCHEDULE_CONFIRMATION,
+        T.SCHEDULE_CHANGED,
+        T.SCHEDULE_CANCELLED,
+        T.GIFT_SKIPPED,
+        T.SCHEDULE_PAUSED,
+    }
 )
 
 ID_PARAMS: Final = frozenset(
@@ -254,7 +261,9 @@ class Outbox:
         tag: str | None,
     ) -> OutboxEmailId | None:
         validate_params(kind, params)
-        if RECIPIENT_FOR[kind] is not recipient.kind:
+        if RECIPIENT_FOR[kind] is not recipient.kind and not (
+            kind in OFFICER_KINDS and recipient.kind is RecipientKind.OFFICERS_AND_CONTACT
+        ):
             raise InvalidInput(f"{kind.value} does not go to a {recipient.kind.value} recipient")
         canon = canonical_params(params)
         tenant_id = repo.current_church(conn)
@@ -344,6 +353,8 @@ class Outbox:
         queued. An erased giver, or a user who is not active or invited, gets nothing."""
         if recipient.kind is RecipientKind.OFFICERS:
             return self._officer_targets(conn, tenant_id, key, vault, at)
+        if recipient.kind is RecipientKind.OFFICERS_AND_CONTACT:
+            return self._officers_and_contact(conn, tenant_id, key, vault, at)
         if repo.outbox_key_exists(conn, key):
             return []
         if recipient.kind is RecipientKind.USER:
@@ -397,6 +408,28 @@ class Outbox:
             )
             return []
         return [(contact_key, contact)]
+
+    def _officers_and_contact(
+        self, conn: Conn, tenant_id: TenantId, key: str, vault: KeyVault, at: datetime
+    ) -> list[tuple[str, str]]:
+        """Every active officer as ``_officer_targets`` finds them, **and** the church's
+        contact address in a row of its own (``:contact``), so a change one person makes is
+        also seen by someone outside the officers (hardening fix A). With no officer, the
+        contact address is written once. With no contact address, the officers' rows stand
+        and the missing address is recorded (``no_contact``), never silent."""
+        targets = self._officer_targets(conn, tenant_id, key, vault, at)
+        contact_key = f"{key}:{CONTACT_SUFFIX}"
+        if any(row_key == contact_key for row_key, _ in targets):
+            return targets
+        if repo.outbox_key_exists(conn, contact_key):
+            return targets
+        contact = self._deps.tenancy.get_profile(conn).contact_email
+        if contact is None:
+            stuck_items.record_failure(
+                conn, kind=StuckKind.OUTBOX_EMAIL, subject_id=key, error_code="no_contact", at=at
+            )
+            return targets
+        return [*targets, (contact_key, contact)]
 
     def giver_address(
         self, conn: Conn, tenant_id: TenantId, giver_id: GiverId, vault: KeyVault

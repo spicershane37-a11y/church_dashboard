@@ -32,10 +32,14 @@ silently.
 from __future__ import annotations
 
 from datetime import datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
+
+from psycopg import errors as pg
 
 from giving.contracts.authz import (
     CHURCH_ROLES,
+    OFFICER_GRANT_DELAY,
+    OPERATOR_OFFICER_DELAY,
     STEWARD_GRANT_DELAY,
     ChurchUserRoles,
     PendingGrant,
@@ -68,6 +72,11 @@ _OTHER_ACTIVE_OFFICERS = (
     " where r.role = 'officer' and r.user_id <> %s and r.effective_at <= %s"
     " and u.status = 'active'"
 )
+_ACTIVE_OFFICERS = (
+    "select count(*) from user_roles r join users u"
+    " on u.tenant_id = r.tenant_id and u.id = r.user_id"
+    " where r.role = 'officer' and r.effective_at <= %s and u.status = 'active'"
+)
 _OFFICER_MADE_BY = "select granted_by from user_roles where user_id = %s and role = 'officer'"
 # Migration 0002 (decision 16): user_roles is written only by these database functions,
 # which write the role.granted / role.removed / role.grant_cancelled entry themselves.
@@ -80,6 +89,20 @@ _PENDING = (
     "select user_id, role, granted_by, granted_at, effective_at from user_roles"
     " where effective_at > %s order by effective_at, user_id, role"
 )
+
+
+CONTACT_LABEL = "contact"
+"""The label of the system principal that stands for the church's contact address when it
+cancels, from the link it was emailed, an officer the operator is adding (fix A item 3)."""
+_HAD_OFFICER = "select church_had_officer()"
+_GRANT_REFUSED = "the database's role rules refused this grant"
+
+
+def _had_officer(conn: Conn) -> bool:
+    """Whether the church's record holds any officer grant (its first officer is made at
+    once; every later one waits)."""
+    ((had,),) = conn.execute(_HAD_OFFICER).fetchall()
+    return bool(had)
 
 
 def _church_of(by: Principal) -> TenantId:
@@ -135,6 +158,11 @@ class Roles:
         rows = conn.execute(_ROLES_OF, (user_id, at)).fetchall()
         return frozenset(Role(r[0]) for r in rows)
 
+    def active_officer_count(self, conn: Conn, *, at: datetime) -> int:
+        """How many active users hold an officer role in effect at ``at``."""
+        [(count,)] = conn.execute(_ACTIVE_OFFICERS, (at,)).fetchall()
+        return int(count)
+
     def pending_grants(self, conn: Conn, *, at: datetime) -> list[PendingGrant]:
         """Grants made but not yet effective at ``at``, soonest first."""
         return [
@@ -172,13 +200,12 @@ class Roles:
     ) -> None:
         tenant_id = _church_of(by)
         _check_role(role)
-        steward = role is Role.STEWARD
+        steward, officer = role is Role.STEWARD, role is Role.OFFICER
         granter = by.user_id
-        if steward:
-            if granter is None or granter == user_id:
-                raise PermissionDenied("another officer must make someone a steward")
-            if self._enqueue is None:
-                raise ConfigError("a steward grant must alert every officer: no email outbox")
+        if steward and (granter is None or granter == user_id):
+            raise PermissionDenied("another officer must make someone a steward")
+        if steward and self._enqueue is None:
+            raise ConfigError("a steward grant must alert every officer: no email outbox")
         conn.execute(ADVISORY_XACT_LOCK, (lock_text(LockName.USER_ROLES, tenant_id),))
         _check_user(conn, user_id)
         if conn.execute(_HOLDS, (user_id, role.value)).fetchone() is not None:
@@ -188,18 +215,37 @@ class Roles:
                 raise PermissionDenied("only an active officer makes someone a steward")
             if _officer_chain_includes(conn, granter, user_id):
                 raise PermissionDenied("nobody who made you an officer can be made steward by you")
-        effective = at + STEWARD_GRANT_DELAY if steward else at
-        conn.execute(
-            _GRANT,
-            (user_id, role.value, granter, by.kind.value, by.actor_id, effective, at),
-        )
-        if steward and self._enqueue is not None:
-            self._enqueue(
+        alert = None
+        effective = at
+        if steward:
+            effective, alert = at + STEWARD_GRANT_DELAY, AlertCode.STEWARD_GRANTED
+        elif officer and _had_officer(conn):
+            if by.kind is PrincipalKind.OPERATOR:
+                effective, alert = at + OPERATOR_OFFICER_DELAY, AlertCode.OFFICER_ADDED_BY_OPERATOR
+            else:
+                effective, alert = at + OFFICER_GRANT_DELAY, AlertCode.OFFICER_GRANTED
+        if alert is not None and self._enqueue is None:
+            raise ConfigError("an officer grant must alert: no email outbox")
+        try:
+            with conn.transaction():
+                conn.execute(
+                    _GRANT,
+                    (user_id, role.value, granter, by.kind.value, by.actor_id, effective, at),
+                )
+        except pg.InsufficientPrivilege as exc:
+            # Migration 0009 (hardening fix A): the database's own rules for officer and
+            # steward grants (who may grant, the waits, the 7-day and 30-day rules).
+            raise PermissionDenied(_GRANT_REFUSED) from exc
+        if alert is not None:
+            # A steward grant tells every officer (decision 16); an officer grant also tells
+            # the church's contact address, outside the officers (fix A item 2).
+            to = RecipientKind.OFFICERS if steward else RecipientKind.OFFICERS_AND_CONTACT
+            cast("EnqueueEmail", self._enqueue)(  # refused above when it is None
                 conn,
                 kind=TemplateKind.OFFICER_ALERT,
-                recipient=Recipient(kind=RecipientKind.OFFICERS),
+                recipient=Recipient(kind=to),
                 params={
-                    "alert": AlertCode.STEWARD_GRANTED.value,
+                    "alert": alert.value,
                     "subject_id": str(user_id),
                     "day": at.date().isoformat(),
                 },
@@ -210,12 +256,17 @@ class Roles:
     def remove_role(
         self, conn: Conn, user_id: UserId, role: Role, *, by: Principal, at: datetime
     ) -> None:
-        tenant_id = _church_of(by)
+        contact = by.kind is PrincipalKind.SYSTEM and by.label == CONTACT_LABEL
+        tenant_id = by.tenant_id if contact and by.tenant_id is not None else _church_of(by)
         _check_role(role)
         conn.execute(ADVISORY_XACT_LOCK, (lock_text(LockName.USER_ROLES, tenant_id),))
         row = conn.execute(_EFFECTIVE_AT, (user_id, role.value)).fetchone()
         if row is None:
             raise NotFound("the user does not hold that role")
+        if contact and row[0] <= at:
+            # The church's contact address cancels only a grant not yet in effect (the
+            # operator's officer, from the link in its notice; fix A item 3).
+            raise PermissionDenied("the contact address cancels only a grant not yet in effect")
         if role is Role.OFFICER and row[0] <= at:
             [(others,)] = conn.execute(_OTHER_ACTIVE_OFFICERS, (user_id, at)).fetchall()
             if others == 0:

@@ -38,6 +38,8 @@ CHURCH_TABLES = {
     "deposit_splits",
     # migration 0007
     "totals_payouts", "policy_proposals",
+    # migration 0009 (hardening fix A)
+    "audit_macs", "church_changes",
 }  # fmt: skip
 
 

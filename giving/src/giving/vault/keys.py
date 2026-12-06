@@ -2,10 +2,12 @@
 """A church's data keys: the only code that reads or writes ``tenant_keys`` (P02).
 
 Each church has two key families (``DataKeyKind``): ``seal`` (AES-256-GCM) and ``index``
-(HMAC-SHA256). Each family is versioned. The **current** key of a family is its highest
-version that is not retired; it seals or indexes everything new. A retired key still opens
-what it sealed: append-only tables (authorizations, the audit log, statements) can never be
-re-sealed, so an old seal key is needed for as long as they are kept.
+(HMAC-SHA256), and from its first audit entry after migration 0009 a third, ``audit``
+(HMAC-SHA256 over audit entries, ``audit_key``; hardening fix A item 7).
+Each family is versioned. The **current** key of a family is its highest version that is
+not retired; it seals or indexes everything new. A retired key still opens what it sealed:
+append-only tables (authorizations, the audit log, statements) can never be re-sealed,
+so an old seal key is needed for as long as they are kept.
 
 Keys are stored only wrapped by the ``KeyVault``. Unwrapped keys live in local variables for
 the length of one call and are never returned to other packages or logged. Within one call
@@ -44,6 +46,9 @@ log = logging.getLogger(__name__)
 
 _LOCK = "select pg_advisory_xact_lock(hashtextextended(%s, 0))"
 _SHARE = "select pg_advisory_xact_lock_shared(hashtextextended(%s, 0))"
+_FIRST_FAMILIES = (DataKeyKind.SEAL, DataKeyKind.INDEX)
+"""The families every church has from the start. The ``audit`` family (hardening fix A) is
+made the first time an audit entry is sealed (``audit_key``)."""
 
 
 class NoDataKey(NotFound):
@@ -196,19 +201,35 @@ def ensure_church_keys(conn: Conn, tenant_id: TenantId, *, vault: KeyVault, at: 
     (``contracts.vault.EnsureChurchKeys``; new churches get their keys from
     ``create_church`` through ``first_church_keys``, decision 26.)"""
     row = conn.execute(
-        "select count(distinct kind) from tenant_keys where tenant_id = %s", (tenant_id,)
+        "select count(distinct kind) from tenant_keys where tenant_id = %s"
+        " and kind in ('seal', 'index')",
+        (tenant_id,),
     ).fetchone()
     (families,) = row or (0,)
-    if families == len(DataKeyKind):
+    if families == len(_FIRST_FAMILIES):
         return
     lock_church_keys(conn, tenant_id)
-    for kind in DataKeyKind:
+    for kind in _FIRST_FAMILIES:
         row = conn.execute(
             "select 1 from tenant_keys where tenant_id = %s and kind = %s limit 1",
             (tenant_id, kind.value),
         ).fetchone()
         if row is None:
             _insert_key(conn, tenant_id, kind, 1, vault=vault, at=at)
+
+
+def audit_key(
+    conn: Conn, tenant_id: TenantId, *, vault: KeyVault, at: datetime
+) -> tuple[int, bytes]:
+    """The church's current ``audit`` key and its version, made (version 1, under the
+    church's exclusive key lock) the first time it is needed (hardening fix A item 7)."""
+    try:
+        return current_key(conn, tenant_id, DataKeyKind.AUDIT, vault=vault)
+    except NoDataKey:
+        lock_church_keys(conn, tenant_id)
+        if current_version(conn, tenant_id, DataKeyKind.AUDIT) is None:
+            _insert_key(conn, tenant_id, DataKeyKind.AUDIT, 1, vault=vault, at=at)
+        return current_key(conn, tenant_id, DataKeyKind.AUDIT, vault=vault)
 
 
 def first_church_keys(vault: KeyVault) -> FirstChurchKeys:

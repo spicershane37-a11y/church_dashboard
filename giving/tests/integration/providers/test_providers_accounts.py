@@ -43,6 +43,7 @@ from giving.vault import ensure_church_keys, open_sealed, seal
 from giving.vault.rotation import reseal_all, rotate_seal_key
 from tests.fixtures.factories import (
     make_church,
+    owner_tx,
     prepare_for_activation,
     restricted_key,
     webhook_secret,
@@ -167,6 +168,20 @@ def key_openings(world: World, tenant_id: TenantId) -> list[dict[str, Any]]:
 def fake_of(world: World, tenant_id: TenantId, account_id: ProviderAccountId) -> FakeProvider:
     return world.stack.fakes.provider(
         tenant_id, account_id, webhook_secret=SECRET, account_ref=None
+    )
+
+
+def same_account(
+    world: World, tenant_id: TenantId, new: ProviderAccountId, old: ProviderAccountId
+) -> None:
+    """The fake processor answers ``new``'s key as the processor account ``old`` is (a new
+    key for the same account): only such a replacement is made at once since hardening fix
+    A; a different account waits for the change rules (``tests/web/test_account_change.py``)."""
+    world.stack.fakes.provider(
+        tenant_id,
+        new,
+        webhook_secret=SECRET,
+        account_ref=fake_of(world, tenant_id, old).account_ref,
     )
 
 
@@ -304,10 +319,9 @@ def test_the_database_refuses_an_active_account_without_a_secret(world: World) -
     """The protection behind the Conflict above (migration 0002)."""
     tenant_id = new_church(world)
     account_id = add(world, tenant_id, secret=None)
-    with (
-        pytest.raises(psycopg.errors.CheckViolation),
-        tenant_tx(world.pool, tenant_id) as conn,
-    ):
+    # Since migration 0009 only the owner may make an account active at all; the CHECK is
+    # proved as the owner.
+    with pytest.raises(psycopg.errors.CheckViolation), owner_tx(tenant_id) as conn:
         conn.execute(
             "update provider_accounts set status = 'active', capabilities = %s,"
             " capabilities_probed_at = now() where id = %s",
@@ -488,14 +502,28 @@ def test_an_account_that_cannot_take_gifts_or_is_of_the_wrong_mode_stays_pending
     assert row(world, tenant_id, account_id)["status"] == "pending"
 
 
-def test_activating_a_new_account_disables_the_old_one(world: World) -> None:
+def test_activating_a_new_key_for_the_same_account_disables_the_old_one(world: World) -> None:
     tenant_id = new_church(world)
     first = add(world, tenant_id)
     activate(world, tenant_id, first)
     second = add(world, tenant_id)
+    same_account(world, tenant_id, second, first)
     activate(world, tenant_id, second)
     assert row(world, tenant_id, first)["status"] == "disabled"
     assert row(world, tenant_id, second)["status"] == "active"
+
+
+def test_a_key_for_another_account_is_stored_but_not_made_active(world: World) -> None:
+    """Hardening fix A item 1: where the money goes changes only by the change rules."""
+    tenant_id = new_church(world)
+    first = add(world, tenant_id)
+    activate(world, tenant_id, first)
+    second = add(world, tenant_id)
+    caps = activate(world, tenant_id, second)
+    assert caps.is_usable()
+    assert row(world, tenant_id, first)["status"] == "active"
+    stored = row(world, tenant_id, second)
+    assert (stored["status"], stored["capabilities_probed_at"]) == ("pending", world.clock.now())
 
 
 def test_activating_leaves_another_churchs_active_account_alone(world: World) -> None:
@@ -579,6 +607,8 @@ def test_a_safe_stripe_key_is_activated_and_its_account_id_kept(world: World) ->
 def test_a_reprobe_of_a_still_safe_key_changes_nothing_but_the_record(world: World) -> None:
     church = ready_church(world.stack)
     world.clock.advance(timedelta(days=1))
+    with tenant_tx(world.pool, church.tenant_id) as conn:
+        before = conn.execute("select count(*) from outbox_emails").fetchone()
     caps = world.accounts.reprobe(
         world.pool, church.tenant_id, church.account_id, at=world.clock.now()
     )
@@ -587,7 +617,7 @@ def test_a_reprobe_of_a_still_safe_key_changes_nothing_but_the_record(world: Wor
     assert (stored["status"], stored["capabilities_probed_at"]) == ("active", world.clock.now())
     assert church_status(world, church.tenant_id) is TenantStatus.ACTIVE
     with tenant_tx(world.pool, church.tenant_id) as conn:
-        assert conn.execute("select count(*) from outbox_emails").fetchone() == (0,)
+        assert conn.execute("select count(*) from outbox_emails").fetchone() == before
 
 
 def test_a_reprobe_that_finds_a_key_grown_unsafe_stops_the_church_and_alerts(
@@ -607,6 +637,7 @@ def test_a_reprobe_that_finds_a_key_grown_unsafe_stops_the_church_and_alerts(
     with tenant_tx(world.pool, church.tenant_id) as conn:
         alerts = conn.execute(
             "select dedupe_key from outbox_emails where kind = 'officer_alert'"
+            " and dedupe_key not like 'officer_alert:account_connected:%%'"
         ).fetchall()
     assert alerts
     assert all(f"provider_key_unsafe:{church.account_id}" in a[0] for a in alerts)
@@ -665,8 +696,9 @@ def test_an_active_church_cannot_lose_its_only_active_account(world: World) -> N
     ):
         world.accounts.disable_account(conn, account_id, at=world.clock.now())
     assert row(world, tenant_id, account_id)["status"] == "active"
-    # Replacing it in one transaction is fine.
+    # Replacing it in one transaction is fine (a new key for the same account, fix A).
     replacement = add(world, tenant_id)
+    same_account(world, tenant_id, replacement, account_id)
     activate(world, tenant_id, replacement)
     assert row(world, tenant_id, account_id)["status"] == "disabled"
 
@@ -804,6 +836,7 @@ def test_every_account_but_a_pending_one_is_visited(world: World) -> None:
     activate(world, tenant_id, first)
     world.clock.advance(timedelta(seconds=1))
     second = add(world, tenant_id)
+    same_account(world, tenant_id, second, first)
     activate(world, tenant_id, second)  # first is now disabled
     world.clock.advance(timedelta(seconds=1))
     add(world, tenant_id)  # pending

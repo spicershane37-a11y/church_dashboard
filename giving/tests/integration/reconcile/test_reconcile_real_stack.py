@@ -204,6 +204,7 @@ def test_alerts_and_the_audit_entry_go_through_the_real_outbox_and_writer(
         )
         kinds = conn.execute(
             "select count(*) from outbox_emails where kind = 'officer_alert'"
+            " and dedupe_key not like 'officer_alert:account_connected:%%'"
         ).fetchone()
         audit = conn.execute(
             "select data::text from audit_log where action = 'payout.reopened'"
@@ -215,6 +216,7 @@ def test_alerts_and_the_audit_entry_go_through_the_real_outbox_and_writer(
     with tenant_tx(stack.pool, church.tenant_id) as conn:
         alerts = conn.execute(
             "select count(*) from outbox_emails where kind = 'officer_alert'"
+            " and dedupe_key not like 'officer_alert:account_connected:%%'"
         ).fetchone()
     assert alerts == (6,)  # and self_check_failed
 

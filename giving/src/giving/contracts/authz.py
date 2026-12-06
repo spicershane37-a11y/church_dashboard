@@ -199,6 +199,29 @@ STEWARD_GRANT_DELAY: Final = timedelta(hours=24)
 """How long after it is granted a steward role takes effect (decision 16). The database
 function ``role_grant`` refuses a steward row whose ``effective_at`` is earlier."""
 
+OFFICER_GRANT_DELAY: Final = timedelta(hours=24)
+"""How long after an officer makes someone an officer it takes effect (hardening fix A
+item 2), except for a church's first officer ever. Every officer and the church's contact
+address are told at once; any officer may cancel it before then. ``role_grant`` refuses an
+earlier ``effective_at`` (migration 0009)."""
+
+OPERATOR_OFFICER_DELAY: Final = timedelta(hours=72)
+"""How long after the operator adds an officer to a church that has had officers but has no
+active one (recovery) it takes effect (fix A item 3). The contact address is told, with a
+link that cancels it. The operator cannot add an officer to a church that has an active one."""
+
+ELIGIBLE_OFFICER_AGE: Final = timedelta(days=7)
+"""An officer may be the second person on another officer's change, or grant a steward, only
+once their officer role is this old (fix A item 2; ``officer_eligible``, migration 0009)."""
+
+NOT_BROUGHT_IN_WITHIN: Final = timedelta(days=30)
+"""... and only if the proposer (or the steward's grantee) did not invite them or give them
+a role within this time, nor the other way round for a steward grant."""
+
+NO_SECOND_OFFICER_WAIT: Final = timedelta(days=7)
+"""A sensitive change in a church with no eligible second officer takes effect this long
+after every officer and the contact address were told, unless an officer cancels it."""
+
 
 class PrincipalKind(StrEnum):
     GIVER = "giver"

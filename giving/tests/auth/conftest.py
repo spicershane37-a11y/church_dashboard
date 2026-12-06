@@ -14,14 +14,14 @@ from __future__ import annotations
 import itertools
 import json
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from urllib.parse import parse_qs, urlparse
 
 import pytest
 
 from giving.auth import AuthService, totp
 from giving.contracts.auth import NewSession
-from giving.contracts.authz import Principal
+from giving.contracts.authz import OFFICER_GRANT_DELAY, Principal
 from giving.contracts.states import SubjectKind
 from giving.contracts.vault import Sealed, SealPurpose
 from giving.core.clock import FakeClock
@@ -229,8 +229,13 @@ class Kit:
     ) -> SignedInUser:
         user_id, email = self.invite(church)
         with tenant_tx(self.pool, church.tenant_id) as conn:
+            waits = "officer" in roles and conn.execute(
+                "select church_had_officer()"
+            ).fetchone() == (True,)
             for role in roles:
                 grant_role_row(conn, user_id, role, self.clock)
+        if waits:  # a second officer takes effect a day later (migration 0009)
+            self.clock.advance(OFFICER_GRANT_DELAY + timedelta(minutes=1))
         pending = self.user_link_session(church, email)
         secret = self.enrol(church, pending.token)
         session = self.confirm(church, pending.token, self.code(secret))

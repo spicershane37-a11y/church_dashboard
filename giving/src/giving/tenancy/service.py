@@ -339,6 +339,10 @@ class Tenancy:
             row = repo.update_settings(conn, values, at)
         except pg.CheckViolation as exc:
             raise InvalidInput("the database refused these settings") from exc
+        except pg.InsufficientPrivilege as exc:
+            # Migration 0009: a policy change that needs a second officer, or a new contact
+            # address, goes through its confirmed-change function, never a plain update.
+            raise PermissionDenied("this change needs the confirmed-change rules") from exc
         if row is None:
             raise NotFound(_NO_CHURCH)
         return _settings(row)

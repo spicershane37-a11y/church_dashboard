@@ -370,5 +370,5 @@ def test_the_real_create_church_makes_first_keys_the_vault_opens(real_stack: obj
             b"FAKE Test Bank 306", tenant_id=tenant, purpose=SealPurpose.BANK_NAME,
             vault=stack.vault, conn=conn,
         )  # fmt: skip
-    assert kinds == set(DataKeyKind)
+    assert kinds == set(DataKeyKind) - {DataKeyKind.AUDIT}  # audit: made when first used (fix A)
     assert sealed.key_version == 1

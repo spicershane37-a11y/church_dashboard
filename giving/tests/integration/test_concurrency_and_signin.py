@@ -175,8 +175,11 @@ def test_the_last_accepted_authenticator_step_only_goes_up(
 def grant(
     conn: Conn, tid: TenantId, user: UserId, role: str, by: UserId | None, clock: FakeClock
 ) -> None:
-    """Through ``role_grant`` (migration 0002): the program cannot insert roles itself."""
-    effective = clock.now() + (timedelta(days=1) if role == "steward" else timedelta(0))
+    """Through ``role_grant`` (migration 0002): the program cannot insert roles itself. A
+    steward, and an officer after the church's first, wait a day (0009)."""
+    effective = clock.now() + (
+        timedelta(days=1) if role == "steward" or (role == "officer" and by) else timedelta(0)
+    )
     conn.execute(
         "select role_grant(%s, %s, %s, 'system', 'tests', %s, %s)",
         (user, role, by, effective, clock.now()),
@@ -208,6 +211,10 @@ def test_an_officer_cannot_make_themselves_a_steward(app_pool: Pool, clock: Fake
         )
     with tenant_tx(app_pool, tid) as conn:
         grant(conn, tid, other, "officer", officer, clock)
+    # Migration 0009: the granter must be an officer of a week, and not brought in by the
+    # grantee within 30 days.
+    clock.advance(timedelta(days=31))
+    with tenant_tx(app_pool, tid) as conn:
         grant(conn, tid, officer, "steward", other, clock)
         held = conn.execute(
             "select effective_at - granted_at from user_roles where user_id = %s"

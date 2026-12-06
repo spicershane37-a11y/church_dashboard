@@ -41,7 +41,9 @@ def test_officers_see_what_when_and_whether_it_went_out(site: Site) -> None:
     site.sign_in_officer()
     page = site.client.get(f"{site.base}/church/alerts")
     assert page.status_code == 200
-    assert "There have been no alerts." in page.text
+    # Only the set-up alert of connecting the first payment account (hardening fix A), sent.
+    assert ALERT_WORDS[AlertCode.ACCOUNT_CONNECTED][0] in page.text
+    assert "Waiting to be sent" not in page.text
     secret_subject = str(uuid.uuid4())
     _alert(site, AlertCode.OUTCOME_NEVER_CONFIRMED, secret_subject)
     page = site.client.get(f"{site.base}/church/alerts")
@@ -67,7 +69,10 @@ def test_copies_to_several_officers_are_one_alert(site: Site) -> None:
             Resource(kind=ResourceKind.ALERTS, tenant_id=site.church.tenant_id),
             site.stack.tenancy.get_policy(conn),
         )
-        (alert,) = officer_alerts(conn, decision=decision)
+        # The set-up alerts (the first account, the new officer: hardening fix A) are others.
+        (alert,) = [
+            a for a in officer_alerts(conn, decision=decision) if a.code is AlertCode.SIGN_IN_LOCKED
+        ]
     assert alert.copies == 2
     assert alert.code is AlertCode.SIGN_IN_LOCKED
     assert alert.state is AlertState.WAITING
@@ -96,7 +101,9 @@ def test_a_key_this_build_does_not_write_is_passed_over(site: Site) -> None:
         )
     page = site.client.get(f"{site.base}/church/alerts")
     assert page.status_code == 200
-    assert "There have been no alerts." in page.text
+    # Only the set-up alert of connecting the first payment account (hardening fix A), sent.
+    assert ALERT_WORDS[AlertCode.ACCOUNT_CONNECTED][0] in page.text
+    assert "Waiting to be sent" not in page.text
 
 
 def test_only_officers_see_the_list(site: Site) -> None:

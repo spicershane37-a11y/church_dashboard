@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""DEFECTS (R2 findings F2, F3). Named ``defect_*`` so they are not collected: each FAILS on
-the real code, showing a database rule that the program's own login (``giving_app``) can step
-round by plain SQL in a church's own transaction.
+"""R2 findings F2, F3, fixed by hardening fix A (migration 0009): the program's own login
+cannot step round these database rules by plain SQL in a church's own transaction. Was
+``defect_direct_sql_paths.py``; the tests are unchanged. What follows is R2's finding.
 
 F2 (fix-round-2 C4, decision 18): migration 0007 makes the two-officer rule for privacy
 changes a database rule ("the database itself refuses an approval by the proposer"), but the
