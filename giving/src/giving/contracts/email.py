@@ -164,6 +164,8 @@ class AlertCode(StrEnum):
     # Added by the remaining screens (build-notes/screens.md item 1).
     POLICY_PROPOSED = "policy_proposed"  # an officer proposed a change a second must approve
     POLICY_APPROVED = "policy_approved"  # a second officer approved it: it is in force
+    # Added in fix round 2 (C2).
+    LATE_MONEY_RECORDED = "late_money_recorded"  # a gift never confirmed was paid after all
 
 
 class AlertState(StrEnum):

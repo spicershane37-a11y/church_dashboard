@@ -447,6 +447,13 @@ ALERT_WORDS: Final[Mapping[AlertCode, tuple[str, str]]] = {
         "A second officer approved a change to who may see what. It is now in force. Check"
         " that you expected it.",
     ),
+    AlertCode.LATE_MONEY_RECORDED: (
+        "A gift we could not confirm was paid after all",
+        "A gift whose charge could not be confirmed has now shown as paid at the processor."
+        " The money is recorded as the gift, on the day the processor took it, and the giver"
+        " was sent a receipt. Nothing was charged again. Check it when you reconcile the"
+        " deposit.",
+    ),
 }
 """What each officer alert says (a test checks that none is missing)."""
 

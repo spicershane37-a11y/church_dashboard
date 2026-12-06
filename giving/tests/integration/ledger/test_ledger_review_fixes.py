@@ -10,6 +10,7 @@ from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 
 import pytest
+from psycopg import errors
 
 from giving.contracts.ledger import (
     AttemptKind,
@@ -193,6 +194,99 @@ def test_a_payment_that_needed_the_giver_and_succeeds_late_is_recorded(world: Wo
         assert (moved.status, moved.payment_ref, moved.failure_code) == (
             A.SUCCEEDED, "pi_FAKE_late", None,
         )  # fmt: skip
+
+
+def _closed_never_confirmed(world: World, conn: Conn) -> tuple[GiftId, AttemptId]:
+    """A gift whose charge was closed "outcome never confirmed" (decision 2), as the
+    resolver closes it."""
+    gift = world.new_gift(conn)
+    attempt = world.start(conn, gift.id)
+    world.finish(conn, attempt, A.UNKNOWN)
+    world.move(conn, gift.id, S.UNKNOWN, reason=GiftEventReason.OUTCOME_UNKNOWN)
+    world.ledger.finish_attempt(
+        conn, attempt.id, AttemptOutcome(A.NOT_SENT), at=world.clock.now(), expect=A.UNKNOWN
+    )
+    world.ledger.move_gift(
+        conn, gift.id, S.FAILED, reason=GiftEventReason.OUTCOME_NEVER_CONFIRMED,
+        at=world.clock.now(), zone=ZONE, attempt_id=attempt.id,
+    )  # fmt: skip
+    return gift.id, attempt.id
+
+
+def test_money_taken_on_a_charge_never_confirmed_is_recorded_through_it(world: World) -> None:
+    """Fix-round-2 C2 (R4; migration 0007): the money is recorded on the gift, dated by the
+    processor, and the attempt moves to succeeded with it; once only."""
+    with world.tx() as conn:
+        gift, attempt = _closed_never_confirmed(world, conn)
+        taken = card_payment(world.clock.now() - timedelta(days=9), "pi_FAKE_lost")
+        done = succeed(world, conn, gift, taken, attempt_id=attempt)
+        assert done.status is S.SUCCEEDED  # type: ignore[attr-defined]
+        assert done.effective_date == (world.clock.now() - timedelta(days=9)).date()  # type: ignore[attr-defined]
+        moved = world.ledger.get_attempt(conn, attempt)
+        assert (moved.status, moved.payment_ref) == (A.SUCCEEDED, "pi_FAKE_lost")
+        # Once: the same payment again changes nothing; another payment is refused.
+        again = succeed(world, conn, gift, taken, attempt_id=attempt)
+        assert again.status is S.SUCCEEDED  # type: ignore[attr-defined]
+        with pytest.raises(Conflict):
+            succeed(world, conn, gift, card_payment(world.clock.now(), "pi_FAKE_other"),
+                    attempt_id=attempt)  # fmt: skip
+
+
+def test_a_charge_never_confirmed_moves_only_with_its_money(world: World) -> None:
+    """Nothing else moves it: not ``finish_attempt`` alone (the gift and attempt would
+    disagree), not while its gift is anything but failed, and the database refuses the same
+    (no payment named, gift not failed)."""
+    with world.tx() as conn:
+        gift, attempt = _closed_never_confirmed(world, conn)
+        for expect in (None, A.UNKNOWN):
+            with pytest.raises(Conflict):
+                world.ledger.finish_attempt(
+                    conn, attempt, AttemptOutcome(A.SUCCEEDED, payment_ref="pi_FAKE_l"),
+                    at=world.clock.now(), expect=expect,
+                )  # fmt: skip
+        # A new try was started (as a person may): the old attempt's money is no longer
+        # the gift's to take through it while that try is open.
+        world.start(conn, gift)
+        with pytest.raises(Conflict):
+            succeed(world, conn, gift, card_payment(world.clock.now(), "pi_FAKE_l"),
+                    attempt_id=attempt)  # fmt: skip
+    named = (
+        "update gift_attempts set status = 'succeeded', payment_ref = 'pi_FAKE_db' where id = %s"
+    )
+    with world.tx() as conn:
+        _, bare = _closed_never_confirmed(world, conn)
+        stopped, other = _closed_never_confirmed(world, conn)
+        world.ledger.move_gift(
+            conn, stopped, S.CANCELLED, reason=GiftEventReason.GIVER_CANCELLED,
+            at=world.clock.now(), zone=ZONE,
+        )  # fmt: skip
+    with world.tx() as conn, pytest.raises(errors.RaiseException, match="naming its payment"):
+        conn.execute("update gift_attempts set status = 'succeeded' where id = %s", (bare,))
+    with world.tx() as conn, pytest.raises(errors.RaiseException, match="gift is failed"):
+        conn.execute(named, (other,))
+    with world.tx() as conn:  # the database allows exactly the late success itself
+        conn.execute(named, (bare,))
+
+
+def test_charges_never_confirmed_are_listed_for_an_officer_to_ask_about(world: World) -> None:
+    with world.tx() as conn:
+        _, old = _closed_never_confirmed(world, conn)
+        world.clock.advance(timedelta(days=3))
+        _, recent = _closed_never_confirmed(world, conn)
+        gift, paid = _closed_never_confirmed(world, conn)
+        succeed(world, conn, gift, card_payment(world.clock.now(), "pi_FAKE_p"), attempt_id=paid)
+        plain = world.new_gift(conn)  # a not_sent attempt the resolver never closed
+        never = world.start(conn, plain.id)
+        world.finish(conn, never, A.NOT_SENT)
+        since = world.clock.now() - timedelta(days=1)
+        assert [a.id for a in world.ledger.never_confirmed_attempts(conn, started_after=since)] == [
+            recent
+        ]
+        earlier = since - timedelta(days=10)
+        found = world.ledger.never_confirmed_attempts(conn, started_after=earlier, limit=1)
+        assert [a.id for a in found] == [old]
+        with pytest.raises(InvalidInput):
+            world.ledger.never_confirmed_attempts(conn, started_after=since.replace(tzinfo=None))
 
 
 def test_an_attempt_that_needed_the_giver_without_a_payment_stays_final(world: World) -> None:

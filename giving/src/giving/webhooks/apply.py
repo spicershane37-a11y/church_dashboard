@@ -471,6 +471,7 @@ class EventApplier:
             # belongs to: an old attempt's late news must not move a gift a newer attempt
             # has already moved on. Money taken is applied whatever the attempt's state.
             if attempt is not None or target.gift_status is _SUCCEEDED:
+                late = attempt is None and self._never_confirmed(ctx, gift, payment)
                 gift = self._ledger.move_gift(
                     ctx.conn,
                     gift.id,
@@ -484,6 +485,11 @@ class EventApplier:
                 )
                 changed = True
                 self._after_move(ctx, gift, target, attempt)
+                if late:
+                    # Fix-round-2 C2: money on a gift closed "outcome never confirmed" is
+                    # recorded (R4, above, with the processor's own date) and the officers
+                    # are told; nothing is charged again.
+                    self.alert(ctx.conn, AlertCode.LATE_MONEY_RECORDED, str(gift.id), at=ctx.now)
         if gift.status is GiftStatus.SUCCEEDED and payment.status is PaymentStatus.SUCCEEDED:
             changed = self._after_success(ctx, gift, payment) or changed
         return (_O.APPLIED if changed else _O.IGNORED), gift
@@ -513,6 +519,14 @@ class EventApplier:
                 return self._ledger.finish_attempt(ctx.conn, attempt_id, outcome, at=ctx.now)
         except Conflict:
             return None
+
+    def _never_confirmed(self, ctx: _Ctx, gift: GiftRecord, payment: PaymentState) -> bool:
+        """Whether this payment's attempt was closed "outcome never confirmed" (``not_sent``)
+        while its gift is ``failed``: the ledger then records the money through it."""
+        if gift.status is not GiftStatus.FAILED or payment.attempt_reference is None:
+            return False
+        attempt = self._ledger.get_attempt(ctx.conn, _attempt_id(payment))
+        return attempt.status is AttemptStatus.NOT_SENT
 
     def _would_free(self, ctx: _Ctx, gift: GiftRecord, payment: PaymentState) -> bool:
         """Whether this event would close an open attempt of the gift as failed: a failed

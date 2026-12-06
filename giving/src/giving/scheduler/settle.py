@@ -9,7 +9,12 @@ Two kinds of item wait on a person:
   asked for), or that has not been settled yet;
 * a **held** attempt: a charge that failed, whose payment could not be shown canceled at the
   processor, so it may still take the money (``requires_action`` carrying its payment, set
-  aside as ``held_attempt``; migration 0005).
+  aside as ``held_attempt``; migration 0005);
+* a charge closed **"outcome never confirmed"** (``not_sent`` by the resolver, its gift
+  ``failed`` with no retry; decision 2), started within ``NEVER_CONFIRMED_LOOKBACK``: its
+  money may still show up at the processor (fix-round-2 C2). If it shows taken, it is
+  recorded as the gift (R4: the ledger's late-success rule, migration 0007), the giver gets
+  a receipt and the officers an alert; anything else changes nothing (it is closed already).
 
 **The officer never types an outcome.** Pressing "Ask the processor now" does exactly this:
 
@@ -45,11 +50,12 @@ giving: an officer sees no one's gift).
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import timedelta
 from enum import StrEnum
 from typing import TYPE_CHECKING, Final
 
 from giving.contracts.audit import SubjectRef
-from giving.contracts.email import TemplateKind
+from giving.contracts.email import AlertCode, TemplateKind
 from giving.contracts.ledger import AttemptOutcome, AttemptStatus, GiftStatus, PaymentFacts
 from giving.contracts.provider import (
     LOOKUP_SLACK,
@@ -62,10 +68,11 @@ from giving.contracts.provider import (
 )
 from giving.contracts.reasons import GiftEventReason
 from giving.contracts.stuck import StuckKind
+from giving.core.clock import local_date
 from giving.core.errors import InvalidInput, NotFound
 from giving.core.ids import AttemptId, parse_id
 from giving.db.tx import tenant_tx
-from giving.scheduler.charging import email, giver, payment_matches, present
+from giving.scheduler.charging import alert, email, giver, payment_matches, present
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -86,11 +93,15 @@ if TYPE_CHECKING:
 
 
 SHOWN_AT_MOST: Final = 100
+NEVER_CONFIRMED_LOOKBACK: Final = timedelta(days=120)
+"""How far back a charge never confirmed is offered for asking again (a card payment can be
+disputed for about 120 days; after that a late answer is for the processor's own site)."""
 
 
 class ItemKind(StrEnum):
     UNKNOWN = "unknown"  # the answer was lost
     HELD = "held"  # failed, but not shown canceled: may still take money
+    NEVER_CONFIRMED = "never_confirmed"  # closed not confirmed: its money may still show
 
 
 class SettleOutcome(StrEnum):
@@ -146,6 +157,11 @@ def _kind_of(deps: SchedulerDeps, conn: Conn, attempt: AttemptRecord) -> ItemKin
         and str(attempt.id) in _held_ids(deps, conn)
     ):
         return ItemKind.HELD
+    if (
+        attempt.status is AttemptStatus.NOT_SENT
+        and deps.ledger.get_gift(conn, attempt.gift_id).status is GiftStatus.FAILED
+    ):
+        return ItemKind.NEVER_CONFIRMED
     return None
 
 
@@ -162,6 +178,13 @@ def settle_items(deps: SchedulerDeps, conn: Conn) -> list[SettleItem]:
             continue  # not an attempt of this church: never listed, never guessed at
         if _kind_of(deps, conn, attempt) is ItemKind.HELD:
             found.append((attempt, ItemKind.HELD))
+    since = deps.clock.now() - NEVER_CONFIRMED_LOOKBACK
+    found += [
+        (attempt, ItemKind.NEVER_CONFIRMED)
+        for attempt in deps.ledger.never_confirmed_attempts(
+            conn, started_after=since, limit=SHOWN_AT_MOST
+        )
+    ]
     found.sort(key=lambda pair: (pair[0].started_at, str(pair[0].id)))
     return [
         SettleItem(
@@ -257,7 +280,8 @@ def _apply(
         _taken(deps, conn, asked, kind, payment, actor)
         return SettleOutcome.TAKEN
     if payment.status is PaymentStatus.CANCELED:
-        _not_taken(deps, conn, asked, kind, payment, actor)
+        if kind is not ItemKind.NEVER_CONFIRMED:  # closed already: nothing to write
+            _not_taken(deps, conn, asked, kind, payment, actor)
         return SettleOutcome.NOT_TAKEN
     return SettleOutcome.STILL_OPEN
 
@@ -289,8 +313,9 @@ def _taken(
             zone=_zone(deps, conn),
         )
     else:
-        # The held attempt took the money after all: the ledger moves it to succeeded with
-        # its gift (the late-success rule, migration 0004).
+        # The held attempt took the money after all (the late-success rule, migration
+        # 0004), or the charge never confirmed did (migration 0007): the ledger moves the
+        # attempt to succeeded with its gift.
         deps.ledger.move_gift(
             conn,
             asked.gift.id,
@@ -305,6 +330,10 @@ def _taken(
         deps, conn, TemplateKind.GIFT_RECEIPT, giver(asked.gift.giver_id),
         {"gift_id": str(asked.gift.id)}, at=at,
     )  # fmt: skip
+    if kind is ItemKind.NEVER_CONFIRMED:
+        today = local_date(at, _zone(deps, conn))
+        alert(deps, conn, AlertCode.LATE_MONEY_RECORDED, asked.gift.id, today, at=at)
+        return  # nothing was set aside for it
     _resolved(deps, conn, asked, kind, at)
 
 
