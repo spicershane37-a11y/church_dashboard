@@ -354,3 +354,48 @@ def test_the_pretend_processor_pays_out_once_a_day_and_takes_a_late_secret(
         is made
     )
     assert made._webhook_secret == "whsec_PRACTICE2"
+
+
+def test_the_pretend_account_follows_the_first_account_and_second_officer_rules(
+    practice: Practice,
+) -> None:
+    """Join of fixes A and B: practice mode offers no way round fix A's rules. The church's
+    first pretend account was used at once as its first account; a second pretend account is
+    only proposed (another pretend account is another account), the first keeps receiving,
+    the proposer cannot approve it, and nothing makes it active before a second officer and
+    the wait (or 7 days)."""
+    site = _site(practice)
+    assert site.rows("select mode, status from church_changes") == [("first", "applied")]
+    site.sign_in_officer()
+    site.step_up()
+    old = str(site.church.account_id)
+    added = site.post(
+        f"{site.base}/church/processor", {"processor": "fake", "mode": "test", "key": PRACTICE_KEY}
+    )
+    assert added.status_code == 200
+    ((new,),) = site.rows("select id::text from provider_accounts where status = 'pending'")
+    assert site.post(
+        f"{site.base}/church/processor/{new}/secret", {"secret": PRACTICE_SECRET}
+    ).status_code == 303
+    used = site.post(f"{site.base}/church/processor/{new}/activate")
+    assert used.status_code == 200
+    assert site.rows("select mode, status from church_changes order by proposed_at") == [
+        ("first", "applied"), ("wait", "pending"),
+    ]  # fmt: skip
+    assert site.rows("select id::text from provider_accounts where status = 'active'") == [
+        (old,)
+    ]
+    ((change,),) = site.rows("select id::text from church_changes where status = 'pending'")
+    own = site.post(f"{site.base}/church/changes/{change}/approve")
+    assert own.status_code == 400  # the proposer is never the second person
+    assert site.rows("select status from church_changes where id = %s", change) == [
+        ("pending",)
+    ]
+    # With no other officer it waits 7 days, practice or not: after 3 days, still waiting,
+    # however the practice jobs run.
+    site.later(timedelta(days=3))
+    pretend_processor_step(practice.services, practice.registry)
+    JobRunner(practice.services).run_due()
+    assert site.rows("select id::text from provider_accounts where status = 'active'") == [
+        (old,)
+    ]
