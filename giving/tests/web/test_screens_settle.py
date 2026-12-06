@@ -291,3 +291,20 @@ def test_asking_is_limited_per_officer(site: Site) -> None:
         assert _ask(site, attempt).status_code == 200
     assert _ask(site, attempt).status_code == 429
     assert site.fake().calls.count("find_payment_for_attempt") == limit
+
+
+def test_a_set_aside_item_that_is_not_held_is_not_listed(site: Site) -> None:
+    from giving.contracts.stuck import StuckKind
+    from giving.db.stuck import stuck_items
+
+    site.paid_gift(1)
+    ((done,),) = site.rows("select id::text from gift_attempts")
+    with site.tx() as conn:
+        for subject in (done, "00000000-0000-4000-8000-000000000001", "not-an-id"):
+            stuck_items.set_aside_now(
+                conn, kind=StuckKind.HELD_ATTEMPT, subject_id=subject,
+                error_code="cancel_not_confirmed", at=site.now(),
+            )  # fmt: skip
+    _officer(site)
+    page = site.client.get(f"{site.base}/church/settle")
+    assert "No gift is waiting on a person." in page.text

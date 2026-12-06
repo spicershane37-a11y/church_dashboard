@@ -28,7 +28,7 @@ from tests.fixtures.factories import giver_email, giver_name
 from tests.web.support import Site
 
 AMOUNTS = ("71.13", "82.27", "93.41")
-PARTIALS = frozenset({"base.html", "reason.html", "ack_code.html"})
+PARTIALS = frozenset({"base.html", "reason.html", "ack_code.html", "qr.html"})
 
 
 @pytest.mark.db

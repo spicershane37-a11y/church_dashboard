@@ -34,7 +34,7 @@ import hashlib
 import json
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Final
+from typing import Final, cast
 
 from giving.authz import check_policy_change, describe_policy_change
 from giving.contracts.audit import AuditFunction, JsonValue, SubjectRef
@@ -564,9 +564,9 @@ class ChurchAdmin:
 
 
 def _user(principal: Principal) -> UserId:
-    if principal.user_id is None:
-        raise PermissionDenied("only a church user proposes or approves a change")
-    return principal.user_id
+    """The church user ``decide`` just allowed ``MANAGE_SETTINGS`` (only church users hold
+    roles, and every church user has an id)."""
+    return cast("UserId", principal.user_id)
 
 
 def _json(value: object) -> JsonValue:

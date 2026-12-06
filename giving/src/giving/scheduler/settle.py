@@ -62,7 +62,7 @@ from giving.contracts.provider import (
 )
 from giving.contracts.reasons import GiftEventReason
 from giving.contracts.stuck import StuckKind
-from giving.core.errors import NotFound
+from giving.core.errors import InvalidInput, NotFound
 from giving.core.ids import AttemptId, parse_id
 from giving.db.tx import tenant_tx
 from giving.scheduler.charging import email, giver, payment_matches, present
@@ -158,8 +158,8 @@ def settle_items(deps: SchedulerDeps, conn: Conn) -> list[SettleItem]:
     for subject in sorted(_held_ids(deps, conn)):
         try:
             attempt = deps.ledger.get_attempt(conn, AttemptId(parse_id(subject)))
-        except NotFound:
-            continue
+        except (NotFound, InvalidInput):
+            continue  # not an attempt of this church: never listed, never guessed at
         if _kind_of(deps, conn, attempt) is ItemKind.HELD:
             found.append((attempt, ItemKind.HELD))
     found.sort(key=lambda pair: (pair[0].started_at, str(pair[0].id)))

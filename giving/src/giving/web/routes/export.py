@@ -17,7 +17,7 @@ makes, never a choice of this page:
 
 **Logged first.** ``Guard.export_church_data`` decides and writes the
 ``export_church_data`` entry (the files and whether names are in them), committed, before
-anything is read (decision 15). Counted first too (``CHURCH_EXPORT_PER_USER``, five a day).
+anything is read (decision 15). Counted first too (``CHURCH_EXPORT_PER_USER``, five an hour).
 
 **Sealed values** are never put in the download as they are stored: a name and email are
 opened only under a decision, and nothing else sealed (keys, notes, statement text,

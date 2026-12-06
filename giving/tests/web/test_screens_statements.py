@@ -84,7 +84,7 @@ def test_signed_out_or_a_church_user_is_not_found(site: Site) -> None:
     assert _resends(site) == 0
 
 
-def test_a_giver_is_limited_to_three_copies_a_day(site: Site) -> None:
+def test_a_giver_is_limited_to_three_copies_an_hour(site: Site) -> None:
     ids = _statements(site)
     site.sign_in_giver(1)
     limit = RATE_LIMITS[LimitPurpose.STATEMENT_RESEND_PER_GIVER].max_hits

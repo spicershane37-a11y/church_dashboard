@@ -232,3 +232,14 @@ def test_the_rules_in_the_package(first: Site) -> None:
             admin.propose_policy(conn, officer, ChurchPolicy(reviewer_enabled=True), at=first.now())
         statuses = [p.status for p in admin.policy_proposals(conn, at=first.now())]
         assert statuses == ["pending"]
+
+
+def test_a_later_proposal_after_a_withdrawn_one(first: Site) -> None:
+    first.post(f"{first.base}/church/settings/policy", LOWER)
+    first.post(f"{first.base}/church/settings/proposals/{_seq(first)}/withdraw")
+    first.post(f"{first.base}/church/settings/policy", LOWER)
+    seq = _seq(first)
+    second = _second(first)
+    approved = second.post(f"{first.base}/church/settings/proposals/{seq}/approve")
+    assert wording.PROPOSAL_APPROVED in _text(approved)
+    assert _threshold(first) == "3"
