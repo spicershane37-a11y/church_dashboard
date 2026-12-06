@@ -431,4 +431,25 @@ is checked by `verify-audit`, not shown on the church's own record page.
 
 ## 13. Commits, removal proofs, final check
 
-(filled in below)
+Commits on `claude/inspiring-gates-79ar6p` after `f0f31b9` (not pushed):
+
+* `cbea97d` item 1: migration 0014 and the upgrade tier.
+* `f096ac3` CONFIRM-3's report and tests copied in.
+* `df4eea2` migrations 0015 and 0016, the policy and proposal MACs, the listings' MACs, the
+  signed manifest, `recover-integrity`, `retire-master-key`; the new tests; CONFIRM-3's defect
+  tests as passing tests.
+* `fb9f1f2` existing tests following the program (section 10).
+* `5821d01` documents and changelog.
+* `8a4ceec`, `e6d6ee6` tests for the remaining branches (the manifest's own edges, the
+  upgrade of policy proposals, key retirement, verify-audit against a digest).
+* this note's last commit.
+
+Removal proofs: the 29 of section 9 were run again on the final code (commit `e6d6ee6`'s
+program, `/tmp/left-scratch/mutate.py`, log `/tmp/left-scratch/mutate-final.log`): all 29
+caught, each by the test named in the table.
+
+One branch is marked as not covered, with its reason: in `integrity.events.hostile`, the
+insert of an event row that another transaction recorded between the look-up and the
+insert (only a race reaches it).
+
+Final check: FINAL_RESULT

@@ -229,12 +229,23 @@ def test_a_change_that_took_effect_and_unused_links_are_trusted_as_they_stand(
     assert site.last_link()  # sent, and not used
     assert site.rows("select count(*) from login_tokens where used_at is null") != [(0,)]
     assert _failing(site) == 0
+    ((seq, session, mac),) = site.rows(  # the approved one's proposal step keeps its MAC
+        "select seq, proposed_session, proposal_mac from policy_proposals"
+        " where decided_by is not null"
+    )
     with psycopg.Connection.connect(test_db.admin_url, autocommit=True) as admin:
         _as_before_0013(site, admin)
+        admin.execute("set session_replication_role = replica")
+        admin.execute(
+            "update policy_proposals set proposed_session = %s, proposal_mac = %s"
+            " where tenant_id = %s and seq = %s",
+            (session, mac, site.church.tenant_id, seq),
+        )
+        admin.execute("set session_replication_role = origin")
     assert _failing(site) > 0
     done = upgrade_integrity(services_of(site.stack), site.church.tenant_id)
     assert done.refused == []
-    assert done.sealed["policy_proposals"] == 2
+    assert done.sealed["policy_proposals"] == 1  # the other one
     assert site.rows(
         "select count(*) from policy_proposals where decided_by is not null"
         " and decision_mac is not null"
