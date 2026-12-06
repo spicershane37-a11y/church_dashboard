@@ -18,7 +18,7 @@ shared module every package calls; no package writes the table itself.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from enum import StrEnum
 from typing import TYPE_CHECKING, Final, Protocol
 
@@ -51,6 +51,14 @@ class StuckKind(StrEnum):
 HELD_ATTEMPT_CODE: Final = "cancel_not_confirmed"
 """The error code of a ``HELD_ATTEMPT`` item: its payment failed and could not be shown
 canceled at the processor, so it may still take the money."""
+
+HELD_RETRIED_CODE: Final = "cancel_retried"
+"""The error code of a ``HELD_ATTEMPT`` item the daily retry asked about and could not
+release yet (``WebhookService.settle_held``; follow-ups note, item 4)."""
+
+HELD_RETRY_EVERY: Final = timedelta(days=1)
+"""How often the retry asks again about a held payment it could not release. One newly held
+is asked about at the job's next run (hourly)."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,4 +104,13 @@ class StuckItemsApi(Protocol):
 
     def set_aside_items(self, conn: Conn) -> list[StuckItem]:
         """Every item set aside and not resolved, for the self-check and the officers."""
+        ...
+
+    def due_again(
+        self, conn: Conn, *, kind: StuckKind, retried_code: str, retried_before: datetime
+    ) -> list[str]:
+        """The subjects of ``kind`` set aside that a job should look at again now: every one
+        not looked at since it was set aside (its last code is not ``retried_code``), and
+        every one last looked at (with ``retried_code``) at or before ``retried_before``.
+        Oldest first (the daily retry of held payments; follow-ups note, item 4)."""
         ...

@@ -41,13 +41,15 @@ from __future__ import annotations
 import logging
 import re
 from collections.abc import Mapping
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Final, cast
 
 from giving.contracts.email import AlertCode
+from giving.contracts.ledger import AttemptStatus
 from giving.contracts.provider import (
     CursorExpired,
     ObjectGone,
+    PaymentStatus,
     ProviderError,
     ProviderEvent,
     ProviderObjectKind,
@@ -55,9 +57,10 @@ from giving.contracts.provider import (
 )
 from giving.contracts.scheduler import ADVISORY_TRY_LOCK, LockName, lock_text
 from giving.contracts.states import ProviderEventOutcome, ProviderMode
-from giving.contracts.stuck import StuckKind
+from giving.contracts.stuck import HELD_RETRIED_CODE, HELD_RETRY_EVERY, StuckKind
 from giving.contracts.webhooks import EVENT_SET_ASIDE_AFTER_TRIES, WebhookReply
 from giving.core.errors import ConfigError, GivingError, NotFound
+from giving.core.ids import AttemptId, parse_id
 from giving.db.stuck import StuckItems
 from giving.db.tx import tenant_tx
 from giving.webhooks import repository
@@ -67,6 +70,7 @@ from giving.webhooks.apply import (
     EVENT_OBJECT,
     METHOD,
     NOT_READY_GRACE,
+    PAYMENT,
     CancelFailed,
     EventApplier,
     FetchKey,
@@ -160,6 +164,7 @@ class WebhookService:
         self._providers = providers
         self._clock = clock
         self._stuck: StuckItemsApi = stuck or StuckItems()
+        self._ledger = ledger
         self._applier = EventApplier(
             ledger=ledger,
             checkout=checkout,
@@ -416,6 +421,88 @@ class WebhookService:
             repository.set_cursor(conn, account_id, cursor, caught_up_at=self._clock.now())
         return applied
 
+    # --- Held payments, asked about again (follow-ups note, item 4) ------------------------
+
+    def settle_held(self, tenant_id: TenantId) -> int:
+        """For every held attempt of the church due a look (``StuckItemsApi.due_again``: one
+        not asked about since it was held, at the next run; then once a day), ask the
+        processor for its payment's truth and retry the cancel if it has taken no money, then
+        apply that truth as a payment event would be applied. **Never creates a charge**: it
+        only reads and cancels. A payment now final releases its item at once (canceled: the
+        attempt is closed failed, freeing its gift; taken: the money is recorded, R4). One
+        still not final stays held and alerted by the daily self-check (R1, R3). Each item in
+        its own transactions, no transaction open across a processor call (R5), one failing
+        never stopping the rest (R2). Returns how many items were released."""
+        now = self._clock.now()
+        with tenant_tx(self._pool, tenant_id) as conn:
+            due = self._stuck.due_again(
+                conn,
+                kind=StuckKind.HELD_ATTEMPT,
+                retried_code=HELD_RETRIED_CODE,
+                retried_before=now - HELD_RETRY_EVERY,
+            )
+        released = 0
+        for subject in due:
+            try:
+                released += self._settle_one(tenant_id, subject)
+            except GivingError as exc:
+                log.warning("held payment: asking again failed (%s)", type(exc).__name__)
+                self._still_held(tenant_id, subject)
+        return released
+
+    def _settle_one(self, tenant_id: TenantId, subject: str) -> bool:
+        attempt_id = AttemptId(parse_id(subject))
+        now = self._clock.now()
+        with tenant_tx(self._pool, tenant_id) as conn:
+            attempt = self._ledger.get_attempt(conn, attempt_id)
+            if attempt.status not in _STILL_HELD:
+                self._stuck.resolve(conn, kind=StuckKind.HELD_ATTEMPT, subject_id=subject, at=now)
+                return True
+            if attempt.payment_ref is None:  # nothing to ask about: a person must look
+                self._mark_retried(conn, subject, now)
+                return False
+            gift = self._ledger.get_gift(conn, attempt.gift_id)
+            bound = self._providers.provider_for_account(tenant_id, conn, gift.provider_account_id)
+        ref = attempt.payment_ref
+        payment = bound.provider.fetch_payment(ref)
+        fetched: dict[FetchKey, object] = {(PAYMENT, ref): payment}
+        if payment.status in _NOT_TAKEN:
+            try:
+                payment = bound.provider.cancel_payment(ref)
+                fetched[(CANCEL, ref)] = payment
+            except ProviderError as exc:
+                fetched[(CANCEL, ref)] = CancelFailed(type(exc).__name__.lower())
+        with tenant_tx(self._pool, tenant_id) as conn:
+            try:
+                with conn.transaction():
+                    self._applier.apply_payment(
+                        conn, bound, payment, fetched=fetched, subject=subject, now=now
+                    )
+            except NeedsFetch:
+                # Only a gift still on its hosted page, or a refund, needs more; a held
+                # gift is neither. Left held for tomorrow rather than guessed at.
+                log.warning("held payment: its state needs more than the payment; still held")
+                self._mark_retried(conn, subject, now)
+                return False
+            if self._ledger.get_attempt(conn, attempt_id).status in _STILL_HELD:
+                self._mark_retried(conn, subject, now)
+                return False
+            self._stuck.resolve(conn, kind=StuckKind.HELD_ATTEMPT, subject_id=subject, at=now)
+            return True
+
+    def _mark_retried(self, conn: Conn, subject: str, now: datetime) -> None:
+        self._stuck.set_aside_now(
+            conn,
+            kind=StuckKind.HELD_ATTEMPT,
+            subject_id=subject,
+            error_code=HELD_RETRIED_CODE,
+            at=now,
+        )
+
+    def _still_held(self, tenant_id: TenantId, subject: str) -> None:
+        with tenant_tx(self._pool, tenant_id) as conn:
+            self._mark_retried(conn, subject, self._clock.now())
+
     def _catch_up_event(
         self, tenant_id: TenantId, bound: BoundProvider, event: ProviderEvent
     ) -> ProviderEventOutcome | None:
@@ -426,6 +513,10 @@ class WebhookService:
         if isinstance(claimed, ProviderEventOutcome):
             return None
         return self._fetch_and_apply(tenant_id, bound, event, claimed)
+
+
+_STILL_HELD: Final = frozenset({AttemptStatus.REQUIRES_ACTION, AttemptStatus.PROCESSING})
+_NOT_TAKEN: Final = frozenset({PaymentStatus.FAILED, PaymentStatus.REQUIRES_ACTION})
 
 
 def alert_subject(event_id: str, row_id: ProviderEventRowId) -> str:

@@ -65,6 +65,7 @@ and never runs a job that another runner is already running.
 | `resolver` | 10 minutes | ever active | settle charges whose result is unknown |
 | `events_catch_up` | hour | ever active | read processor events that never arrived |
 | `abandoned_pages` | hour | ever active | close checkout pages never finished |
+| `held_payments` | hour | ever active | ask the processor again about each held payment (one that failed and could not be shown canceled) and retry its cancel: at the next run after it is held, then once a day; never charges |
 | `daily_run` | hour | active | charge today's recurring gifts, in each church's own time zone |
 | `payouts` | day | ever active | pull and match the processor's payouts (40 days back) |
 | `self_check` | day | ever active | check the books against themselves and the processor |

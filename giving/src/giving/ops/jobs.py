@@ -153,6 +153,15 @@ def events_catch_up(s: Services, tenant_id: TenantId, now: datetime) -> None:
     s.webhooks.catch_up(tenant_id)
 
 
+def held_payments(s: Services, tenant_id: TenantId, now: datetime) -> None:
+    """Ask the processor again about every held payment (one that failed and could not be
+    shown canceled) and retry its cancel; release it once final (follow-ups note, item 4).
+    Each held item is asked about at the next run after it was held, then once a day; it
+    never charges."""
+    del now  # the service reads its own clock
+    s.webhooks.settle_held(tenant_id)
+
+
 def expire_abandoned(s: Services, tenant_id: TenantId, now: datetime) -> None:
     s.checkout.expire_abandoned(tenant_id, at=now)
 
@@ -267,6 +276,8 @@ JOBS: Final[tuple[Job, ...]] = (
         "read processor events that never arrived"),
     Job("abandoned_pages", _HOUR, Churches.EVER_ACTIVE, expire_abandoned,
         "close checkout pages that were never finished"),
+    Job("held_payments", _HOUR, Churches.EVER_ACTIVE, held_payments,
+        "ask again about held payments and retry their cancel (each once a day)"),
     Job("daily_run", _HOUR, Churches.CHARGING, daily_run,
         "charge today's recurring gifts (church time; today only)"),
     Job("payouts", _DAY, Churches.EVER_ACTIVE, pull_payouts,
