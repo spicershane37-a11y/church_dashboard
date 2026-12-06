@@ -197,6 +197,76 @@ Nothing has been released yet.
 - The security model explains how sign-in links are kept out of logs and other sites, and
   what risk remains.
 
+### Security (hardening fix A, DRAFT)
+
+- Changing the processor account that receives a church's gifts now needs a second officer
+  and a 72-hour wait (or 7 days when no other officer can approve), with every officer and
+  the church's contact address told at each step; repeating gifts are paused and their givers
+  told when it takes effect. The database refuses any other way.
+- New officers start after 24 hours and everyone is told; the second person on a change must
+  have been an officer for a week and not been brought in by the proposer in the last 30
+  days. The contact address and the privacy policy follow the same rules.
+- The operator can add an officer only to a church that has none, after 72 hours, with a
+  cancel link sent to the contact address; every operator command is written to the
+  church's record.
+- A double payment refunded at the processor settles by itself; stewards explain the rest
+  on a new "Payments waiting for a decision" screen.
+- Audit entries carry a keyed MAC under a per-church key; verify-audit checks it; entries
+  dated in the future are refused.
+- One failing item no longer stops a scheduler or resolver run.
+- A new sign-in link retires older ones; only wrong authenticator codes count toward the
+  limit; a webhook with two signature headers is refused.
+
+### Changed in hardening fix B (operations and documentation)
+
+- **Backups that hold every row.** `python -m giving backup` uses a read-only backup login,
+  checks every table's rows against the database and keeps nothing partial; `restore` goes only
+  into a new database and never resets a password; `restore-check` restores, checks the audit
+  chains, the keys and every sealed value, and drops the copy. Put both on timers.
+- **No live processor keys.** Every live key and live account is refused until the outside
+  review (Gate A); the settings screen offers test mode only (ADR 0041).
+- **Practice mode.** `GIVING_ENVIRONMENT=trial` runs everything on a built-in pretend processor
+  with pretend money; every page and email says so; a practice database and a real one never mix.
+- **Master keys checked first.** A wrong master key is refused before anything is done; the
+  wrapping key is derived from the master key (run `rewrap-keys` once for every church).
+- **Jobs, health and checks tell the truth.** A job fails when an item inside it failed;
+  `health` is ready only when no job is failing or overdue; `checks` checks every church even
+  when one fails.
+- **Wording.** The repeating-gift permission names the button the giver presses; three statement
+  copies a day; the covered fee is said to pay the processor; a church's mail switch never stops
+  sign-in links or alerts; the switch email says which switch, which way and who.
+- `list-users`; `reset-authenticator` needs `--identity-confirmed`. The mail file is owner-only.
+- The self-host guide, runbooks, README and project pages were rewritten to match the program;
+  a test checks every command and page they name.
+- Migration 0010 (`master_key_checks`, `installation`).
+
+### Changed at the join of hardening fixes A and B (DRAFT)
+
+- **Gifts in someone else's name.** A gift or repeating gift given on the give page by
+  someone not signed in as the address's giver is that giver's only once they say so. Its
+  receipt has a link to confirm it and a plain "This was not me" link. Until then Manage My
+  Giving shows it only as "Is this yours?", it cannot be changed there, and it is not on the
+  year-end statement. "This was not me" takes it off their giving for good, stops a repeating
+  gift, blocks the card saved with it and tells the officers without an amount.
+- **People, not addresses.** The small-group rule counts people: gifts paid with the same
+  card or bank account are one person (the processor's fingerprint, kept only as a keyed
+  hash), and the church's own officers, stewards and bookkeepers are not counted. Applied to
+  the totals, the deposit splits and so the export. What it still cannot catch is written in
+  the threat model (T23).
+- **Plain words on the church screens.** Every status, kind, reason and record entry is shown
+  in plain words from one table; "cancelled" is spelled one way; the card rate is shown as a
+  percent.
+- `restore-check` checks the keyed MACs of the restored record. A live key is refused when a
+  change of account is asked for, never after the wait; practice mode follows the same
+  account and officer rules.
+- New runbook: changing the account that receives gifts. The officer, monthly-check and
+  giver runbooks describe the new rules, the payments to explain and the record page's two
+  chain heads.
+- Tests: the mutation review's open MEDIUM gaps closed, a driven two-transactions harness for
+  races, the two remaining redundant-layer pairs tested each way, the test client imported in
+  one place, and two order-dependent tests made exact.
+- Migration 0011 (`gift_claims`; `gifts.payer_key`; `users.giver_email_bidx`).
+
 ### Being phased out
 
 Nothing yet.

@@ -133,3 +133,47 @@ def test_the_address_check_catches_a_page_that_is_not_there() -> None:
     assert any(_matches("/c/test-church/church/sign-in", r) for r in routes)
     assert not any(_matches("/c/test-church/church/statements", r) for r in routes)
     assert not any(_matches("/c/test-church/sign-in/extra/more/words", r) for r in routes)
+
+
+def _guides_text() -> str:
+    return " ".join(" ".join(_text(path).split()) for path in GUIDES)
+
+
+def test_every_command_is_in_the_guides() -> None:
+    """The reverse of the checks above (join of fixes A and B): every command of the program
+    is named in the operator's guide or a runbook, fix A's ``unmatched`` and
+    ``invite-officer`` among them."""
+    text = _guides_text()
+    missing = sorted(
+        n for n in _command_names() if f"`{n}" not in text and f"giving {n}" not in text
+    )
+    assert missing == []
+
+
+def _screen_words() -> dict[str, str]:
+    """What fix A (and the join) put on the church's and the giver's screens, each with the
+    words that must be in the guides about it: the screen's name as the page shows it."""
+    from giving.web import wording
+
+    return {
+        "the page that cancels the operator's officer": wording.INVITE_CANCEL_TITLE,
+        "the payments the steward explains": "Payments waiting for a decision",
+        "the record page's newest entry": "The newest entry is number",
+        "the record page's head from the last weekly email": "The last weekly email said",
+        "a proposed change of the account": "The account that receives your church's gifts"
+        " is about to change",
+        "a new officer starts later": "24 hours",
+        "the operator's officer starts later": "72 hours",
+        "the second person's rule": "at least 7 days",
+        "a gift given under the giver's address": "Is this yours?",
+        "its two answers": wording.CLAIM_BUTTON["not-mine"],
+    }
+
+
+@pytest.mark.parametrize("what", sorted(_screen_words()))
+def test_the_guides_describe_fix_as_screens_and_rules(what: str) -> None:
+    """Fix A's rules and screens (changing the receiving account, adding an officer, the
+    operator's recovery, the payments to explain, the record page's two chain heads) and the
+    join's (gifts given under someone's address) are described in the guides, in the words
+    the screens use. Each phrase is read from the program where the program has it."""
+    assert _screen_words()[what] in _guides_text(), what

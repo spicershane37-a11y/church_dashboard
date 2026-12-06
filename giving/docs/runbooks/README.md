@@ -22,6 +22,7 @@ guide is `../self-host/`.
 | [Send A Statement Again](send-statement-again.md) | A giver asks for their statement. |
 | [Year End](year-end.md) | December notice; January statements. |
 | [An Officer Is Changing](officer-changing.md) | Someone joins or leaves the officers, or lost their app. |
+| [Change The Account That Receives Gifts](change-the-account.md) | A new processor account or key. |
 | [Turn Giving Off](turn-giving-off.md) | Anything looks wrong. |
 | [Something Looks Wrong](something-looks-wrong.md) | A suspected break-in: an access you do not recognise, a broken audit chain, a key alert. |
 | [The Payment Processor Is Down](processor-outage.md) | The payment page will not open. |
