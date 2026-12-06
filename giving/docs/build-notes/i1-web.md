@@ -281,7 +281,13 @@ Not proved by removal (no single line to remove): the route-enumerated not-found
 
 ## 9. Checks
 
-(filled in below from the final run)
+`bash scripts/check.sh` at commit `79ecf40` (code identical to the hand-back commit), against
+a fresh throwaway cluster (no `GIVING_TEST_DATABASE_URL`): ruff, ruff format,
+`mypy --strict src` (143 files), bandit and pip-audit (no known vulnerabilities) clean;
+**4731 passed** (4441 at the start), line and branch coverage **100.00%** (13620 statements,
+3126 branches); `core/` and `db/` 100% on their own; "All checks passed." The web package
+alone is 100% line and branch from `tests/web` (187 tests). Against a reused cluster
+`db/bootstrap.py:38` shows as missed (the known environment-only line, fix-providers note).
 
 ## 10. Suggested CHANGELOG entry
 
