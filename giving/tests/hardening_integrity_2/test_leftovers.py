@@ -126,6 +126,7 @@ def test_retiring_the_lowest_master_key_says_what_ends_and_refuses_while_changes
         public_base_url=BASE_URL, mail_stream=ops.sent, fakes=ops.fakes,
     )  # fmt: skip
     church = ready_church(s)  # type: ignore[arg-type]
+    quiet = ready_church(s)  # type: ignore[arg-type]  (no change open: not told)
     env = {**ops.env(), "GIVING_MASTER_KEYS": both}
 
     def run(*argv: str) -> tuple[int, str]:
@@ -145,12 +146,32 @@ def test_retiring_the_lowest_master_key_says_what_ends_and_refuses_while_changes
     assert f"{church.slug}: ends " in said
     assert "stop links; open changes: 1" in said
     assert f"{church.slug}: officers and contact address told" in said
+    assert f"{quiet.slug}: officers and contact address told" not in said
     with tenant_tx(s.pool, church.tenant_id) as conn:
         ((told,),) = conn.execute(
             "select count(*) from outbox_emails where dedupe_key like"
             " 'officer_alert:stop_links_ended:%%'"
         ).fetchall()
     assert told == 2  # the officer and the contact address
+
+
+def test_retiring_a_master_key_that_is_not_the_lowest_ends_no_link(ops: Ops) -> None:
+    from giving.ops.compose import build_services
+    from giving.vault import LocalKeyVault
+    from tests.fixtures.real_stack import BASE_URL, ready_church
+
+    three = ",".join([ops.spec, LocalKeyVault.generate_spec(2), LocalKeyVault.generate_spec(3)])
+    s = build_services(
+        pool=ops.services.pool, clock=ops.clock, vault=LocalKeyVault.from_spec(three),
+        public_base_url=BASE_URL, mail_stream=ops.sent, fakes=ops.fakes,
+    )  # fmt: skip
+    ready_church(s)  # type: ignore[arg-type]  (its keys under version 3)
+    out = io.StringIO()
+    env = {**ops.env(), "GIVING_MASTER_KEYS": three}
+    assert main(["retire-master-key", "2"], env=env, out=out, clock=ops.clock) == 0
+    assert out.getvalue() == (
+        "not the lowest version: no link or sign-in ends; remove it when ready\n"
+    )
 
 
 def test_a_master_key_still_wrapping_data_keys_is_not_retired(ops: Ops) -> None:

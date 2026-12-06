@@ -106,7 +106,9 @@ def _as_before_0013(site: Site, admin: Any) -> None:
         ("users", "row_mac"), ("user_roles", "row_mac"), ("stop_tokens", "row_mac"),
         ("outbox_emails", "row_mac"), ("tenant_settings", "contact_mac"),
         ("church_changes", "proposal_mac"), ("church_changes", "approval_mac"),
-        ("church_changes", "applied_mac"),
+        ("church_changes", "applied_mac"), ("policy_proposals", "proposal_mac"),
+        ("policy_proposals", "decision_mac"), ("policy_proposals", "applied_mac"),
+        ("policy_proposals", "proposed_session"), ("policy_proposals", "decided_session"),
     ):  # fmt: skip
         admin.execute(f"update {table} set {column} = null where tenant_id = %s", (tid,))  # noqa: S608
     with site.tx() as conn:
@@ -192,7 +194,24 @@ def test_a_change_that_took_effect_and_unused_links_are_trusted_as_they_stand(
 ) -> None:
     """A contact change approved by a second officer that took effect, an unused sign-in
     link: the sweep checks them; the step gives each of the change's steps its MAC."""
+    # Two privacy changes: one that waited its 7 days (no second officer yet), one approved
+    # by a second officer.
+    site.sign_in_officer()
+    site.step_up()
+    form = {"threshold": "5", "signoffs": "1", "reviewer": ""}
+    site.post(f"{site.base}/church/settings/policy", form)  # raised: at once
+    site.post(f"{site.base}/church/settings/policy", {**form, "reviewer": "yes"})  # waits
+    site.run_mail()
+    site.later(timedelta(days=7, minutes=1))
+    run_job(site)
     second = second_officer(site)
+    site.sign_in_officer()
+    site.step_up()
+    site.post(f"{site.base}/church/settings/policy", {**form, "threshold": "3",
+                                                      "reviewer": "yes"})  # fmt: skip
+    ((seq,),) = site.rows("select seq from policy_proposals where status = 'pending'")
+    second.fresh_code()
+    second.post(f"{site.base}/church/settings/proposals/{seq}/approve")
     with site.tx() as conn:
         change = site.stack.church_admin.propose_contact(
             conn, site.church.officer_principal(), "board-new@example.test", at=site.now()
@@ -215,6 +234,15 @@ def test_a_change_that_took_effect_and_unused_links_are_trusted_as_they_stand(
     assert _failing(site) > 0
     done = upgrade_integrity(services_of(site.stack), site.church.tenant_id)
     assert done.refused == []
+    assert done.sealed["policy_proposals"] == 2
+    assert site.rows(
+        "select count(*) from policy_proposals where decided_by is not null"
+        " and decision_mac is not null"
+    ) == [(1,)]
+    assert site.rows(
+        "select count(*) from policy_proposals where applied_at is not null"
+        " and applied_mac is not null"
+    ) == [(1,)]
     assert _failing(site) == 0
 
 

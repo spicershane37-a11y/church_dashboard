@@ -77,7 +77,7 @@ def hostile(
     made = conn.execute(
         _INSERT, (tenant_id, event_id, ref, bound.purpose.value, at, stored)
     ).fetchone()
-    if made is None:
+    if made is None:  # pragma: no cover - another transaction recorded it since the look-up
         return False
     log.warning("integrity: a %s row failed its check (event %s)", bound.purpose.value, event_id)
     alert(conn, str(event_id))

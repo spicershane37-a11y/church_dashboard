@@ -428,7 +428,9 @@ def test_service_functions_refuse_a_churchs_transaction(
         assert T.switches(conn) == Switches(False, False)
 
 
-@pytest.mark.parametrize("call", ["get_tenant", "get_settings", "get_policy", "get_profile"])
+@pytest.mark.parametrize(
+    "call", ["get_tenant", "get_settings", "get_switch_settings", "get_policy", "get_profile"]
+)
 def test_a_churchs_readers_find_nothing_in_service_scope(app_pool: Pool, call: str) -> None:
     with pytest.raises(NotFound), service_tx(app_pool) as conn:
         getattr(T, call)(conn)

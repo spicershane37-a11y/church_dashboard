@@ -367,8 +367,9 @@ def test_a_change_row_with_a_copied_proposal_mac_is_set_aside(
     _refused(site, layer or "change.proposed")
 
 
+@pytest.mark.parametrize("alone", [False, True])
 def test_an_officer_taken_out_of_the_database_after_a_proposal_is_still_waited_for(
-    site: Site, superuser: Any
+    site: Site, superuser: Any, alone: bool
 ) -> None:
     """Deleting a row leaves no MAC to fail. The superuser deletes an officer's role row after a
     change was proposed, and spoils their address: they were bound into the proposal as
@@ -387,6 +388,7 @@ def test_an_officer_taken_out_of_the_database_after_a_proposal_is_still_waited_f
         "update users set identity_sealed = '\\x00'::bytea where id = %s", (other.user_id,)
     )
     superuser.execute("set session_replication_role = origin")
+    _layer(site, alone)  # alone: only the proposal's list of who must be told holds it
     site.run_mail()
     site.later(timedelta(days=8))
     run_job(site)
