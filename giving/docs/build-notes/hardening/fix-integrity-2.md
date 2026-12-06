@@ -440,8 +440,8 @@ Commits on `claude/inspiring-gates-79ar6p` after `f0f31b9` (not pushed):
   tests as passing tests.
 * `fb9f1f2` existing tests following the program (section 10).
 * `5821d01` documents and changelog.
-* `8a4ceec`, `e6d6ee6` tests for the remaining branches (the manifest's own edges, the
-  upgrade of policy proposals, key retirement, verify-audit against a digest).
+* `8a4ceec`, `e6d6ee6`, `0c3269c` tests for the remaining branches (the manifest's own edges,
+  the upgrade of policy proposals, key retirement, verify-audit against a digest).
 * this note's last commit.
 
 Removal proofs: the 29 of section 9 were run again on the final code (commit `e6d6ee6`'s
@@ -452,4 +452,8 @@ One branch is marked as not covered, with its reason: in `integrity.events.hosti
 insert of an event row that another transaction recorded between the look-up and the
 insert (only a race reaches it).
 
-Final check: FINAL_RESULT
+Final check: `bash scripts/check.sh` on commit `0c3269c` against a fresh cluster (port
+5691, data under `/tmp/left-pg`, wiped and made again with `initdb` just before): **all
+checks passed** (ruff, format, mypy --strict, bandit, pip-audit; 6501 passed, 36 skipped in
+34 minutes; 100% line and branch coverage overall and for `core/` and `db/`). Log:
+`/tmp/left-scratch/final-check3.log`. This note's own commit changes no code.
