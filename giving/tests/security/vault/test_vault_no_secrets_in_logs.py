@@ -119,7 +119,8 @@ def test_no_identity_or_key_reaches_a_log_or_an_error(
             for k in list_keys(conn, tenant)
             if k.version == 2
         ]
-        assert {k.kind for k in list_keys(conn, tenant)} == set(DataKeyKind)
+        # The audit key is made by the first MAC'd entry (fix A item 7); none is written here.
+        assert {k.kind for k in list_keys(conn, tenant)} == set(DataKeyKind) - {DataKeyKind.AUDIT}
         reopened = open_sealed(
             Sealed.decode(sealed_key.encode()),
             tenant_id=tenant,

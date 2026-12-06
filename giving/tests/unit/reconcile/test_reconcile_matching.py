@@ -12,13 +12,15 @@ import pytest
 
 from giving.contracts.ledger import AdjustmentKind, GiftStatus
 from giving.contracts.provider import CardBrand, MethodKind, PayoutLine, PayoutStatus
+from giving.contracts.reasons import UnmatchedResolution
 from giving.contracts.settings import STANDARD_BANK_RATE, STANDARD_CARD_RATE, FeeRate
 from giving.contracts.states import ReconcileStatus, UnmatchedStatus
-from giving.core.money import SignedCents
+from giving.core.money import Cents, SignedCents
 from giving.reconcile.matching import (
     FailedPayoutFacts,
     LineProblem,
     PayoutProblem,
+    UnmatchedFacts,
     adjustment_kind_for,
     adjustment_ref_for,
     match_payout,
@@ -269,6 +271,29 @@ def test_an_unmatched_payment_is_explained_only_once_an_officer_has_decided() ->
     assert _one(ledger, charge) is LineProblem.UNMATCHED_PAYMENT_OPEN
     ledger.unmatched_paid("pi_FAKE_twice", 1_000)
     assert _one(ledger, charge) is None
+
+
+def test_a_refunded_unmatched_payment_explains_one_full_refund_of_its_own_once() -> None:
+    """Hardening fix A item 4: an unmatched payment resolved as refunded (by the steward or
+    on seeing the refund) explains a refund line of its whole amount, once; not another
+    amount, and not twice, in this payout or an earlier one."""
+    ledger = Ledger()
+    ledger.unmatched["pi_FAKE_back"] = UnmatchedFacts(
+        UnmatchedStatus.RESOLVED, Cents(5_000), UnmatchedResolution.REFUND_SEEN
+    )
+    refund = line(C.REFUND, -5_000, payment="pi_FAKE_back", source="re_FAKE_back")
+    assert _one(ledger, refund) is None
+    part = line(C.REFUND, -500, payment="pi_FAKE_back", source="re_FAKE_part")
+    assert _one(ledger, part) is LineProblem.AMOUNT_DIFFERS
+    verdict = match_payout(
+        amount_cents=SignedCents(-10_000),
+        processor_status=PayoutStatus.PAID,
+        lines=[refund, line(C.REFUND, -5_000, payment="pi_FAKE_back", source="re_FAKE_2")],
+        view=ledger,
+    )
+    assert [m.problem for m in verdict.lines] == [None, LineProblem.COUNTED_TWICE]
+    ledger.recorded_before[(C.REFUND, "pi_FAKE_back")] = "txn_FAKE_earlier"
+    assert _one(ledger, refund) is LineProblem.COUNTED_TWICE
 
 
 def test_a_resolved_unmatched_payment_explains_one_charge_of_its_own_amount_once() -> None:

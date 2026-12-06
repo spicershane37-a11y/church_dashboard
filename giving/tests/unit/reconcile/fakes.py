@@ -72,6 +72,9 @@ class Ledger:
     def unmatched_charge_before(self, payment_ref: str, line_ref: str) -> bool:
         return self.recorded_before.get((C.CHARGE, payment_ref), line_ref) != line_ref
 
+    def unmatched_refund_before(self, payment_ref: str, line_ref: str) -> bool:
+        return self.recorded_before.get((C.REFUND, payment_ref), line_ref) != line_ref
+
     def payout(self, payout_ref: str) -> FailedPayoutFacts | None:
         return self.payouts.get(payout_ref)
 

@@ -233,10 +233,25 @@ def test_due_jobs_follow_their_cadence(ops: Ops) -> None:
         runner.job("no_such_job")
 
 
+def test_a_resolver_item_that_failed_fails_its_step(
+    ops: Ops, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Hardening fix A item 8: the resolver goes on past one attempt's error, and the run
+    still reports it."""
+    church = _church(ops)
+
+    class Report:
+        errors = 1
+
+    monkeypatch.setattr(ops.services.scheduler, "resolve", lambda tenant_id: Report())
+    report = JobRunner(ops.services).run("resolver")
+    assert report.failed == [(church.tenant_id, "resolver_items_failed_1")]
+
+
 def test_a_broken_audit_chain_is_alerted_at_once(ops: Ops, monkeypatch: pytest.MonkeyPatch) -> None:
     church = _church(ops)
     broken = Verification(checked=3, head=None, problem=Problem.HASH, bad_seq=4)
-    monkeypatch.setattr(jobs, "verify_chain", lambda conn, tenant_id: broken)
+    monkeypatch.setattr(jobs, "verify_chain", lambda conn, tenant_id, vault: broken)
     report = JobRunner(ops.services).run("audit_chain")
     assert report.failed == [(church.tenant_id, "audit_chain_broken")]
     assert _alerts(ops, church.tenant_id, "self_check_failed") == 1

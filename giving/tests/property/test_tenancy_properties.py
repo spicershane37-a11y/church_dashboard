@@ -20,7 +20,7 @@ from giving.db import service_tx, tenant_tx
 from giving.db.pool import Pool
 from giving.tenancy import Tenancy
 from giving.tenancy.rules import check_slug
-from tests.fixtures.factories import make_church
+from tests.fixtures.factories import agreed_policy, make_church
 
 T = Tenancy()
 DB_SETTINGS = settings(max_examples=40, deadline=None, suppress_health_check=[HealthCheck.too_slow])
@@ -103,10 +103,11 @@ def test_every_valid_setting_comes_back_exactly(
     policy: ChurchPolicy,
 ) -> None:
     at = datetime(2026, 12, 2, tzinfo=UTC)
+    # The policy is written as two officers would agree it: since migration 0009 the
+    # program's login writes only a policy that shows less (hardening fix A item 2).
+    agreed_policy(one_church, policy)  # type: ignore[arg-type]
     with tenant_tx(app_pool, one_church) as conn:  # type: ignore[arg-type]
-        T.update_settings(
-            conn, at=at, limits=limits, fee_rates=FeeRates(card=card, bank=bank), policy=policy
-        )
+        T.update_settings(conn, at=at, limits=limits, fee_rates=FeeRates(card=card, bank=bank))
         back = T.get_settings(conn)
     assert back.limits == limits
     assert back.fee_rates == FeeRates(card=card, bank=bank)

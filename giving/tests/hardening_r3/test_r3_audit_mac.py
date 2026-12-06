@@ -24,6 +24,7 @@ from giving.audit import (
 )
 from giving.contracts.audit import audit_hash, audit_mac
 from giving.contracts.states import DataKeyKind
+from giving.core.errors import InvalidInput
 from giving.notify.summary import queue_weekly_digest
 from giving.ops.jobs import StepFailed, verify_audit_chain
 from giving.vault.keys import list_keys
@@ -142,3 +143,33 @@ def test_the_records_page_shows_the_newest_entry_and_the_last_emails(officer: Si
     # The page's own viewing is written first, so the newest entry is that viewing.
     assert f"The newest entry is number {head.seq}, code {head.short_hash}." in page
     assert f"entry number {sent.seq} had code {sent.short_hash}" in page
+
+
+def test_a_mac_needs_a_whole_entry_hash(officer: Site) -> None:
+    with pytest.raises(InvalidInput):
+        audit_mac(bytes(32), tenant_id=officer.church.tenant_id, seq=1, entry_hash=b"short")
+
+
+def test_an_audit_key_made_meanwhile_by_another_worker_is_used(
+    officer: Site, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two workers both find no key: the second, once it holds the key lock, finds the
+    first one's key and makes no other."""
+    import giving.vault.keys as keys
+
+    real = keys.current_key
+    calls: list[int] = []
+
+    def first_misses(*args: object, **kwargs: object) -> tuple[int, bytes]:
+        calls.append(1)
+        if len(calls) == 1:
+            raise keys.NoDataKey("not yet")
+        return real(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(keys, "current_key", first_misses)
+    tenant = officer.church.tenant_id
+    with officer.tx() as conn:
+        version, _ = keys.audit_key(conn, tenant, vault=officer.stack.vault, at=officer.now())
+        assert version == 1
+        audit_keys = [k.version for k in list_keys(conn, tenant) if k.kind is DataKeyKind.AUDIT]
+    assert audit_keys == [1]

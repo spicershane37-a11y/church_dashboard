@@ -58,6 +58,7 @@ from giving.core.money import Cents, SignedCents
 from giving.db.pool import Conn, Pool
 from giving.db.tx import tenant_tx
 from giving.reconcile import Reconciler
+from giving.vault import LocalKeyVault
 from tests.fixtures.factories import (
     account_for,
     fake_ref,
@@ -374,6 +375,7 @@ def world(app_pool: Pool, clock: FakeClock) -> Iterator[World]:
         clock=clock,
         providers=factory,  # type: ignore[arg-type]
         enqueue_email=outbox,
-        vault=object(),  # type: ignore[arg-type]
+        # A real vault: every audit entry gets its keyed MAC (hardening fix A item 7).
+        vault=LocalKeyVault.from_spec(LocalKeyVault.generate_spec()),
     )
     return World(app_pool, clock, factory, outbox, reconciler)
