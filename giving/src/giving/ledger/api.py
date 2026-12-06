@@ -1020,9 +1020,10 @@ class Ledger:
         * one that ended ``requires_action`` carrying the payment (the giver authenticated
           late; this is why it blocks a new attempt, M2);
         * one closed ``not_sent`` (outcome never confirmed, decision 2) while its gift is
-          ``failed``, by a payment carrying no other payment's reference (fix-round-2 C2):
-          the payment names this attempt (the caller checked), and the amount is the gift's
-          total (checked below). Never a new charge: this only records money already taken.
+          ``failed`` (fix-round-2 C2): the payment names this attempt (the caller checked),
+          the amount is the gift's total (checked below), and an attempt that names another
+          payment is refused by ``finish_attempt``. Never a new charge: this only records
+          money already taken.
 
         Returns the status such a late success moves the attempt from, else ``None``."""
         gift_id = gift.id
@@ -1037,10 +1038,8 @@ class Ledger:
                     status is AttemptStatus.REQUIRES_ACTION and row[1] == payment.payment_ref
                 )
                 never_confirmed = (
-                    status is AttemptStatus.NOT_SENT
-                    and gift.status is GiftStatus.FAILED
-                    and row[1] in {None, payment.payment_ref}
-                )
+                    status is AttemptStatus.NOT_SENT and gift.status is GiftStatus.FAILED
+                )  # (another payment than one it names: refused by finish_attempt)
                 if needed_giver or never_confirmed:
                     late = status
             if to is GiftStatus.SUCCEEDED and status not in _TOOK_MONEY and late is None:

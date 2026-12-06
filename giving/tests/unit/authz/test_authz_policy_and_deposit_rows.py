@@ -189,3 +189,28 @@ def test_a_deposits_givers_are_counted_once_each_and_unknown_ones_as_one() -> No
     assert deposit_givers([charge(0, 1), charge(1, 1), charge(2, 1)]) == 1
     assert deposit_givers([charge(0, None), charge(1, None), charge(0, 2)]) == 2
     assert deposit_givers([charge(0, 1), charge(0, 2), other]) == 2  # a refund is no giver
+
+
+# --- plan_splits: what stays hidden in a whole window (rules 2 and 3) ----------------------
+
+
+def test_a_deposit_is_hidden_when_the_rest_of_its_window_is_a_small_group() -> None:
+    """The totals' quarter and year figures add a window's months: a deposit of month 1
+    from three givers, shown, would leave the window's other entry (one giver, month 2, in a
+    deposit not ready) as the year less the shown rows. Its own cell is fine; the whole
+    window is not (follow-ups rule 2, over windows)."""
+    from giving.authz.deposits import Entry, Payout, Split, plan_splits
+    from giving.core.ids import PayoutId
+
+    def entry(key: str, giver: int, month: int) -> Entry:
+        return Entry(key, GIVERS[giver], FUNDS[0], (2026, 1, month), correction=False)
+
+    first = [entry("a", 0, 1), entry("b", 1, 1), entry("c", 2, 1)]
+    lone = entry("d", 3, 2)
+    ready = Payout(PayoutId(uuid.UUID(int=1)), tuple(first), ready=True)
+    waiting = Payout(PayoutId(uuid.UUID(int=2)), (lone,), ready=False)
+    assert plan_splits([ready, waiting], [*first, lone], {}, 3) == {ready.payout_id: Split.HIDDEN}
+    # With the lone entry in its own window, the same deposit is shown.
+    apart = Entry("d", GIVERS[3], FUNDS[0], (2026, 2, 2), correction=False)
+    alone = Payout(waiting.payout_id, (apart,), ready=False)
+    assert plan_splits([ready, alone], [*first, apart], {}, 3) == {ready.payout_id: Split.SHOWN}

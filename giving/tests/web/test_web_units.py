@@ -344,3 +344,38 @@ def test_every_form_field_is_checked_for_control_characters_and_length(
     from giving.web.forms import usable_text
 
     assert usable_text(value) is usable
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "status", "cache"),
+    [
+        ("GET", "/static/site.css", 200, "public, max-age=3600"),
+        ("HEAD", "/static/site.css", 200, "public, max-age=3600"),
+        ("GET", "/static/site.css", 500, "no-store"),
+        ("GET", "/static/site.css", 304, "no-store"),
+        ("POST", "/static/site.css", 200, "no-store"),
+        ("GET", "/static/other.css", 200, "no-store"),
+        ("GET", "/c/x/give", 200, "no-store"),
+    ],
+)
+def test_only_the_stylesheets_own_answer_may_be_kept(
+    method: str, path: str, status: int, cache: str
+) -> None:
+    """I2-D5, whatever the app behind answers: the cache line is the outer layer's, by
+    method, address and status together."""
+    sent: list[dict[str, Any]] = []
+
+    async def inner(scope: Any, receive: Any, send: Any) -> None:
+        await send({"type": "http.response.start", "status": status, "headers": []})
+        await send({"type": "http.response.body", "body": b""})
+
+    async def receive() -> dict[str, Any]:
+        return {"type": "http.request", "body": b""}
+
+    async def send(message: Any) -> None:
+        sent.append(message)
+
+    scope = {"type": "http", "method": method, "path": path, "headers": []}
+    asyncio.run(SafeEdges(inner, fallback=plain_page)(scope, receive, send))
+    headers = dict(sent[0]["headers"])
+    assert headers[b"cache-control"] == cache.encode()

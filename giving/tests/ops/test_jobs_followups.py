@@ -47,3 +47,22 @@ def test_held_payments_are_asked_about_every_hour_in_every_church_ever_active(
     monkeypatch.setattr(ops.services.webhooks, "settle_held", lambda tid: asked.append(tid) or 0)
     assert JobRunner(ops.services).run("held_payments", only=church.tenant_id).ok
     assert asked == [church.tenant_id]
+
+
+def test_the_totals_job_publishes_this_year_and_last(
+    ops: Ops, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fix-round-2 C1: totals count only deposits already pulled, and the last deposits of
+    December arrive in January, so the job publishes the year before too (each only when
+    its own rule allows)."""
+    church = ready_church(ops.services)  # type: ignore[arg-type]
+    years: list[int] = []
+    real = ops.services.totals.publish_snapshot
+
+    def spy(conn: Any, **kwargs: Any) -> int | None:
+        years.append(kwargs["year"])
+        return real(conn, **kwargs)
+
+    monkeypatch.setattr(ops.services.totals, "publish_snapshot", spy)
+    assert JobRunner(ops.services).run("totals", only=church.tenant_id).ok
+    assert years == [ops.clock.now().year - 1, ops.clock.now().year]

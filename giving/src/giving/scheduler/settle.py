@@ -132,6 +132,7 @@ class SettleItem:
 
 @dataclass(frozen=True, slots=True)
 class _Asked:
+    kind: ItemKind
     attempt: AttemptRecord
     gift: GiftRecord
     method: PaymentMethodRecord | None
@@ -217,10 +218,10 @@ def settle(
         attempt = deps.ledger.get_attempt(conn, attempt_id, for_update=True)
         check(conn, attempt.gift_id)
         kind = _kind_of(deps, conn, attempt)
-        if kind is None:  # every move out of unknown or held is final
+        if kind is not asked.kind:  # settled meanwhile: every move out of a kind is final
             outcome = SettleOutcome.ALREADY_SETTLED
         else:
-            outcome = _apply(deps, conn, asked, kind, lookup, actor)
+            outcome = _apply(deps, conn, asked, asked.kind, lookup, actor)
         _audit(deps, conn, audit, actor, attempt, outcome)
     return outcome
 
@@ -230,7 +231,8 @@ def _read(
 ) -> _Asked | None:
     attempt = deps.ledger.get_attempt(conn, attempt_id)
     check(conn, attempt.gift_id)
-    if _kind_of(deps, conn, attempt) is None:
+    kind = _kind_of(deps, conn, attempt)
+    if kind is None:
         return None
     gift = deps.ledger.get_gift(conn, attempt.gift_id)
     method = (
@@ -240,7 +242,7 @@ def _read(
     )
     customer = deps.givers.get_giver(conn, gift.giver_id).processor_customer_ref
     provider = deps.providers.provider_for_account(tenant_id, conn, attempt.provider_account_id)
-    return _Asked(attempt, gift, method, customer, provider)
+    return _Asked(kind, attempt, gift, method, customer, provider)
 
 
 def _ask(asked: _Asked) -> PaymentLookup:

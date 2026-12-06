@@ -13,6 +13,7 @@ import pytest
 
 from giving.contracts.authz import ChurchPolicy, Role
 from giving.db import tenant_tx
+from tests.fixtures.factories import fake_ref
 from tests.integration.audit.fakes import church_user
 from tests.integration.authz.books import Books
 
@@ -115,3 +116,22 @@ def test_corrections_are_folded_or_shown_apart_as_their_givers_allow(books: Book
     assert [row.gross_cents for row in view.funds] == [2_700]  # 3,000 less the one refund
     assert view_apart.corrections_cents == -900
     assert [row.gross_cents for row in view_apart.funds] == [3_000]
+
+
+def test_a_line_naming_a_gift_that_is_not_its_charge_does_not_place_it(books: Books) -> None:
+    """Fix-round-2 C1: an entry lies in the window of the deposit holding its own charge
+    (or correction) line; a processor line that only names the gift (an adjustment of the
+    processor's own, say) in another deposit does not move it there."""
+    gifts = [books.gift(n) for n in range(3)]
+    paid = books.payout(gifts)
+    other = books.payout([books.gift(n) for n in range(3, 6)])
+    with tenant_tx(books.pool, books.tenant_id) as conn:
+        conn.execute(
+            "insert into payout_lines (tenant_id, payout_id, processor_ref, category,"
+            " gross_cents, fee_cents, net_cents, gift_id, created_at)"
+            " values (%s, %s, %s, 'other', -1, 0, -1, %s, %s)",
+            (books.tenant_id, other, fake_ref("txn"), gifts[0], books.clock.now()),
+        )
+    assert books.publish() == 1
+    assert books.decide() == 2
+    assert books.splits()[paid] == ("shown", 3)

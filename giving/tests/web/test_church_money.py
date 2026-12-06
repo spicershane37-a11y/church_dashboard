@@ -292,4 +292,8 @@ def test_an_explanation_that_is_too_long_is_refused(site: Site) -> None:
         {"code": "processor_reserve", "note": "x" * 2001},
     )
     assert page.status_code == 400
+    blank = site.post(
+        f"{site.base}/church/explain/line/{line_id}", {"code": "processor_reserve", "note": "  "}
+    )
+    assert blank.status_code == 400  # the route's own rule: a note with words in it
     assert site.rows("select ack_code from payout_lines where id = %s", line_id) == [(None,)]

@@ -7,6 +7,7 @@ transaction is open while it is asked; the list shows no giver and no amount."""
 from __future__ import annotations
 
 import html
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -14,9 +15,10 @@ import pytest
 
 from giving.contracts.authz import Role
 from giving.contracts.fake_provider import ChargeScript, Fault, Scenario
-from giving.contracts.ledger import AttemptOutcome, AttemptStatus
+from giving.contracts.ledger import AttemptOutcome, AttemptStatus, GiftStatus
 from giving.contracts.provider import FailureCode, PaymentStatus
 from giving.contracts.ratelimit import RATE_LIMITS, LimitPurpose
+from giving.contracts.reasons import GiftEventReason
 from giving.core.ids import AttemptId, parse_id
 from giving.web import wording
 from tests.fixtures.factories import giver_email, giver_name
@@ -331,3 +333,73 @@ def test_the_officers_decision_is_asked_before_and_again_when_recording(
     assert _outcomes(site) == []
     expected = 0 if refused_at == 1 else 1
     assert site.fake().calls.count("find_payment_for_attempt") == asked + expected
+
+
+# --- Charges closed "outcome never confirmed" (fix-round-2 C2) --------------------------------
+
+
+def _never_confirmed(site: Site) -> str:
+    """A charge that did take the money, closed as the resolver closes one it could not
+    find in the window (decision 2): attempt not_sent, gift failed, no retry."""
+    attempt = _due(site, ChargeScript(Scenario.TIMEOUT_AFTER_CHARGE))
+    with site.tx() as conn:
+        found = site.stack.ledger.get_attempt(conn, AttemptId(parse_id(attempt)))
+        site.stack.ledger.finish_attempt(
+            conn, found.id, AttemptOutcome(AttemptStatus.NOT_SENT), at=site.now(),
+            expect=AttemptStatus.UNKNOWN,
+        )  # fmt: skip
+        site.stack.ledger.move_gift(
+            conn, found.gift_id, GiftStatus.FAILED,
+            reason=GiftEventReason.OUTCOME_NEVER_CONFIRMED, at=site.now(),
+            zone="America/New_York", attempt_id=found.id,
+        )  # fmt: skip
+    assert _state(site, attempt) == ("not_sent", "failed")
+    return attempt
+
+
+def _late_alerts(site: Site) -> int:
+    ((n,),) = site.rows(
+        "select count(*) from outbox_emails where dedupe_key like 'officer_alert:late_money%%'"
+    )
+    return int(n)
+
+
+def test_a_charge_never_confirmed_whose_money_shows_taken_is_recorded(site: Site) -> None:
+    attempt = _never_confirmed(site)
+    _officer(site)
+    listed = site.client.get(f"{site.base}/church/settle").text
+    assert attempt in listed
+    assert html.escape(wording.SETTLE_KIND["never_confirmed"]) in listed
+    assert wording.SETTLE_OUTCOME["taken"] in _ask(site, attempt).text
+    assert _state(site, attempt) == ("succeeded", "succeeded")
+    assert _late_alerts(site) == 1
+    assert _outcomes(site) == ["taken"]
+    assert attempt not in site.client.get(f"{site.base}/church/settle").text
+    # Asked again: settled, nothing more recorded or sent.
+    assert wording.SETTLE_OUTCOME["already_settled"] in _ask(site, attempt).text
+    assert _late_alerts(site) == 1
+
+
+def test_a_charge_never_confirmed_whose_payment_was_canceled_changes_nothing(
+    site: Site, monkeypatch: Any
+) -> None:
+    attempt = _never_confirmed(site)
+    _officer(site)
+    fake = site.fake()
+    real = fake.find_payment_for_attempt
+
+    def canceled(*args: Any, **kwargs: Any) -> Any:
+        found = real(*args, **kwargs)
+        return replace(found, payment=replace(found.payment, status=PaymentStatus.CANCELED))
+
+    monkeypatch.setattr(fake, "find_payment_for_attempt", canceled)
+    assert wording.SETTLE_OUTCOME["not_taken"] in _ask(site, attempt).text
+    assert _state(site, attempt) == ("not_sent", "failed")  # closed already: nothing written
+    assert _late_alerts(site) == 0
+
+
+def test_a_charge_never_confirmed_is_offered_for_120_days(site: Site) -> None:
+    attempt = _never_confirmed(site)
+    site.later(timedelta(days=121))
+    _officer(site)
+    assert attempt not in site.client.get(f"{site.base}/church/settle").text

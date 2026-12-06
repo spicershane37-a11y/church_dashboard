@@ -467,11 +467,21 @@ class EventApplier:
                 if latest is not None and latest.status in OPEN_ATTEMPT_STATUSES:
                     reason = UnmatchedReason.DUPLICATE_PAYMENT
                     return self._unmatched(ctx, payment, gift.id, reason), None
+                if gift.status is not GiftStatus.FAILED and self._not_sent(ctx, payment):
+                    # Money through an attempt we hold as never sent, on a gift that is not
+                    # closed: it cannot be the gift's through that attempt (the gift may
+                    # still be charged by its own rules). Recorded and alerted (R4, R1).
+                    reason = UnmatchedReason.DUPLICATE_PAYMENT
+                    return self._unmatched(ctx, payment, gift.id, reason), None
             # A failure or a still-processing state is applied only through the attempt it
             # belongs to: an old attempt's late news must not move a gift a newer attempt
             # has already moved on. Money taken is applied whatever the attempt's state.
             if attempt is not None or target.gift_status is _SUCCEEDED:
-                late = attempt is None and self._never_confirmed(ctx, gift, payment)
+                late = (
+                    attempt is None
+                    and gift.status is GiftStatus.FAILED
+                    and self._not_sent(ctx, payment)
+                )
                 gift = self._ledger.move_gift(
                     ctx.conn,
                     gift.id,
@@ -520,13 +530,13 @@ class EventApplier:
         except Conflict:
             return None
 
-    def _never_confirmed(self, ctx: _Ctx, gift: GiftRecord, payment: PaymentState) -> bool:
-        """Whether this payment's attempt was closed "outcome never confirmed" (``not_sent``)
-        while its gift is ``failed``: the ledger then records the money through it."""
-        if gift.status is not GiftStatus.FAILED or payment.attempt_reference is None:
-            return False
-        attempt = self._ledger.get_attempt(ctx.conn, _attempt_id(payment))
-        return attempt.status is AttemptStatus.NOT_SENT
+    def _not_sent(self, ctx: _Ctx, payment: PaymentState) -> bool:
+        """Whether this payment's attempt is closed ``not_sent`` (on a ``failed`` gift: the
+        charge closed "outcome never confirmed", whose money the ledger then records through
+        it; fix-round-2 C2)."""
+        return self._ledger.get_attempt(ctx.conn, _attempt_id(payment)).status is (
+            AttemptStatus.NOT_SENT
+        )
 
     def _would_free(self, ctx: _Ctx, gift: GiftRecord, payment: PaymentState) -> bool:
         """Whether this event would close an open attempt of the gift as failed: a failed

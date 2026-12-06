@@ -666,3 +666,57 @@ def test_a_method_we_do_not_hold_is_ignored(world: World) -> None:
     state = _method_state(world, ref("pm"), usable=False)
     assert world.receive(world.processor.emit("payment_method.detached", state)).outcome == (
         "ignored")  # fmt: skip
+
+
+# --- Late money on a charge never confirmed (fix-round-2 C2) --------------------------------
+
+
+def _closed(world: World, *, never_confirmed: bool) -> Gift:
+    """A repeating card gift whose charge the resolver closed "outcome never confirmed"
+    (attempt not_sent, gift failed), or that the runner held as never sent (attempt
+    not_sent, gift still created, to be tried again by its own rules)."""
+    from giving.db.tx import tenant_tx
+    from tests.fixtures.factories import move_gift
+
+    gift = world.charged_gift(method=MethodKind.CARD, status="unknown" if never_confirmed
+                              else "started")  # fmt: skip
+    with tenant_tx(world.pool, world.tenant_id) as conn:
+        conn.execute("update gift_attempts set status = 'not_sent', finished_at = %s"
+                     " where id = %s", (world.clock.now(), gift.attempt_id))  # fmt: skip
+        if never_confirmed:
+            move_gift(conn, gift.id, "failed", world.clock, reason="outcome_never_confirmed",
+                      attempt_id=gift.attempt_id)  # fmt: skip
+    return gift
+
+
+def test_money_on_a_charge_never_confirmed_is_recorded_and_the_officers_told(
+    world: World,
+) -> None:
+    gift = _closed(world, never_confirmed=True)
+    world.clock.advance(timedelta(days=9))
+    pay = _pay(world, gift, PaymentStatus.SUCCEEDED, card_brand=CardBrand.VISA,
+               funding=Funding.CREDIT)  # fmt: skip
+    assert world.receive(world.processor.emit("payment_intent.succeeded", pay)).outcome == "applied"
+    assert world.gift_status(gift.id) == "succeeded"
+    assert world.attempt_status(gift.attempt_id) == "succeeded"
+    assert ("late_money_recorded", str(gift.id)) in world.outbox.alerts()
+    assert "gift_receipt" in world.outbox.kinds()
+    assert world.unmatched() == []
+    # The same news again: nothing more.
+    again = world.receive(world.processor.emit("payment_intent.succeeded", pay))
+    assert again.outcome == "ignored"
+    assert world.outbox.alerts().count(("late_money_recorded", str(gift.id))) == 1
+
+
+def test_money_through_an_attempt_held_as_never_sent_on_an_open_gift_is_unmatched(
+    world: World,
+) -> None:
+    """Not the gift's through that attempt (the gift may still be charged by its own
+    rules): the money is recorded as an unmatched payment and the officers alerted."""
+    gift = _closed(world, never_confirmed=False)
+    pay = _pay(world, gift, PaymentStatus.SUCCEEDED)
+    assert world.receive(world.processor.emit("payment_intent.succeeded", pay)).outcome == "applied"
+    assert world.gift_status(gift.id) == "created"
+    assert world.attempt_status(gift.attempt_id) == "not_sent"
+    assert [u[1] for u in world.unmatched()] == ["duplicate_payment"]
+    assert [a[0] for a in world.outbox.alerts()] == ["unmatched_payment"]

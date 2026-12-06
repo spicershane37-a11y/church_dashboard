@@ -268,6 +268,20 @@ def test_a_charge_never_confirmed_moves_only_with_its_money(world: World) -> Non
         conn.execute(named, (bare,))
 
 
+def test_money_through_a_not_sent_attempt_of_a_gift_not_failed_is_refused(world: World) -> None:
+    """Only a gift closed failed takes late money through its not_sent attempt: one the
+    runner held as never sent is still open to its own retry rules (the caller records the
+    money as unmatched instead)."""
+    with world.tx() as conn:
+        gift = world.new_gift(conn)
+        attempt = world.start(conn, gift.id)
+        world.finish(conn, attempt, A.NOT_SENT)
+        with pytest.raises(Conflict, match="did not take the money"):
+            succeed(world, conn, gift.id, card_payment(world.clock.now(), "pi_FAKE_n"),
+                    attempt_id=attempt.id)  # fmt: skip
+        assert world.ledger.get_attempt(conn, attempt.id).status is A.NOT_SENT
+
+
 def test_charges_never_confirmed_are_listed_for_an_officer_to_ask_about(world: World) -> None:
     with world.tx() as conn:
         _, old = _closed_never_confirmed(world, conn)
