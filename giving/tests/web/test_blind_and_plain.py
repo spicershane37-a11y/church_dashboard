@@ -81,12 +81,17 @@ def test_a_payment_that_is_no_gift_is_not_shown_to_officers(site: Site) -> None:
     found = re.search(r"(cs_[A-Za-z0-9_]+)", answer.headers["location"])
     assert found is not None
     site.fake().complete_checkout(found.group(1), method_kind=MethodKind.CARD, pay_twice=True)
+    ((gift_id,),) = site.rows("select id::text from gifts")
+    site.client.get(f"{site.base}/give/return/{gift_id}")  # the giver comes back: recorded
     site.payout()
-    unexplained = site.rows(
-        "select count(*) from payout_lines l join payouts p on p.id = l.payout_id"
-        " where l.category = 'charge' and l.gift_id is null and p.reconcile_status = 'mismatch'"
+    # The gift's own charge line is the gift's; the second payment's is no gift's (join
+    # note item 9: without the return page, the gift was never recorded, so no line was).
+    lines = site.rows(
+        "select l.gift_id::text, g.payment_ref = l.payment_ref from payout_lines l"
+        " join payouts p on p.id = l.payout_id left join gifts g on g.id = l.gift_id"
+        " where l.category = 'charge' and p.reconcile_status = 'mismatch' order by 1 nulls last"
     )
-    assert unexplained[0][0] >= 1
+    assert lines == [(gift_id, True), (None, None)]
     site.sign_in_officer()
     site.step_up()
     page = site.client.get(f"{site.base}/church/explain")
