@@ -84,7 +84,7 @@ def complete(world: World, result: CheckoutResult | None = None) -> Completed:
 
 def from_return(world: World, reference: object, checkout_ref: str | None = None) -> ReturnOutcome:
     return world.service.complete_from_return(
-        world.conn, reference=str(reference), checkout_ref=checkout_ref, at=LATER
+        world.tenant_id, reference=str(reference), checkout_ref=checkout_ref, at=LATER
     )
 
 
@@ -937,3 +937,98 @@ def test_the_return_page_asks_the_processor_everything_before_it_locks_a_row(
     assert order[:2] == ["payment", "method"]
     assert "lock" in order
     assert world.scheduler.rows[schedule_id].status is ScheduleStatus.ACTIVE
+
+
+def _no_transaction_open(world: World, name: str) -> list[str]:
+    """Wrap one processor read so that it records whether a transaction was open."""
+    seen: list[str] = []
+    original = getattr(world.provider, name)
+
+    def checked(*args: object, **kwargs: object) -> object:
+        seen.append("open" if world.open_transactions else "none")
+        return original(*args, **kwargs)
+
+    setattr(world.provider, name, checked)
+    return seen
+
+
+@pytest.mark.parametrize("recurring", [False, True])
+def test_the_return_page_asks_the_processor_with_no_transaction_open(
+    world: World, recurring: bool
+) -> None:
+    """R5 (integration-seams section 7): the page, its payment and its saved method are read
+    between the return page's transactions, never inside one."""
+    if recurring:
+        start_monthly(world)
+        (gift_id,) = world.ledger.gifts
+    else:
+        gift_id = start_one_time(world)
+    world.provider.pay(page(world))
+    seen = {
+        name: _no_transaction_open(world, name)
+        for name in ("fetch_checkout", "fetch_payment", "fetch_payment_method")
+    }
+    opened = world.transactions_opened
+    assert from_return(world, gift_id) is ReturnOutcome.COMPLETED
+    assert seen["fetch_checkout"] == ["none"]
+    assert seen["fetch_payment"] == ["none"]
+    assert seen["fetch_payment_method"] == (["none"] if recurring else [])
+    assert world.transactions_opened - opened == 2
+    assert world.open_transactions == 0
+
+
+def test_a_set_up_returned_to_is_read_with_no_transaction_open(world: World) -> None:
+    schedule_id = start_monthly(world, start=TODAY + timedelta(days=9))
+    world.provider.pay(page(world))
+    seen = _no_transaction_open(world, "fetch_checkout")
+    method_seen = _no_transaction_open(world, "fetch_payment_method")
+    assert from_return(world, schedule_id) is ReturnOutcome.COMPLETED
+    assert seen == ["none"]
+    assert method_seen == ["none"]
+
+
+def test_a_page_still_open_needs_no_second_transaction(world: World) -> None:
+    gift_id = start_one_time(world)
+    opened = world.transactions_opened
+    assert from_return(world, gift_id) is ReturnOutcome.NOT_FINISHED
+    assert world.transactions_opened - opened == 1
+
+
+def test_a_gift_finished_by_the_webhook_meanwhile_is_not_completed_again(world: World) -> None:
+    """Between the fetch and the last transaction the processor's event finished the gift:
+    the return page sees that under the lock and records nothing a second time."""
+    gift_id = start_one_time(world)
+    world.provider.pay(page(world))
+    original = world.provider.fetch_payment
+
+    def webhook_wins(ref: str) -> object:
+        payment = original(ref)
+        world.provider.fetch_payment = original  # type: ignore[method-assign]
+        complete(world)  # the event, applied while the return page is between transactions
+        return payment
+
+    world.provider.fetch_payment = webhook_wins  # type: ignore[method-assign]
+    events = len(world.ledger.events)
+    assert from_return(world, gift_id) is ReturnOutcome.COMPLETED
+    assert len(world.ledger.events) - events == 1  # only the event's own move
+    assert_one_succeeded_gift(world, gift_id)
+
+
+def test_a_set_up_finished_by_the_webhook_meanwhile_is_not_completed_again(
+    world: World,
+) -> None:
+    schedule_id = start_monthly(world, start=TODAY + timedelta(days=9))
+    world.provider.pay(page(world))
+    original = world.provider.fetch_payment_method
+
+    def webhook_wins(ref: str) -> object:
+        method = original(ref)
+        world.provider.fetch_payment_method = original  # type: ignore[method-assign]
+        complete(world)
+        return method
+
+    world.provider.fetch_payment_method = webhook_wins  # type: ignore[method-assign]
+    detached = len(world.provider.calls)
+    assert from_return(world, schedule_id) is ReturnOutcome.COMPLETED
+    assert world.scheduler.rows[schedule_id].status is ScheduleStatus.ACTIVE
+    assert "detach_payment_method" not in world.provider.calls[detached:]

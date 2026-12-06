@@ -56,10 +56,9 @@ def complete(giving: Giving, checkout_ref: str) -> Completed:
 
 
 def back(giving: Giving, reference: object) -> ReturnOutcome:
-    with giving.tx() as conn:
-        return giving.checkout.complete_from_return(
-            conn, reference=str(reference), checkout_ref=None, at=giving.now()
-        )
+    return giving.checkout.complete_from_return(
+        giving.church.tenant_id, reference=str(reference), checkout_ref=None, at=giving.now()
+    )
 
 
 def outbox(giving: Giving, kind: str) -> list[str]:
@@ -494,3 +493,38 @@ def test_the_email_confirming_a_change_does_not_carry_the_givers_name(giving: Gi
     assert giver_name(7) in emails["schedule_confirmation"]  # the giver's own permission
     assert giver_name(7) not in emails["schedule_changed"]
     assert "$70.00" in emails["schedule_changed"]
+
+
+def _connections_in_use(giving: Giving) -> int:
+    stats = giving.stack.pool.get_stats()
+    return int(stats["pool_size"]) - int(stats["pool_available"])
+
+
+@pytest.mark.parametrize("recurring", [False, True])
+def test_the_return_page_holds_no_connection_while_the_processor_is_asked(
+    giving: Giving, recurring: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R5 on the real stack: every processor read of the return page happens while the pool
+    has no connection checked out, so no transaction (and no row or advisory lock) is held
+    across it (integration-seams section 7)."""
+    request = giving.recurring(TODAY) if recurring else giving.one_time()
+    redirect = giving.checkout.start(giving.church.tenant_id, request, at=giving.now())
+    gift_id = gift_of(giving, redirect.checkout_ref)
+    giving.fake.complete_checkout(redirect.checkout_ref, method_kind=MethodKind.CARD)
+    fake = giving.fake
+    in_use: list[tuple[str, int]] = []
+    for name in ("fetch_checkout", "fetch_payment", "fetch_payment_method"):
+        original = getattr(fake, name)
+
+        def watched(*args: Any, _name: str = name, _original: Any = original) -> Any:
+            in_use.append((_name, _connections_in_use(giving)))
+            return _original(*args)
+
+        monkeypatch.setattr(fake, name, watched)
+    idle = _connections_in_use(giving)  # whatever the test itself holds
+    assert back(giving, gift_id) is ReturnOutcome.COMPLETED
+    asked = {name for name, _ in in_use}
+    assert {"fetch_checkout", "fetch_payment"} <= asked
+    assert ("fetch_payment_method" in asked) is recurring
+    assert [count for _, count in in_use] == [idle] * len(in_use)
+    assert status_of(giving, gift_id) is GiftStatus.SUCCEEDED

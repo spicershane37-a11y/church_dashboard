@@ -149,10 +149,15 @@ class CheckoutApi(Protocol):
         ...
 
     def complete_from_return(
-        self, conn: Conn, *, reference: str, checkout_ref: str | None, at: datetime
+        self, tenant_id: TenantId, *, reference: str, checkout_ref: str | None, at: datetime
     ) -> ReturnOutcome:
         """The public return page. Makes no processor call for a gift already final (review
-        F6). I1 rate-limits it per address first (``RETURN_PAGE_PER_ADDRESS``)."""
+        F6). I1 rate-limits it per address first (``RETURN_PAGE_PER_ADDRESS``).
+
+        **Opens its own transactions (R5)**, like ``start``: a short one to read the gift or
+        schedule and bind its account, then the processor is asked with **no transaction
+        open**, then a new one records the answer under the completion lock. The caller
+        holds no transaction of its own across this call."""
         ...
 
     def expire_abandoned(self, tenant_id: TenantId, *, at: datetime) -> int:
