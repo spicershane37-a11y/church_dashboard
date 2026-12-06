@@ -19,7 +19,13 @@ from giving.contracts.scheduler import ScheduleChange
 from giving.core.clock import local_date
 from giving.core.errors import Conflict, InvalidInput
 from giving.scheduler import repository as repo
-from giving.scheduler.calendar import check_anchors, check_start_on_rule, next_due_date
+from giving.scheduler.calendar import (
+    check_anchors,
+    check_start_on_rule,
+    first_on_rule,
+    next_due_date,
+    next_period_starts,
+)
 from giving.scheduler.charging import (
     SchedulerDeps,
     block_schedules,
@@ -124,6 +130,69 @@ def _next_from(
         anchor_day_1=anchor_day_1,
         anchor_day_2=anchor_day_2,
         after=after,
+    )
+
+
+def first_date_after_change(
+    conn: Conn,
+    s: repo.ScheduleRow,
+    today: date,
+    *,
+    cadence: Cadence,
+    anchor_weekday: int | None,
+    anchor_day_1: int | None,
+    anchor_day_2: int | None,
+) -> date:
+    """The first due date of a schedule whose days change (fix-round-3 item 2; R3). Never two
+    charges in one giving period, never a charge sooner than the giver is shown:
+
+    * after the last gift that took, may take or may have taken money
+      (``repo.last_charged_date``: succeeded, processing, pending, unknown, held, or money
+      recorded for it), the first day of the rule in the next period, by the old cadence and
+      the new one, whichever is later (``calendar.next_period_starts``: monthly, the next
+      calendar month; weekly and every two weeks, one full period after that due date);
+    * never before today, and never on or before a date that already has a gift (one gift per
+      schedule and date).
+
+    With nothing charged yet, the first day of the rule from today."""
+    earliest = today
+    charged = repo.last_charged_date(conn, s.id)
+    if charged is not None:
+        earliest = max(
+            earliest, next_period_starts(s.cadence, charged), next_period_starts(cadence, charged)
+        )
+    last = repo.last_gift_date(conn, s.id)
+    if last is not None and last >= earliest:
+        earliest = last + timedelta(days=1)
+    return first_on_rule(
+        cadence,
+        anchor_weekday=anchor_weekday,
+        anchor_day_1=anchor_day_1,
+        anchor_day_2=anchor_day_2,
+        on_or_after=earliest,
+    )
+
+
+def next_date_for_change(
+    deps: SchedulerDeps,
+    conn: Conn,
+    schedule_id: ScheduleId,
+    *,
+    cadence: Cadence,
+    anchor_weekday: int | None,
+    anchor_day_1: int | None,
+    anchor_day_2: int | None,
+) -> date:
+    """``SchedulerApi.next_date_for_change``: what the giver is shown before confirming."""
+    s = repo.lock_schedule(conn, schedule_id)
+    return first_date_after_change(
+        conn,
+        s,
+        _today(deps, conn),
+        cadence=cadence,
+        anchor_weekday=anchor_weekday,
+        anchor_day_1=anchor_day_1,
+        anchor_day_2=anchor_day_2,
     )
 
 
@@ -268,7 +337,9 @@ def change_schedule(
 ) -> None:
     """Apply a giver's change. A blocked schedule given a new method becomes active again;
     a paused one stays paused. Gifts still waiting to be charged under the old terms are
-    cancelled; a charge in flight finishes under the terms it was made with."""
+    cancelled; a charge in flight finishes under the terms it was made with. New days start
+    exactly on ``first_date_after_change`` (``Conflict`` otherwise): never two charges in one
+    giving period, never sooner than the giver was shown (fix-round-3 item 2)."""
     s = repo.lock_schedule(conn, schedule_id)
     if s.status not in {_S.ACTIVE, _S.PAUSED, _S.BLOCKED}:
         raise Conflict("only a set-up, uncancelled schedule can be changed")
@@ -302,6 +373,19 @@ def change_schedule(
             anchor_day_2=anchors[2],
             today=today,
         )
+        expected = first_date_after_change(
+            conn,
+            s,
+            today,
+            cadence=cadence,
+            anchor_weekday=anchors[0],
+            anchor_day_1=anchors[1],
+            anchor_day_2=anchors[2],
+        )
+        if start != expected:
+            # Fix-round-3 item 2: only the first date the giver was shown, and only the one
+            # the period rule gives now (a charge since the page was shown moves it).
+            raise Conflict("the first date of the new days has moved: check the change again")
     upcoming = _next_from(
         conn,
         schedule_id,

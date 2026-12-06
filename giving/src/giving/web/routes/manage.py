@@ -16,6 +16,12 @@ fee) is a new permission: the change page shows the exact wording
 it (``record_change_authorization``, refused if the wording changed) and only then changes the
 schedule (``SchedulerApi.change_schedule``). A card or bank account not yet saved is added by
 starting a new gift on the give page.
+
+**Changing the day** (fix-round-3 item 2) goes through the same shown permission and button.
+The giver picks a new day (weekday, day of the month, or pair of days); the scheduler works
+out the first date with it (``SchedulerApi.next_date_for_change``: never two charges in one
+giving period), the review page shows that exact date, and the permission's wording names
+it, so a date that moved since the page was shown is refused ("review it again").
 """
 
 from __future__ import annotations
@@ -29,6 +35,7 @@ from fastapi.responses import PlainTextResponse, Response
 from giving.authz import decide, raise_for, with_reason
 from giving.checkout.repository import PgCheckoutReads
 from giving.checkout.service import REVIEW_AGAIN
+from giving.checkout.wording import WEEKDAYS, format_date, ordinal
 from giving.contracts.audit import SubjectRef
 from giving.contracts.authz import (
     Action,
@@ -39,7 +46,7 @@ from giving.contracts.authz import (
     ResourceKind,
 )
 from giving.contracts.common import PageRequest
-from giving.contracts.ledger import PaymentMethodStatus
+from giving.contracts.ledger import Cadence, PaymentMethodStatus
 from giving.contracts.ratelimit import LimitPurpose
 from giving.contracts.reasons import AccessReason
 from giving.contracts.scheduler import ScheduleChange
@@ -77,6 +84,31 @@ router = APIRouter()
 CheckedForm = Annotated[Form, Depends(checked_form)]
 _READS = PgCheckoutReads()
 CHANGES = {"pause": "paused", "resume": "resumed", "cancel": "cancelled"}
+_WEEKLY = frozenset({Cadence.WEEKLY, Cadence.BIWEEKLY})
+
+
+def _day_choices(cadence: Cadence) -> list[tuple[str, str]]:
+    """The days a giver may move a repeating gift to, for its cadence (DRAFT wording)."""
+    if cadence in _WEEKLY:
+        return [(str(n), name) for n, name in enumerate(WEEKDAYS, start=1)]
+    if cadence is Cadence.MONTHLY:
+        return [
+            (str(d), f"The {ordinal(d)}" + (" (or a shorter month's last day)" if d > 28 else ""))
+            for d in range(1, 32)
+        ]
+    return [(str(d), f"The {ordinal(d)} and the {ordinal(d + 15)}") for d in range(1, 17)]
+
+
+def _anchors(cadence: Cadence, raw: str) -> tuple[int | None, int | None, int | None]:
+    """The new days chosen (weekday, first day, second day), or ``InvalidInput``."""
+    if raw not in {value for value, _ in _day_choices(cadence)}:
+        raise InvalidInput("Please choose a day from the list.")
+    day = int(raw)
+    if cadence in _WEEKLY:
+        return day, None, None
+    if cadence is Cadence.MONTHLY:
+        return None, day, None
+    return None, day, day + 15
 
 
 def _giver(church: Church) -> Principal:
@@ -231,6 +263,7 @@ def _change_page(
         schedule_id=str(row.id),
         methods=[(str(m.id), _method_label(m)) for m in _usable_methods(request, church, row)],
         cover_fee=settings.features.cover_fee,
+        days=_day_choices(row.cadence),
         values=values,
         problem=problem,
         status_code=200 if problem is None else 400,
@@ -268,7 +301,7 @@ def _change(
             services.reconciler.get_rate_check(church.conn),
         )  # fmt: skip
         fee = fee_cover_cents(amount, rate)
-    return ScheduleChange(
+    change = ScheduleChange(
         payment_method_id=PaymentMethodId(method.id),
         authorization_id=AuthorizationId(new_uuid()),  # replaced by the one recorded (contract)
         amount_cents=amount,
@@ -276,10 +309,21 @@ def _change(
         fee_rate=rate,
         method_kind=method.kind,
     )
+    if not values["day"]:
+        return change
+    weekday, day_1, day_2 = _anchors(row.cadence, values["day"])
+    first = services.scheduler.next_date_for_change(
+        church.conn, row.id, cadence=row.cadence, anchor_weekday=weekday, anchor_day_1=day_1,
+        anchor_day_2=day_2,
+    )  # fmt: skip
+    return replace(
+        change, cadence=row.cadence, start_date=first, anchor_weekday=weekday,
+        anchor_day_1=day_1, anchor_day_2=day_2,
+    )  # fmt: skip
 
 
 def _values(form: Form) -> dict[str, str]:
-    return {name: form.get(name) for name in ("amount", "method", "cover_fee")}
+    return {name: form.get(name) for name in ("amount", "method", "cover_fee", "day")}
 
 
 def _change_review(
@@ -306,6 +350,7 @@ def _change_review(
         schedule_id=str(row.id),
         text=text,
         shown=text_sha256(text),
+        first_date=None if change.start_date is None else format_date(change.start_date),
         values=values,
         problem=problem,
     )

@@ -68,7 +68,7 @@ _MONTHS: Final = (
     "November",
     "December",
 )
-_WEEKDAYS: Final = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
+WEEKDAYS: Final = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
 
 
 @dataclass(frozen=True, slots=True)
@@ -134,7 +134,7 @@ def describe_cadence(
         if anchor_weekday is None or not 1 <= anchor_weekday <= 7:
             raise InvalidInput("a weekly gift needs its weekday")
         every = "every week" if cadence is Cadence.WEEKLY else "every two weeks"
-        return f"{every} on {_WEEKDAYS[anchor_weekday - 1]}"
+        return f"{every} on {WEEKDAYS[anchor_weekday - 1]}"
     if anchor_day_1 is None or not 1 <= anchor_day_1 <= 31:
         raise InvalidInput("a monthly gift needs its day of the month")
     if cadence is Cadence.MONTHLY:

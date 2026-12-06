@@ -118,6 +118,50 @@ def test_manage_my_giving_change_amount_and_method_then_pause_and_stop(world: Wo
     assert len([g for g in facts.gifts if g[4] == bank_schedule]) == 2
 
 
+@pytest.mark.parametrize(
+    ("day", "first", "later"),
+    [("15", "2027-01-15", "2027-02-15"), ("1", "2027-01-01", "2027-02-01")],
+)
+def test_manage_my_giving_move_the_day_never_charges_twice_in_a_month(
+    world: World, day: str, first: str, later: str
+) -> None:
+    """Fix-round-3 item 2, end to end: the first gift is taken today (1 December) on the
+    processor's page; the giver moves the day in Manage My Giving, is shown the exact next
+    date, agrees, and the real job runner charges that date and the next month's, never a
+    second December charge and nothing before the date shown."""
+    schedule_id, _ = set_up_monthly(world, 1, MethodKind.CARD)
+    world.site.sign_in_giver(1)
+    form = world.site.client.get(f"{world.base}/manage/schedules/{schedule_id}/change")
+    method = re.findall(r'<option value="([0-9a-f-]{36})"', form.text)[0]
+    data = {"amount": "50.00", "method": method, "cover_fee": "", "day": day}
+    review = world.site.post(f"{world.base}/manage/schedules/{schedule_id}/change/review", data)
+    shown_date = datetime.fromisoformat(first).strftime("%B %-d, %Y")
+    assert f"your next gift will be taken on {shown_date}" in review.text
+    shown = re.search(r'name="shown" value="([0-9a-f]+)"', review.text)
+    assert shown is not None
+    confirm = world.site.post(
+        f"{world.base}/manage/schedules/{schedule_id}/change/confirm",
+        {**data, "shown": shown.group(1)},
+    )
+    assert confirm.status_code == 303
+    assert schedule(world, schedule_id)[4].isoformat() == first
+    for _ in range(80):
+        world.advance(timedelta(days=1))
+        world.hourly()
+        world.deliver()
+    facts = world.assert_money_agrees()
+    dates = [g[5].isoformat() for g in facts.gifts if g[4] == schedule_id]
+    assert dates == ["2026-12-01", first, later]
+    taken = [p for p in facts.taken() if p.reference in {g[0] for g in facts.gifts}]
+    assert len(taken) == 3  # one each: never two in a month
+    attempts = world.rows(
+        "select g.due_date, a.started_at from gift_attempts a join gifts g on g.id = a.gift_id"
+        " where g.schedule_id = %s order by a.started_at",
+        schedule_id,
+    )
+    assert all(started.date() >= due for due, started in attempts[1:])  # none before shown
+
+
 def test_the_change_confirmed_twice_is_one_change_and_no_charge(world: World) -> None:
     schedule_id, _ = set_up_monthly(world, 1, MethodKind.CARD)
     world.site.sign_in_giver(1)

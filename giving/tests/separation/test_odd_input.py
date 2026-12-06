@@ -32,7 +32,8 @@ FIELDS = ("amount", "fund", "frequency", "start", "method", "cover_fee", "name",
           "token", "code", "next", "reason", "note", "giver", "month", "on", "pct", "fixed",
           "status", "giving", "recurring", "mail", "role", "threshold", "signoffs", "min",
           "max", "ceiling", "key", "secret", "processor", "mode", "shown", "legal_name",
-          "address", "contact_email", "website", "phone", "tax_id", "display_name")  # fmt: skip
+          "address", "contact_email", "website", "phone", "tax_id", "display_name",
+          "day")  # fmt: skip
 
 
 def fill(path: str, slug: str, value: str) -> str:

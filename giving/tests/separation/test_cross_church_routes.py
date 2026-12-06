@@ -76,10 +76,16 @@ ROUTES: dict[tuple[str, str], RouteSpec] = {
     ),
     ("GET", "/c/{slug}/manage/schedules/{schedule}/change"): RouteSpec(),
     ("POST", "/c/{slug}/manage/schedules/{schedule}/change/review"): RouteSpec(
-        form={"amount": "1.00", "method": "{method}", "cover_fee": ""}
+        form={"amount": "1.00", "method": "{method}", "cover_fee": "", "day": "15"}
     ),
     ("POST", "/c/{slug}/manage/schedules/{schedule}/change/confirm"): RouteSpec(
-        form={"amount": "1.00", "method": "{method}", "cover_fee": "", "shown": "00" * 32}
+        form={
+            "amount": "1.00",
+            "method": "{method}",
+            "cover_fee": "",
+            "day": "15",
+            "shown": "00" * 32,
+        }
     ),
     ("GET", "/c/{slug}/manage/statements/{statement}"): RouteSpec(),
     ("POST", "/c/{slug}/manage/statements/{statement}/resend"): RouteSpec(),

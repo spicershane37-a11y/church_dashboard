@@ -203,6 +203,9 @@ def check_wanted(
         gift.payment_method_id != schedule.payment_method_id
         or gift.amount_cents != schedule.amount_cents
         or gift.fee_cover_cents != schedule.fee_cover_cents
+        # The giver moved the gift's days after this gift: its first new date is the start
+        # date, which they were shown; nothing is charged before it (fix-round-3 item 2).
+        or (gift.due_date is not None and gift.due_date < schedule.start_date)
     ):
         return NotWanted.TERMS_CHANGED
     return ChargeContext(method=method, customer_ref=record.processor_customer_ref)

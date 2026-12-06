@@ -48,6 +48,7 @@ if TYPE_CHECKING:
 
     from giving.contracts.audit import AuditFunction
     from giving.contracts.authz import Principal
+    from giving.contracts.ledger import Cadence
     from giving.contracts.provider import FailureCode
     from giving.contracts.scheduler import NewSchedule, ScheduleChange, SchedulerApi
     from giving.core.ids import (
@@ -115,6 +116,27 @@ class Scheduler:
         """``SchedulerApi.change_schedule`` (contract-gaps 23): a giver's change of amount,
         method or dates, with the new authorization P05 or I1 recorded first."""
         schedules.change_schedule(self.deps, conn, schedule_id, change, at=at)
+
+    def next_date_for_change(
+        self,
+        conn: Conn,
+        schedule_id: ScheduleId,
+        *,
+        cadence: Cadence,
+        anchor_weekday: int | None = None,
+        anchor_day_1: int | None = None,
+        anchor_day_2: int | None = None,
+    ) -> date:
+        """``SchedulerApi.next_date_for_change`` (fix-round-3 item 2)."""
+        return schedules.next_date_for_change(
+            self.deps,
+            conn,
+            schedule_id,
+            cadence=cadence,
+            anchor_weekday=anchor_weekday,
+            anchor_day_1=anchor_day_1,
+            anchor_day_2=anchor_day_2,
+        )
 
     def block_schedules_using(
         self, conn: Conn, payment_method_id: PaymentMethodId, *, at: datetime
