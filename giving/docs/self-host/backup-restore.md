@@ -14,7 +14,7 @@ them. Name one person who reads the weekly result.
 
 | Thing | How | Where |
 |---|---|---|
-| The database | `python -m giving backup` (below), at least daily | a separate machine or service the live system cannot delete from |
+| The database | `backup --file FILE` (below), at least daily | a separate machine or service the live system cannot delete from |
 | The master keys | by hand, when they change | two password managers held by two different people; **never** with the database backups |
 | The settings (without the keys) | a copy of the environment file with `GIVING_MASTER_KEYS` removed | with the runbooks |
 
