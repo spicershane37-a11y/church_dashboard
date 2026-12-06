@@ -17,7 +17,7 @@ church's pages (the church home page lists them all after you sign in at
 
 1. Turn Giving Off (its own runbook).
 2. Call the operator. Before anyone looks at anything, the operator copies the evidence somewhere safe and unchanged: the program's log, the mail file and a backup (`python -m giving backup --file FILE`). Then they run `verify-audit` and `checks`.
-3. Shut out whoever may be inside: on **People and roles** an officer disables any account that should not be there, and resets the authenticator of any account whose app or codes may be known; both end that account's sessions at once. Turning giving off does not sign anyone out.
+3. Shut out whoever may be inside: on **People and roles** an officer disables any account that should not be there, and resets the authenticator of any account whose app or codes may be known; both end that account's sessions at once. Turning giving off does not sign anyone out. To stop every sign-in link for a while, the operator turns the service-wide mail switch off (`../self-host/off-switches.md`); links asked for meanwhile wait and expire (15 minutes).
 4. If the processor key may have been seen: roll it in the processor's dashboard, add the new restricted key on the settings screen, and tell the processor promptly.
 5. If giver data may have been seen: call the church's attorney the same day. Notice deadlines differ by state and by kind of data, and may be as short as a few days.
 6. Write down what happened, when, and who did what.

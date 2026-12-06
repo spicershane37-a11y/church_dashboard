@@ -25,7 +25,9 @@ concurrency:
 jobs:
   checks:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    # The suite takes about 20 minutes locally; CI runs ten times the Hypothesis examples plus
+    # coverage (R2 F11).
+    timeout-minutes: 60
     defaults:
       run:
         working-directory: giving
@@ -62,6 +64,9 @@ jobs:
           python -m venv .venv
           .venv/bin/python -m pip install --require-hashes --no-deps \
             -r requirements.txt -r requirements-dev.txt
+
+      - name: The PostgreSQL client programs the backup tests use (16 or later)
+        run: pg_dump --version && pg_restore --version
 
       - name: Run every check (BUILD.md 2.2)
         run: scripts/check.sh

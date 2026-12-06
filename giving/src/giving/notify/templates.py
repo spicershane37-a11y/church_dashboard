@@ -724,7 +724,8 @@ def user_sign_in_link(profile: ChurchProfile, link: str) -> Rendered:
             "",
             link,
             "",
-            "If you did not ask for this, please tell another officer.",
+            "If you did not ask for this, please tell another officer, or the person who runs"
+            " this service for your church.",
         ],
     )
 
