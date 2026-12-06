@@ -45,7 +45,9 @@ import os
 import re
 import secrets
 import shutil
-import subprocess
+
+# Only pg_dump and pg_restore are run, from a fixed path, with an argv list and no shell.
+import subprocess  # nosec B404
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Final
@@ -144,7 +146,7 @@ def _login(url: str) -> tuple[str, dict[str, str]]:
 
 
 def _run(argv: list[str], env: dict[str, str], what: str) -> None:
-    result = subprocess.run(argv, env=env, capture_output=True, check=False)  # noqa: S603
+    result = subprocess.run(argv, env=env, capture_output=True, check=False)  # noqa: S603  # nosec B603
     if result.returncode != 0:
         # Only the first line that says "error": a later line can quote a row.
         lines = result.stderr.decode("utf-8", "replace").splitlines()
@@ -179,7 +181,7 @@ def dump_counts(tools: PgTools, dump: Path) -> TableCounts:
     argv = [tools.pg_restore, "--data-only", "--file=-", str(dump)]
     counts: TableCounts = {}
     current: str | None = None
-    with subprocess.Popen(  # noqa: S603
+    with subprocess.Popen(  # noqa: S603  # nosec B603
         argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
     ) as proc:
         for raw in proc.stdout or ():
