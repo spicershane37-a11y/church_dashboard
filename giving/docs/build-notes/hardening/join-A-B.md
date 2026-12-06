@@ -176,8 +176,11 @@ LOW), 100033 (orphan cut-off at the instant, LOW), 100058 (oldest open arrival o
 `not_before`, LOW), and the race ones 100029, 100032, 100035, 100072 (above).
 
 **Other open LOW gaps.** R1 listed 102 open gaps (26 race). Of the 76 not race, this join
-closed 11 (the table above, 1535 included) and leaves 65 LOW ones open as R1 described them
-(boundaries of limits and defaults, logging-only read-aheads, column swaps not asserted).
+closed 14: the table above (1535 included) and three LOW boundaries in
+`test_join_low_boundaries.py` (2791 an id of exactly 200 characters, 4404 reading one audit
+entry, 4144 a role held from the very moment it takes effect; each caught in a scratch copy).
+62 LOW gaps stay open as R1 described them (boundaries of limits and defaults, logging-only
+read-aheads, column swaps not asserted).
 
 **Test-suite defects.**
 * `pytest tests/ops` alone failed at collection: the client is imported through one helper,
@@ -247,4 +250,10 @@ is read back in plain words.
 
 ## Check
 
-(Filled in below after the final run.)
+`bash scripts/check.sh` in full on commit `cf91d0d` (a `git archive` copy) against a newly
+initialised PostgreSQL 16 cluster (port 5631, data under `/tmp/hjoin-pg`): ruff, format,
+`mypy --strict`, bandit and pip-audit clean; **5908 passed in 24 min 37 s**; coverage 100%
+line and branch overall and for `core/` and `db/`; "All checks passed." Only this note
+changed after it. (An earlier run on the session's long-lived cluster missed `db/bootstrap.py`
+lines 55 and 71, which only a cluster without the roles runs; the fresh cluster covers them.)
+Log: `/tmp/hjoin-scratch/final.log`.
