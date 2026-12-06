@@ -362,6 +362,17 @@ def test_a_new_cadence_waits_for_the_old_cadences_period_too(world: World) -> No
     assert first == date(2027, 1, 5)
 
 
+def test_new_weekly_days_need_a_weekday(world: World) -> None:
+    from giving.core.errors import InvalidInput
+
+    gift = Gift(world, Cadence.MONTHLY, D)
+    for weekday in (None, 0, 8):
+        with pytest.raises(InvalidInput, match="weekday"), world.tx() as conn:
+            world.scheduler.next_date_for_change(
+                conn, gift.id, cadence=Cadence.WEEKLY, anchor_weekday=weekday
+            )
+
+
 def test_a_new_monthly_cadence_waits_for_its_own_period(world: World) -> None:
     """Weekly charged on Tuesday 1 December, then monthly on the 10th: the old period (a
     week) would allow 10 December, but the new one (the month) has had its charge."""

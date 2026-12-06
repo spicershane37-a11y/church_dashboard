@@ -598,6 +598,20 @@ def test_a_payment_that_does_not_fit_the_gift_never_changes_it(
     assert world.outbox.of(TemplateKind.GIFT_RECEIPT) == []
 
 
+def test_a_gift_already_held_is_not_alerted_again(world: World) -> None:
+    """Fix-round-3 item 1: the gift is set aside once; more money for it is alerted as an
+    unmatched payment only."""
+    gift_id = start_one_time(world)
+    world.stuck.set_aside_now(
+        world.conn, kind=StuckKind.MONEY_HELD, subject_id=str(gift_id),
+        error_code="money_arrived", at=EPOCH,
+    )  # fmt: skip
+    world.provider.pay(page(world), amount=4999)  # type: ignore[arg-type]
+    complete(world)
+    alerts = [a.params["alert"] for a in world.outbox.of(TemplateKind.OFFICER_ALERT)]
+    assert alerts == [AlertCode.UNMATCHED_PAYMENT.value]
+
+
 def test_a_payment_of_another_method_kind_is_unmatched_not_dropped(world: World) -> None:
     """Review F3, decision 5: the ledger refuses it, so it is recorded and alerted."""
     gift_id = start_one_time(world, method_kind=MethodKind.CARD)

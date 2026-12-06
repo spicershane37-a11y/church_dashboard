@@ -765,6 +765,17 @@ def test_money_through_an_attempt_held_as_never_sent_on_an_open_gift_stops_the_g
     assert len(world.outbox.alerts()) == 2
 
 
+def test_more_money_for_a_held_gift_is_alerted_as_unmatched_only(world: World) -> None:
+    gift = _closed(world, never_confirmed=False)
+    for _ in range(2):
+        pay = _pay(world, gift, PaymentStatus.SUCCEEDED)
+        world.receive(world.processor.emit("payment_intent.succeeded", pay))
+    assert len(world.unmatched()) == 2
+    assert [a[0] for a in world.outbox.alerts()] == [
+        "unmatched_payment", "money_held", "unmatched_payment"
+    ]  # fmt: skip
+
+
 def test_money_naming_only_our_attempt_stops_its_gift(world: World) -> None:
     """A payment that carries our attempt's reference and no gift reference is still that
     gift's money (fix-round-3 item 1): found through the attempt."""
