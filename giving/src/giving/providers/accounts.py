@@ -121,8 +121,9 @@ class ProviderAccounts:
         check_api_key(api_key, mode)
         if webhook_secret is not None:
             check_webhook_secret(webhook_secret)
-        if processor is ProcessorName.FAKE and mode is not ProviderMode.TEST:
-            raise InvalidInput("the fake processor exists in test mode only")
+        # The fake processor in a mode other than test cannot reach here any more: the only
+        # other mode, live, is refused by check_api_key (ADR 0041), and the database's
+        # provider_accounts_fake_is_test_only still refuses it.
         tenant_id = church_of(conn)
         account_id = ProviderAccountId(new_uuid())
         key_sealed = self._seal_text(conn, tenant_id, api_key, SealPurpose.PROVIDER_API_KEY)

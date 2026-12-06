@@ -324,3 +324,33 @@ def test_the_web_process_runs_the_practice_jobs_while_it_serves(practice: Practi
     with browser(site.app) as client:  # the app's start-up and shut-down run
         assert client.get("/health").status_code == 200
     assert _job_states(practice) > 0  # the first round ran before the process stopped
+
+
+def test_the_pretend_processor_pays_out_once_a_day_and_takes_a_late_secret(
+    practice: Practice,
+) -> None:
+    site = _site(practice)
+    provider = practice.registry.all()[0]
+    pretend_processor_step(practice.services, practice.registry)
+    first = provider.last_payout_at
+    assert first is not None
+    practice.services.clock.advance(timedelta(hours=1))  # type: ignore[attr-defined]
+    pretend_processor_step(practice.services, practice.registry)
+    assert provider.last_payout_at == first  # not due again within the day
+    unsigned = practice.registry.provider(
+        site.church.tenant_id, site.church.account_id, webhook_secret=None, account_ref=None
+    )
+    assert unsigned is provider
+    from giving.core.ids import ProviderAccountId, new_uuid
+
+    other = ProviderAccountId(new_uuid())
+    made = practice.registry.provider(
+        site.church.tenant_id, other, webhook_secret=None, account_ref=None
+    )
+    assert (
+        practice.registry.provider(
+            site.church.tenant_id, other, webhook_secret="whsec_PRACTICE2", account_ref=None
+        )
+        is made
+    )
+    assert made._webhook_secret == "whsec_PRACTICE2"
