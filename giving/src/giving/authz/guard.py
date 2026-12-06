@@ -71,6 +71,11 @@ if TYPE_CHECKING:
 _HIDDEN_AS_NOT_FOUND: Final = frozenset({DenyReason.WRONG_CHURCH, DenyReason.NOT_OWNER})
 _IDENTITY: Final = frozenset({Field.GIVER_NAME, Field.GIVER_EMAIL})
 
+EXPORT_TABLES: Final[tuple[str, ...]] = ("church", "funds", "totals", "deposits")
+"""The files every holder of ``export_church_data`` gets: no giver, no one person's gift."""
+EXPORT_NAMED_TABLES: Final[tuple[str, ...]] = ("gifts", "givers")
+"""The files only the steward's export adds (decision 19): gift by gift, with names."""
+
 
 def with_reason(principal: Principal, code: AccessReason, note: str | None = None) -> Principal:
     """The same principal, now giving ``code`` (and their own words) as the reason for what
@@ -282,6 +287,62 @@ class Guard:
             at=at,
         )
         return decision
+
+    def export_church_data(
+        self, conn: Conn, principal: Principal, policy: ChurchPolicy, *, at: datetime
+    ) -> Decision:
+        """Decide ``export_church_data`` (reason and fresh code) and log it, committed,
+        before anything is read (decision 15). The entry says which files the download holds
+        and whether names are in it: only when the decision withholds nothing, which only the
+        steward's can (decision 19). Every other holder gets totals-level files only."""
+        tenant_id = church_of(conn)
+        resource = Resource(
+            kind=ResourceKind.CHURCH_EXPORT, tenant_id=tenant_id, ref=str(tenant_id)
+        )
+        decision = self._decide(
+            tenant_id, principal, Action.EXPORT_CHURCH_DATA, resource, policy, at=at
+        )
+        named = not decision.redact & (_IDENTITY | {Field.INDIVIDUAL_AMOUNT})
+        tables: list[JsonValue] = list(EXPORT_TABLES + (EXPORT_NAMED_TABLES if named else ()))
+        self._log.write(
+            tenant_id,
+            actor=principal,
+            action=Action.EXPORT_CHURCH_DATA,
+            subject=SubjectRef(kind="church_export", id=str(tenant_id)),
+            data={"tables": tables, "names_included": named},
+            at=at,
+        )
+        return decision
+
+    def export_identities(
+        self,
+        conn: Conn,
+        principal: Principal,
+        giver_ids: list[GiverId],
+        policy: ChurchPolicy,
+    ) -> dict[GiverId, GiverIdentity | None]:
+        """Each giver's name and email for the steward's export, each opened under its own
+        decision (``EXPORT_CHURCH_DATA`` on that giver's record), which ``read_identity``
+        checks (decision 14). ``None`` for a giver whose name and email were erased. Called
+        only after ``export_church_data`` logged the export; a decision that withholds the
+        name (anyone but the steward) is refused by ``read_identity`` (``PermissionDenied``)."""
+        tenant_id = church_of(conn)
+        found: dict[GiverId, GiverIdentity | None] = {}
+        for giver_id in giver_ids:
+            resource = Resource(
+                kind=ResourceKind.GIVER_RECORD,
+                tenant_id=tenant_id,
+                owner_giver_id=giver_id,
+                ref=str(giver_id),
+            )
+            decision = decide(principal, Action.EXPORT_CHURCH_DATA, resource, policy)
+            try:
+                found[giver_id] = self._givers.read_identity(
+                    conn, giver_id, decision=decision, vault=self._vault
+                )
+            except NotFound:
+                found[giver_id] = None
+        return found
 
     def export_audit_log(
         self, conn: Conn, principal: Principal, policy: ChurchPolicy, *, at: datetime

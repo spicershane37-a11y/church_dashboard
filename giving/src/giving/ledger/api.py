@@ -284,6 +284,11 @@ class Ledger:
         shown = gifts[: page.limit]
         return Page(items=shown, next_cursor=encode_cursor(shown[-1].created_at, shown[-1].id))
 
+    def all_gifts(self, conn: Conn) -> list[GiftRecord]:
+        """Every gift of the church, oldest first: for the steward's church export only
+        (``EXPORT_CHURCH_DATA`` unredacted; the caller has that decision)."""
+        return [sql.gift_record(row) for row in conn.execute(sql.ALL_GIFTS).fetchall()]
+
     def move_gift(
         self,
         conn: Conn,

@@ -110,6 +110,12 @@ GIFT_BY_CHECKOUT_REF: Final = (
     " checkout_ref, payment_ref, next_attempt_on, effective_date, created_at from gifts"
     " where checkout_ref = %s"
 )
+ALL_GIFTS: Final = (
+    "select id, giver_id, fund_id, schedule_id, due_date, provider_account_id,"
+    " amount_cents, fee_cover_cents, total_cents, method_kind, payment_method_id, status,"
+    " checkout_ref, payment_ref, next_attempt_on, effective_date, created_at from gifts"
+    " order by created_at, id"
+)
 GIFTS_FOR_GIVER_FIRST: Final = (
     "select id, giver_id, fund_id, schedule_id, due_date, provider_account_id,"
     " amount_cents, fee_cover_cents, total_cents, method_kind, payment_method_id, status,"

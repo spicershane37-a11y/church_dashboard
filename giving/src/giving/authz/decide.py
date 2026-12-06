@@ -121,7 +121,9 @@ KINDS_BY_ACTION: Final[Mapping[Action, frozenset[ResourceKind]]] = {
     Action.MANAGE_USERS: frozenset({_K.USER}),
     Action.MANAGE_PROCESSOR: frozenset({_K.PROCESSOR_ACCOUNT}),
     Action.OPERATE_SWITCHES: frozenset({_K.SWITCH}),
-    Action.EXPORT_CHURCH_DATA: frozenset({_K.CHURCH_EXPORT}),
+    # The export itself, and each giver's name in it (decision 19: the steward only; every
+    # other role's decision withholds identity, so ``read_identity`` refuses it).
+    Action.EXPORT_CHURCH_DATA: frozenset({_K.CHURCH_EXPORT, _K.GIVER_RECORD}),
     Action.VIEW_DEPOSIT_LINES: frozenset({_K.DEPOSIT}),
     Action.SETTLE_UNKNOWN: frozenset({_K.GIFT}),
     Action.ACKNOWLEDGE_DEPOSIT_LINE: frozenset({_K.DEPOSIT}),

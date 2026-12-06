@@ -79,6 +79,7 @@ from giving.contracts.authz import (
     Action,
     BreakdownCell,
     ChurchPolicy,
+    Decision,
     Effect,
     Period,
     Principal,
@@ -86,6 +87,7 @@ from giving.contracts.authz import (
     ResourceKind,
     TotalsCell,
     TotalsView,
+    require_decision_for,
 )
 from giving.contracts.scheduler import ADVISORY_XACT_LOCK, LockName, lock_text
 from giving.core.ids import FundId, GiverId
@@ -230,6 +232,7 @@ _LATEST = (
     "select id, seq, watermark_at, published_at from totals_snapshots"
     " where year = %s order by seq desc limit 1"
 )
+_YEARS = "select distinct on (year) year, id from totals_snapshots order by year, seq desc"
 _CELLS = (
     "select fund_id, quarter, month, hidden, net_cents from totals_snapshot_cells"
     " where snapshot_id = %s"
@@ -293,6 +296,34 @@ class Totals:
         return TotalsView(
             year=year, snapshot_seq=int(latest[1]), published_at=latest[3], cells=tuple(cells)
         )
+
+    def export_cells(self, conn: Conn, *, decision: Decision) -> list[tuple[int, TotalsCell]]:
+        """The latest published snapshot of every year, cell by cell, for the church export:
+        exactly what the totals screen shows (hidden cells carry no figure). ``decision``
+        is the export's own (``EXPORT_CHURCH_DATA`` on ``CHURCH_EXPORT``), already logged."""
+        require_decision_for(
+            decision,
+            tenant_id=church_of(conn),
+            actions=frozenset({Action.EXPORT_CHURCH_DATA}),
+            kind=ResourceKind.CHURCH_EXPORT,
+        )
+        cells: list[tuple[int, TotalsCell]] = []
+        for year, snapshot_id in conn.execute(_YEARS).fetchall():
+            for fund, quarter, month, hidden, net in conn.execute(
+                _CELLS, (snapshot_id,)
+            ).fetchall():
+                cells.append(
+                    (
+                        int(year),
+                        TotalsCell(
+                            fund_id=None if fund is None else FundId(fund),
+                            period=Period(int(year), quarter, month),
+                            net_cents=net,
+                            hidden=hidden,
+                        ),
+                    )
+                )
+        return cells
 
     def publish_snapshot(
         self, conn: Conn, *, year: int, policy: ChurchPolicy, zone: str, at: datetime

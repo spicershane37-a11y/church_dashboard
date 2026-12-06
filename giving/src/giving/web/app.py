@@ -51,6 +51,7 @@ from giving.web.middleware import SafeEdges
 from giving.web.routes import (
     alerts,
     church,
+    export,
     giving,
     hooks,
     manage,
@@ -154,7 +155,7 @@ def create_app(services: Services, settings: Settings) -> FastAPI:
     app.state.web = Web.build(services, settings)
     for router in (site.router, hooks.router, giving.router, manage.router, signin.router,
                    church.router, money.router, people.router, alerts.router,
-                   settle.router):  # fmt: skip
+                   settle.router, export.router):  # fmt: skip
         app.include_router(router)
     app.add_middleware(SafeEdges, fallback=plain_page)
     return app
