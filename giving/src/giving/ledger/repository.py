@@ -183,6 +183,15 @@ MONEY_ATTEMPT_OF_GIFT: Final = (
     " or (payment_ref is not null and status not in ('failed', 'not_sent', 'expired')))"
     " limit 1"
 )
+# Money that names this gift, or a gift of the same schedule and due date, was recorded as
+# an unmatched payment (fix-round-3 item 1; migration 0008 refuses the same): never another
+# attempt.
+MONEY_HELD_FOR_GIFT: Final = (
+    "select 1 from unmatched_payments u join gifts c on c.id = u.claimed_gift_id"
+    " join gifts g on g.id = %s"
+    " where c.id = g.id or (g.schedule_id is not null and c.schedule_id = g.schedule_id"
+    " and c.due_date = g.due_date) limit 1"
+)
 # The gift's payment is spent once an attempt that carried it ended without money.
 SPENT_PAYMENT_OF_GIFT: Final = (
     "select 1 from gift_attempts where gift_id = %s and payment_ref = %s"

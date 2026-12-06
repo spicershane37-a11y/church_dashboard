@@ -263,6 +263,12 @@ class Ledger:
             raise NotFound("no such attempt")
         return sql.attempt_record(row)
 
+    def money_held(self, conn: Conn, gift_id: GiftId) -> bool:
+        """Whether a payment naming this gift, or a gift of its schedule and due date, was
+        recorded as an unmatched payment: the gift is never tried again (fix-round-3 item
+        1; migration 0008 refuses a new attempt too)."""
+        return conn.execute(sql.MONEY_HELD_FOR_GIFT, (gift_id,)).fetchone() is not None
+
     def latest_attempt(
         self, conn: Conn, gift_id: GiftId, *, kind: AttemptKind | None = None
     ) -> AttemptRecord | None:
@@ -390,8 +396,10 @@ class Ledger:
         idempotency key, its amount (the gift's total) and its account come from the gift.
         ``Conflict`` while another attempt of the gift is open, once the gift cannot take
         money, or once an earlier attempt took it or carries a payment that still might
-        (review ledger M2): never a second key after money may have moved. The gift's row
-        lock keeps two starters apart."""
+        (review ledger M2): never a second key after money may have moved; or once money
+        naming the gift was recorded as unmatched (``money_held``; fix-round-3 item 1: the
+        database refuses that attempt, migration 0008). The gift's row lock keeps two
+        starters apart."""
         require_aware(at, "at")
         gift = self._lock_gift(conn, gift_id)
         if gift.status not in {GiftStatus.CREATED, GiftStatus.PENDING, GiftStatus.FAILED}:

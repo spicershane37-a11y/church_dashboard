@@ -249,6 +249,8 @@ class _Resolver:
             except SwitchedOff:  # also a suspended or closed church: never replayed
                 wanted = NotWanted.SCHEDULE_NOT_ACTIVE
             context = None if isinstance(wanted, NotWanted) else wanted
+            if deps.ledger.money_held(conn, gift.id):
+                context = None  # money for it arrived: never replayed, only looked up
             now = deps.clock.now()
             action = resolver_action(
                 now=now,

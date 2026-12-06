@@ -67,7 +67,7 @@ from giving.contracts.provider import (
 )
 from giving.contracts.reasons import GiftEventReason, UnmatchedReason
 from giving.contracts.states import ProviderEventOutcome
-from giving.contracts.stuck import HELD_ATTEMPT_CODE, StuckKind
+from giving.contracts.stuck import HELD_ATTEMPT_CODE, MONEY_HELD_CODE, StuckKind
 from giving.core.clock import local_date
 from giving.core.errors import Conflict, GivingError, InvalidId, InvalidInput, NotFound
 from giving.core.ids import AttemptId, GiftId, parse_id
@@ -372,16 +372,32 @@ class EventApplier:
         """The gift the payment's own reference names, if it is one of ours on this
         account. ``RetryLater`` while a gift it names may not be committed yet."""
         if payment.reference is None:
-            return None
+            return self._gift_of_attempt(ctx, payment)
         try:
             gift_id = GiftId(parse_id(payment.reference))
         except InvalidId:
-            return None
+            return self._gift_of_attempt(ctx, payment)
         try:
             gift = self._ledger.get_gift(ctx.conn, gift_id)
         except NotFound:
             self._not_ready(ctx)
             return None
+        if gift.provider_account_id != ctx.bound.account_id:
+            return None
+        return gift
+
+    def _gift_of_attempt(self, ctx: _Ctx, payment: PaymentState) -> GiftRecord | None:
+        """The gift of the attempt the payment names, when it names no gift we can read
+        (fix-round-3 item 1: money carrying any of our own references is that gift's money,
+        so its gift is never charged again). Never waits: the attempt is written before the
+        processor is asked, so one we cannot see is not ours."""
+        if payment.attempt_reference is None:
+            return None
+        try:
+            attempt = self._ledger.get_attempt(ctx.conn, _attempt_id(payment))
+        except (InvalidId, NotFound):
+            return None
+        gift = self._ledger.get_gift(ctx.conn, attempt.gift_id)
         if gift.provider_account_id != ctx.bound.account_id:
             return None
         return gift
@@ -424,7 +440,28 @@ class EventApplier:
         if new is None:
             return _O.IGNORED
         self.alert(ctx.conn, AlertCode.UNMATCHED_PAYMENT, str(new), at=ctx.now)
+        if claimed is not None:
+            self._hold(ctx, claimed)
         return _O.APPLIED
+
+    def _hold(self, ctx: _Ctx, gift_id: GiftId) -> None:
+        """Fix-round-3 item 1 (R3, R4): money that names a gift was recorded, but not as
+        that gift. The gift is never tried again (the ledger and the database refuse a new
+        attempt for it and for its schedule's due date). If it could still have been tried
+        (it is not paid or cancelled), it is set aside for a person at once and the officers
+        are told."""
+        gift = self._ledger.get_gift(ctx.conn, gift_id)
+        if gift.status in {GiftStatus.SUCCEEDED, GiftStatus.CANCELLED}:
+            return
+        subject = str(gift_id)
+        if self._stuck.set_aside_now(
+            ctx.conn,
+            kind=StuckKind.MONEY_HELD,
+            subject_id=subject,
+            error_code=MONEY_HELD_CODE,
+            at=ctx.now,
+        ):
+            self.alert(ctx.conn, AlertCode.MONEY_HELD, subject, at=ctx.now)
 
     def _apply_payment(
         self, ctx: _Ctx, gift: GiftRecord, payment: PaymentState

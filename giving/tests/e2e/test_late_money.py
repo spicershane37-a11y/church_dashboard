@@ -134,3 +134,78 @@ def test_an_officer_asking_the_processor_records_the_late_money_and_nothing_twic
     assert gifts_of(world, schedule_id)[1] == ("2027-07-01", "succeeded", 1)
     one_charge_per_date(world)
     assert world.rows("select count(*) from unmatched_payments") == [(0,)]
+
+
+# --- Fix-round-3 item 1: money on a gift that is not failed -----------------------------------
+
+
+def _the_refused_charge_landed_after_all(world: World, gift: str) -> None:
+    """The processor said it never received the charge, but it did: the same request, under
+    the same key, takes the money now. ``contracts.provider`` rules this out for a refusal;
+    the program must not charge twice even so (R3)."""
+    from uuid import UUID
+
+    from giving.core.ids import GiftId
+    from giving.db.tx import tenant_tx
+    from giving.scheduler.charging import ChargeContext, charge_request
+
+    stack = world.stack
+    with tenant_tx(stack.pool, world.tenant_id) as conn:
+        record = stack.ledger.get_gift(conn, GiftId(UUID(gift)))
+        attempt = stack.ledger.latest_attempt(conn, record.id)
+        assert attempt is not None
+        assert record.payment_method_id is not None
+        method = stack.givers.get_payment_method(conn, record.payment_method_id)
+        customer = stack.givers.get_giver(conn, record.giver_id).processor_customer_ref
+    assert customer is not None
+    request = charge_request(record, attempt, ChargeContext(method=method, customer_ref=customer))
+    world.fake().charge_saved(request, idempotency_key=attempt.idempotency_key)
+
+
+def _taken_for(world: World, gift: str) -> int:
+    """Every payment at the processor that took money for this gift, ours or not."""
+    return len(
+        [
+            p
+            for p in world.fake()._payments.values()
+            if p.reference == gift and p.status.value in {"succeeded", "processing"}
+        ]
+    )
+
+
+@pytest.mark.long
+def test_money_through_a_charge_held_as_never_sent_stops_that_date(real_stack: RealStack) -> None:
+    """A repeating gift's charge is refused as never received and waits for its next try;
+    then its money shows taken after all. The money is recorded (an unmatched payment naming
+    the gift, R4), the gift is set aside for a person and the officers told, and nothing is
+    ever charged again for that due date (the database refuses a new attempt). The next
+    month is charged as usual."""
+    world = world_on(real_stack, date(2027, 6, 1))
+    schedule_id = monthly(world, date(2027, 6, 1))
+    world.stack.clock.set(at(date(2027, 7, 1)))
+    world.fake().script_charges(ChargeScript(scenario=Scenario.UNAVAILABLE))
+    (run,) = world.jobs("daily_run", ok=False)  # the processor unreachable: the run stops
+    assert [f[1] for f in run.failed] == ["provider_unavailable"]
+    ((gift, status, attempt),) = world.rows(
+        "select g.id::text, g.status, a.status from gifts g join gift_attempts a"
+        " on a.gift_id = g.id where g.schedule_id = %s and g.due_date = '2027-07-01'",
+        schedule_id,
+    )
+    assert (status, attempt) == ("created", "not_sent")
+    _the_refused_charge_landed_after_all(world, gift)
+    world.deliver()
+    assert world.rows("select claimed_gift_id::text from unmatched_payments") == [(gift,)]
+    assert world.rows(
+        "select status from stuck_items where kind = 'money_held' and subject_id = %s", gift
+    ) == [("set_aside",)]
+    assert _alerts(world, "money_held") == 1
+    run_days(world, 40)  # every hourly job, every day: the run never fails over it
+    assert _taken_for(world, gift) == 1
+    assert [g[:3] for g in gifts_of(world, schedule_id)][:3] == [
+        ("2027-06-01", "succeeded", 1),
+        ("2027-07-01", "created", 1),  # one attempt: never charged again
+        ("2027-08-01", "succeeded", 1),
+    ]
+    assert _alerts(world, "item_set_aside") == 0
+    assert _alerts(world, "gift_skipped") == 0
+    world.assert_money_agrees()

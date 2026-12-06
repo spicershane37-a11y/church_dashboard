@@ -97,7 +97,7 @@ from giving.contracts.provider import (
 from giving.contracts.reasons import GiftEventReason, UnmatchedReason
 from giving.contracts.scheduler import NewSchedule
 from giving.contracts.settings import fee_cover_cents, fee_rate_for
-from giving.contracts.stuck import HELD_ATTEMPT_CODE, StuckKind
+from giving.contracts.stuck import HELD_ATTEMPT_CODE, MONEY_HELD_CODE, StuckKind
 from giving.core.clock import local_date
 from giving.core.errors import ConfigError, Conflict, GivingError, InvalidInput, NotFound
 from giving.core.ids import AttemptId, GiftId, ScheduleId, parse_id
@@ -1475,7 +1475,21 @@ class CheckoutService:
         if unmatched_id is None:
             return False
         self._alert(conn, AlertCode.UNMATCHED_PAYMENT, str(unmatched_id), at)
+        self._hold_gift(conn, gift.id, at)
         return True
+
+    def _hold_gift(self, conn: Conn, gift_id: GiftId, at: datetime) -> None:
+        """Fix-round-3 item 1 (R3): the gift this money names is never tried again (the
+        ledger and the database refuse a new attempt); one that could still have been tried
+        is set aside for a person at once and the officers told."""
+        gift = self._ledger.get_gift(conn, gift_id)
+        if gift.status in {GiftStatus.SUCCEEDED, GiftStatus.CANCELLED}:
+            return
+        if self._stuck.set_aside_now(
+            conn, kind=StuckKind.MONEY_HELD, subject_id=str(gift_id),
+            error_code=MONEY_HELD_CODE, at=at,
+        ):  # fmt: skip
+            self._alert(conn, AlertCode.MONEY_HELD, str(gift_id), at)
 
     def _alert(self, conn: Conn, code: AlertCode, subject_id: str, at: datetime) -> None:
         day = local_date(at, self._tenancy.get_settings(conn).time_zone)

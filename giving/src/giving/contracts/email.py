@@ -166,6 +166,8 @@ class AlertCode(StrEnum):
     POLICY_APPROVED = "policy_approved"  # a second officer approved it: it is in force
     # Added in fix round 2 (C2).
     LATE_MONEY_RECORDED = "late_money_recorded"  # a gift never confirmed was paid after all
+    # Added in fix round 3 (item 1).
+    MONEY_HELD = "money_held"  # money for a gift still open arrived: the gift is stopped
 
 
 class AlertState(StrEnum):

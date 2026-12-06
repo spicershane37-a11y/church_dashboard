@@ -551,6 +551,13 @@ class LedgerApi(Protocol):
         """The gift's attempt with the highest ``attempt_no`` (of ``kind``, if given)."""
         ...
 
+    def money_held(self, conn: Conn, gift_id: GiftId) -> bool:
+        """Whether money naming this gift (or a gift of its schedule and due date) was
+        recorded as an unmatched payment. Such a gift is never tried again: ``start_attempt``
+        is ``Conflict`` and the database refuses the attempt (fix-round-3 item 1, migration
+        0008)."""
+        ...
+
     def gifts_for_giver(
         self, conn: Conn, giver_id: GiverId, page: PageRequest
     ) -> Page[GiftRecord]: ...
@@ -622,7 +629,9 @@ class LedgerApi(Protocol):
         **before** the processor is asked. ``Conflict`` if one is already open, or if any
         attempt of the gift has ``succeeded`` or carries a payment and is not
         ``failed``/``not_sent``/``expired`` (review ledger M2: never a second key after money
-        may have moved). **The caller commits this row before calling the processor** (R5)."""
+        may have moved), or once money naming the gift was recorded as an unmatched payment
+        (``money_held``; fix-round-3 item 1). **The caller commits this row before calling
+        the processor** (R5)."""
         ...
 
     def finish_attempt(

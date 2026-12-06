@@ -502,13 +502,22 @@ def assert_unmatched(world: World, gift_id: GiftId, reason: UnmatchedReason) -> 
     (found,) = world.ledger.unmatched.values()
     assert found.reason is reason
     assert found.claimed_gift_id == gift_id
-    (alert,) = world.outbox.of(TemplateKind.OFFICER_ALERT)
+    alert, *held = world.outbox.of(TemplateKind.OFFICER_ALERT)
     assert alert.params == {
         "alert": AlertCode.UNMATCHED_PAYMENT.value,
         "subject_id": str(found.id),  # the unmatched payment, as P07 does (contract-gaps 17)
         "day": "2026-12-01",
     }
     assert alert.recipient.kind is RecipientKind.OFFICERS  # type: ignore[attr-defined]
+    # Fix-round-3 item 1: a gift that could still be tried is held for a person, once.
+    open_gift = world.ledger.gifts[gift_id].status not in {
+        GiftStatus.SUCCEEDED, GiftStatus.CANCELLED
+    }  # fmt: skip
+    assert [a.params["alert"] for a in held] == ([AlertCode.MONEY_HELD.value] if open_gift else [])
+    assert [h.params["subject_id"] for h in held] == ([str(gift_id)] if open_gift else [])
+    assert world.stuck.is_set_aside(
+        world.conn, kind=StuckKind.MONEY_HELD, subject_id=str(gift_id)
+    ) is open_gift  # fmt: skip
 
 
 def test_a_second_payment_for_a_paid_gift_is_unmatched_and_alerted(world: World) -> None:

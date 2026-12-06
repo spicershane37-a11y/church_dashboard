@@ -454,6 +454,13 @@ ALERT_WORDS: Final[Mapping[AlertCode, tuple[str, str]]] = {
         " was sent a receipt. Nothing was charged again. Check it when you reconcile the"
         " deposit.",
     ),
+    AlertCode.MONEY_HELD: (
+        "Money arrived for a gift that was still open",
+        "The processor took money for a gift that we had not yet recorded as paid. We"
+        " recorded the money as a payment to explain and stopped any further charge for that"
+        " gift, so the giver is not charged twice. A steward must look at it, and refund the"
+        " giver in the processor's site if they paid twice.",
+    ),
 }
 """What each officer alert says (a test checks that none is missing)."""
 

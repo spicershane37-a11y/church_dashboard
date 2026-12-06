@@ -229,8 +229,11 @@ def test_a_late_success_of_an_old_attempt_while_another_is_open_is_unmatched(
     assert world.attempt_status(second) == "processing"
     assert world.unmatched() == [(late.ref, "duplicate_payment", gift.id)]
     # The first attempt's ``requires_action`` was a final failure for the scheduler (its
-    # payment blocks a new attempt, ledger M2), alerted under R1; then the unmatched payment.
-    assert [a for a, _ in world.outbox.alerts()] == ["gift_failed_final", "unmatched_payment"]
+    # payment blocks a new attempt, ledger M2), alerted under R1; then the unmatched payment,
+    # and (fix-round-3 item 1) the gift held for a person: never tried again.
+    assert [a for a, _ in world.outbox.alerts()] == [
+        "gift_failed_final", "unmatched_payment", "money_held"
+    ]  # fmt: skip
 
 
 def test_a_late_success_of_the_only_attempt_still_succeeds_the_gift(world: World) -> None:
