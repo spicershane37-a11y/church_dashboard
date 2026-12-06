@@ -19,6 +19,7 @@ from giving.core.ids import TenantId
 from giving.db import service_tx, tenant_tx
 from giving.db.stuck import stuck_items
 from giving.notify.statements import YearReport
+from giving.notify.summary import queue_weekly_digest
 from giving.ops import jobs, repository, switches
 from giving.ops.jobs import JOBS, Churches, Job, JobRunner, StepFailed
 from giving.ops.switches import SwitchName
@@ -190,16 +191,36 @@ def test_jobs_that_could_touch_money_skip_a_church_never_active_and_mail_does_no
     assert {n for n, c in names.items() if c is Churches.CHARGING} == {"daily_run", "reprobe"}
 
 
+def _queue_receipt_like(ops: Ops, tid: TenantId) -> None:
+    """A message a church's mail switch holds back: the weekly digest to its officers."""
+    with tenant_tx(ops.services.pool, tid) as conn:
+        queue_weekly_digest(ops.services.outbox, conn, "2026-W49", audit=ops.services.audit,
+                            vault=ops.services.vault, at=ops.clock.now())  # fmt: skip
+
+
+def _queued_kinds(ops: Ops, tid: TenantId) -> list[str]:
+    with tenant_tx(ops.services.pool, tid) as conn:
+        rows = conn.execute(
+            "select kind from outbox_emails where status = 'queued' order by kind"
+        ).fetchall()
+    return [str(r[0]) for r in rows]
+
+
 def test_the_mail_jobs_honour_both_mail_switches(ops: Ops) -> None:
+    """A church's own mail switch holds back everything but sign-in links, officer alerts
+    and operator notices (fix B item 6; R4 finding 19); the service-wide one holds back
+    everything. Removal proof (fix-B.md): with the church switch skipping the whole outbox
+    again, the alert about the switch itself stays queued here."""
     quiet, loud = _church(ops), _church(ops)
     now = ops.clock.now()
     switches.set_church(ops.services, quiet.tenant_id, SwitchName.MAIL, off=True, at=now)
     switches.set_church(ops.services, loud.tenant_id, SwitchName.GIVING, off=False, at=now)
+    _queue_receipt_like(ops, quiet.tenant_id)
     runner = JobRunner(ops.services)
     report = runner.run("outbox")
     assert report.ok
-    assert (quiet.tenant_id, "mail_switched_off") in report.skipped
-    assert _queued(ops, quiet.tenant_id) > 0
+    assert report.skipped == []
+    assert _queued_kinds(ops, quiet.tenant_id) == ["audit_digest"]  # the alert went out
     assert _queued(ops, loud.tenant_id) == 0
     switches.set_church(ops.services, loud.tenant_id, SwitchName.MAIL, off=False, at=now)
     switches.set_global(ops.services, SwitchName.MAIL, off=True, reason=SwitchReason.TEST, at=now)

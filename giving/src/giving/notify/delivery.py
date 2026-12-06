@@ -173,18 +173,29 @@ class Delivery:
         self._vault = vault
         self._outbox = Outbox(deps)
 
-    def deliver_due(self, pool: Pool, tenant_id: TenantId, *, limit: int = 100) -> DeliveryReport:
-        """Send up to ``limit`` due emails of this church, each in its own transaction."""
+    def deliver_due(
+        self,
+        pool: Pool,
+        tenant_id: TenantId,
+        *,
+        limit: int = 100,
+        kinds: frozenset[TemplateKind] | None = None,
+    ) -> DeliveryReport:
+        """Send up to ``limit`` due emails of this church (of ``kinds`` only, if given: the
+        church's mail switch is off and only ``ALWAYS_SENT`` go), each in its own
+        transaction."""
         report = DeliveryReport()
         for _ in range(limit):
             with tenant_tx(pool, tenant_id) as conn:
-                if not self.deliver_one(conn, report):
+                if not self.deliver_one(conn, report, kinds=kinds):
                     break
         return report
 
-    def deliver_one(self, conn: Conn, report: DeliveryReport) -> bool:
+    def deliver_one(
+        self, conn: Conn, report: DeliveryReport, *, kinds: frozenset[TemplateKind] | None = None
+    ) -> bool:
         """Take the next due email in this ``tenant_tx`` and settle it. False if none."""
-        row = repo.claim_next_due(conn, now=self._clock.now())
+        row = repo.claim_next_due(conn, now=self._clock.now(), kinds=kinds)
         if row is None:
             return False
         tenant_id = repo.current_church(conn)

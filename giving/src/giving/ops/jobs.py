@@ -15,9 +15,13 @@ what it calls for each. Two church lists (lead decision at the integration):
 **The off switches are honoured by every job.** The ones that could take money ask P01's
 ``require_giving_enabled`` themselves (the scheduler, its resolver's replays, checkout); the
 runner adds nothing there, so a switched-off day is recorded as the scheduler records it
-(decision 35). The jobs that send mail (``mail=True``) do nothing for a church while the
-global ``outgoing_mail`` switch or the church's ``mail_paused`` is on: what is queued stays
-queued and goes when the switch is turned back.
+(decision 35). The jobs that send mail (``mail=True``) do nothing at all while the global
+``outgoing_mail`` switch is on (the operator's emergency stop). A church's own
+``mail_paused`` holds back its receipts, notices and statements, but **never** its sign-in
+links, officer alerts or operator notices (``ALWAYS_SENT``; hardening fix B item 6, R4
+finding 19): otherwise an officer who turned mail off could not sign back in to turn it on,
+and nobody would be told of a security change. What is held back stays queued and goes when
+the switch is turned back.
 
 **R2: one failing church never blocks the others.** Each church is its own step. A step that
 raises is recorded for that church as a stuck item (``StuckKind.OPS_JOB``, subject the job's
@@ -214,8 +218,21 @@ def reprobe(s: Services, tenant_id: TenantId, now: datetime) -> None:
         s.accounts.reprobe(s.pool, tenant_id, account_id, at=now)
 
 
+ALWAYS_SENT: Final = frozenset(
+    {
+        TemplateKind.USER_SIGN_IN_LINK,
+        TemplateKind.GIVER_SIGN_IN_LINK,
+        TemplateKind.OFFICER_ALERT,
+        TemplateKind.OPERATOR_ACCESS_NOTICE,
+    }
+)
+"""What a church's own mail switch never holds back (module docstring)."""
+
+
 def deliver_outbox(s: Services, tenant_id: TenantId, now: datetime) -> None:
-    s.delivery.deliver_due(s.pool, tenant_id)
+    with tenant_tx(s.pool, tenant_id) as conn:
+        paused = s.tenancy.get_settings(conn).mail_paused
+    s.delivery.deliver_due(s.pool, tenant_id, kinds=ALWAYS_SENT if paused else None)
 
 
 def sign_in_queue(s: Services, tenant_id: TenantId, now: datetime) -> None:
@@ -439,7 +456,7 @@ class JobRunner:
         report.visited += 1
         now = self._s.clock.now()
         try:
-            if job.mail and (global_mail_off or self._mail_paused(tenant_id)):
+            if job.mail and global_mail_off:
                 raise Skipped("mail_switched_off")
             job.step(self._s, tenant_id, now)
             self._resolve(job, tenant_id, now)
@@ -464,10 +481,6 @@ class JobRunner:
             failed = repo.items_failed_since(conn, job.items, since)
         if failed:
             raise ItemsFailed(f"items_failed_{failed}")
-
-    def _mail_paused(self, tenant_id: TenantId) -> bool:
-        with tenant_tx(self._s.pool, tenant_id) as conn:
-            return self._s.tenancy.get_settings(conn).mail_paused
 
     def _record_failure(self, job: Job, tenant_id: TenantId, code: str, now: datetime) -> None:
         """Count the failure for the church (R2) and alert its officers once it is set aside

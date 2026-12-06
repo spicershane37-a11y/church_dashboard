@@ -102,14 +102,19 @@ class OutboxRow:
     created_at: datetime
 
 
-def claim_next_due(conn: Conn, *, now: datetime) -> OutboxRow | None:
-    """The next queued email that is due, locked for this transaction. Rows another worker
-    holds are skipped, so two workers never send the same email at once."""
+def claim_next_due(
+    conn: Conn, *, now: datetime, kinds: frozenset[TemplateKind] | None = None
+) -> OutboxRow | None:
+    """The next queued email that is due (of ``kinds`` only, if given), locked for this
+    transaction. Rows another worker holds are skipped, so two workers never send the same
+    email at once."""
+    wanted = None if kinds is None else sorted(k.value for k in kinds)
     row = conn.execute(
         "select id, kind, template_version, recipient_sealed, params_sealed, dedupe_key, tries,"
         " created_at from outbox_emails where status = 'queued' and send_after <= %s"
+        " and (%s::text[] is null or kind = any(%s::text[]))"
         " order by send_after, id limit 1 for update skip locked",
-        (now,),
+        (now, wanted, wanted),
     ).fetchone()
     if row is None:
         return None

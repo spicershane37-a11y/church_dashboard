@@ -154,7 +154,9 @@ def set_church(
             recipient=Recipient(RecipientKind.OFFICERS),
             params={
                 "alert": AlertCode.SWITCH_CHANGED.value,
-                "subject_id": name.value,
+                # Which switch, which way, and that the operator did it (R4 finding 19):
+                # ``notify.templates.switch_sentence`` reads it back.
+                "subject_id": f"{name.value}.{'off' if off else 'on'}.operator",
                 "day": local_date(at, settings.time_zone).isoformat(),
             },
             vault=s.vault,

@@ -25,7 +25,8 @@
 <label class="choice"><input type="radio" name="recurring" value="paused"{% if settings.recurring_paused %} checked{% endif %}> Paused</label>
 </fieldset>
 <fieldset>
-<legend>Mail (receipts, notices and sign-in links)</legend>
+<legend>Mail (receipts, notices and statements)</legend>
+<p>Sign-in links and alerts to officers are always sent, even with mail paused, so an officer can always sign in to turn it back on.</p>
 <label class="choice"><input type="radio" name="mail" value="sending"{% if not settings.mail_paused %} checked{% endif %}> Being sent</label>
 <label class="choice"><input type="radio" name="mail" value="paused"{% if settings.mail_paused %} checked{% endif %}> Paused</label>
 </fieldset>

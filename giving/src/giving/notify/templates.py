@@ -729,6 +729,33 @@ def user_sign_in_link(profile: ChurchProfile, link: str) -> Rendered:
     )
 
 
+_SWITCH_SENTENCES: Final = {
+    ("giving", "off"): "turned giving off: the church takes no new gifts.",
+    ("giving", "on"): "turned giving back on.",
+    ("recurring", "off"): "paused every repeating gift.",
+    ("recurring", "on"): "started repeating gifts again.",
+    ("mail", "off"): (
+        "turned the church's mail off. Receipts and notices wait; sign-in links and alerts"
+        " like this one still go."
+    ),
+    ("mail", "on"): "turned the church's mail back on. Waiting emails go now.",
+}
+_SWITCH_WHO: Final = {"operator": "The service operator", "officer": "An officer"}
+
+
+def switch_sentence(subject_id: str) -> str | None:
+    """``"mail.off.operator"`` (switch, way, who: ``ops.switches``) in words, or ``None``
+    for a subject not in that form."""
+    parts = subject_id.split(".")
+    if len(parts) != 3:
+        return None
+    what = _SWITCH_SENTENCES.get((parts[0], parts[1]))
+    who = _SWITCH_WHO.get(parts[2])
+    if what is None or who is None:
+        return None
+    return f"{who} {what}"
+
+
 def officer_alert(
     profile: ChurchProfile,
     alert: AlertCode,
@@ -738,11 +765,14 @@ def officer_alert(
     head: ChainHead,
 ) -> Rendered:
     title, sentence = ALERT_WORDS[alert]
+    about = f"About: {clean(subject_id)}. "
+    if alert is AlertCode.SWITCH_CHANGED and (said := switch_sentence(subject_id)):
+        sentence, about = said, ""
     return _email(
         f"Giving alert: {title}",
         [
             sentence,
-            f"About: {clean(subject_id)}. Day: {format_date(day)}.",
+            f"{about}Day: {format_date(day)}.",
             "",
             f"Sign in to see more: {church_url}",
             f"This alert is for {church_name(profile)}.",
