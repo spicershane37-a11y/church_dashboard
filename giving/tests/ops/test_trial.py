@@ -8,9 +8,11 @@ from __future__ import annotations
 import io
 import logging
 import re
+import stat
 from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import timedelta
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -261,6 +263,24 @@ def test_a_real_database_cannot_be_opened_in_practice_mode(
             clock=FakeClock(EPOCH),
             mail_stream=io.StringIO(),
         )
+
+
+def test_the_practice_web_process_writes_its_mail_to_the_mail_file(
+    practice: Practice, tmp_path: Path
+) -> None:
+    """In practice mode the job runner runs in the web process, so its emails go to the
+    mail file (created owner-only), not nowhere."""
+    from giving.web.app import create_app_from_env
+
+    mail = tmp_path / "practice-mail.txt"
+    app = create_app_from_env({**practice.env(), "GIVING_MAIL_FILE": str(mail)})
+    services = app.state.web.services
+    try:
+        assert services.practice is not None
+        assert stat.S_IMODE(mail.stat().st_mode) == 0o600
+    finally:
+        services.pool.close()
+        app.state.mail.close()
 
 
 def test_practice_mode_runs_its_jobs_in_serve_not_from_the_command_line(

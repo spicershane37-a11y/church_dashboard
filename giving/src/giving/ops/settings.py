@@ -33,8 +33,10 @@ There is no setting that turns a check off (BUILD.md 2.1 rule 6).
 
 from __future__ import annotations
 
+import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from typing import TextIO
 from urllib.parse import unquote, urlsplit
 
 from giving.contracts.states import ProcessorName
@@ -133,6 +135,22 @@ def _count(env: Mapping[str, str], name: str, default: int, least: int) -> int:
     if not raw.isdigit() or int(raw) < least:
         raise ConfigError(f"{name} must be a whole number of at least {least}")
     return int(raw)
+
+
+def open_mail_file(path: str | None) -> TextIO:
+    """``GIVING_MAIL_FILE`` for appending, created readable and writable by this account only
+    (``0600``): it holds sign-in links and receipts (R4 finding 11). A file that others can
+    read or write is refused (``ConfigError``) rather than written to. No file: nowhere."""
+    if path is None:
+        return open(os.devnull, "a", encoding="utf-8")
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    if os.fstat(fd).st_mode & 0o077:
+        os.close(fd)
+        raise ConfigError(
+            f"{MAIL_FILE} can be read by other accounts: make it readable by this account only"
+            " (chmod 600)"
+        )
+    return open(fd, "a", encoding="utf-8")
 
 
 def load_settings(env: Mapping[str, str]) -> Settings:

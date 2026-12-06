@@ -39,7 +39,7 @@ from giving.ops import backup, commands, switches
 from giving.ops.compose import Services, open_services
 from giving.ops.health import check_health
 from giving.ops.jobs import JOBS, Churches, JobReport, JobRunner, error_code
-from giving.ops.settings import MAIL_FILE, Settings, load_settings
+from giving.ops.settings import Settings, load_settings, open_mail_file
 from giving.vault.keys import current_version
 from giving.web.serve import run_server, serve_config
 
@@ -60,22 +60,6 @@ EXIT_REFUSED: Final = 3
 ADMIN_URL: Final = "GIVING_ADMIN_DATABASE_URL"
 
 type Connect = Callable[[Settings, "Clock", ExitStack], Services]
-
-
-def open_mail_file(path: str | None) -> TextIO:
-    """``GIVING_MAIL_FILE`` for appending, created readable and writable by this account only
-    (``0600``): it holds sign-in links and receipts (R4 finding 11). A file that others can
-    read or write is refused (``ConfigError``) rather than written to. No file: nowhere."""
-    if path is None:
-        return open(os.devnull, "a", encoding="utf-8")
-    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
-    if os.fstat(fd).st_mode & 0o077:
-        os.close(fd)
-        raise ConfigError(
-            f"{MAIL_FILE} can be read by other accounts: make it readable by this account only"
-            " (chmod 600)"
-        )
-    return open(fd, "a", encoding="utf-8")
 
 
 def connect(settings: Settings, clock: Clock, stack: ExitStack) -> Services:

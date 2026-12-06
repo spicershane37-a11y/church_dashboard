@@ -27,7 +27,7 @@ import io
 import os
 from collections.abc import AsyncIterator, Callable, Coroutine, Mapping
 from contextlib import asynccontextmanager
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, Final, TextIO
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
@@ -44,7 +44,7 @@ from giving.core.errors import (
     SwitchedOff,
 )
 from giving.ops.compose import open_services
-from giving.ops.settings import load_settings
+from giving.ops.settings import load_settings, open_mail_file
 from giving.ops.trial import PracticeJobs
 from giving.web import wording
 from giving.web.context import TEMPLATES, Web, see_other
@@ -205,14 +205,19 @@ def route_table(app: FastAPI) -> list[tuple[str, str]]:
 def create_app_from_env(env: Mapping[str, str]) -> FastAPI:
     """Settings from ``env``, the services (``open_services``), the app."""
     settings = load_settings(env)
+    # The web process sends no email, except in practice mode, where the job runner runs in
+    # it (ops.trial) and writes to the mail file like the command line's does.
+    mail: TextIO = open_mail_file(settings.mail_file) if settings.trial else _Nowhere()
     services = open_services(
         settings,
         clock=SystemClock(),
-        mail_stream=_Nowhere(),
+        mail_stream=mail,
         web_workers=settings.web_threads,
         job_workers=settings.job_workers,
     )
-    return create_app(services, settings)
+    app = create_app(services, settings)
+    app.state.mail = mail  # open for the life of the process
+    return app
 
 
 class _Nowhere(io.StringIO):
