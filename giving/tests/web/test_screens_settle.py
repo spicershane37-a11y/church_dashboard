@@ -210,7 +210,12 @@ def test_no_transaction_is_open_while_the_processor_is_asked(site: Site, monkeyp
         return real(*args, **kwargs)
 
     monkeypatch.setattr(fake, "find_payment_for_attempt", counting)
-    idle = in_use()  # whatever the test itself holds
+    # Whatever the test itself holds, once the pool has taken back what earlier requests
+    # returned (from its worker thread): measured settled, so it is never inflated.
+    deadline = time.monotonic() + 2
+    while in_use() > 0 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    idle = in_use()
     _ask(site, attempt)
     assert held == [idle]
 
@@ -308,3 +313,32 @@ def test_a_set_aside_item_that_is_not_held_is_not_listed(site: Site) -> None:
     _officer(site)
     page = site.client.get(f"{site.base}/church/settle")
     assert "No gift is waiting on a person." in page.text
+
+
+@pytest.mark.parametrize("refused_at", [1, 2])
+def test_the_officers_decision_is_asked_before_and_again_when_recording(
+    site: Site, refused_at: int
+) -> None:
+    """``Scheduler.settle`` asks the caller's check before it asks the processor, and again
+    in the transaction that records the answer (the officer's role may have been removed
+    meanwhile): a refusal at either changes nothing."""
+    from giving.core.errors import PermissionDenied
+
+    attempt = _due(site, ChargeScript(Scenario.TIMEOUT_AFTER_CHARGE))
+    asked = site.fake().calls.count("find_payment_for_attempt")
+    calls: list[int] = []
+
+    def check(conn: Any, gift_id: Any) -> None:
+        calls.append(1)
+        if len(calls) == refused_at:
+            raise PermissionDenied("not_permitted")
+
+    with pytest.raises(PermissionDenied):
+        site.stack.scheduler.settle(
+            site.church.tenant_id, AttemptId(parse_id(attempt)),
+            actor=site.church.officer_principal(), check=check, audit=site.stack.audit,
+        )  # fmt: skip
+    assert _state(site, attempt) == ("unknown", "unknown")
+    assert _outcomes(site) == []
+    expected = 0 if refused_at == 1 else 1
+    assert site.fake().calls.count("find_payment_for_attempt") == asked + expected

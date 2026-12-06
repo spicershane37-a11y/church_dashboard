@@ -194,7 +194,7 @@ def settle(
         attempt = deps.ledger.get_attempt(conn, attempt_id, for_update=True)
         check(conn, attempt.gift_id)
         kind = _kind_of(deps, conn, attempt)
-        if kind is None or attempt.status is not asked.attempt.status:
+        if kind is None:  # every move out of unknown or held is final
             outcome = SettleOutcome.ALREADY_SETTLED
         else:
             outcome = _apply(deps, conn, asked, kind, lookup, actor)

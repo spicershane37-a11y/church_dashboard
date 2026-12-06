@@ -243,3 +243,21 @@ def test_a_later_proposal_after_a_withdrawn_one(first: Site) -> None:
     approved = second.post(f"{first.base}/church/settings/proposals/{seq}/approve")
     assert wording.PROPOSAL_APPROVED in _text(approved)
     assert _threshold(first) == "3"
+
+
+def test_a_role_given_the_settings_is_still_no_second_officer(first: Site) -> None:
+    """A church may let another role manage settings; approving a sensitive change still
+    needs an officer as the second (``check_policy_change`` on approval)."""
+    from dataclasses import replace
+
+    with first.tx() as conn:
+        policy = first.stack.tenancy.get_policy(conn)
+        widened = replace(policy, widen={Role.BOOKKEEPER: frozenset({Action.MANAGE_SETTINGS})})
+        first.stack.tenancy.update_settings(conn, at=first.now(), policy=widened)
+    first.post(f"{first.base}/church/settings/policy", LOWER)
+    seq = _seq(first)
+    bookkeeper = first.person(66, Role.BOOKKEEPER)
+    bookkeeper.fresh_code()
+    answer = bookkeeper.post(f"{first.base}/church/settings/proposals/{seq}/approve")
+    assert answer.status_code == 403
+    assert _threshold(first) == "5"

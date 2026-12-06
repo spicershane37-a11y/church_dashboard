@@ -24,9 +24,9 @@ opened only under a decision, and nothing else sealed (keys, notes, statement te
 addresses of church users) is read at all. The audit log has its own export (decision 19:
 giver ids, never names), on the record screen.
 
-The download is a zip of CSV files, ``Cache-Control: no-store`` (as every page but the
-stylesheet). Text that a spreadsheet would read as a formula (starting ``= + - @``, a tab or a
-carriage return) is written with a leading ``'``.
+The download is a zip of CSV files, ``Cache-Control: no-store`` (``SafeEdges`` sets it on
+every response but the stylesheet). Text that a spreadsheet would read as a formula
+(starting ``= + - @``, a tab or a carriage return) is written with a leading ``'``.
 """
 
 from __future__ import annotations
@@ -184,7 +184,6 @@ def export(request: Request, slug: str, form: CheckedForm) -> Response:
         body,
         media_type="application/zip",
         headers={
-            "content-disposition": f'attachment; filename="church-data-{day.isoformat()}.zip"',
-            "cache-control": "no-store",
+            "content-disposition": f'attachment; filename="church-data-{day.isoformat()}.zip"'
         },
     )
