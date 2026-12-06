@@ -31,7 +31,7 @@ from giving.contracts.ledger import (
 )
 from giving.contracts.provider import MethodKind
 from giving.contracts.reasons import GiftEventReason
-from giving.contracts.vault import Sealed, SealPurpose
+from giving.contracts.vault import Sealed, SealPurpose, place
 from giving.core.clock import local_date
 from giving.core.errors import Conflict
 from giving.core.ids import FundId, GiftId, GiverId, StatementId, TenantId
@@ -164,6 +164,7 @@ def latest_text(w: World, conn: Conn, giver_id: GiverId) -> tuple[repo.Statement
     text = open_sealed(
         Sealed.decode(statement.content_sealed), tenant_id=w.tid,
         purpose=SealPurpose.STATEMENT_CONTENT, vault=w.stack.vault, conn=conn,
+        bind=place(SealPurpose.STATEMENT_CONTENT, statement.id),
     ).decode()  # fmt: skip
     return statement, text
 
@@ -370,12 +371,13 @@ def test_a_value_that_will_not_open_is_skipped_and_the_run_finishes(real_stack: 
                               recipient=Recipient(RecipientKind.GIVER, giver_id=g),
                               params={"gift_id": str(made)}, vault=real_stack.vault,
                               at=w.now())  # fmt: skip
-        damaged = seal(b"{}", tenant_id=church.tenant_id, purpose=SealPurpose.OUTBOX_RECIPIENT,
-                       vault=real_stack.vault, conn=conn)  # fmt: skip
         first = conn.execute(
             "select id from outbox_emails where kind = 'gift_receipt' order by id limit 1"
         ).fetchone()
         assert first is not None
+        damaged = seal(b"{}", tenant_id=church.tenant_id, purpose=SealPurpose.OUTBOX_RECIPIENT,
+                       vault=real_stack.vault, conn=conn,
+                       bind=place(SealPurpose.OUTBOX_PARAMS, first[0]))  # fmt: skip
         conn.execute(
             "update outbox_emails set params_sealed = %s where id = %s",
             (damaged.encode(), first[0]),

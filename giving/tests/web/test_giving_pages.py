@@ -15,7 +15,7 @@ from giving.contracts.fake_provider import Fault
 from giving.contracts.provider import MethodKind
 from giving.contracts.ratelimit import RATE_LIMITS, LimitPurpose
 from giving.contracts.settings import Features
-from giving.contracts.vault import Sealed, SealPurpose
+from giving.contracts.vault import Sealed, SealPurpose, place
 from giving.vault import open_sealed
 from giving.web import wording
 from tests.web.support import Site, browser
@@ -237,10 +237,11 @@ def test_the_stored_permission_is_the_text_the_page_showed_and_names_its_button(
     answer = site.give(frequency="monthly", method=method, start="2026-12-01", cover_fee="yes")
     assert answer.status_code == 303
     with site.tx() as conn:
-        ((sealed,),) = conn.execute("select text_sealed from authorizations").fetchall()
+        ((row, sealed),) = conn.execute("select id, text_sealed from authorizations").fetchall()
         stored = open_sealed(
             Sealed.decode(bytes(sealed)), tenant_id=site.church.tenant_id,
             purpose=SealPurpose.AUTHORIZATION_TEXT, vault=site.stack.vault, conn=conn,
+            bind=place(SealPurpose.AUTHORIZATION_TEXT, row),
         ).decode()  # fmt: skip
     assert stored == html.unescape(shown.group(1))
     assert f'pressing the button "{label}"' in stored

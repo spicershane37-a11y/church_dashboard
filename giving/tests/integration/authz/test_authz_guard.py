@@ -25,7 +25,7 @@ from giving.contracts.authz import (
     Role,
 )
 from giving.contracts.reasons import AccessReason
-from giving.contracts.vault import Sealed, SealPurpose
+from giving.contracts.vault import Sealed, SealPurpose, bind
 from giving.core.clock import FakeClock
 from giving.core.errors import Conflict, InvalidInput, NotFound, PermissionDenied
 from giving.core.ids import GiverId, TenantId
@@ -330,6 +330,7 @@ def test_the_real_steward_flow_through_the_real_neighbours(
             purpose=SealPurpose.AUDIT_REASON_NOTE,
             vault=real_stack.vault,
             conn=conn,
+            bind=bind("audit_log", "reason_sealed", row.seq),
         )
     assert (identity.name, identity.email) == (giver_name(7), giver_email(7))
     assert row.action == "look_up_giver"

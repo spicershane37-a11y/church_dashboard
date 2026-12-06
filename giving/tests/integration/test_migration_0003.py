@@ -11,7 +11,7 @@ import pytest
 from psycopg import errors
 
 from giving.contracts.email import Recipient, RecipientKind, TemplateKind
-from giving.contracts.vault import SealPurpose
+from giving.contracts.vault import SealPurpose, place
 from giving.core.ids import TenantId
 from giving.db import tenant_tx
 from giving.db.pool import Conn
@@ -33,10 +33,10 @@ def _queue(stack: RealStack, tenant_id: TenantId) -> object:
     return made
 
 
-def _address(stack: RealStack, conn: Conn, tenant_id: TenantId, text: bytes) -> bytes:
+def _address(stack: RealStack, conn: Conn, tenant_id: TenantId, text: bytes, row: object) -> bytes:
     return seal(
         text, tenant_id=tenant_id, purpose=SealPurpose.OUTBOX_RECIPIENT, vault=stack.vault,
-        conn=conn,
+        conn=conn, bind=place(SealPurpose.OUTBOX_RECIPIENT, row),
     ).encode()  # fmt: skip
 
 
@@ -56,14 +56,14 @@ def test_an_address_is_wiped_only_on_a_cancelled_email(real_stack: RealStack) ->
     church = ready_church(real_stack)
     row = _queue(real_stack, church.tenant_id)
     with tenant_tx(real_stack.pool, church.tenant_id) as conn:
-        other = _address(real_stack, conn, church.tenant_id, b"someone@example.test")
+        other = _address(real_stack, conn, church.tenant_id, b"someone@example.test", row)
     with (
         pytest.raises(errors.RaiseException, match="recipient changes only"),
         tenant_tx(real_stack.pool, church.tenant_id) as conn,
     ):
         conn.execute("update outbox_emails set recipient_sealed = %s where id = %s", (other, row))
     with tenant_tx(real_stack.pool, church.tenant_id) as conn:
-        wiped = _address(real_stack, conn, church.tenant_id, b"")
+        wiped = _address(real_stack, conn, church.tenant_id, b"", row)
         conn.execute(
             "update outbox_emails set status = 'cancelled', recipient_sealed = %s where id = %s",
             (wiped, row),
@@ -83,10 +83,10 @@ def test_an_address_is_resealed_only_under_the_churchs_current_newer_key(
         (first,) = conn.execute(
             "select recipient_sealed from outbox_emails where id = %s", (row,)
         ).fetchone()  # type: ignore[misc]
-        same_key = _address(stack, conn, tid, b"other@example.test")
+        same_key = _address(stack, conn, tid, b"other@example.test", row)
         rotate_seal_key(conn, tid, vault=stack.vault, at=stack.clock.now())
     with tenant_tx(stack.pool, tid) as conn:
-        between = _address(stack, conn, tid, b"officer@example.test")
+        between = _address(stack, conn, tid, b"officer@example.test", row)
         rotate_seal_key(conn, tid, vault=stack.vault, at=stack.clock.now())
     for stale in (same_key, between):  # the same key, then a newer one but not current
         with (
@@ -97,7 +97,7 @@ def test_an_address_is_resealed_only_under_the_churchs_current_newer_key(
                 "update outbox_emails set recipient_sealed = %s where id = %s", (stale, row)
             )
     with tenant_tx(stack.pool, tid) as conn:
-        current = _address(stack, conn, tid, b"officer@example.test")
+        current = _address(stack, conn, tid, b"officer@example.test", row)
         conn.execute("update outbox_emails set recipient_sealed = %s where id = %s", (current, row))
         older = conn.execute(
             "select sealed_value_upgrade(tenant_id, %s, %s) from outbox_emails where id = %s",

@@ -303,13 +303,15 @@ class Outbox:
         vault: KeyVault,
         at: datetime,
         send_after: datetime,
+        template_version: str | None = None,
     ) -> OutboxEmailId | None:
-        """Write one queued row: the address and parameters sealed to this row, and the row's
+        """Write one queued row (under ``template_version``, the kind's own unless given): the address and parameters sealed to this row, and the row's
         MAC over its kind, wording version, key, exact address and parameters
         (``giving.integrity.rows.outbox``): the sender sends nothing else (CONFIRM-2 X2)."""
         outbox_id = OutboxEmailId(uuid.uuid4())
+        version = template_version or TEMPLATE_VERSIONS[kind]
         bound = integrity_rows.outbox(
-            outbox_id, kind=kind.value, template_version=TEMPLATE_VERSIONS[kind],
+            outbox_id, kind=kind.value, template_version=version,
             dedupe_key=dedupe_key, address=address, params_json=params_json,
         )  # fmt: skip
         return repo.insert_outbox(
@@ -318,7 +320,7 @@ class Outbox:
             row_mac=integrity_rows.mac(conn, tenant_id, bound, vault=vault, at=at),
             tenant_id=tenant_id,
             kind=kind,
-            template_version=TEMPLATE_VERSIONS[kind],
+            template_version=version,
             recipient_sealed=self.seal(
                 conn, tenant_id, outbox_id, address.encode(), SealPurpose.OUTBOX_RECIPIENT, vault
             ),

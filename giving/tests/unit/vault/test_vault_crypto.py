@@ -8,10 +8,11 @@ import secrets
 import uuid
 
 import pytest
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from hypothesis import given
 from hypothesis import strategies as st
 
-from giving.contracts.vault import IndexPurpose, Sealed, SealPurpose
+from giving.contracts.vault import IndexPurpose, RowBinding, Sealed, SealPurpose, aad_for
 from giving.core.errors import InvalidInput
 from giving.core.ids import TenantId
 from giving.vault.crypto import (
@@ -22,7 +23,14 @@ from giving.vault.crypto import (
     seal_with_key,
 )
 
+ROW = RowBinding("payment_methods", "bank_name_sealed", "11111111-1111-4111-8111-111111111111")
 keys = st.binary(min_size=32, max_size=32)
+places = st.builds(
+    RowBinding,
+    st.sampled_from(["givers", "users", "outbox_emails", "provider_accounts"]),
+    st.sampled_from(["identity_sealed", "recipient_sealed", "key_sealed"]),
+    st.uuids().map(str),
+)
 tenants = st.uuids(version=4).map(TenantId)
 purposes = st.sampled_from(list(SealPurpose))
 versions = st.integers(min_value=1, max_value=2**31 - 1)
@@ -33,9 +41,9 @@ plaintexts = st.binary(max_size=2048)
 def test_a_sealed_value_opens_to_what_was_sealed(
     key: bytes, version: int, plaintext: bytes, tenant: TenantId, purpose: SealPurpose
 ) -> None:
-    sealed = seal_with_key(key, version, plaintext, tenant_id=tenant, purpose=purpose)
+    sealed = seal_with_key(key, version, plaintext, tenant_id=tenant, purpose=purpose, bind=ROW)
     again = Sealed.decode(sealed.encode())
-    assert open_with_key(key, again, tenant_id=tenant, purpose=purpose) == plaintext
+    assert open_with_key(key, again, tenant_id=tenant, purpose=purpose, bind=ROW) == plaintext
     assert again.key_version == version
 
 
@@ -43,30 +51,32 @@ def test_a_sealed_value_opens_to_what_was_sealed(
 def test_a_sealed_value_will_not_open_as_another_church(
     key: bytes, plaintext: bytes, a: TenantId, b: TenantId, purpose: SealPurpose
 ) -> None:
-    sealed = seal_with_key(key, 1, plaintext, tenant_id=a, purpose=purpose)
+    sealed = seal_with_key(key, 1, plaintext, tenant_id=a, purpose=purpose, bind=ROW)
     if a != b:
         with pytest.raises(SealedValueDoesNotOpen):
-            open_with_key(key, sealed, tenant_id=b, purpose=purpose)
+            open_with_key(key, sealed, tenant_id=b, purpose=purpose, bind=ROW)
 
 
 @given(keys, plaintexts, tenants, purposes, purposes)
 def test_a_sealed_value_will_not_open_under_another_purpose(
     key: bytes, plaintext: bytes, tenant: TenantId, p1: SealPurpose, p2: SealPurpose
 ) -> None:
-    sealed = seal_with_key(key, 1, plaintext, tenant_id=tenant, purpose=p1)
+    sealed = seal_with_key(key, 1, plaintext, tenant_id=tenant, purpose=p1, bind=ROW)
     if p1 != p2:
         with pytest.raises(SealedValueDoesNotOpen):
-            open_with_key(key, sealed, tenant_id=tenant, purpose=p2)
+            open_with_key(key, sealed, tenant_id=tenant, purpose=p2, bind=ROW)
 
 
 @given(keys, keys, plaintexts, tenants)
 def test_a_sealed_value_will_not_open_under_another_key(
     k1: bytes, k2: bytes, plaintext: bytes, tenant: TenantId
 ) -> None:
-    sealed = seal_with_key(k1, 1, plaintext, tenant_id=tenant, purpose=SealPurpose.BANK_NAME)
+    sealed = seal_with_key(
+        k1, 1, plaintext, tenant_id=tenant, purpose=SealPurpose.BANK_NAME, bind=ROW
+    )
     if k1 != k2:
         with pytest.raises(SealedValueDoesNotOpen):
-            open_with_key(k2, sealed, tenant_id=tenant, purpose=SealPurpose.BANK_NAME)
+            open_with_key(k2, sealed, tenant_id=tenant, purpose=SealPurpose.BANK_NAME, bind=ROW)
 
 
 @given(keys, plaintexts, tenants, purposes, st.data())
@@ -74,14 +84,16 @@ def test_any_change_to_a_stored_sealed_value_is_noticed(
     key: bytes, plaintext: bytes, tenant: TenantId, purpose: SealPurpose, data: st.DataObject
 ) -> None:
     encoded = bytearray(
-        seal_with_key(key, 7, plaintext, tenant_id=tenant, purpose=purpose).encode()
+        seal_with_key(key, 7, plaintext, tenant_id=tenant, purpose=purpose, bind=ROW).encode()
     )
     position = data.draw(st.integers(min_value=0, max_value=len(encoded) - 1))
     encoded[position] ^= data.draw(st.integers(min_value=1, max_value=255))
     # A changed format byte is not a sealed value; a changed version, nonce, ciphertext or
     # tag does not open (a version changed to 0 is refused when decoded).
     with pytest.raises(InvalidInput):
-        open_with_key(key, Sealed.decode(bytes(encoded)), tenant_id=tenant, purpose=purpose)
+        open_with_key(
+            key, Sealed.decode(bytes(encoded)), tenant_id=tenant, purpose=purpose, bind=ROW
+        )
 
 
 @given(keys, plaintexts, tenants, st.integers(min_value=1, max_value=200))
@@ -89,19 +101,27 @@ def test_a_truncated_or_lengthened_value_does_not_open(
     key: bytes, plaintext: bytes, tenant: TenantId, cut: int
 ) -> None:
     encoded = seal_with_key(
-        key, 1, plaintext, tenant_id=tenant, purpose=SealPurpose.BANK_NAME
+        key, 1, plaintext, tenant_id=tenant, purpose=SealPurpose.BANK_NAME, bind=ROW
     ).encode()
     for changed in (encoded[:-cut], encoded + bytes(cut)):
         with pytest.raises(InvalidInput):
             open_with_key(
-                key, Sealed.decode(changed), tenant_id=tenant, purpose=SealPurpose.BANK_NAME
+                key,
+                Sealed.decode(changed),
+                tenant_id=tenant,
+                purpose=SealPurpose.BANK_NAME,
+                bind=ROW,
             )
 
 
 def test_sealing_the_same_value_twice_gives_different_bytes() -> None:
     key, tenant = new_data_key(), TenantId(uuid.uuid4())
-    a = seal_with_key(key, 1, b"same", tenant_id=tenant, purpose=SealPurpose.GIVER_IDENTITY)
-    b = seal_with_key(key, 1, b"same", tenant_id=tenant, purpose=SealPurpose.GIVER_IDENTITY)
+    a = seal_with_key(
+        key, 1, b"same", tenant_id=tenant, purpose=SealPurpose.GIVER_IDENTITY, bind=ROW
+    )
+    b = seal_with_key(
+        key, 1, b"same", tenant_id=tenant, purpose=SealPurpose.GIVER_IDENTITY, bind=ROW
+    )
     assert a.nonce != b.nonce
     assert a.ciphertext != b.ciphertext
 
@@ -109,7 +129,9 @@ def test_sealing_the_same_value_twice_gives_different_bytes() -> None:
 def test_the_ciphertext_does_not_contain_the_plaintext() -> None:
     key, tenant = new_data_key(), TenantId(uuid.uuid4())
     plaintext = b"Test Giver 001 giver001@example.test"
-    sealed = seal_with_key(key, 1, plaintext, tenant_id=tenant, purpose=SealPurpose.GIVER_IDENTITY)
+    sealed = seal_with_key(
+        key, 1, plaintext, tenant_id=tenant, purpose=SealPurpose.GIVER_IDENTITY, bind=ROW
+    )
     assert plaintext not in sealed.encode()
     assert b"giver001" not in sealed.encode()
     assert "giver001" not in repr(sealed)
@@ -120,10 +142,12 @@ def test_a_key_of_the_wrong_size_is_refused(length: int) -> None:
     tenant = TenantId(uuid.uuid4())
     key = secrets.token_bytes(length)
     with pytest.raises(InvalidInput):
-        seal_with_key(key, 1, b"x", tenant_id=tenant, purpose=SealPurpose.BANK_NAME)
-    sealed = seal_with_key(new_data_key(), 1, b"x", tenant_id=tenant, purpose=SealPurpose.BANK_NAME)
+        seal_with_key(key, 1, b"x", tenant_id=tenant, purpose=SealPurpose.BANK_NAME, bind=ROW)
+    sealed = seal_with_key(
+        new_data_key(), 1, b"x", tenant_id=tenant, purpose=SealPurpose.BANK_NAME, bind=ROW
+    )
     with pytest.raises(InvalidInput):
-        open_with_key(key, sealed, tenant_id=tenant, purpose=SealPurpose.BANK_NAME)
+        open_with_key(key, sealed, tenant_id=tenant, purpose=SealPurpose.BANK_NAME, bind=ROW)
     with pytest.raises(InvalidInput):
         index_with_key(key, "giver001@example.test", purpose=IndexPurpose.GIVER_EMAIL)
 
@@ -159,3 +183,32 @@ def test_an_index_depends_on_the_key_and_the_purpose(k1: bytes, k2: bytes, value
         assert index_with_key(k1, value, purpose=IndexPurpose.GIVER_EMAIL) != index_with_key(
             k2, value, purpose=IndexPurpose.GIVER_EMAIL
         )
+
+
+# --- Bound to the row (fix-integrity item 1) -------------------------------------------------
+
+
+@given(keys, plaintexts, tenants, purposes, places, places)
+def test_a_sealed_value_will_not_open_in_another_table_column_or_row(
+    key: bytes, plaintext: bytes, tenant: TenantId, purpose: SealPurpose, a: RowBinding,
+    b: RowBinding,
+) -> None:  # fmt: skip
+    sealed = seal_with_key(key, 1, plaintext, tenant_id=tenant, purpose=purpose, bind=a)
+    assert sealed.bound
+    assert open_with_key(key, sealed, tenant_id=tenant, purpose=purpose, bind=a) == plaintext
+    if a != b:
+        with pytest.raises(SealedValueDoesNotOpen):
+            open_with_key(key, sealed, tenant_id=tenant, purpose=purpose, bind=b)
+
+
+def test_a_value_sealed_before_the_row_binding_opens_with_what_it_was_made_with() -> None:
+    """Format 1 (before migration 0013): church, purpose and key version only. Whether such
+    a value may open at all is ``vault.sealing``'s question (``sealed_before_0013``)."""
+    key, tenant = new_data_key(), TenantId(uuid.uuid4())
+    nonce = secrets.token_bytes(12)
+    aad = aad_for(tenant, SealPurpose.BANK_NAME, 1)
+    old = Sealed(1, nonce, AESGCM(key).encrypt(nonce, b"FAKE Bank", aad))
+    assert old.encode()[0] == 1
+    assert Sealed.decode(old.encode()) == old
+    assert open_with_key(key, old, tenant_id=tenant, purpose=SealPurpose.BANK_NAME,
+                         bind=ROW) == b"FAKE Bank"  # fmt: skip

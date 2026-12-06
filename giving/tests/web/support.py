@@ -28,7 +28,7 @@ from giving.contracts.authz import (
 )
 from giving.contracts.email import ClaimLink, claim_mac
 from giving.contracts.provider import MethodKind
-from giving.contracts.vault import Sealed, SealPurpose
+from giving.contracts.vault import Sealed, SealPurpose, place
 from giving.core.ids import FundId, TenantId, UserId
 from giving.db import tenant_tx
 from giving.ops.compose import Services, rotation_lists
@@ -264,6 +264,7 @@ class Site:
             secret = open_sealed(
                 Sealed.decode(bytes(sealed)), tenant_id=self.church.tenant_id,
                 purpose=SealPurpose.USER_TOTP_SEED, vault=self.stack.vault, conn=conn,
+                bind=place(SealPurpose.USER_TOTP_SEED, user),
             ).decode("ascii")  # fmt: skip
         return totp.code_for(secret, totp.step_at(self.now()) + offset)
 

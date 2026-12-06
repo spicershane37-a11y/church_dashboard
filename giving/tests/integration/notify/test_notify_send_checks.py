@@ -16,9 +16,7 @@ from giving.contracts.ledger import GiftRecord
 from giving.contracts.vault import SealPurpose
 from giving.core.ids import GiftId, GiverId
 from giving.db.pool import Conn
-from giving.notify import repository as repo
 from giving.notify.delivery import MAX_TRIES, RETRY_AFTER, error_code_of
-from giving.notify.templates import TEMPLATE_VERSIONS
 from tests.fixtures import factories as f
 from tests.integration.notify.conftest import Env
 from tests.integration.notify.fakes import VAULT, params_of
@@ -81,7 +79,7 @@ def test_a_sign_in_link_to_a_changed_address_is_cancelled_not_sent_anywhere(env:
     assert (report.sent, report.cancelled) == (0, 1)
     (row,) = rows(env)
     assert row["last_error_code"] == "address_changed"
-    assert params_of(env.sealer, env.tid, bytes(row["params_sealed"])) == {}
+    assert params_of(env.sealer, env.tid, bytes(row["params_sealed"]), row["id"]) == {}
 
 
 def test_an_erased_givers_queued_email_is_cancelled_and_its_parameters_wiped(env: Env) -> None:
@@ -95,9 +93,9 @@ def test_an_erased_givers_queued_email_is_cancelled_and_its_parameters_wiped(env
     assert env.sender.sent == []
     (row,) = rows(env)
     assert (row["status"], row["last_error_code"]) == ("cancelled", "giver_erased")
-    assert params_of(env.sealer, env.tid, bytes(row["params_sealed"])) == {}
+    assert params_of(env.sealer, env.tid, bytes(row["params_sealed"]), row["id"]) == {}
     # The address is wiped too (migration 0003 lets a cancelled row's address be wiped).
-    assert env.sealer.open_text(bytes(row["recipient_sealed"]), env.tid, RECIPIENT) == ""
+    assert env.sealer.open_text(bytes(row["recipient_sealed"]), env.tid, RECIPIENT, row["id"]) == ""
 
 
 def test_forget_giver_cancels_every_queued_email_about_that_giver_only(env: Env) -> None:
@@ -123,12 +121,14 @@ def test_forget_giver_cancels_every_queued_email_about_that_giver_only(env: Env)
         assert env.outbox.forget_giver(conn, gone, vault=VAULT) == 0
         by_status = {(r["kind"], r["status"]) for r in env.outbox_rows(conn)}
         wiped = [
-            params_of(env.sealer, env.tid, bytes(r["params_sealed"]))
+            params_of(env.sealer, env.tid, bytes(r["params_sealed"]), r["id"])
             for r in env.outbox_rows(conn)
             if r["status"] == "cancelled"
         ]
         addresses = {
-            r["status"]: env.sealer.open_text(bytes(r["recipient_sealed"]), env.tid, RECIPIENT)
+            r["status"]: env.sealer.open_text(
+                bytes(r["recipient_sealed"]), env.tid, RECIPIENT, r["id"]
+            )
             for r in env.outbox_rows(conn)
             if r["kind"] != "operator_access_notice"
         }
@@ -396,13 +396,10 @@ def test_a_confirmation_before_the_method_is_known_names_none(env: Env) -> None:
 
 def test_a_row_whose_parameters_are_not_an_object_is_given_up(env: Env) -> None:
     with env.tx() as conn:
-        made = repo.insert_outbox(
-            conn, tenant_id=env.tid, kind=T.OPERATOR_ACCESS_NOTICE,
-            template_version=TEMPLATE_VERSIONS[T.OPERATOR_ACCESS_NOTICE],
-            recipient_sealed=env.outbox.seal(conn, env.tid, b"office@example.test",
-                                             SealPurpose.OUTBOX_RECIPIENT, VAULT),
-            params_sealed=env.outbox.seal(conn, env.tid, b"[1]", SealPurpose.OUTBOX_PARAMS, VAULT),
-            dedupe_key="operator_access_notice:9", at=env.clock.now(), send_after=env.clock.now(),
+        made = env.outbox.insert_row(
+            conn, env.tid, kind=T.OPERATOR_ACCESS_NOTICE, dedupe_key="operator_access_notice:9",
+            address="office@example.test", params_json="[1]", vault=VAULT, at=env.clock.now(),
+            send_after=env.clock.now(),
         )  # fmt: skip
     report = env.deliver()
     assert (report.failed, report.codes) == (1, ["render_error"])

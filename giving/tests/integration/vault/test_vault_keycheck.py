@@ -11,7 +11,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from psycopg import errors
 
 from giving.contracts.states import DataKeyKind
-from giving.contracts.vault import SealPurpose
+from giving.contracts.vault import SealPurpose, bind
 from giving.core.clock import FakeClock
 from giving.core.ids import TenantId
 from giving.db.migrate import migrate
@@ -25,6 +25,10 @@ from tests.conftest import EPOCH, TestDatabase
 from tests.fixtures.factories import make_church
 
 pytestmark = pytest.mark.db
+
+
+ROW = bind("payment_methods", "bank_name_sealed", "11111111-1111-4111-8111-111111111111")
+"""Where a value sealed only to be opened again here is said to live."""
 
 
 @pytest.fixture
@@ -158,7 +162,7 @@ def test_keys_wrapped_before_fix_b_open_and_rewrap_moves_them_to_the_derived_key
     tenant = _church(pool, clock, vault)
     with tenant_tx(pool, tenant) as conn:
         sealed = seal(b"Test Giver 001", tenant_id=tenant, purpose=SealPurpose.GIVER_IDENTITY,
-                      vault=vault, conn=conn)  # fmt: skip
+                      vault=vault, conn=conn, bind=ROW)  # fmt: skip
         for info in list_keys(conn, tenant):
             raw = load_key(conn, tenant, info.kind, info.version, vault=vault)
             nonce = bytes(12)
@@ -176,6 +180,6 @@ def test_keys_wrapped_before_fix_b_open_and_rewrap_moves_them_to_the_derived_key
         assert rewrap_church_keys(conn, tenant, vault=vault, at=clock.now()) == 2
         assert rewrap_church_keys(conn, tenant, vault=vault, at=clock.now()) == 0
         opened = open_sealed(sealed, tenant_id=tenant, purpose=SealPurpose.GIVER_IDENTITY,
-                             vault=vault, conn=conn)  # fmt: skip
+                             vault=vault, conn=conn, bind=ROW)  # fmt: skip
     assert opened == b"Test Giver 001"
     assert {kek for kek, _, _ in _wrapped(pool, tenant)} == {LOCAL_KEK_ID}

@@ -51,6 +51,7 @@ from giving.db.bootstrap import (
     harden_database,
 )
 from giving.db.migrate import MIGRATIONS_DIR, migrate
+from giving.integrity.users import seal_contact
 from giving.ops.repository import ChurchUser, church_users
 from giving.ops.switches import operator
 from giving.vault.keys import rewrap_church_keys
@@ -184,6 +185,9 @@ def create_church(
     with tenant_tx(s.pool, tenant_id) as conn:
         profile = replace(s.tenancy.get_profile(conn), contact_email=contact)
         s.tenancy.update_settings(conn, at=at, profile=profile)
+        # Its MAC (fix-integrity item 2): every alert that must reach the contact address
+        # trusts only an address the program set.
+        seal_contact(conn, tenant_id, contact, set_by_change=None, vault=s.vault, at=at)
         _record(s, conn, tenant_id, "create_church", ["tenants", "tenant_settings", "tenant_keys"])
     return tenant_id
 

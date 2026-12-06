@@ -24,7 +24,7 @@ from giving.contracts.auth import (
 from giving.contracts.authz import PrincipalKind, Role
 from giving.contracts.ratelimit import RATE_LIMITS, LimitPurpose
 from giving.contracts.states import SubjectKind
-from giving.contracts.vault import Sealed, SealPurpose
+from giving.contracts.vault import Sealed, SealPurpose, place
 from giving.core.errors import Conflict, InvalidInput, NotFound
 from giving.db.tx import tenant_tx
 from giving.vault import open_sealed
@@ -173,6 +173,7 @@ def test_the_secret_is_sealed_for_this_church_and_this_purpose_only(kit: Kit) ->
             purpose=SealPurpose.USER_TOTP_SEED,
             vault=kit.vault,
             conn=conn,
+            bind=place(SealPurpose.USER_TOTP_SEED, user_id),
         )
         assert opened == secret.encode()
         with pytest.raises(InvalidInput):
@@ -182,6 +183,16 @@ def test_the_secret_is_sealed_for_this_church_and_this_purpose_only(kit: Kit) ->
                 purpose=SealPurpose.USER_IDENTITY,
                 vault=kit.vault,
                 conn=conn,
+                bind=place(SealPurpose.USER_TOTP_SEED, user_id),
+            )
+        with pytest.raises(InvalidInput):  # the same value, said to be in another row
+            open_sealed(
+                sealed,
+                tenant_id=church.tenant_id,
+                purpose=SealPurpose.USER_TOTP_SEED,
+                vault=kit.vault,
+                conn=conn,
+                bind=place(SealPurpose.USER_TOTP_SEED, kit.invite(church)[0]),
             )
     with tenant_tx(kit.pool, other.tenant_id) as conn, pytest.raises((InvalidInput, NotFound)):
         open_sealed(
@@ -190,6 +201,7 @@ def test_the_secret_is_sealed_for_this_church_and_this_purpose_only(kit: Kit) ->
             purpose=SealPurpose.USER_TOTP_SEED,
             vault=kit.vault,
             conn=conn,
+            bind=place(SealPurpose.USER_TOTP_SEED, user_id),
         )
 
 

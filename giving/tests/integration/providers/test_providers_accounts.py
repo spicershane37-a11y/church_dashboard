@@ -25,7 +25,7 @@ from giving.contracts.provider import (
     WebhookRejected,
 )
 from giving.contracts.states import ProcessorName, ProviderMode, TenantStatus
-from giving.contracts.vault import Sealed, SealPurpose
+from giving.contracts.vault import Sealed, SealPurpose, place
 from giving.core.clock import FakeClock
 from giving.core.errors import ConfigError, Conflict, InvalidInput, NotFound, SwitchedOff
 from giving.core.ids import ProviderAccountId, TenantId, new_uuid
@@ -206,6 +206,7 @@ def test_an_added_account_is_pending_with_its_key_and_secret_sealed(world: World
             purpose=SealPurpose.PROVIDER_API_KEY,
             vault=world.stack.vault,
             conn=conn,
+            bind=place(SealPurpose.PROVIDER_API_KEY, account_id),
         )
     assert opened == KEY.encode()
     assert key_openings(world, tenant_id) == []  # adding opens nothing
@@ -866,7 +867,7 @@ def insert_raw(
     with tenant_tx(world.pool, tenant_id) as conn:
         sealed_key = seal(
             key.encode(), tenant_id=tenant_id, purpose=SealPurpose.PROVIDER_API_KEY, vault=vault,
-            conn=conn,
+            conn=conn, bind=place(SealPurpose.PROVIDER_API_KEY, account_id),
         )  # fmt: skip
         sealed_secret = (
             None
@@ -877,6 +878,7 @@ def insert_raw(
                 purpose=SealPurpose.PROVIDER_WEBHOOK_SIGNING_KEY,
                 vault=vault,
                 conn=conn,
+                bind=place(SealPurpose.PROVIDER_WEBHOOK_SIGNING_KEY, account_id),
             ).encode()
         )
         conn.execute(

@@ -6,12 +6,13 @@ from __future__ import annotations
 
 import hashlib
 from datetime import timedelta
+from uuid import uuid4
 
 import pytest
 
 from giving.contracts.ledger import AuthorizationKind
 from giving.contracts.reasons import RevocationReason
-from giving.contracts.vault import SealPurpose
+from giving.contracts.vault import SealPurpose, place
 from giving.core.clock import FakeClock
 from giving.core.errors import Conflict, InvalidInput, NotFound
 from giving.core.ids import AuthorizationId, GiverId, PaymentMethodId, ScheduleId, new_uuid
@@ -199,18 +200,21 @@ def test_a_permission_is_revoked_once_and_then_takes_no_method(world: World) -> 
 def test_text_that_does_not_match_its_hash_is_refused(world: World) -> None:
     ledger, sealing = make_ledger()
     with world.tx() as conn:
+        made = uuid4()
         sealed = sealing.seal(
             b"DRAFT. Some other wording.",
             tenant_id=world.tenant_id,
             purpose=SealPurpose.AUTHORIZATION_TEXT,
             vault=FakeVault(),
             conn=conn,
+            bind=place(SealPurpose.AUTHORIZATION_TEXT, made),
         )
         row = conn.execute(
-            "insert into authorizations (tenant_id, giver_id, kind, wording_version,"
+            "insert into authorizations (id, tenant_id, giver_id, kind, wording_version,"
             " text_sealed, text_key_version, text_sha256, accepted_at)"
-            " values (%s, %s, 'one_time_bank', 'draft-1', %s, %s, %s, %s) returning id",
+            " values (%s, %s, %s, 'one_time_bank', 'draft-1', %s, %s, %s, %s) returning id",
             (
+                made,
                 world.tenant_id,
                 world.giver_id,
                 sealed.encode(),

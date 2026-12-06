@@ -22,13 +22,11 @@ from giving.contracts.email import (
 )
 from giving.contracts.settings import ChurchProfile
 from giving.contracts.stuck import SET_ASIDE_AFTER_TRIES
-from giving.contracts.vault import SealPurpose
 from giving.core.errors import GivingError
 from giving.core.ids import OutboxEmailId, TenantId
 from giving.notify import ConsoleSender, Delivery, DeliveryReport
-from giving.notify import repository as repo
 from giving.notify.delivery import MAX_TRIES, RETRY_AFTER, WAIT_FOR_PROFILE, mask_address
-from giving.notify.templates import DRAFT_LINE, SUBJECT_PREFIX, TEMPLATE_VERSIONS
+from giving.notify.templates import DRAFT_LINE, SUBJECT_PREFIX
 from tests.fixtures import factories as f
 from tests.integration.notify.conftest import Env
 from tests.integration.notify.fakes import VAULT, params_of
@@ -65,7 +63,8 @@ def alerts(env: Env) -> list[dict[str, Any]]:
     with env.tx() as conn:
         rows = [r for r in env.outbox_rows(conn) if r["kind"] == "officer_alert"]
     return [
-        {**r, "params": params_of(env.sealer, env.tid, bytes(r["params_sealed"]))} for r in rows
+        {**r, "params": params_of(env.sealer, env.tid, bytes(r["params_sealed"]), r["id"])}
+        for r in rows
     ]
 
 
@@ -223,7 +222,8 @@ def queue_link(env: Env) -> None:
 
 
 def wiped(env: Env) -> bool:
-    return params_of(env.sealer, env.tid, bytes(only_row(env)["params_sealed"])) == {}
+    row = only_row(env)
+    return params_of(env.sealer, env.tid, bytes(row["params_sealed"]), row["id"]) == {}
 
 
 def test_a_sign_in_links_token_is_wiped_once_sent(env: Env) -> None:
@@ -357,21 +357,10 @@ def insert_raw(env: Env, kind: TemplateKind, params: dict[str, Any], *, version:
     """A row written the way ``Outbox`` writes it, but without its checks: what an old or
     damaged row would look like."""
     with env.tx() as conn:
-        seal = env.sealer.seal
-        return repo.insert_outbox(
-            conn,
-            tenant_id=env.tid,
-            kind=kind,
-            template_version=version or TEMPLATE_VERSIONS[kind],
-            recipient_sealed=seal(address.encode(), tenant_id=env.tid,
-                                  purpose=SealPurpose.OUTBOX_RECIPIENT, vault=VAULT,
-                                  conn=conn).encode(),
-            params_sealed=seal(json.dumps(params).encode(), tenant_id=env.tid,
-                               purpose=SealPurpose.OUTBOX_PARAMS, vault=VAULT,
-                               conn=conn).encode(),
-            dedupe_key=f"{kind.value}:{uuid4()}",
-            at=env.clock.now(),
-            send_after=env.clock.now(),
+        return env.outbox.insert_row(
+            conn, env.tid, kind=kind, dedupe_key=f"{kind.value}:{uuid4()}", address=address,
+            params_json=json.dumps(params), vault=VAULT, at=env.clock.now(),
+            send_after=env.clock.now(), template_version=version,
         )  # fmt: skip
 
 

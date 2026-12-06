@@ -114,7 +114,7 @@ CHANGE_WAITS_WHEN: Final = (
     " address have been emailed, so it can be later. Any officer can cancel it before then,"
     " and so can anyone with the stop link in those emails."
 )
-REMOVAL_TITLE: Final = "An officer is about to be removed"
+REMOVAL_TITLE: Final = "An officer is about to be removed or reset"
 REMOVAL_WHAT: Final = (
     "An officer asked to {what} officer {user}. Everyone, that officer too, was emailed with"
     " a link that stops it."
@@ -127,6 +127,11 @@ REMOVAL_PROPOSED: Final = (
     "Proposed. Removing an officer takes effect 24 hours after every officer (that officer"
     " too) and the church's contact address have been emailed, and any of them can stop it."
     ' See "Changes waiting" on the settings page.'
+)
+RESET_PROPOSED: Final = (
+    "Proposed. Resetting an officer's authenticator takes effect 24 hours after every officer"
+    " (that officer too) and the church's contact address have been emailed, and any of them"
+    ' can stop it. Until then nothing changes. See "Changes waiting" on the settings page.'
 )
 LEFT: Final = (
     "Done. You are no longer an officer. Every officer and the church's contact address were"

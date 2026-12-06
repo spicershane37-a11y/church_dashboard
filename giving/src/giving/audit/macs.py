@@ -134,6 +134,13 @@ def read_anchor(conn: Conn, tenant_id: TenantId, *, vault: KeyVault) -> Anchor |
     return Anchor(seq, entry_hash, count, right)
 
 
+def all_from(conn: Conn) -> int:
+    """The first entry of the church that must carry a MAC whoever wrote it (migration 0013
+    ``audit_all_macs_from``; 1 for a church made since)."""
+    row = conn.execute("select from_seq from audit_all_macs_from").fetchone()
+    return 1 if row is None else int(row[0])
+
+
 def rules_from(conn: Conn) -> int:
     """The first entry of the church that must carry a MAC when the program wrote it
     (migration 0012 ``audit_rules_from``; 1 for a church made since)."""

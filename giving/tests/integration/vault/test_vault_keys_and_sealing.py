@@ -11,7 +11,7 @@ import pytest
 from psycopg import errors
 
 from giving.contracts.states import DataKeyKind
-from giving.contracts.vault import IndexPurpose, Sealed, SealPurpose
+from giving.contracts.vault import IndexPurpose, Sealed, SealPurpose, bind
 from giving.core.clock import FakeClock
 from giving.core.errors import InvalidInput
 from giving.db.pool import Pool
@@ -35,6 +35,9 @@ from giving.vault.keys import (
 from tests.conftest import TestDatabase, admin_connect
 from tests.fixtures.factories import make_church
 from tests.integration.vault.support import new_vault
+
+ROW = bind("payment_methods", "bank_name_sealed", "11111111-1111-4111-8111-111111111111")
+"""Where a value sealed only to be opened again here is said to live."""
 
 VAULT = new_vault()
 
@@ -74,11 +77,16 @@ def test_sealing_round_trips_through_the_database(app_pool: Pool, clock: FakeClo
     tenant = _church_with_keys(app_pool, clock)
     with tenant_tx(app_pool, tenant) as conn:
         sealed = seal(
-            b"FAKE secret", tenant_id=tenant, purpose=SealPurpose.BANK_NAME, vault=VAULT, conn=conn
+            b"FAKE secret",
+            tenant_id=tenant,
+            purpose=SealPurpose.BANK_NAME,
+            vault=VAULT,
+            conn=conn,
+            bind=ROW,
         )
         again = Sealed.decode(sealed.encode())
         opened = open_sealed(
-            again, tenant_id=tenant, purpose=SealPurpose.BANK_NAME, vault=VAULT, conn=conn
+            again, tenant_id=tenant, purpose=SealPurpose.BANK_NAME, vault=VAULT, conn=conn, bind=ROW
         )
     assert opened == b"FAKE secret"
     assert sealed.key_version == 1
@@ -95,16 +103,33 @@ def test_a_value_sealed_for_one_church_will_not_open_for_another(
             purpose=SealPurpose.GIVER_IDENTITY,
             vault=VAULT,
             conn=conn,
+            bind=ROW,
         )
     # Copied into church B and opened there as B's: B's key version 1 does not open it.
     with tenant_tx(app_pool, b) as conn, pytest.raises(SealedValueDoesNotOpen):
-        open_sealed(sealed, tenant_id=b, purpose=SealPurpose.GIVER_IDENTITY, vault=VAULT, conn=conn)
+        open_sealed(
+            sealed,
+            tenant_id=b,
+            purpose=SealPurpose.GIVER_IDENTITY,
+            vault=VAULT,
+            conn=conn,
+            bind=ROW,
+        )
     # Opened as A's from inside B's transaction: A's key is invisible there.
     with tenant_tx(app_pool, b) as conn, pytest.raises(SealedValueDoesNotOpen):
-        open_sealed(sealed, tenant_id=a, purpose=SealPurpose.GIVER_IDENTITY, vault=VAULT, conn=conn)
+        open_sealed(
+            sealed,
+            tenant_id=a,
+            purpose=SealPurpose.GIVER_IDENTITY,
+            vault=VAULT,
+            conn=conn,
+            bind=ROW,
+        )
     # And B cannot seal as A either.
     with tenant_tx(app_pool, b) as conn, pytest.raises(NoDataKey):
-        seal(b"x", tenant_id=a, purpose=SealPurpose.GIVER_IDENTITY, vault=VAULT, conn=conn)
+        seal(
+            b"x", tenant_id=a, purpose=SealPurpose.GIVER_IDENTITY, vault=VAULT, conn=conn, bind=ROW
+        )
 
 
 def test_a_church_key_copied_into_another_church_will_not_unwrap(
@@ -120,7 +145,7 @@ def test_a_church_key_copied_into_another_church_will_not_unwrap(
             (a, b),
         )
     with tenant_tx(app_pool, b) as conn, pytest.raises(WrappedKeyDoesNotOpen):
-        seal(b"x", tenant_id=b, purpose=SealPurpose.BANK_NAME, vault=VAULT, conn=conn)
+        seal(b"x", tenant_id=b, purpose=SealPurpose.BANK_NAME, vault=VAULT, conn=conn, bind=ROW)
 
 
 def test_a_value_will_not_open_under_another_purpose(app_pool: Pool, clock: FakeClock) -> None:
@@ -132,17 +157,25 @@ def test_a_value_will_not_open_under_another_purpose(app_pool: Pool, clock: Fake
             purpose=SealPurpose.PROVIDER_API_KEY,
             vault=VAULT,
             conn=conn,
+            bind=ROW,
         )
         for other in set(SealPurpose) - {SealPurpose.PROVIDER_API_KEY}:
             with pytest.raises(SealedValueDoesNotOpen):
-                open_sealed(sealed, tenant_id=tenant, purpose=other, vault=VAULT, conn=conn)
+                open_sealed(
+                    sealed, tenant_id=tenant, purpose=other, vault=VAULT, conn=conn, bind=ROW
+                )
 
 
 def test_a_tampered_value_will_not_open(app_pool: Pool, clock: FakeClock) -> None:
     tenant = _church_with_keys(app_pool, clock)
     with tenant_tx(app_pool, tenant) as conn:
         encoded = seal(
-            b"FAKE", tenant_id=tenant, purpose=SealPurpose.BANK_NAME, vault=VAULT, conn=conn
+            b"FAKE",
+            tenant_id=tenant,
+            purpose=SealPurpose.BANK_NAME,
+            vault=VAULT,
+            conn=conn,
+            bind=ROW,
         ).encode()
         for position in range(len(encoded)):
             changed = bytearray(encoded)
@@ -154,6 +187,7 @@ def test_a_tampered_value_will_not_open(app_pool: Pool, clock: FakeClock) -> Non
                     purpose=SealPurpose.BANK_NAME,
                     vault=VAULT,
                     conn=conn,
+                    bind=ROW,
                 )
 
 
@@ -163,7 +197,14 @@ def test_nothing_is_sealed_or_indexed_before_the_church_has_keys(
     tenant = make_church(app_pool, clock).tenant_id
     with tenant_tx(app_pool, tenant) as conn:
         with pytest.raises(NoDataKey):
-            seal(b"x", tenant_id=tenant, purpose=SealPurpose.BANK_NAME, vault=VAULT, conn=conn)
+            seal(
+                b"x",
+                tenant_id=tenant,
+                purpose=SealPurpose.BANK_NAME,
+                vault=VAULT,
+                conn=conn,
+                bind=ROW,
+            )
         with pytest.raises(NoDataKey):
             blind_index(
                 "giver001@example.test",
@@ -205,15 +246,34 @@ def test_a_new_key_version_retires_the_old_which_still_opens(
 ) -> None:
     tenant = _church_with_keys(app_pool, clock)
     with tenant_tx(app_pool, tenant) as conn:
-        old = seal(b"old", tenant_id=tenant, purpose=SealPurpose.BANK_NAME, vault=VAULT, conn=conn)
+        old = seal(
+            b"old",
+            tenant_id=tenant,
+            purpose=SealPurpose.BANK_NAME,
+            vault=VAULT,
+            conn=conn,
+            bind=ROW,
+        )
     clock.advance(timedelta(days=1))
     with tenant_tx(app_pool, tenant) as conn:
         assert add_key_version(conn, tenant, DataKeyKind.SEAL, vault=VAULT, at=clock.now()) == 2
-        new = seal(b"new", tenant_id=tenant, purpose=SealPurpose.BANK_NAME, vault=VAULT, conn=conn)
+        new = seal(
+            b"new",
+            tenant_id=tenant,
+            purpose=SealPurpose.BANK_NAME,
+            vault=VAULT,
+            conn=conn,
+            bind=ROW,
+        )
         assert new.key_version == 2
         assert (
             open_sealed(
-                old, tenant_id=tenant, purpose=SealPurpose.BANK_NAME, vault=VAULT, conn=conn
+                old,
+                tenant_id=tenant,
+                purpose=SealPurpose.BANK_NAME,
+                vault=VAULT,
+                conn=conn,
+                bind=ROW,
             )
             == b"old"
         )
@@ -228,11 +288,18 @@ def test_a_value_naming_a_key_version_the_church_lacks_is_refused(
 ) -> None:
     tenant = _church_with_keys(app_pool, clock)
     with tenant_tx(app_pool, tenant) as conn:
-        sealed = seal(b"x", tenant_id=tenant, purpose=SealPurpose.BANK_NAME, vault=VAULT, conn=conn)
+        sealed = seal(
+            b"x", tenant_id=tenant, purpose=SealPurpose.BANK_NAME, vault=VAULT, conn=conn, bind=ROW
+        )
         relabelled = Sealed(key_version=9, nonce=sealed.nonce, ciphertext=sealed.ciphertext)
         with pytest.raises(SealedValueDoesNotOpen):
             open_sealed(
-                relabelled, tenant_id=tenant, purpose=SealPurpose.BANK_NAME, vault=VAULT, conn=conn
+                relabelled,
+                tenant_id=tenant,
+                purpose=SealPurpose.BANK_NAME,
+                vault=VAULT,
+                conn=conn,
+                bind=ROW,
             )
 
 

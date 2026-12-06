@@ -11,6 +11,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from typing import Any
+from uuid import uuid4
 
 import pytest
 
@@ -18,11 +19,12 @@ from giving.contracts.email import OutboxStatus
 from giving.contracts.givers import GiverIdentity
 from giving.contracts.ledger import effective_date_for
 from giving.contracts.provider import MethodKind
-from giving.contracts.vault import SealPurpose
+from giving.contracts.vault import SealPurpose, place
 from giving.core.clock import FakeClock
 from giving.core.ids import AttemptId, FundId, GiftId, GiverId, TenantId, UserId
 from giving.db.pool import Conn, Pool
 from giving.db.tx import tenant_tx
+from giving.integrity.users import seal_user_status
 from giving.notify import Delivery, NotifyDeps, Outbox, Statements
 from giving.vault import audit_key
 from tests.fixtures import factories as f
@@ -120,19 +122,20 @@ class Env:
 
     def user(self, conn: Conn, n: int, *, officer: bool = True, status: str = "active") -> UserId:
         identity = json.dumps({"name": f.user_name(n), "email": f.user_email(n)}).encode()
+        user_id = UserId(uuid4())
         sealed = self.sealer.seal(
-            identity, tenant_id=self.tid, purpose=SealPurpose.USER_IDENTITY, vault=VAULT, conn=conn
-        ).encode()
+            identity, tenant_id=self.tid, purpose=SealPurpose.USER_IDENTITY, vault=VAULT, conn=conn,
+            bind=place(SealPurpose.USER_IDENTITY, user_id),
+        ).encode()  # fmt: skip
         now = self.clock.now()
-        row = conn.execute(
-            "insert into users (tenant_id, email_bidx, email_bidx_key_version, identity_sealed,"
-            " totp_secret_sealed, status, created_at, updated_at)"
-            " values (%s, %s, 1, %s, %s, %s, %s, %s) returning id",
-            (self.tid, f.fake_bidx(f.IndexPurpose.USER_EMAIL, f.user_email(n)), sealed,
+        conn.execute(
+            "insert into users (tenant_id, id, email_bidx, email_bidx_key_version,"
+            " identity_sealed, totp_secret_sealed, status, created_at, updated_at)"
+            " values (%s, %s, %s, 1, %s, %s, %s, %s, %s)",
+            (self.tid, user_id, f.fake_bidx(f.IndexPurpose.USER_EMAIL, f.user_email(n)), sealed,
              f.fake_sealed(), status, now, now),
-        ).fetchone()  # fmt: skip
-        assert row is not None
-        user_id = UserId(row[0])
+        )  # fmt: skip
+        seal_user_status(conn, self.tid, user_id, status, vault=VAULT, at=now)
         if officer:
             waits = conn.execute("select church_had_officer()").fetchone() == (True,)
             f.grant_role_row(conn, user_id, "officer", self.clock)
@@ -170,7 +173,7 @@ class Env:
 
     def address_of(self, row: dict[str, Any]) -> str:
         return self.sealer.open_text(
-            bytes(row["recipient_sealed"]), self.tid, SealPurpose.OUTBOX_RECIPIENT
+            bytes(row["recipient_sealed"]), self.tid, SealPurpose.OUTBOX_RECIPIENT, row["id"]
         )
 
     def deliver(self) -> Any:

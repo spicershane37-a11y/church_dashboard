@@ -45,7 +45,9 @@ def versions(env: Env, giver: GiverId, year: int = 2026) -> list[repo.StatementR
 
 
 def text_of(env: Env, statement: repo.StatementRecord) -> str:
-    return env.sealer.open_text(statement.content_sealed, env.tid, SealPurpose.STATEMENT_CONTENT)
+    return env.sealer.open_text(
+        statement.content_sealed, env.tid, SealPurpose.STATEMENT_CONTENT, statement.id
+    )
 
 
 def emails(env: Env) -> list[tuple[str, str]]:

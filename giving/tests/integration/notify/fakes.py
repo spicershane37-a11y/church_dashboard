@@ -57,7 +57,15 @@ from giving.contracts.provider import CardBrand, Funding, MethodKind
 from giving.contracts.settings import ChurchProfile
 from giving.contracts.states import SubjectKind, TenantStatus
 from giving.contracts.tenancy import TenantRecord
-from giving.contracts.vault import KeyVault, Sealed, SealPurpose, aad_for
+from giving.contracts.vault import (
+    KeyVault,
+    RowBinding,
+    Sealed,
+    SealPurpose,
+    aad_for,
+    aad_for_row,
+    place,
+)
 from giving.core.errors import GivingError, InvalidInput, NotFound, PermissionDenied
 from giving.core.ids import (
     AuthorizationId,
@@ -94,12 +102,13 @@ class FakeSealer:
         purpose: SealPurpose,
         vault: KeyVault,
         conn: Conn,
+        bind: RowBinding,
     ) -> Sealed:
         nonce = os.urandom(12)
         body = AESGCM(self._key(tenant_id)).encrypt(
-            nonce, plaintext, aad_for(tenant_id, purpose, 1)
+            nonce, plaintext, aad_for_row(tenant_id, purpose, bind, 1)
         )
-        return Sealed(key_version=1, nonce=nonce, ciphertext=body)
+        return Sealed(key_version=1, nonce=nonce, ciphertext=body, bound=True)
 
     def open(
         self,
@@ -109,22 +118,27 @@ class FakeSealer:
         purpose: SealPurpose,
         vault: KeyVault,
         conn: Conn,
+        bind: RowBinding,
     ) -> bytes:
         self.opened.append(purpose)
+        aad = (
+            aad_for_row(tenant_id, purpose, bind, sealed.key_version)
+            if sealed.bound
+            else aad_for(tenant_id, purpose, sealed.key_version)
+        )
         try:
-            return AESGCM(self._key(tenant_id)).decrypt(
-                sealed.nonce, sealed.ciphertext, aad_for(tenant_id, purpose, sealed.key_version)
-            )
+            return AESGCM(self._key(tenant_id)).decrypt(sealed.nonce, sealed.ciphertext, aad)
         except InvalidTag as exc:
             raise InvalidInput("the sealed value does not open here") from exc
 
-    def open_text(self, data: bytes, tenant_id: TenantId, purpose: SealPurpose) -> str:
+    def open_text(self, data: bytes, tenant_id: TenantId, purpose: SealPurpose, row: object) -> str:
         return self.open(
             Sealed.decode(data),
             tenant_id=tenant_id,
             purpose=purpose,
             vault=VAULT,
             conn=None,  # type: ignore[arg-type]
+            bind=place(purpose, row),
         ).decode()
 
 
@@ -324,8 +338,8 @@ class RecordingSender:
         self.sent.append(msg)
 
 
-def params_of(sealer: FakeSealer, tenant_id: TenantId, data: bytes) -> dict[str, Any]:
-    return json.loads(sealer.open_text(data, tenant_id, SealPurpose.OUTBOX_PARAMS))
+def params_of(sealer: FakeSealer, tenant_id: TenantId, data: bytes, row: object) -> dict[str, Any]:
+    return json.loads(sealer.open_text(data, tenant_id, SealPurpose.OUTBOX_PARAMS, row))
 
 
 ONE_DAY = timedelta(days=1)

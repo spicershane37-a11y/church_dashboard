@@ -12,7 +12,7 @@ import pytest
 from giving.contracts.authz import Action, ChurchPolicy, Role
 from giving.contracts.settings import FeeRate, FeeRates
 from giving.contracts.states import ProcessorName, ProviderMode, TenantStatus
-from giving.contracts.vault import SealPurpose
+from giving.contracts.vault import SealPurpose, bind
 from giving.core.errors import Conflict, InvalidInput
 from giving.core.money import BasisPoints, Cents
 from giving.db import service_tx, tenant_tx
@@ -29,6 +29,8 @@ from tests.fixtures.factories import (
     webhook_secret,
 )
 from tests.fixtures.real_stack import ReadyChurch, RealStack, ready_church
+
+SOMEWHERE = bind("outbox_emails", "params_sealed", "a-row")
 
 
 def logged(conn: Conn) -> list[tuple[str, object]]:
@@ -145,6 +147,7 @@ def test_a_church_set_up_with_its_first_keys_from_create_church_goes_live(
             purpose=SealPurpose.OUTBOX_PARAMS,
             vault=stack.vault,
             conn=conn,
+            bind=SOMEWHERE,
         )
         opened = open_sealed(
             sealed,
@@ -152,6 +155,7 @@ def test_a_church_set_up_with_its_first_keys_from_create_church_goes_live(
             purpose=SealPurpose.OUTBOX_PARAMS,
             vault=stack.vault,
             conn=conn,
+            bind=SOMEWHERE,
         )
         assert tenancy.get_tenant(conn).status is TenantStatus.ACTIVE
     assert opened == b"test"

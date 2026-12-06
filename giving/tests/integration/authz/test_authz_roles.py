@@ -29,12 +29,13 @@ from giving.contracts.authz import (
     Role,
 )
 from giving.contracts.email import Recipient, RecipientKind, TemplateKind, check_params
-from giving.contracts.vault import KeyVault, SealPurpose
+from giving.contracts.vault import KeyVault, SealPurpose, place
 from giving.core.clock import FakeClock
 from giving.core.errors import ConfigError, Conflict, InvalidInput, NotFound, PermissionDenied
 from giving.core.ids import OutboxEmailId, TenantId, UserId
 from giving.db import tenant_tx
 from giving.db.pool import Conn, Pool
+from giving.integrity.users import seal_user_status
 from giving.vault import seal
 from tests.fixtures.factories import (
     fake_sealed,
@@ -530,6 +531,7 @@ def real_user(stack: RealStack, conn: Conn, tenant_id: TenantId, n: int) -> User
     """A user as P09 stores one: identity sealed under the church's key with the real vault,
     so the real outbox can open the address."""
     now = stack.clock.now()
+    user_id = UserId(uuid.uuid4())
     identity = json.dumps({"name": user_name(n), "email": user_email(n)}, separators=(",", ":"))
     sealed = seal(
         identity.encode(),
@@ -537,15 +539,16 @@ def real_user(stack: RealStack, conn: Conn, tenant_id: TenantId, n: int) -> User
         purpose=SealPurpose.USER_IDENTITY,
         vault=stack.vault,
         conn=conn,
+        bind=place(SealPurpose.USER_IDENTITY, user_id),
     ).encode()
-    row = conn.execute(
-        "insert into users (tenant_id, email_bidx, email_bidx_key_version, identity_sealed,"
+    conn.execute(
+        "insert into users (tenant_id, id, email_bidx, email_bidx_key_version, identity_sealed,"
         " totp_secret_sealed, status, created_at, updated_at)"
-        " values (%s, %s, 1, %s, %s, 'active', %s, %s) returning id",
-        (tenant_id, uuid.uuid4().bytes * 2, sealed, fake_sealed(), now, now),
-    ).fetchone()
-    assert row is not None
-    return UserId(row[0])
+        " values (%s, %s, %s, 1, %s, %s, 'active', %s, %s)",
+        (tenant_id, user_id, uuid.uuid4().bytes * 2, sealed, fake_sealed(), now, now),
+    )
+    seal_user_status(conn, tenant_id, user_id, "active", vault=stack.vault, at=now)
+    return user_id
 
 
 def test_a_steward_grant_alerts_every_active_officer_through_the_real_outbox(

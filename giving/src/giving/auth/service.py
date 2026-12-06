@@ -962,6 +962,10 @@ class AuthService:
                 raise PermissionDenied("another officer resets your authenticator")
             if by.user_id not in officers or not by.stepped_up:
                 raise PermissionDenied("an officer with a fresh code resets an authenticator")
+            if Role.OFFICER in self.verified_roles(conn, tenant_id, user_id, at):
+                # CONFIRM-2 X3: another officer's reset is a change everyone is told of, 24
+                # hours before it takes effect (``ChurchAdmin.reset_officer``).
+                raise PermissionDenied("an officer's authenticator is reset by a change")
         elif by.kind is PrincipalKind.OPERATOR:
             if officers != {user_id}:
                 raise PermissionDenied("the operator resets only a church's only officer")

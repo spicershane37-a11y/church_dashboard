@@ -687,3 +687,38 @@ create or replace function church_change_stop(p_token_mac bytea, p_at timestampt
     return change.id;
   end
   $$;
+
+-- =======================================================================================
+-- 6. Every entry of the record carries the program's MAC (CONFIRM-2 X6)
+-- =======================================================================================
+
+-- From each church's next entry on, every entry must carry a MAC, those the database's own
+-- functions write too: the program takes the church's audit lock before calling such a
+-- function and MACs that call's entries in the same transaction
+-- (audit.sealing_database_entries). An entry written by calling append_audit or a change
+-- function directly has none, and verify-audit, the daily check and the change-applying job
+-- refuse the record (fix-integrity item 8). A church made later has no row: all its entries.
+create table audit_all_macs_from (
+  tenant_id uuid primary key references tenants (id),
+  from_seq bigint not null check (from_seq > 0)
+);
+comment on table audit_all_macs_from is
+  'Where each church''s record starts to need a MAC on every entry (migration 0013 only).';
+do $$
+declare
+  t uuid;
+begin
+  for t in select id from tenants loop
+    perform set_config('app.tenant_id', t::text, true);
+    insert into audit_all_macs_from (tenant_id, from_seq)
+      select t, coalesce((select max(a.seq) from audit_log a where a.tenant_id = t), 0) + 1;
+  end loop;
+  perform set_config('app.tenant_id', '', true);
+end
+$$;
+alter table audit_all_macs_from enable row level security;
+alter table audit_all_macs_from force row level security;
+create policy tenant_isolation on audit_all_macs_from
+  using (tenant_id = app_tenant_id()) with check (tenant_id = app_tenant_id());
+revoke all on audit_all_macs_from from public;
+grant select on audit_all_macs_from to giving_app;

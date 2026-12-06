@@ -30,7 +30,7 @@ from giving.contracts.givers import GiversApi
 from giving.contracts.ledger import GiverStatus, PaymentMethodStatus
 from giving.contracts.provider import CardBrand, Funding, MethodKind
 from giving.contracts.reasons import AccessReason
-from giving.contracts.vault import Sealed, SealPurpose
+from giving.contracts.vault import Sealed, SealPurpose, place
 from giving.core.clock import FakeClock
 from giving.core.errors import Conflict, InvalidInput, NotFound, PermissionDenied
 from giving.core.ids import GiverId, PaymentMethodId, TenantId, UserId
@@ -337,6 +337,7 @@ def test_the_identity_is_sealed_as_the_contract_says(app_pool: Pool, clock: Fake
             purpose=SealPurpose.GIVER_IDENTITY,
             vault=VAULT,
             conn=conn,
+            bind=place(SealPurpose.GIVER_IDENTITY, giver_id),
         )
     assert plaintext == f'{{"email":"{email}","name":"{name}"}}'.encode()
 
@@ -434,6 +435,7 @@ def test_a_bank_name_is_stored_only_sealed(app_pool: Pool, clock: FakeClock) -> 
             purpose=SealPurpose.BANK_NAME,
             vault=VAULT,
             conn=conn,
+            bind=place(SealPurpose.BANK_NAME, saved.id),
         )
     assert opened == b"FAKE Test Bank 777"
     assert row[1:] == (None, "unknown")

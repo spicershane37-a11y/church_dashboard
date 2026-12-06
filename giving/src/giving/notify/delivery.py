@@ -47,7 +47,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from typing import Final, TextIO, cast
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from giving.auth.tokens import new_token, token_mac
 from giving.contracts.audit import ZERO_HASH
@@ -630,15 +630,24 @@ class Delivery:
     def _stop_link(
         self, conn: Conn, tenant_id: TenantId, row: repo.OutboxRow, change_id: str, church_url: str
     ) -> str:
-        """A fresh "Stop this change" token for this copy's recipient (the key's last part:
-        ``contact`` or a user id), stored only as its keyed MAC, in this row's savepoint: a
-        failed sending leaves no token (CONFIRM N1, N2; ``web.routes.stop``)."""
+        """A fresh "Stop this change" token for this copy's recipient (the key's fifth part:
+        ``contact``, ``contactp`` or a user id), stored only as its keyed MAC, with the row's
+        own MAC binding the token, the change, the recipient and the time (CONFIRM-2 X1), in
+        this row's savepoint: a failed sending leaves no token (``web.routes.stop``)."""
         token = new_token()
+        token_id = uuid4()
+        stored = token_mac(self._vault, token)
+        ((created_at,),) = conn.execute("select db_now()").fetchall()
+        recipient = row.dedupe_key.split(":")[4].split(".")[0]
+        bound = integrity_rows.stop_token(
+            token_id, token_mac=stored, change_id=parse_id(change_id), recipient=recipient,
+            created_at=created_at,
+        )  # fmt: skip
         conn.execute(
-            "insert into stop_tokens (tenant_id, token_mac, change_id, recipient, created_at)"
-            " values (%s, %s, %s, %s, db_now())",
-            (tenant_id, token_mac(self._vault, token), parse_id(change_id),
-             row.dedupe_key.rsplit(":", 1)[1]),
+            "insert into stop_tokens (tenant_id, id, token_mac, change_id, recipient, created_at,"
+            " row_mac) values (%s, %s, %s, %s, %s, %s, %s)",
+            (tenant_id, token_id, stored, parse_id(change_id), recipient, created_at,
+             integrity_rows.mac(conn, tenant_id, bound, vault=self._vault, at=created_at)),
         )  # fmt: skip
         return f"{church_url.removesuffix('/church')}/stop/{token}"
 

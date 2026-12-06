@@ -21,7 +21,7 @@ from giving.contracts.reasons import SwitchReason
 from giving.contracts.settings import ChurchProfile, Features, FeeRate, FeeRates, Limits
 from giving.contracts.states import GlobalSwitch, TenantStatus
 from giving.contracts.tenancy import FirstChurchKeys, Switches, TenancyApi, TenantSettings
-from giving.contracts.vault import SealPurpose
+from giving.contracts.vault import SealPurpose, bind
 from giving.core.clock import FakeClock
 from giving.core.errors import Conflict, InvalidInput, NotFound, PermissionDenied, SwitchedOff
 from giving.core.ids import TenantId, new_uuid
@@ -49,6 +49,9 @@ from tests.fixtures.factories import (
 # The JSON form, with the route set kept as a set for the constructor.
 SAFE_JSON = {**SAFE_CAPABILITIES.to_json(), "refused_routes": SAFE_CAPABILITIES.refused_routes}
 T = Tenancy()
+
+
+SOMEWHERE = bind("outbox_emails", "params_sealed", "a-row")
 
 
 def new_church(pool: Pool, clock: FakeClock, **settings: object) -> TenantId:
@@ -270,9 +273,15 @@ def test_a_new_church_has_its_first_keys_from_the_same_transaction(
             purpose=SealPurpose.OUTBOX_PARAMS,
             vault=vault,
             conn=conn,
+            bind=SOMEWHERE,
         )
         opened = open_sealed(
-            sealed, tenant_id=tenant_id, purpose=SealPurpose.OUTBOX_PARAMS, vault=vault, conn=conn
+            sealed,
+            tenant_id=tenant_id,
+            purpose=SealPurpose.OUTBOX_PARAMS,
+            vault=vault,
+            conn=conn,
+            bind=SOMEWHERE,
         )
         ensure_church_keys(conn, tenant_id, vault=vault, at=clock.now())
         assert conn.execute("select count(*) from tenant_keys").fetchone() == (2,)

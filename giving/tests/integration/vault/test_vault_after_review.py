@@ -18,7 +18,15 @@ from typing import cast
 import pytest
 
 from giving.contracts.states import DataKeyKind
-from giving.contracts.vault import IndexPurpose, KeyVault, Sealed, SealPurpose, WrappedKey
+from giving.contracts.vault import (
+    IndexPurpose,
+    KeyVault,
+    Sealed,
+    SealPurpose,
+    WrappedKey,
+    bind,
+    place,
+)
 from giving.core.clock import FakeClock
 from giving.core.ids import GiverId, PaymentMethodId, TenantId
 from giving.db.pool import Pool
@@ -53,6 +61,9 @@ from tests.fixtures.factories import (
 from tests.fixtures.real_stack import RealStack
 from tests.integration.vault.support import CountingVault, bank_state, new_vault, send_to
 
+ROW = bind("payment_methods", "bank_name_sealed", "11111111-1111-4111-8111-111111111111")
+"""Where a value sealed only to be opened again here is said to live."""
+
 VAULT = new_vault()
 API = Givers()
 _people = iter(range(30_000, 40_000))
@@ -84,6 +95,7 @@ def _bank_name(pool: Pool, tenant: TenantId, method: PaymentMethodId) -> bytes:
             purpose=SealPurpose.BANK_NAME,
             vault=VAULT,
             conn=conn,
+            bind=place(SealPurpose.BANK_NAME, method),
         )
 
 
@@ -116,6 +128,7 @@ class WriteDuringReseal:
                 purpose=SealPurpose.BANK_NAME,
                 vault=self.inner,
                 conn=conn,
+                bind=place(SealPurpose.BANK_NAME, self.method),
             )
             conn.execute(
                 "update payment_methods set bank_name_sealed = %s where id = %s",
@@ -175,6 +188,7 @@ def test_values_that_will_not_open_are_skipped_and_the_rest_resealed(
             purpose=SealPurpose.BANK_NAME,
             vault=VAULT,
             conn=conn,
+            bind=place(SealPurpose.GIVER_IDENTITY, wrong_purpose),
         )
         update = "update givers set identity_sealed = %s where id = %s"
         conn.execute(update, (b"FAKE not a sealed value", garbage))
@@ -268,6 +282,7 @@ def test_a_new_master_key_rewraps_every_data_key_and_the_old_one_can_go(
             purpose=SealPurpose.BANK_NAME,
             vault=before,
             conn=conn,
+            bind=ROW,
         )
         index = blind_index(
             "giver303@example.test", tenant_id=tenant, purpose=IndexPurpose.GIVER_EMAIL,
@@ -282,7 +297,12 @@ def test_a_new_master_key_rewraps_every_data_key_and_the_old_one_can_go(
     after = LocalKeyVault({2: new})  # the old master key dropped
     with tenant_tx(app_pool, tenant) as conn:
         opened = open_sealed(
-            sealed, tenant_id=tenant, purpose=SealPurpose.BANK_NAME, vault=after, conn=conn
+            sealed,
+            tenant_id=tenant,
+            purpose=SealPurpose.BANK_NAME,
+            vault=after,
+            conn=conn,
+            bind=ROW,
         )
         again = blind_index(
             "giver303@example.test", tenant_id=tenant, purpose=IndexPurpose.GIVER_EMAIL,
@@ -313,9 +333,15 @@ def test_first_church_keys_are_what_the_database_stores_for_a_new_church(
         sealed = seal(
             b"FAKE Test Bank 304", tenant_id=tenant, purpose=SealPurpose.BANK_NAME,
             vault=VAULT, conn=conn,
+            bind=ROW,
         )  # fmt: skip
         opened = open_sealed(
-            sealed, tenant_id=tenant, purpose=SealPurpose.BANK_NAME, vault=VAULT, conn=conn
+            sealed,
+            tenant_id=tenant,
+            purpose=SealPurpose.BANK_NAME,
+            vault=VAULT,
+            conn=conn,
+            bind=ROW,
         )
         index, version = blind_index_versioned(
             "giver304@example.test", tenant_id=tenant, purpose=IndexPurpose.GIVER_EMAIL,
@@ -369,6 +395,7 @@ def test_the_real_create_church_makes_first_keys_the_vault_opens(real_stack: obj
         sealed = seal(
             b"FAKE Test Bank 306", tenant_id=tenant, purpose=SealPurpose.BANK_NAME,
             vault=stack.vault, conn=conn,
+            bind=ROW,
         )  # fmt: skip
     assert kinds == set(DataKeyKind) - {DataKeyKind.AUDIT}  # audit: made when first used (fix A)
     assert sealed.key_version == 1

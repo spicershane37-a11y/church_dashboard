@@ -44,7 +44,7 @@ from enum import StrEnum
 from typing import TYPE_CHECKING, Final
 
 from giving.audit.log import AuditRow, iter_rows
-from giving.audit.macs import Anchor, MacChecker, read_anchor, rules_from
+from giving.audit.macs import Anchor, MacChecker, all_from, read_anchor, rules_from
 from giving.contracts.audit import AUDIT_ACTIONS, ZERO_HASH, audit_hash
 from giving.core.errors import InvalidInput
 from giving.core.ids import TenantId
@@ -90,6 +90,9 @@ class SealRules:
     anchor: Anchor | None
     from_seq: int
     expect_count: int | None = None
+    all_from_seq: int | None = None
+    """From this entry on, every entry needs a MAC, the database's own too (migration 0013;
+    CONFIRM-2 X6). ``None``: only the program's entries (0012's rule)."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -179,7 +182,14 @@ def verify_rows(
                 return fail(Problem.MAC, row.seq)
             if right:
                 sealed = row.seq
-            elif rules is not None and row.seq >= rules.from_seq and row.action not in DB_ACTIONS:
+            elif (
+                rules is not None
+                and row.seq >= rules.from_seq
+                and (
+                    row.action not in DB_ACTIONS
+                    or (rules.all_from_seq is not None and row.seq >= rules.all_from_seq)
+                )
+            ):
                 return fail(Problem.MAC_MISSING, row.seq)
             if (
                 rules is not None
@@ -238,7 +248,9 @@ def verify_chain(
     if vault is None:
         return verify_rows(iter_rows(conn), tenant_id=tenant_id, anchor=anchor)
     macs = MacChecker(conn, tenant_id, vault=vault)
-    rules = SealRules(read_anchor(conn, tenant_id, vault=vault), rules_from(conn), expect_count)
+    rules = SealRules(
+        read_anchor(conn, tenant_id, vault=vault), rules_from(conn), expect_count, all_from(conn)
+    )
     return verify_rows(iter_rows(conn), tenant_id=tenant_id, anchor=anchor, macs=macs, rules=rules)
 
 

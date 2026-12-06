@@ -64,6 +64,7 @@ from giving.contracts.stuck import StuckKind
 from giving.core.clock import local_date
 from giving.db import service_tx, tenant_tx
 from giving.db.stuck import stuck_items
+from giving.integrity.sweep import sweep
 from giving.notify.summary import iso_week, queue_monthly_summary, queue_weekly_digest
 from giving.ops import repository as repo
 from giving.scheduler.runner import Outcome
@@ -72,6 +73,7 @@ from giving.tenancy.changes import ChangeApplier
 if TYPE_CHECKING:
     from giving.core.ids import TenantId
     from giving.db.pool import Conn
+    from giving.integrity.rows import Bound
     from giving.ops.compose import Services
 
 log = logging.getLogger(__name__)
@@ -215,6 +217,20 @@ def decide_deposit_splits(s: Services, tenant_id: TenantId, now: datetime) -> No
         s.auth.fill_giver_indexes(conn, vault=s.vault)  # R3 F5, as in publish_totals
         settings = s.tenancy.get_settings(conn)
         s.deposits.decide_splits(conn, policy=settings.policy, zone=settings.time_zone, at=now)
+
+
+def check_integrity(s: Services, tenant_id: TenantId, now: datetime) -> None:
+    """Every protected row of the church checked against its MAC (fix-integrity item 2):
+    one that fails is recorded and alerted to every officer and the contact address, even if
+    nothing used it today."""
+    with tenant_tx(s.pool, tenant_id) as conn:
+
+        def report(conn: Conn, bound: Bound) -> None:
+            s.outbox.report_hostile(conn, tenant_id, bound, vault=s.vault, at=now)
+
+        failed = sweep(conn, tenant_id, vault=s.vault, report=report)
+    if failed:
+        raise StepFailed(f"integrity_failed_{failed}")
 
 
 def self_check(s: Services, tenant_id: TenantId, now: datetime) -> None:
@@ -366,6 +382,9 @@ JOBS: Final[tuple[Job, ...]] = (
         "publish the totals snapshots (deposits already pulled; this year and last)"),
     Job("audit_chain", _DAY, Churches.ALL, verify_audit_chain,
         "re-check each church's audit chain"),
+    Job("integrity", _DAY, Churches.ALL, check_integrity,
+        "check every sign-in, role, change, link and the contact address against its MAC",
+        mail=True),
     Job("audit_digests", _DAY, Churches.EVER_ACTIVE, audit_digests,
         "queue the weekly digest and monthly summary with the chain head"),
     Job("statements_reissue", _DAY, Churches.EVER_ACTIVE, reissue_statements,

@@ -24,7 +24,7 @@ import pytest
 
 from giving.contracts.email import ClaimLink, claim_mac
 from giving.contracts.provider import MethodKind
-from giving.contracts.vault import Sealed, SealPurpose
+from giving.contracts.vault import Sealed, SealPurpose, place
 from giving.vault import open_sealed
 from tests.web.support import Site, browser, csrf_of
 
@@ -119,6 +119,7 @@ def test_the_statement_says_which_gifts_wait_for_confirmation(site: Site) -> Non
         text = open_sealed(
             Sealed.decode(bytes(sealed)), tenant_id=site.church.tenant_id,
             purpose=SealPurpose.STATEMENT_CONTENT, vault=site.stack.vault, conn=conn,
+            bind=place(SealPurpose.STATEMENT_CONTENT, prepared.statement_id),
         ).decode()  # fmt: skip
     assert "Waiting for you: 1 gift given using your email address" in text
     assert "/manage" in text

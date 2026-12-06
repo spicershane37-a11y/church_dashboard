@@ -30,7 +30,14 @@ from giving.contracts.ledger import (
 )
 from giving.contracts.provider import CardBrand, FailureCode, Funding, MethodKind
 from giving.contracts.reasons import GiftEventReason
-from giving.contracts.vault import KeyVault, Sealed, SealPurpose, WrappedKey, aad_for
+from giving.contracts.vault import (
+    KeyVault,
+    RowBinding,
+    Sealed,
+    SealPurpose,
+    WrappedKey,
+    aad_for_row,
+)
 from giving.core.clock import FakeClock
 from giving.core.errors import InvalidInput
 from giving.core.ids import FundId, GiftId, GiverId, ProviderAccountId, TenantId
@@ -72,13 +79,16 @@ class FakeSealing:
         purpose: SealPurpose,
         vault: KeyVault,
         conn: Conn,
+        bind: RowBinding,
     ) -> Sealed:
         assert isinstance(vault, FakeVault)
         self.sealed_for.append((tenant_id, purpose))
-        aad = aad_for(tenant_id, purpose, FAKE_KEY_VERSION)
+        aad = aad_for_row(tenant_id, purpose, bind, FAKE_KEY_VERSION)
         hidden = bytes(b ^ 0x5A for b in plaintext)
         tag = hmac.new(_FAKE_SEAL_KEY, aad + hidden, hashlib.sha256).digest()[:16]
-        return Sealed(key_version=FAKE_KEY_VERSION, nonce=bytes(12), ciphertext=hidden + tag)
+        return Sealed(
+            key_version=FAKE_KEY_VERSION, nonce=bytes(12), ciphertext=hidden + tag, bound=True
+        )
 
     def open_sealed(
         self,
@@ -88,10 +98,11 @@ class FakeSealing:
         purpose: SealPurpose,
         vault: KeyVault,
         conn: Conn,
+        bind: RowBinding,
     ) -> bytes:
         assert isinstance(vault, FakeVault)
         hidden, tag = sealed.ciphertext[:-16], sealed.ciphertext[-16:]
-        aad = aad_for(tenant_id, purpose, sealed.key_version)
+        aad = aad_for_row(tenant_id, purpose, bind, sealed.key_version)
         good = hmac.new(_FAKE_SEAL_KEY, aad + hidden, hashlib.sha256).digest()[:16]
         if not hmac.compare_digest(tag, good):
             raise InvalidInput("does not open: wrong church, purpose or bytes")

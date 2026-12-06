@@ -8,7 +8,7 @@ from __future__ import annotations
 import pytest
 
 from giving.contracts.ledger import AuthorizationKind
-from giving.contracts.vault import Sealed, SealPurpose
+from giving.contracts.vault import Sealed, SealPurpose, place
 from giving.db import tenant_tx
 from giving.vault import open_sealed
 from giving.vault.crypto import SealedValueDoesNotOpen
@@ -52,4 +52,5 @@ def test_the_wording_is_sealed_and_opened_by_the_real_vault(real_stack: object) 
             purpose=SealPurpose.AUTHORIZATION_TEXT,
             vault=stack.vault,
             conn=conn,
+            bind=place(SealPurpose.AUTHORIZATION_TEXT, made),
         )

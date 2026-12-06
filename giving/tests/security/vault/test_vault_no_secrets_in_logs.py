@@ -15,7 +15,7 @@ import pytest
 
 from giving.contracts.authz import Decision, DenyReason, Effect
 from giving.contracts.states import DataKeyKind
-from giving.contracts.vault import Sealed, SealPurpose
+from giving.contracts.vault import Sealed, SealPurpose, bind
 from giving.core.clock import FakeClock
 from giving.core.errors import GivingError
 from giving.db.pool import Pool
@@ -33,6 +33,8 @@ from giving.vault import (
 from giving.vault.keys import list_keys, load_key
 from tests.fixtures.factories import make_church, restricted_key
 from tests.integration.vault.support import bank_state, card_state, send_to
+
+ROW = bind("provider_accounts", "key_sealed", "11111111-1111-4111-8111-111111111111")
 
 
 def _forms(secret: bytes) -> Iterator[str]:
@@ -72,6 +74,7 @@ def test_no_identity_or_key_reaches_a_log_or_an_error(
             purpose=SealPurpose.PROVIDER_API_KEY,
             vault=vault,
             conn=conn,
+            bind=ROW,
         )
         identity = api.read_identity(
             conn, giver.id, decision=send_to(tenant, giver.id), vault=vault
@@ -99,6 +102,7 @@ def test_no_identity_or_key_reaches_a_log_or_an_error(
                 purpose=SealPurpose.GIVER_IDENTITY,
                 vault=vault,
                 conn=conn,
+                bind=ROW,
             ),
             lambda: LocalKeyVault.from_spec(f"1:{base64.b64encode(master[:16]).decode()}"),
         ]
@@ -127,6 +131,7 @@ def test_no_identity_or_key_reaches_a_log_or_an_error(
             purpose=SealPurpose.PROVIDER_API_KEY,
             vault=vault,
             conn=conn,
+            bind=ROW,
         )
         assert reopened == api_key.encode()
         api.erase(conn, giver.id, vault=vault, at=clock.now())

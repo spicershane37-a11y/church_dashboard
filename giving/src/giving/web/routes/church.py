@@ -235,9 +235,12 @@ def _change_view(church: Church, change: ChurchChange) -> dict[str, object]:
         if account
         else wording.CONTACT_CHANGE_WHAT.format(address=change.contact_email)
     )
-    if change.kind == "officer_removal":
+    if change.kind in {"officer_removal", "officer_reset"}:
         title = wording.REMOVAL_TITLE
-        verb = "disable" if change.removal == "disable" else "take the officer role from"
+        verb = {
+            "disable": "disable",
+            "reset": "reset the authenticator of",
+        }.get(change.removal or "", "take the officer role from")
         what = wording.REMOVAL_WHAT.format(what=verb, user=change.subject_user)
         when = wording.REMOVAL_WHEN.format(day=_day(change.effective_at))
     elif change.status == "approved":

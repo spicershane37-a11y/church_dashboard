@@ -36,6 +36,7 @@ import json
 from datetime import datetime
 from typing import Final
 
+from giving.audit.macs import sealing_database_entries
 from giving.contracts.authz import Principal
 from giving.contracts.email import AlertCode, EnqueueEmail, Recipient, RecipientKind, TemplateKind
 from giving.contracts.provider import (
@@ -59,6 +60,9 @@ from giving.core.errors import ConfigError, Conflict, InvalidInput, NotFound
 from giving.core.ids import ProviderAccountId, TenantId, new_uuid
 from giving.db.pool import Conn, Pool
 from giving.db.tx import tenant_tx
+from giving.integrity import recipients
+from giving.integrity.changes import seal_applied, seal_proposal
+from giving.integrity.rows import recipients_json
 from giving.providers.activation import record_activation
 from giving.providers.fake import FakeProvider
 from giving.providers.keys import check_api_key, check_webhook_secret
@@ -237,10 +241,19 @@ class ProviderAccounts:
                 user = None if by is None else by.user_id
                 kind = "system" if by is None else by.kind.value
                 actor = "giving" if by is None else by.actor_id
-                ((change_id,),) = conn.execute(
-                    _PROPOSE, ("processor_account", at_once, user, kind, actor, account_id, at)
-                ).fetchall()
-                conn.execute(_APPLY, (change_id, at))
+                with sealing_database_entries(conn, tenant_id, vault=self._vault, at=at):
+                    ((change_id,),) = conn.execute(
+                        _PROPOSE, ("processor_account", at_once, user, kind, actor, account_id, at)
+                    ).fetchall()
+                    conn.execute(_APPLY, (change_id, at))
+                # The change took effect at once: its steps' MACs (fix-integrity item 2). Who
+                # was told is bound as the officers and contact address stand (they are
+                # told now, after it).
+                seal_proposal(
+                    conn, tenant_id, change_id, session=None if by is None else by.session_id,
+                    recipients=_told_now(conn, tenant_id, self._vault), vault=self._vault, at=at,
+                )  # fmt: skip
+                seal_applied(conn, tenant_id, change_id, vault=self._vault, at=at)
                 record_activation(conn, tenant_id, account_id, change_id, vault=self._vault, at=at)
         return capabilities
 
@@ -380,6 +393,16 @@ def _stop_and_alert(
         vault=vault,
         at=at,
     )
+
+
+def _told_now(conn: Conn, tenant_id: TenantId, vault: KeyVault) -> str:
+    """Who is told of a change taking effect at once; with a record that fails its check,
+    nobody is bound (the job never waits on a change of these modes; the record is alerted
+    by the daily sweep)."""
+    try:
+        return recipients.snapshot(conn, tenant_id, vault=vault)
+    except recipients.Hostile:
+        return recipients_json((), None)
 
 
 _PROPOSE: Final = "select church_change_propose(%s, %s, %s, %s, %s, %s, null, %s)"

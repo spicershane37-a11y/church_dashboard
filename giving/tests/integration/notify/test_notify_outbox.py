@@ -13,7 +13,7 @@ import pytest
 from giving.contracts.authz import Decision, DenyReason, Effect, Field
 from giving.contracts.email import Recipient, RecipientKind, TemplateKind
 from giving.contracts.givers import GiverIdentity
-from giving.contracts.vault import SealPurpose
+from giving.contracts.vault import SealPurpose, place
 from giving.core.errors import InvalidInput, NotFound, PermissionDenied
 from giving.core.ids import UserId
 from giving.db.tx import service_tx
@@ -55,7 +55,9 @@ def test_a_receipt_is_queued_sealed_with_its_kind_version_and_key(env: Env) -> N
     assert row["tries"] == 0
     assert row["send_after"] == env.clock.now()
     assert env.address_of(row) == "giver001@example.test"
-    assert params_of(env.sealer, env.tid, bytes(row["params_sealed"])) == {"gift_id": str(gift)}
+    assert params_of(env.sealer, env.tid, bytes(row["params_sealed"]), row["id"]) == {
+        "gift_id": str(gift)
+    }
     # Nothing readable is stored: no address, no id in the clear.
     for column in ("recipient_sealed", "params_sealed"):
         raw = bytes(row[column])
@@ -198,7 +200,9 @@ def test_an_id_in_upper_case_is_the_same_email(env: Env) -> None:
             at=env.clock.now(),
         )  # fmt: skip
     assert row["dedupe_key"] == f"gift_receipt:{gift}"
-    assert params_of(env.sealer, env.tid, bytes(row["params_sealed"])) == {"gift_id": str(gift)}
+    assert params_of(env.sealer, env.tid, bytes(row["params_sealed"]), row["id"]) == {
+        "gift_id": str(gift)
+    }
 
 
 def test_a_giver_email_is_queued_again_only_with_a_tag_and_only_for_a_giver(env: Env) -> None:
@@ -367,7 +371,8 @@ def test_an_officer_whose_identity_will_not_open_is_recorded_and_passed_over(
     with env.tx() as conn:
         damaged = env.user(conn, 1)
         sealed = env.sealer.seal(identity, tenant_id=env.tid, purpose=SealPurpose.USER_IDENTITY,
-                                 vault=VAULT, conn=conn)  # fmt: skip
+                                 vault=VAULT, conn=conn,
+                                 bind=place(SealPurpose.USER_IDENTITY, damaged))  # fmt: skip
         conn.execute(
             "update users set identity_sealed = %s where id = %s", (sealed.encode(), damaged)
         )

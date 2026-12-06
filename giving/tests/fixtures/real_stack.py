@@ -34,11 +34,12 @@ from giving.authz import Deposits, Guard, Roles, Totals, decide
 from giving.checkout import CheckoutService, HttpsReturnUrls, PgCheckoutReads
 from giving.contracts.authz import Principal, PrincipalKind, Role
 from giving.contracts.states import ProcessorName, ProviderMode, TenantStatus
-from giving.contracts.vault import SealPurpose
+from giving.contracts.vault import SealPurpose, place
 from giving.core.clock import FakeClock
 from giving.core.ids import ProviderAccountId, TenantId, UserId
 from giving.db import service_tx, tenant_tx
 from giving.givers import Givers
+from giving.integrity.users import seal_contact, seal_user_status
 from giving.ledger import Ledger
 from giving.notify import BaseUrlLinks, ConsoleSender, Delivery, NotifyDeps, Outbox, Statements
 from giving.providers.accounts import ProviderAccounts
@@ -233,6 +234,11 @@ def ready_church(
         )
     operator = Principal(kind=PrincipalKind.OPERATOR, tenant_id=tenant_id, label="operator")
     with tenant_tx(stack.pool, tenant_id) as conn:
+        # As ``create-church`` does: the contact address's MAC (fix-integrity item 2).
+        seal_contact(
+            conn, tenant_id, church_profile(n).contact_email, set_by_change=None,
+            vault=stack.vault, at=past,
+        )  # fmt: skip
         officer = stack.auth.invite_user(
             conn, name=user_name(n), email=user_email(n), vault=stack.vault, at=past
         )
@@ -242,11 +248,13 @@ def ready_church(
         seed = seal(
             totp.new_secret().encode("ascii"), tenant_id=tenant_id,
             purpose=SealPurpose.USER_TOTP_SEED, vault=stack.vault, conn=conn,
+            bind=place(SealPurpose.USER_TOTP_SEED, officer),
         )  # fmt: skip
         conn.execute(
             "update users set totp_secret_sealed = %s, status = 'active' where id = %s",
             (seed.encode(), officer),
         )
+        seal_user_status(conn, tenant_id, officer, "active", vault=stack.vault, at=past)
     actor = Principal(
         kind=PrincipalKind.USER,
         tenant_id=tenant_id,

@@ -28,7 +28,7 @@ from giving.audit.actions import DECIDED_ACTION_KEYS
 from giving.contracts.audit import JsonValue, SubjectRef
 from giving.contracts.authz import AUDITED, Principal, Role
 from giving.contracts.reasons import AccessReason
-from giving.contracts.vault import Sealed, SealPurpose
+from giving.contracts.vault import Sealed, SealPurpose, bind
 from giving.core.clock import FakeClock
 from giving.core.errors import InvalidInput
 from giving.core.ids import TenantId
@@ -141,6 +141,7 @@ def test_the_default_writer_seals_with_the_vault_package_on_the_real_stack(
             purpose=SealPurpose.AUDIT_REASON_NOTE,
             vault=real_stack.vault,
             conn=conn,
+            bind=bind("audit_log", "reason_sealed", seq),
         )
     assert opened.decode() == NOTE
     assert not hasattr(giving.audit.writer, "vault_seal_by_name")

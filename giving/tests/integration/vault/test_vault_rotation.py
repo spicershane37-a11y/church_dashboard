@@ -11,7 +11,7 @@ from datetime import timedelta
 import pytest
 
 from giving.contracts.states import DataKeyKind
-from giving.contracts.vault import KeyVault, Sealed, SealPurpose, WrappedKey
+from giving.contracts.vault import KeyVault, Sealed, SealPurpose, WrappedKey, place
 from giving.core.clock import FakeClock
 from giving.core.errors import Conflict, NotFound
 from giving.core.ids import GiverId, PaymentMethodId, TenantId
@@ -93,6 +93,7 @@ def _assert_nothing_lost(pool: Pool, church: Church) -> None:
                 purpose=SealPurpose.BANK_NAME,
                 vault=VAULT,
                 conn=conn,
+                bind=place(SealPurpose.BANK_NAME, method_id),
             )
             assert opened == bank.encode()
 

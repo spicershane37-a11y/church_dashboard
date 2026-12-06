@@ -30,7 +30,7 @@ from giving.contracts.provider import (
 from giving.contracts.reasons import GiftEventReason, LineAcknowledgement
 from giving.contracts.settings import FeeRate
 from giving.contracts.stuck import StuckKind
-from giving.contracts.vault import Sealed, SealPurpose
+from giving.contracts.vault import Sealed, SealPurpose, bind
 from giving.core.ids import new_uuid
 from giving.core.money import BasisPoints, Cents
 from giving.db.pool import Conn
@@ -283,10 +283,12 @@ def test_a_reserve_keeps_the_payout_open_until_acknowledged(real_stack: RealStac
         assert repository.payout_by_id(conn, payout.id).reconcile_status.value == "matched"
 
 
-def _note(stack: RealStack, church: ReadyChurch, conn: Conn, words: bytes) -> bytes:
+def _note(
+    stack: RealStack, church: ReadyChurch, conn: Conn, words: bytes, table: str, row: object
+) -> bytes:
     return seal(
         words, tenant_id=church.tenant_id, purpose=SealPurpose.AUDIT_REASON_NOTE,
-        vault=stack.vault, conn=conn,
+        vault=stack.vault, conn=conn, bind=bind(table, "ack_note_sealed", row),
     ).encode()  # fmt: skip
 
 
@@ -295,13 +297,13 @@ def _notes(stack: RealStack, church: ReadyChurch) -> dict[str, tuple[int, bytes]
     found: dict[str, tuple[int, bytes]] = {}
     with tenant_tx(stack.pool, church.tenant_id) as conn:
         for table in ("payout_lines", "payout_status_changes"):
-            (stored,) = conn.execute(
-                f"select ack_note_sealed from {table} where ack_note_sealed is not null"  # noqa: S608
+            (row, stored) = conn.execute(
+                f"select id, ack_note_sealed from {table} where ack_note_sealed is not null"  # noqa: S608
             ).fetchone()  # type: ignore[misc]
             sealed = Sealed.decode(bytes(stored))
             words = open_sealed(
                 sealed, tenant_id=church.tenant_id, purpose=SealPurpose.AUDIT_REASON_NOTE,
-                vault=stack.vault, conn=conn,
+                vault=stack.vault, conn=conn, bind=bind(table, "ack_note_sealed", row),
             )  # fmt: skip
             found[table] = (sealed.key_version, words)
     return found
@@ -332,7 +334,9 @@ def test_both_acknowledgement_notes_are_resealed_under_a_new_key_even_in_a_signe
         ]
         p08.acknowledge_line(
             conn, reserve.line_id, code=LineAcknowledgement.PROCESSOR_RESERVE,
-            note_sealed=_note(stack, church, conn, b"held for disputes"),
+            note_sealed=_note(
+                stack, church, conn, b"held for disputes", "payout_lines", reserve.line_id
+            ),
             by=church.officer_principal(), at=stack.clock.now(),
         )  # fmt: skip
     stack.clock.set(datetime(2027, 1, 3, 12, tzinfo=UTC))
@@ -345,7 +349,9 @@ def test_both_acknowledgement_notes_are_resealed_under_a_new_key_even_in_a_signe
         (change,) = conn.execute("select id from payout_status_changes").fetchone()  # type: ignore[misc]
         p08.acknowledge_status_change(
             conn, change, code=LineAcknowledgement.PAYOUT_FAILED,
-            note_sealed=_note(stack, church, conn, b"bank closed the account"),
+            note_sealed=_note(
+                stack, church, conn, b"bank closed the account", "payout_status_changes", change
+            ),
             by=church.officer_principal(), at=stack.clock.now(),
         )  # fmt: skip
         old_line_note = conn.execute(
@@ -402,7 +408,9 @@ def test_a_note_resealed_meanwhile_by_another_run_is_left_and_nothing_fails(
         ]
         p08.acknowledge_line(
             conn, reserve.line_id, code=LineAcknowledgement.PROCESSOR_RESERVE,
-            note_sealed=_note(stack, church, conn, b"held for disputes"),
+            note_sealed=_note(
+                stack, church, conn, b"held for disputes", "payout_lines", reserve.line_id
+            ),
             by=church.officer_principal(), at=stack.clock.now(),
         )  # fmt: skip
         new = rotate_seal_key(conn, church.tenant_id, vault=stack.vault, at=stack.clock.now())
@@ -423,12 +431,12 @@ def test_a_note_resealed_meanwhile_by_another_run_is_left_and_nothing_fails(
 
 def _notes_of(stack: RealStack, church: ReadyChurch, table: str) -> tuple[int, bytes]:
     with tenant_tx(stack.pool, church.tenant_id) as conn:
-        (stored,) = conn.execute(
-            f"select ack_note_sealed from {table} where ack_note_sealed is not null"  # noqa: S608
+        (row, stored) = conn.execute(
+            f"select id, ack_note_sealed from {table} where ack_note_sealed is not null"  # noqa: S608
         ).fetchone()  # type: ignore[misc]
         sealed = Sealed.decode(bytes(stored))
         words = open_sealed(
             sealed, tenant_id=church.tenant_id, purpose=SealPurpose.AUDIT_REASON_NOTE,
-            vault=stack.vault, conn=conn,
+            vault=stack.vault, conn=conn, bind=bind(table, "ack_note_sealed", row),
         )  # fmt: skip
     return sealed.key_version, words

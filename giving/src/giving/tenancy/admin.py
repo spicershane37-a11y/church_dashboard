@@ -34,7 +34,7 @@ import hashlib
 import json
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Final, cast
 from uuid import UUID
 
@@ -126,7 +126,17 @@ _REMOVAL_PROPOSE: Final = "select church_change_propose_removal(%s, %s, %s, %s, 
 _SELF_REMOVAL: Final = "select officer_self_removal(%s, %s, %s, %s, %s)"
 _STOP: Final = "select church_change_stop(%s, %s)"
 _RESET_PROPOSE: Final = "select church_change_propose_reset(%s, %s, %s, %s, %s)"
-_STOP_TOKEN: Final = (
+_NO_TOKEN: Final = bytes(32)
+_NO_STOP_ROW: Final = (
+    UUID(int=0),
+    _NO_TOKEN,
+    UUID(int=0),
+    "contact",
+    datetime(2000, 1, 1, tzinfo=UTC),
+    bytes([2, 0, 0, 0, 1]) + bytes(32),
+)
+"""A stand-in for a token that is not there, checked like a real one (it never checks)."""
+_STOP_ROW: Final = (
     "select id, token_mac, change_id, recipient, created_at, row_mac from stop_tokens"
     " where token_mac = %s"
 )
@@ -733,20 +743,21 @@ class ChurchAdmin:
         (``CHANGE_STOPPED``). False for anything else; the caller answers the same way."""
         if not is_token_shaped(token):
             return False
-        found = conn.execute(_STOP_TOKEN, (token_mac(self._vault, token),)).fetchone()
-        if found is None:
-            return False
-        token_id, stored, change, recipient, created_at, mac = found
+        # The same work for a wrong, used or expired token (CONFIRM-2 X4): one keyed MAC,
+        # one look-up, one row-MAC check (of a stand-in row when there is none), one call.
+        stored = token_mac(self._vault, token)
+        found = conn.execute(_STOP_ROW, (stored,)).fetchone()
+        token_id, _, change, recipient, created_at, mac = found or _NO_STOP_ROW
         bound = integrity_rows.stop_token(
-            token_id, token_mac=bytes(stored), change_id=change, recipient=recipient,
+            token_id, token_mac=stored, change_id=change, recipient=recipient,
             created_at=created_at,
         )  # fmt: skip
         tenant_id = self._church(conn)
-        if not integrity_rows.checks(conn, tenant_id, bound, mac, vault=self._vault):
+        right = integrity_rows.checks(conn, tenant_id, bound, mac, vault=self._vault)
+        if found is not None and not right:
             self._hostile(conn, tenant_id, bound, at)
-            return False
         with self._sealing(conn, at):
-            ((change_id,),) = conn.execute(_STOP, (bytes(stored), at)).fetchall()
+            ((change_id,),) = conn.execute(_STOP, (stored if right else _NO_TOKEN, at)).fetchall()
         if change_id is None:
             return False
         row = read_change(conn, change_id)

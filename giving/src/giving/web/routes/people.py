@@ -190,15 +190,16 @@ def _officer_removal(
 ) -> str | None:
     """Whether this asks to disable an officer in effect (``disable``) or to take the
     officer role from one (``remove_role``): those go through the change rules (CONFIRM
-    N2). ``None`` for anything else."""
-    if what not in {"remove", "disable"}:
+    N2), and resetting an officer's authenticator (``reset``, CONFIRM-2 X3). ``None`` for
+    anything else."""
+    if what not in {"remove", "disable", "reset"}:
         return None
     if what == "remove" and form.get("role") != Role.OFFICER.value:
         return None
     roles = web_of(request).services.roles.roles_of(church.conn, user_id, at=church.at)
     if Role.OFFICER not in roles:
         return None
-    return "disable" if what == "disable" else "remove_role"
+    return {"disable": "disable", "reset": "reset"}.get(what, "remove_role")
 
 
 def _remove_officer(request: Request, church: Church, user_id: UserId, removal: str) -> str:
@@ -206,6 +207,11 @@ def _remove_officer(request: Request, church: Church, user_id: UserId, removal: 
     and by the stop link. The officer themselves: at once, and everyone is told."""
     admin = web_of(request).services.church_admin
     actor = user(church)
+    if removal == "reset":
+        # CONFIRM-2 X3: resetting another officer's authenticator is a change like a
+        # removal (24 hours, everyone told, stoppable); one's own is refused there.
+        admin.reset_officer(church.conn, actor, user_id, at=church.at)
+        return wording.RESET_PROPOSED
     if actor.user_id == user_id:
         admin.leave(church.conn, actor, removal, at=church.at)
         if removal == "disable":

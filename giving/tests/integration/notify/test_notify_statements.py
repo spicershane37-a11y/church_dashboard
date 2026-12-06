@@ -83,7 +83,9 @@ def latest(conn: Conn, giver_id: GiverId, year: int = 2026) -> repo.StatementRec
 
 
 def content_of(env: Env, statement: repo.StatementRecord) -> str:
-    return env.sealer.open_text(statement.content_sealed, env.tid, SealPurpose.STATEMENT_CONTENT)
+    return env.sealer.open_text(
+        statement.content_sealed, env.tid, SealPurpose.STATEMENT_CONTENT, statement.id
+    )
 
 
 def amounts_in(text: str) -> list[str]:

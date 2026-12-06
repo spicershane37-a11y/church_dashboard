@@ -23,7 +23,7 @@ from giving.auth import AuthService, totp
 from giving.contracts.auth import NewSession
 from giving.contracts.authz import OFFICER_GRANT_DELAY, Principal
 from giving.contracts.states import SubjectKind
-from giving.contracts.vault import Sealed, SealPurpose
+from giving.contracts.vault import Sealed, SealPurpose, place
 from giving.core.clock import FakeClock
 from giving.core.ids import GiverId, TenantId, UserId
 from giving.db.pool import Pool
@@ -144,25 +144,32 @@ class Kit:
             for row_id, kind, recipient, params in rows:
                 if row_id in before:
                     continue
-                opened = json.loads(self._open(conn, church, params, SealPurpose.OUTBOX_PARAMS))
+                opened = json.loads(
+                    self._open(conn, church, row_id, params, SealPurpose.OUTBOX_PARAMS)
+                )
                 self.sent.append(
                     SentLink(
                         tenant_id=church.tenant_id,
                         kind=str(kind),
-                        address=self._open(conn, church, recipient, SealPurpose.OUTBOX_RECIPIENT),
+                        address=self._open(
+                            conn, church, row_id, recipient, SealPurpose.OUTBOX_RECIPIENT
+                        ),
                         login_token_id=opened["login_token_id"],
                         token=opened["token"],
                     )
                 )
         return done
 
-    def _open(self, conn: object, church: Church, sealed: bytes, purpose: SealPurpose) -> str:
+    def _open(
+        self, conn: object, church: Church, row: object, sealed: bytes, purpose: SealPurpose
+    ) -> str:
         return open_sealed(
             Sealed.decode(bytes(sealed)),
             tenant_id=church.tenant_id,
             purpose=purpose,
             vault=self.vault,
             conn=conn,  # type: ignore[arg-type]
+            bind=place(purpose, row),
         ).decode()
 
     def request_giver_link(self, church: Church, email: str, *, address: str = "192.0.2.1") -> None:

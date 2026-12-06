@@ -31,7 +31,7 @@ from giving.contracts.authz import Decision, DenyReason, Effect
 from giving.contracts.ledger import ClaimAnswer, ClaimStatus, PaymentMethodStatus
 from giving.contracts.provider import CardBrand, PaymentMethodState
 from giving.contracts.states import DataKeyKind
-from giving.contracts.vault import Sealed, SealPurpose, WrappedKey
+from giving.contracts.vault import Sealed, SealPurpose, WrappedKey, bind
 from giving.core.clock import FakeClock
 from giving.core.errors import InvalidInput
 from giving.core.ids import GiverId, PaymentMethodId, TenantId
@@ -51,6 +51,8 @@ from giving.vault.crypto import open_with_key, seal_with_key
 from giving.vault.keys import current_key, first_church_keys, load_key
 from tests.fixtures.factories import fake_ref, insert_user, make_church, restricted_key
 from tests.integration.vault.support import bank_state, card_state, send_to
+
+ROW = bind("givers", "identity_sealed", "11111111-1111-4111-8111-111111111111")
 
 SRC = Path(__file__).resolve().parents[3] / "src" / "giving"
 PACKAGES = ("givers", "vault")
@@ -234,17 +236,28 @@ def _broken_identity(w: World, conn: Conn) -> object:
         purpose=SealPurpose.GIVER_IDENTITY,
         vault=w.vault,
         conn=conn,
+        bind=ROW,
     )
     opened = open_sealed(
-        sealed, tenant_id=w.tenant, purpose=SealPurpose.GIVER_IDENTITY, vault=w.vault, conn=conn
+        sealed,
+        tenant_id=w.tenant,
+        purpose=SealPurpose.GIVER_IDENTITY,
+        vault=w.vault,
+        conn=conn,
+        bind=ROW,
     )
     return parse_identity(opened)
 
 
 def _unknown_version(w: World, conn: Conn) -> object:
-    sealed = Sealed(99, bytes(12), BANK.encode())
+    sealed = Sealed(99, bytes(12), BANK.encode(), bound=True)
     return open_sealed(
-        sealed, tenant_id=w.tenant, purpose=SealPurpose.BANK_NAME, vault=w.vault, conn=conn
+        sealed,
+        tenant_id=w.tenant,
+        purpose=SealPurpose.BANK_NAME,
+        vault=w.vault,
+        conn=conn,
+        bind=ROW,
     )
 
 
@@ -260,7 +273,7 @@ def _index_rotation_with_a_user(w: World, conn: Conn) -> object:
 
 def _sealed_bank(w: World) -> Sealed:
     return seal_with_key(
-        MASTER, 1, BANK.encode(), tenant_id=w.tenant, purpose=SealPurpose.BANK_NAME
+        MASTER, 1, BANK.encode(), tenant_id=w.tenant, purpose=SealPurpose.BANK_NAME, bind=ROW
     )
 
 
@@ -445,13 +458,22 @@ TRIGGERS: dict[str, tuple[Site, Trigger]] = {
     "data-key-wrong-size": (
         (C, "_check_key", "a data key is 32 bytes"),
         lambda w: seal_with_key(
-            MASTER[:31], 1, BANK.encode(), tenant_id=w.tenant, purpose=SealPurpose.BANK_NAME
+            MASTER[:31],
+            1,
+            BANK.encode(),
+            tenant_id=w.tenant,
+            purpose=SealPurpose.BANK_NAME,
+            bind=ROW,
         ),
     ),
     "sealed-value-for-another-purpose": (
         (C, "open_with_key", "the sealed value does not open"),
         lambda w: open_with_key(
-            MASTER, _sealed_bank(w), tenant_id=w.tenant, purpose=SealPurpose.GIVER_IDENTITY
+            MASTER,
+            _sealed_bank(w),
+            tenant_id=w.tenant,
+            purpose=SealPurpose.GIVER_IDENTITY,
+            bind=ROW,
         ),
     ),
     "sealed-value-unknown-version": (
