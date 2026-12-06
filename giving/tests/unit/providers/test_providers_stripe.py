@@ -41,6 +41,7 @@ from giving.core.clock import FakeClock
 from giving.core.errors import InvalidInput
 from giving.core.money import Cents
 from giving.providers import signature
+from giving.providers.keys import LiveKeyRefused
 from giving.providers.stripe_provider import StripeProvider
 from tests.unit.providers import stripe_fixtures as fx
 from tests.unit.providers.stub_http import (
@@ -870,11 +871,16 @@ def test_a_bad_event_is_refused(
         provider.verify_webhook(raw, headers)
 
 
-def test_a_live_account_takes_live_events(clock: FakeClock) -> None:
-    provider, _ = make_provider(clock, key=LIVE_KEY)
+def test_a_live_key_is_refused_and_a_test_account_refuses_live_events(clock: FakeClock) -> None:
+    """Fix B item 2: no ``StripeProvider`` is ever built on a live key (defence in depth
+    behind the accounts API and the factory), and a test account takes no live event."""
+    with pytest.raises(LiveKeyRefused, match="Gate A"):
+        make_provider(clock, key=LIVE_KEY)
+    with pytest.raises(LiveKeyRefused):
+        make_provider(clock, key="sk_live_FAKE001")
+    provider, _ = make_provider(clock)
+    assert repr(provider) == "StripeProvider(mode=test, key=<hidden>, webhook_secret=<hidden>)"
     raw, headers = signed(clock, fx.event("payout.paid", fx.payout(), livemode=True))
-    assert provider.verify_webhook(raw, headers).livemode
-    raw, headers = signed(clock, fx.event("payout.paid", fx.payout()))
     with pytest.raises(WebhookRejected, match="mode"):
         provider.verify_webhook(raw, headers)
 

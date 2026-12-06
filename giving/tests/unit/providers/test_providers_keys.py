@@ -9,15 +9,38 @@ from hypothesis import strategies as st
 
 from giving.contracts.states import ProviderMode
 from giving.core.errors import InvalidInput
-from giving.providers.keys import check_api_key, check_webhook_secret
+from giving.providers.keys import (
+    NOT_FOR_REAL_MONEY,
+    LiveKeyRefused,
+    check_api_key,
+    check_webhook_secret,
+)
+
+
+def test_a_restricted_test_key_is_accepted() -> None:
+    check_api_key("rk_test_FAKE001", ProviderMode.TEST)
 
 
 @pytest.mark.parametrize(
     ("key", "mode"),
-    [("rk_test_FAKE001", ProviderMode.TEST), ("rk_live_FAKE001", ProviderMode.LIVE)],
+    [
+        ("rk_live_FAKE001", ProviderMode.LIVE),
+        ("rk_live_FAKE001", ProviderMode.TEST),
+        ("sk_live_FAKE001", ProviderMode.LIVE),
+        ("sk_live_FAKE001", ProviderMode.TEST),
+        ("pk_live_FAKE001", ProviderMode.LIVE),
+        ("rk_test_FAKE001", ProviderMode.LIVE),
+    ],
 )
-def test_a_restricted_key_of_the_right_mode_is_accepted(key: str, mode: ProviderMode) -> None:
-    check_api_key(key, mode)
+def test_anything_live_is_refused_with_the_gate_a_message(key: str, mode: ProviderMode) -> None:
+    """Fix B item 2 (ADR 0041): no live key, no live account, whatever its kind; one plain
+    message that says why. Removal proof (fix-B.md): without ``refuse_live`` the first case
+    passes and ``sk_live_`` gets the generic secret-key message."""
+    with pytest.raises(LiveKeyRefused) as raised:
+        check_api_key(key, mode)
+    assert str(raised.value) == NOT_FOR_REAL_MONEY
+    assert "Gate A" in NOT_FOR_REAL_MONEY
+    assert "not ready for real money" in NOT_FOR_REAL_MONEY
 
 
 @pytest.mark.parametrize(
@@ -56,7 +79,8 @@ def test_no_string_passes_unless_it_is_a_restricted_key_of_that_mode(
         check_api_key(key, mode)
     except InvalidInput:
         return
-    prefix = "rk_live_" if mode is ProviderMode.LIVE else "rk_test_"
+    prefix = "rk_test_"  # the only kind accepted in this version (fix B item 2)
+    assert mode is ProviderMode.TEST
     assert key.startswith(prefix)
     assert key[len(prefix) :].isascii()
     assert key[len(prefix) :].isalnum()

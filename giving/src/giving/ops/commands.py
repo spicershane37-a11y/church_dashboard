@@ -41,10 +41,13 @@ from giving.db.bootstrap import (
     APP_ROLE,
     OWNER_ROLE,
     create_database,
+    ensure_backup_role,
     ensure_roles,
+    grant_backup_reads,
     harden_database,
 )
 from giving.db.migrate import MIGRATIONS_DIR, migrate
+from giving.ops.repository import ChurchUser, church_users
 from giving.ops.switches import operator
 from giving.vault.keys import rewrap_church_keys
 from giving.vault.rotation import ColumnStatus, reseal_all, rotate_index_key
@@ -90,8 +93,14 @@ def setup_database(
     settings: Settings, admin_url: str, clock: Clock, directory: Path = MIGRATIONS_DIR
 ) -> list[int]:
     """Make (or reset) the two roles with the passwords in the program's two logins, create
-    the database they name if it is missing, harden it, and migrate. Run again, it changes
-    nothing but the passwords. Returns the migrations applied."""
+    the database they name if it is missing, harden it, and migrate. With
+    ``GIVING_BACKUP_DATABASE_URL`` set, also make (or reset) the read-only backup login
+    ``giving_backup`` and let it read every table (``db.bootstrap``; fix B item 1). Run
+    again, it changes nothing but the passwords. Returns the migrations applied.
+
+    It **resets** the passwords of roles that exist: run it only on the server it is meant
+    for, never on a live server with a scratch copy's passwords (``restore`` makes no
+    password at all)."""
     owner_url = settings.config.owner_database_url
     if owner_url is None:
         raise ConfigError("GIVING_OWNER_DATABASE_URL is required to set up the database")
@@ -103,6 +112,14 @@ def setup_database(
         raise ConfigError(f"the logins must be {APP_ROLE} and {OWNER_ROLE}")
     if not app.password or not owner.password:
         raise ConfigError("both logins need their passwords")
+    backup_password: str | None = None
+    if settings.backup_database_url is not None:
+        backup = urlsplit(settings.backup_database_url)
+        if backup.path.strip("/") != name:
+            raise ConfigError("the backup login must name the same database")
+        if not backup.password:
+            raise ConfigError("the backup login needs its password")
+        backup_password = unquote(backup.password)
     with Connection.connect(admin_url, autocommit=True) as admin:
         ensure_roles(
             admin, owner_password=unquote(owner.password), app_password=unquote(app.password)
@@ -112,7 +129,13 @@ def setup_database(
             create_database(admin, name)
     with Connection.connect(make_conninfo(admin_url, dbname=name), autocommit=True) as admin:
         harden_database(admin)
-    return migrate(owner_url, clock, directory)
+    applied = migrate(owner_url, clock, directory)
+    if backup_password is not None:
+        with Connection.connect(admin_url, autocommit=True) as admin:
+            ensure_backup_role(admin, password=backup_password)
+        with Connection.connect(make_conninfo(admin_url, dbname=name), autocommit=True) as admin:
+            grant_backup_reads(admin)
+    return applied
 
 
 def church_by_slug(s: Services, slug: str) -> TenantRecord:
@@ -205,7 +228,22 @@ def unmatched_payments(
         return s.reconciler.payments_to_explain(conn)
 
 
-def reset_authenticator(s: Services, tenant_id: TenantId, user_id: UserId) -> None:
+def list_users(s: Services, tenant_id: TenantId) -> list[ChurchUser]:
+    """The church's users by id, status and roles, never a name (fix B item 7; R4 finding
+    12): how the operator finds the id ``reset-authenticator`` needs. Recorded as
+    ``operator.access`` in the church's log (S15)."""
+    with tenant_tx(s.pool, tenant_id) as conn:
+        users = church_users(conn)
+        _record(s, conn, tenant_id, "list_users", ["users", "user_roles"])
+    return users
+
+
+def reset_authenticator(s: Services, tenant_id: TenantId, user_id: UserId) -> bool:
+    """The reset (P09 refuses anyone but the church's only officer, alerts the officers and
+    sends the operator notice; with the only officer reset, both go to the church's contact
+    address). Returns whether the church has a contact address to tell: ``False`` means
+    nobody but the officer's own mailbox can hear of it, and the command says so."""
     with tenant_tx(s.pool, tenant_id) as conn:
         s.auth.reset_authenticator(conn, user_id, by=operator(tenant_id), at=s.clock.now())
         _record(s, conn, tenant_id, "reset_authenticator", ["users", "sessions"])
+        return s.tenancy.get_profile(conn).contact_email is not None

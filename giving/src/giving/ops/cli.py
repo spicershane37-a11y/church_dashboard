@@ -23,6 +23,7 @@ import os
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack
+from pathlib import Path
 from typing import TYPE_CHECKING, Final, TextIO
 
 import uvicorn
@@ -34,16 +35,23 @@ from giving.core.errors import ConfigError, GivingError
 from giving.core.ids import UserId, parse_id
 from giving.db import service_tx, tenant_tx
 from giving.db.stuck import stuck_items
-from giving.ops import commands, switches
+from giving.ops import backup, commands, switches
 from giving.ops.compose import Services, open_services
 from giving.ops.health import check_health
-from giving.ops.jobs import JOBS, JobReport, JobRunner
-from giving.ops.settings import Settings, load_settings
+from giving.ops.jobs import JOBS, Churches, JobReport, JobRunner, error_code
+from giving.ops.settings import Settings, load_settings, open_mail_file
 from giving.vault.keys import current_version
 from giving.web.serve import run_server, serve_config
 
 if TYPE_CHECKING:
     from giving.core.clock import Clock
+
+_CHURCH_WORDS: Final = {
+    Churches.CHARGING: "active",
+    Churches.EVER_ACTIVE: "ever active",
+    Churches.ALL: "all",
+}
+"""The words ``docs/self-host/run.md`` uses for each job's churches (R4 finding 10)."""
 
 EXIT_OK: Final = 0
 EXIT_PROBLEMS: Final = 1
@@ -57,8 +65,7 @@ type Connect = Callable[[Settings, "Clock", ExitStack], Services]
 def connect(settings: Settings, clock: Clock, stack: ExitStack) -> Services:
     """The program's services (``open_services``), closed when ``stack`` closes. Emails go
     to ``GIVING_MAIL_FILE`` or nowhere, never to the terminal (module docstring)."""
-    path = settings.mail_file or os.devnull
-    mail = stack.enter_context(open(path, "a", encoding="utf-8"))  # noqa: SIM115
+    mail = stack.enter_context(open_mail_file(settings.mail_file))
     services = open_services(settings, clock=clock, mail_stream=mail)
     stack.callback(services.pool.close)
     return services
@@ -79,6 +86,14 @@ def _parser() -> argparse.ArgumentParser:
     )
     sub.add_parser("setup-database", help="once: roles, database, hardening, migrations")
     sub.add_parser("migrate", help="apply pending database migrations (owner login)")
+    p = sub.add_parser("backup", help="a complete, checked backup (the backup login)")
+    p.add_argument("--file", required=True, help="the new backup file (refused if it exists)")
+    p = sub.add_parser("restore", help="restore a backup into a NEW database (superuser)")
+    p.add_argument("--file", required=True, help="the backup file")
+    p.add_argument("--database", required=True, help="the new database's name")
+    p = sub.add_parser("restore-check", help="restore into scratch, check it, drop it")
+    p.add_argument("--file", required=True, help="the backup file")
+    p.add_argument("--keep", action="store_true", help="keep the scratch copy afterwards")
     p = sub.add_parser("create-church", help="a new pending church with its first keys")
     p.add_argument("slug")
     p.add_argument("--name", required=True, help="the church's display name")
@@ -100,9 +115,16 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("slug")
     p = sub.add_parser("verify-audit", help="walk a church's audit chain (all churches if none)")
     p.add_argument("slug", nargs="?")
+    p = sub.add_parser("list-users", help="a church's users by id, status and roles (no names)")
+    p.add_argument("slug")
     p = sub.add_parser("reset-authenticator", help="reset a church's only officer (decision 23)")
     p.add_argument("slug")
     p.add_argument("user_id")
+    p.add_argument(
+        "--identity-confirmed",
+        action="store_true",
+        help="you confirmed who is asking by the steps of runbooks/officer-changing.md",
+    )
     p = sub.add_parser("run-scheduler", help="today's recurring gifts (church time) now")
     p.add_argument("slug", nargs="?")
     p = sub.add_parser("run-job", help="run one job once now")
@@ -151,6 +173,13 @@ def main(
         _say(f"error: {exc}", file=out)
         return EXIT_USAGE
     clock = clock or SystemClock()
+    if settings.trial and args.command in _IN_SERVE_WHEN_PRACTISING:
+        _say(
+            "error: in practice mode the jobs run inside the serve process, beside the pretend"
+            " processor (docs/self-host/trial.md); this command is not used",
+            file=out,
+        )
+        return EXIT_USAGE
     if args.command == "serve":
         given = os.environ if env is None else env
         server(serve_config(given, host=args.host, port=args.port,
@@ -158,12 +187,15 @@ def main(
         return EXIT_OK
     try:
         if args.command == "setup-database":
-            admin_url = (os.environ if env is None else env).get(ADMIN_URL)
-            if not admin_url:
-                raise ConfigError(f"{ADMIN_URL} is required to set up the database")
-            applied = commands.setup_database(settings, admin_url, clock)
+            applied = commands.setup_database(settings, _admin_url(env), clock)
             _say(f"applied: {', '.join(f'{v:04d}' for v in applied) or 'none'}", file=out)
+            if settings.backup_database_url is None:
+                _say("backup login: not made (GIVING_BACKUP_DATABASE_URL not set)", file=out)
+            else:
+                _say("backup login: giving_backup (read only)", file=out)
             return EXIT_OK
+        if args.command in _NO_SERVICES:
+            return _NO_SERVICES[args.command](settings, env, args, out, clock)
         if args.command == "migrate":
             applied = commands.run_migrations(settings, clock)
             _say(f"applied: {', '.join(f'{v:04d}' for v in applied) or 'none'}", file=out)
@@ -177,6 +209,72 @@ def main(
     except GivingError as exc:
         _say(f"refused: {exc}", file=out)
         return EXIT_REFUSED
+
+
+def _admin_url(env: Mapping[str, str] | None) -> str:
+    admin_url = (os.environ if env is None else env).get(ADMIN_URL)
+    if not admin_url:
+        raise ConfigError(f"{ADMIN_URL} is required for this command (a superuser login)")
+    return admin_url
+
+
+def _backup(
+    settings: Settings, env: Mapping[str, str] | None, args: argparse.Namespace, out: TextIO,
+    clock: Clock,
+) -> int:  # fmt: skip
+    url = settings.backup_database_url
+    if url is None:
+        raise ConfigError("GIVING_BACKUP_DATABASE_URL is required to back up")
+    tools = backup.PgTools.find(settings.pg_bin)
+    try:
+        counts = backup.backup(url, Path(args.file), tools)
+    except backup.BackupFailed as exc:
+        _say(f"FAILED: {exc}", "no backup was kept", file=out)
+        return EXIT_PROBLEMS
+    _say(f"backup: {args.file}", f"tables: {len(counts)}, rows: {sum(counts.values())}",
+         "checked: every table's rows are in the file", file=out)  # fmt: skip
+    return EXIT_OK
+
+
+def _restore(
+    settings: Settings, env: Mapping[str, str] | None, args: argparse.Namespace, out: TextIO,
+    clock: Clock,
+) -> int:  # fmt: skip
+    tools = backup.PgTools.find(settings.pg_bin)
+    try:
+        counts = backup.restore(_admin_url(env), Path(args.file), args.database, tools)
+    except backup.BackupFailed as exc:
+        _say(f"FAILED: {exc}", "the new database was removed", file=out)
+        return EXIT_PROBLEMS
+    _say(f"restored into: {args.database}", f"tables: {len(counts)}, rows: {sum(counts.values())}",
+         "next: restore-check, then see docs/self-host/backup-restore.md", file=out)  # fmt: skip
+    return EXIT_OK
+
+
+def _restore_check(
+    settings: Settings, env: Mapping[str, str] | None, args: argparse.Namespace, out: TextIO,
+    clock: Clock,
+) -> int:  # fmt: skip
+    tools = backup.PgTools.find(settings.pg_bin)
+    try:
+        admin_url, dump = _admin_url(env), Path(args.file)
+        report = backup.restore_check(
+            admin_url, dump, tools, vault=settings.vault(), clock=clock, keep=args.keep
+        )
+    except backup.BackupFailed as exc:
+        _say(f"FAILED: {exc}", file=out)
+        return EXIT_PROBLEMS
+    _say(
+        f"restored: {report.tables} tables, {report.rows} rows",
+        f"churches: {report.churches}, audit entries checked: {report.audit_entries}",
+        f"sealed values opened: {report.sealed_opened}",
+        f"scratch copy: {report.database} ({'kept' if args.keep else 'removed'})",
+        file=out,
+    )
+    for problem in report.problems:
+        _say(f"PROBLEM: {problem}", file=out)
+    _say(f"result: {'FAILED' if report.problems else 'ok'}", file=out)
+    return EXIT_PROBLEMS if report.problems else EXIT_OK
 
 
 def _say(*lines: str, file: TextIO) -> None:
@@ -254,10 +352,38 @@ def _verify_audit(s: Services, args: argparse.Namespace, out: TextIO) -> int:
     return EXIT_PROBLEMS if broken else EXIT_OK
 
 
-def _reset_authenticator(s: Services, args: argparse.Namespace, out: TextIO) -> int:
+def _list_users(s: Services, args: argparse.Namespace, out: TextIO) -> int:
     tid = commands.church_by_slug(s, args.slug).id
-    commands.reset_authenticator(s, tid, UserId(parse_id(args.user_id)))
-    _say("reset: done; the church's contact address and officers are told", file=out)
+    for user in commands.list_users(s, tid):
+        _say(
+            f"user {user.id}: {user.status}, roles: {', '.join(user.roles) or 'none'},"
+            f" since {user.created_on}",
+            file=out,
+        )
+    return EXIT_OK
+
+
+def _reset_authenticator(s: Services, args: argparse.Namespace, out: TextIO) -> int:
+    """Only after the identity check of the runbook (R4 finding 12); says truthfully who
+    was told."""
+    if not args.identity_confirmed:
+        _say(
+            "refused: confirm who is asking first (runbooks/officer-changing.md, 'Before a"
+            " reset'), then run this again with --identity-confirmed",
+            file=out,
+        )
+        return EXIT_REFUSED
+    tid = commands.church_by_slug(s, args.slug).id
+    told = commands.reset_authenticator(s, tid, UserId(parse_id(args.user_id)))
+    _say("reset: done; the officer signs in with a new link and sets up a new app", file=out)
+    if told:
+        _say("told: the church's contact address (an alert and the operator notice)", file=out)
+    else:
+        _say(
+            "NOT told: the church has no contact address on its profile, so nobody else"
+            " hears of this reset; ask the church to add one",
+            file=out,
+        )
     return EXIT_OK
 
 
@@ -302,7 +428,7 @@ def _jobs(s: Services, args: argparse.Namespace, out: TextIO) -> int:
     health = check_health(s)
     for job, state in zip(JOBS, health.jobs, strict=True):
         _say(
-            f"{job.name}: every {job.every}, {job.churches.value} churches;"
+            f"{job.name}: every {job.every}, {_CHURCH_WORDS[job.churches]} churches;"
             f" last ok {state.last_ok_at or 'never'}{' (OVERDUE)' if state.overdue else ''}",
             file=out,
         )
@@ -310,6 +436,8 @@ def _jobs(s: Services, args: argparse.Namespace, out: TextIO) -> int:
 
 
 def _checks(s: Services, args: argparse.Namespace, out: TextIO) -> int:
+    """Every church on its own (fix B item 5; R4 finding 9): one church's error is printed
+    as that church's line and the rest are still checked."""
     problems = 0
     with service_tx(s.pool) as conn:
         churches = [
@@ -321,10 +449,17 @@ def _checks(s: Services, args: argparse.Namespace, out: TextIO) -> int:
             if r is not None
         ]
     for record in churches:
-        commands.record_checks(s, record.id)
-        report = s.reconciler.run_self_check(record.id)
-        with tenant_tx(s.pool, record.id) as conn:
-            aside = stuck_items.set_aside_items(conn)
+        try:
+            # Fix A item 3: the access is written to the church's record first; if that
+            # cannot be written, the church is not checked unrecorded.
+            commands.record_checks(s, record.id)
+            report = s.reconciler.run_self_check(record.id)
+            with tenant_tx(s.pool, record.id) as conn:
+                aside = stuck_items.set_aside_items(conn)
+        except Exception as exc:  # noqa: BLE001 - R2: one church never hides the others
+            _say(f"{record.slug}: ERROR {error_code(exc)} (the check could not run)", file=out)
+            problems += 1
+            continue
         codes = sorted({f.code.value for f in report.findings})
         _say(
             f"{record.slug}: {len(report.findings)} findings {codes}, {len(aside)} items set aside",
@@ -332,6 +467,8 @@ def _checks(s: Services, args: argparse.Namespace, out: TextIO) -> int:
         )
         problems += bool(report.findings or aside)
     health = check_health(s)
+    for name in health.failing_jobs:
+        _say(f"job failing: {name} (run-job {name} names each church)", file=out)
     for name in health.overdue_jobs:
         _say(f"job overdue: {name}", file=out)
     if health.oldest_waiting_since is not None:
@@ -340,7 +477,7 @@ def _checks(s: Services, args: argparse.Namespace, out: TextIO) -> int:
             f" (church {health.oldest_waiting_church})",
             file=out,
         )
-    return EXIT_PROBLEMS if problems or health.overdue_jobs else EXIT_OK
+    return EXIT_PROBLEMS if problems or health.overdue_jobs or health.failing_jobs else EXIT_OK
 
 
 def _unmatched(s: Services, args: argparse.Namespace, out: TextIO) -> int:
@@ -377,12 +514,14 @@ def _status(s: Services, args: argparse.Namespace, out: TextIO) -> int:
 
 
 def _health(s: Services, args: argparse.Namespace, out: TextIO) -> int:
+    """``ready`` means the database, the migrations **and** the jobs (``ops.health``)."""
     health = check_health(s)
     _say(
         f"ready: {'yes' if health.ready else 'NO'}\ndatabase: {'ok' if health.database else 'DOWN'}"
         f"\nmigrations: {'current' if health.migrations_current else 'NOT CURRENT'}",
         file=out,
     )
+    _say(f"failing jobs: {', '.join(health.failing_jobs) or 'none'}", file=out)
     _say(f"overdue jobs: {', '.join(health.overdue_jobs) or 'none'}", file=out)
     _say(f"oldest item waiting: {health.oldest_waiting_since or 'none'}", file=out)
     return EXIT_OK if health.ready else EXIT_PROBLEMS
@@ -407,6 +546,16 @@ def _switch(s: Services, args: argparse.Namespace, out: TextIO) -> int:
     return EXIT_OK
 
 
+_IN_SERVE_WHEN_PRACTISING: Final = frozenset({"run-due", "run-job", "run-scheduler", "checks"})
+"""Commands that ask the processor: in practice mode it lives in the web process (ops.trial)."""
+
+_NO_SERVICES: Final[
+    Mapping[
+        str,
+        Callable[[Settings, Mapping[str, str] | None, argparse.Namespace, TextIO, Clock], int],
+    ]
+] = {"backup": _backup, "restore": _restore, "restore-check": _restore_check}
+
 _COMMANDS: Final[Mapping[str, Callable[[Services, argparse.Namespace, TextIO], int]]] = {
     "create-church": _create_church,
     "invite-officer": _invite_officer,
@@ -414,6 +563,7 @@ _COMMANDS: Final[Mapping[str, Callable[[Services, argparse.Namespace, TextIO], i
     "rotate-index-key": _rotate_index,
     "rewrap-keys": _rewrap,
     "verify-audit": _verify_audit,
+    "list-users": _list_users,
     "reset-authenticator": _reset_authenticator,
     "run-scheduler": _run_scheduler,
     "run-job": _run_one,

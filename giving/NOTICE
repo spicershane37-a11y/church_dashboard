@@ -1,0 +1,18 @@
+Giving: an open-source giving platform for churches.
+
+Copyright (C) 2026 TO BE SET BY THE MAINTAINER BEFORE PUBLISHING (the copyright holder's
+name, or "the Giving contributors").
+
+This program is free software: you can redistribute it and/or modify it under the terms of the
+GNU Affero General Public License as published by the Free Software Foundation, either version
+3 of the License, or (at your option) any later version.
+
+This program is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY;
+without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See
+the GNU Affero General Public License for more details. A copy is in the file LICENSE.
+
+This notice covers every file in this folder, including those that carry no licence line of
+their own (the web templates in src/giving/web/templates/, the stylesheet and the documents).
+
+How the code was written: by AI builders and AI reviewers under one person's direction
+(CONTRIBUTING.md). It has not had an outside human review and is not ready for real money.

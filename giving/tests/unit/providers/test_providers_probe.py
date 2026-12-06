@@ -16,6 +16,7 @@ from giving.contracts.provider import (
     ProviderUnavailable,
 )
 from giving.core.clock import FakeClock
+from giving.providers.keys import LiveKeyRefused
 from giving.providers.probe import PAYMENT_PROBES, PROBE_REF, ROUTE_PROBES
 from giving.providers.stripe_api import permission_missing
 from giving.providers.stripe_provider import probed_account_ref
@@ -95,9 +96,15 @@ def test_the_payment_probes_are_the_two_ways_we_take_gifts() -> None:
     assert PAYMENT_PROBES == ("/v1/payment_intents", "/v1/checkout/sessions")
 
 
-def test_a_live_key_reports_live() -> None:
-    caps, _ = probe(safe_answers(), key=LIVE_KEY)
-    assert caps.livemode
+def test_a_live_key_is_never_probed() -> None:
+    """Fix B item 2: the provider refuses a live key before any request is made."""
+    with pytest.raises(LiveKeyRefused):
+        probe(safe_answers(), key=LIVE_KEY)
+
+
+def test_a_test_key_reports_test_mode() -> None:
+    caps, _ = probe(safe_answers())
+    assert not caps.livemode
     assert caps.is_usable()
 
 

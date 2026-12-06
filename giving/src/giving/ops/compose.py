@@ -7,10 +7,12 @@ one wiring in the program; ``tests/fixtures/real_stack.py`` builds the same grap
 * ``build_services(...)`` takes what the outside world supplies (the pool, the clock, the key
   vault, the public address, where the console sender writes, and, in tests only, the
   ``FakeProviderRegistry``) and returns a ``Services`` holding every package's one instance.
-* ``open_services(settings, ...)`` is the program's entry: it checks nothing new
-  (``load_settings`` did), opens the pool sized for ``web_workers`` requests and
-  ``job_workers`` jobs at once (``db.pool.pool_size_for``), makes the vault, and calls
-  ``build_services``. The caller closes ``services.pool`` when it stops.
+* ``open_services(settings, ...)`` is the program's entry: it opens the pool sized for
+  ``web_workers`` requests and ``job_workers`` jobs at once (``db.pool.pool_size_for``),
+  makes the vault, calls ``build_services``, and then, before anything else can happen,
+  checks the master keys against the database (``vault.keycheck.check_master_keys``: a
+  wrong key is refused and nothing is done; fix B item 4). The caller closes
+  ``services.pool`` when it stops; on a refusal the pool is closed here.
 
 The processor library's logger is set to WARNING here, before anything can call it
 (decision 30), and the console sender's stream must not be the program's log (an email's body
@@ -35,6 +37,8 @@ from giving.givers import GIVER_REINDEXERS, GIVER_RESEALERS, Givers
 from giving.ledger import Ledger
 from giving.notify import BaseUrlLinks, ConsoleSender, Delivery, NotifyDeps, Outbox, Statements
 from giving.notify.rotation import outbox_resealers
+from giving.ops.installation import check_installation
+from giving.ops.trial import PracticeRegistry, PracticeSender, refuse_real_processor
 from giving.providers.accounts import ProviderAccounts
 from giving.providers.factory import DefaultProviderFactory, FakeProviderRegistry
 from giving.providers.rotation import provider_resealers
@@ -44,9 +48,11 @@ from giving.scheduler import Scheduler
 from giving.scheduler.charging import SchedulerDeps
 from giving.tenancy import ChurchAdmin, Tenancy
 from giving.vault import blind_index, first_church_keys, open_sealed, seal
+from giving.vault.keycheck import check_master_keys
 from giving.webhooks import WebhookService
 
 if TYPE_CHECKING:
+    from giving.contracts.email import EmailSender
     from giving.contracts.vault import KeyVault
     from giving.core.clock import Clock
     from giving.core.ids import TenantId
@@ -101,6 +107,7 @@ class Services:
     deposits: Deposits
     resealers: tuple[Resealer, ...]
     reindexers: tuple[Reindexer, ...]
+    practice: PracticeRegistry | None = None  # practice mode only (ops.trial)
 
 
 def quiet_processor_library() -> None:
@@ -130,17 +137,27 @@ def build_services(
     public_base_url: str,
     mail_stream: TextIO,
     fakes: FakeProviderRegistry | None = None,
+    practice: bool = False,
 ) -> Services:
     """Wire every package exactly as the wiring map does. ``fakes`` is for tests (the
-    processor is ``FakeProvider``); the program passes none, so only real accounts work."""
+    processor is ``FakeProvider``). The program passes none, so only real accounts work,
+    except in practice mode (``practice``, ``ops.trial``): then the pretend processor is the
+    only one, no real processor can be opened, and every email says it is practice."""
     quiet_processor_library()
     audit = AuditWriter(seal=seal, mac=seal_entry)
     tenancy = Tenancy(first_keys=first_church_keys(vault))
     givers = Givers()
     ledger = Ledger(seal=seal, open_sealed=open_sealed)
-    factory = DefaultProviderFactory(
-        vault=vault, open_sealed=open_sealed, audit=audit, clock=clock, fakes=fakes
-    )
+    registry = PracticeRegistry(clock, base_url=public_base_url) if practice else None
+    if registry is not None:
+        factory = DefaultProviderFactory(
+            vault=vault, open_sealed=open_sealed, audit=audit, clock=clock, fakes=registry,
+            stripe_api_for=refuse_real_processor,
+        )  # fmt: skip
+    else:
+        factory = DefaultProviderFactory(
+            vault=vault, open_sealed=open_sealed, audit=audit, clock=clock, fakes=fakes
+        )
     links = BaseUrlLinks(public_base_url, slugs=TenancySlugs(pool, tenancy))
     notify_deps = NotifyDeps(
         givers=givers,
@@ -152,7 +169,10 @@ def build_services(
         links=links,
     )
     outbox = Outbox(notify_deps)
-    delivery = Delivery(notify_deps, ConsoleSender(mail_stream), clock=clock, vault=vault)
+    sender: EmailSender = ConsoleSender(mail_stream)
+    if registry is not None:
+        sender = PracticeSender(sender)
+    delivery = Delivery(notify_deps, sender, clock=clock, vault=vault)
     statements = Statements(notify_deps, outbox)
     roles = Roles(audit=audit, vault=vault, enqueue_email=outbox)
     accounts = ProviderAccounts(
@@ -251,6 +271,7 @@ def build_services(
         deposits=Deposits(pool=pool, reconcile=reconciler, audit=audit, vault=vault),
         resealers=resealers,
         reindexers=reindexers,
+        practice=registry,
     )
 
 
@@ -268,10 +289,21 @@ def open_services(
     config = settings.config
     size = max(config.pool_max_size, pool_size_for(web_workers, job_workers))
     pool = make_pool(config.database_url, min_size=min(config.pool_min_size, size), max_size=size)
-    return build_services(
-        pool=pool,
-        clock=clock,
-        vault=settings.vault(),
-        public_base_url=settings.public_base_url,
-        mail_stream=mail_stream,
-    )
+    vault = settings.vault()
+    try:
+        services = build_services(
+            pool=pool,
+            clock=clock,
+            vault=vault,
+            public_base_url=settings.public_base_url,
+            mail_stream=mail_stream,
+            practice=settings.trial,
+        )
+        check_installation(pool, trial=settings.trial, at=clock.now())
+        with service_tx(pool) as conn:
+            churches = services.tenancy.churches_for_mail(conn)
+        check_master_keys(pool, vault, churches, at=clock.now())
+    except BaseException:
+        pool.close()
+        raise
+    return services

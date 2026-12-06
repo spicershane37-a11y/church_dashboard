@@ -11,10 +11,17 @@
 * the oldest item still waiting for a person or a retry (``stuck_items`` not resolved),
   across all churches, and when it first failed.
 
-``Health.ready`` is the readiness answer: the database answers and its migrations match.
-Overdue jobs and old stuck items do not make the program unready (a request can still be
-served) but are shown, and ``checks`` (the command line) reports them as problems. Nothing
-here names a giver, a church's people or any amount; church ids only.
+Two answers (hardening fix B item 5; R4 finding 10):
+
+* ``Health.serving``: the database answers and its migrations match. This is what the web
+  process's ``/ready`` page answers (``is_ready``), because a load balancer must keep sending
+  givers to a process that can serve them even while a job is behind.
+* ``Health.ready``: serving **and** no job's last run failed **and** no job is overdue. This is
+  what ``python -m giving health`` prints as ``ready`` (exit 1 when not), so an operator who
+  checks ``health`` after an upgrade is told when the books are not being kept. ``checks``
+  goes further and visits every church.
+
+Nothing here names a giver, a church's people or any amount; church ids only.
 """
 
 from __future__ import annotations
@@ -51,6 +58,11 @@ class JobHealth:
     running_since: datetime | None
     overdue: bool
 
+    @property
+    def failing(self) -> bool:
+        """Its last finished run failed for at least one church (or its service step)."""
+        return self.last_outcome == "failed"
+
 
 @dataclass(frozen=True, slots=True)
 class Health:
@@ -61,12 +73,22 @@ class Health:
     oldest_waiting_church: str | None = None
 
     @property
-    def ready(self) -> bool:
+    def serving(self) -> bool:
+        """The web process can serve: the database answers and its migrations match."""
         return self.database and self.migrations_current
+
+    @property
+    def ready(self) -> bool:
+        """Serving, and every job ran on time and its last run succeeded (module docstring)."""
+        return self.serving and not self.overdue_jobs and not self.failing_jobs
 
     @property
     def overdue_jobs(self) -> tuple[str, ...]:
         return tuple(job.name for job in self.jobs if job.overdue)
+
+    @property
+    def failing_jobs(self) -> tuple[str, ...]:
+        return tuple(job.name for job in self.jobs if job.failing)
 
 
 def migrations_match(applied: dict[int, str], directory: Path = MIGRATIONS_DIR) -> bool:
@@ -91,9 +113,9 @@ def _job_health(job: Job, row: repo.JobStateRow | None, now: datetime) -> JobHea
 
 
 def is_ready(s: Services, *, migrations_dir: Path = MIGRATIONS_DIR) -> bool:
-    """``Health.ready`` alone, cheaply, for the web's readiness page: the database answers and
-    its migrations are exactly the program's (no job table, no church visited). Never raises
-    for a database that is down."""
+    """``Health.serving`` alone, cheaply, for the web's readiness page: the database answers
+    and its migrations are exactly the program's (no job table, no church visited). Never
+    raises for a database that is down."""
     try:
         with service_tx(s.pool) as conn:
             return migrations_match(repo.applied_migrations(conn), migrations_dir)

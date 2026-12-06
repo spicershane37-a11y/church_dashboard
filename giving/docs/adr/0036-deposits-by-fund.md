@@ -1,6 +1,8 @@
 # 0036. Deposits shown by fund
 
-Status: Accepted, 2026-12-06 (D42; `build-notes/DECISIONS-AFTER-REVIEW.md`).
+Status: Accepted, 2026-12-06 (D42; `build-notes/DECISIONS-AFTER-REVIEW.md`). **Amended by
+0042**: a deposit is shown by fund only once the totals of its gifts are published, and only
+if each fund passes the threshold; otherwise only its bank total. No "other funds" merge.
 
 ## Context
 

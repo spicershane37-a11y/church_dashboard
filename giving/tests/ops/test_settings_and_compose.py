@@ -19,9 +19,9 @@ from giving.ops.settings import Settings, load_settings
 from giving.providers.rotation import provider_resealers
 from giving.reconcile.resealer import AckNoteResealer
 from giving.vault import LocalKeyVault, open_sealed, seal
-from tests.conftest import EPOCH, TestDatabase
+from tests.conftest import EPOCH
 from tests.fixtures.real_stack import BASE_URL, RealStack, build_real_stack, ready_church
-from tests.ops.conftest import Ops, as_url
+from tests.ops.conftest import Ops
 
 SPEC = LocalKeyVault.generate_spec()
 SECRET = "s3cret-FAKE-password"
@@ -119,10 +119,9 @@ def test_the_slug_lookup_reads_the_church(ops: Ops) -> None:
         slugs.slug_for(TenantId(new_uuid()))
 
 
-def test_the_program_opens_its_services_from_its_settings(test_db: TestDatabase) -> None:
-    settings = load_settings(
-        _env(GIVING_DATABASE_URL=as_url(test_db.app_url), GIVING_POOL_MAX_SIZE="3")
-    )
+def test_the_program_opens_its_services_from_its_settings(ops: Ops) -> None:
+    """On the operations database (its churches' keys are wrapped by ``ops.spec``)."""
+    settings = load_settings(ops.env(GIVING_POOL_MAX_SIZE="3"))
     services = open_services(
         settings, clock=FakeClock(EPOCH), mail_stream=io.StringIO(), web_workers=2, job_workers=1
     )

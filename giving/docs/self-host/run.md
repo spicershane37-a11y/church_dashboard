@@ -1,5 +1,9 @@
 # Run
 
+> **Not ready for real money.** This software has been built and tested only against a
+> pretend payment processor. An outside human review (Gate A) must come before any real
+> money, and the program refuses live processor keys until then.
+
 Run everything from the `giving/` folder with `PYTHONPATH=src` and the settings of
 `configure.md` in the environment (`install.md`, section 1).
 
@@ -26,11 +30,14 @@ log in your HTTPS proxy either, or set it to leave out the path (for nginx,
 settings as the command line (`giving.ops.settings`) and builds the same services
 (`giving.ops.compose`). It runs no job and sends no email: those are the job runner's.
 `/health` answers while the process runs; `/ready` answers `ready` only when the database
-answers and its migrations are exactly the program's (otherwise 503).
+answers and its migrations are exactly the program's (otherwise 503). `/ready` says only
+whether the process can serve pages; whether the books are being kept is `health` and `checks`
+(below). In practice mode (`trial.md`) this process also runs the jobs and the pretend
+processor.
 
 ## The command line
 
-Every operator action is a command: `.venv/bin/python -m giving <command>`. Each prints
+Every operator action is a command: `.venv/bin/python -m giving` followed by the command. Each prints
 plain lines of ids, codes and counts, never a person's name, an email address or a secret.
 
 | Command | What it does |
@@ -40,7 +47,11 @@ plain lines of ids, codes and counts, never a person's name, an email address or
 | `migrate` | apply new migrations (every upgrade) |
 | `create-church SLUG --name N --time-zone Z` | a new church, `pending`, with its first keys |
 | `invite-officer SLUG --name N --email E` | invite an officer (the first, or another) |
-| `reset-authenticator SLUG USER_ID` | reset a church's **only** officer who lost their authenticator (decision 23); the church's contact address is told |
+| `backup --file FILE` | a complete, checked backup with the backup login (`backup-restore.md`) |
+| `restore --file FILE --database NAME` | restore a backup into a **new** database (superuser login) |
+| `restore-check --file FILE [--keep]` | restore into a scratch database, check it, drop it (put it on a weekly timer) |
+| `list-users SLUG` | a church's users by id, status and roles, never a name (recorded in the church's log) |
+| `reset-authenticator SLUG USER_ID --identity-confirmed` | reset a church's **only** officer who lost their authenticator (decision 23), only after the identity check in `runbooks/officer-changing.md`; it says whether the church's contact address was told |
 | `rotate-key SLUG [--resume]` | new seal key, then re-seal everything; `--resume` carries on after an interruption (`keys.md`) |
 | `rotate-index-key SLUG` | new blind-index key, every index recomputed |
 | `rewrap-keys SLUG` | re-wrap a church's keys under the newest master key |
@@ -49,11 +60,11 @@ plain lines of ids, codes and counts, never a person's name, an email address or
 | `run-job JOB [SLUG]` | run one job now, for every church or one |
 | `run-due` | run every job that is due (put this on a timer) |
 | `jobs` | the job table and each job's last success |
-| `checks` | each church's self-check, everything set aside, overdue jobs, the oldest item waiting |
+| `checks` | each church's self-check (one church's error is printed on its line and the rest are still checked), everything set aside, failing and overdue jobs, the oldest item waiting |
 | `status` | every off switch, service-wide and per church |
 | `switch global NAME off/on --reason R` | a service-wide off switch (`off-switches.md`) |
 | `switch church SLUG NAME off/on` | one church's off switch |
-| `health` | what the readiness page shows |
+| `health` | database, migrations and jobs: `ready: yes` only when no job is failing or overdue |
 
 Exit codes: `0` done and nothing wrong; `1` done but something needs a person (a job failed
 for a church, a check found a problem, a broken chain, the job was already running); `2`
@@ -82,7 +93,7 @@ and never runs a job that another runner is already running.
 | `self_check` | day | ever active | check the books against themselves and the processor |
 | `reprobe` | day | active | check every processor key still cannot move money |
 | `purge` | day | all | delete expired links, sessions and rate counters |
-| `totals` | day | ever active | publish the totals snapshot of the year in progress |
+| `totals` | day | ever active | publish the totals snapshots that are due (each church's own cadence, monthly by default; this year and last) |
 | `audit_chain` | day | all | re-check each church's audit chain |
 | `audit_digests` | day | ever active | queue the weekly digest and monthly summary with the chain head |
 | `statements_reissue` | day | ever active | re-issue any statement a correction changed |
@@ -98,12 +109,20 @@ run. The failure is counted for that church; after five failures in a row it is 
 and the church's officers get one alert. The job's run ends `failed`, `run-due` exits `1`,
 and `checks` lists it every day until it is fixed. The next success clears it.
 
+**A job also fails when an item inside it failed.** Several jobs keep going past one bad item
+(a processor account in `events_catch_up`, an email in `outbox`, a payout in `payouts` ...) and
+record that item for a person. The church's run is then reported as failed with the code
+`items_failed_<n>`, so `run-due` exits `1` and `health` names the job. The item itself is in
+`checks` and alerted by its own rules.
+
 ## Health
 
-`health` (and the web layer's readiness page) shows whether the database answers, whether
-its migrations are exactly the program's, each job's last success (a job is *overdue* when
-it has not succeeded within two of its cadences), and the oldest item still waiting. Watch
-`checks` every day; a non-zero exit from `run-due` or `checks` is worth a look the same day.
+`health` shows whether the database answers, whether its migrations are exactly the program's,
+the jobs whose last run failed, the jobs that are *overdue* (no success within two of their
+cadences), and the oldest item still waiting. It says `ready: yes` and exits 0 only when all of
+that is good. The web process's `/ready` page answers only the first two (so a load balancer
+keeps sending givers to a process that can serve them while a job is behind). Watch `checks`
+every day; a non-zero exit from `run-due`, `health` or `checks` is worth a look the same day.
 
 ## Webhooks during a flood
 
@@ -117,12 +136,16 @@ open keys at the attacker's pace. This is accepted (follow-ups note, item 8).
 
 What happens to the processor's posts refused that way: Stripe retries a refused webhook for
 up to three days, and the hourly `events_catch_up` job reads every event the program has not
-seen, so nothing is lost; gifts are recorded late by up to an hour (or until the flood
-stops). What to do:
+seen (and fails loudly if it cannot), so gifts are recorded late by up to an hour (or until the
+flood stops). What to do:
 
 1. Nothing, for a short flood. The limits empty a minute after the bad posts stop.
 2. For a long one, block the sending addresses in front of the program (your proxy or
    firewall). Keep the processor's published webhook addresses allowed.
-3. If the processor emails that webhooks to the church are failing, check `checks` and the
-   `events_catch_up` job's last success (`health`): while catch-up succeeds, the books are
-   complete. The processor disables an endpoint only after three days of failures.
+3. If the processor emails that webhooks to the church are failing, run `checks` and
+   `run-job events_catch_up`. The catch-up job reports a church as failed when any of its
+   processor accounts or events could not be read or applied, so when it ends `ok` for every
+   church and `checks` lists no `events_catch_up` or `provider_event` item, every event the
+   processor still holds has been read. Events older than the processor keeps (Stripe says 30 days;
+   not checked in this build) cannot be caught up. The processor disables an endpoint only after three days of
+   failures.

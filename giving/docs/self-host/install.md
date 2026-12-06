@@ -1,14 +1,29 @@
 # Install
 
+> **Not ready for real money.** This software has been built and tested only against a
+> pretend payment processor. An outside human review (Gate A) must come before any real
+> money, and the program refuses live processor keys until then.
+
+To try the program with pretend money first, follow `trial.md` instead; it uses the same steps
+with `GIVING_ENVIRONMENT=trial`.
+
 ## What you need
 
-- A Linux machine you control, with **Python 3.13** and **PostgreSQL 16**.
-- A password manager for three things: the two database passwords and the master key.
+- A Linux machine you control, with **Python 3.13** and **PostgreSQL 16** (server, and the
+  client programs `pg_dump` and `pg_restore` for backups).
+- A password manager for five things: the three database passwords (owner, program, backup),
+  the PostgreSQL superuser password, and the master key.
 - A second, separate place for backups (see `backup-restore.md`).
 - No transaction-mode connection pooler (such as PgBouncer in transaction mode) between the
   program and the database: the jobs hold locks on a connection for a whole run.
 
 ## 1. Get the code and its locked packages
+
+The code is published as a git repository.
+
+> **TO BE SET BY THE MAINTAINER BEFORE PUBLISHING:** the repository address, the release
+> tags, and how to check a release (a signed tag or a checksum file). Until then there is no
+> release to check, and you get the code from whoever gave you access.
 
 ```sh
 cd giving
@@ -18,50 +33,65 @@ python3 -m venv .venv
 
 `--require-hashes` refuses any package whose fingerprint differs from the lock file.
 
-The program is run from its source folder; nothing is installed as a package. Every
-command in these guides is run from the `giving/` folder with `PYTHONPATH=src` set
-(`export PYTHONPATH=src`, or `Environment=PYTHONPATH=src` in a systemd unit whose working
-directory is `giving/`). Without it, `python -m giving` answers "No module named giving".
+The program is run from its source folder; nothing is installed as a package. Every command in
+these guides is run from the `giving/` folder with `PYTHONPATH=src` set (`export
+PYTHONPATH=src`, or `Environment=PYTHONPATH=src` in a systemd unit whose working directory is
+`giving/`). Without it, `python -m giving` answers "No module named giving".
 
-## 2. Make the database (once, as a PostgreSQL superuser)
+## 2. Configure
 
-Every database is made in three steps, in this order:
-
-1. **Roles.** Two logins: `giving_owner` (owns the tables; used only to apply migrations)
-   and `giving_app` (the running program). Choose a long random password for each and keep
-   them in the password manager.
-2. **The database**, owned by `giving_owner`, then **hardened** (large objects switched
-   off for everyone; row security cannot cover them).
-3. **The migrations**, applied as `giving_owner`.
-
-Steps 1 and 2:
+Every command reads its settings from the environment and checks them all before doing
+anything. Set **all** of these first (each is explained in `configure.md`):
 
 ```sh
+export PYTHONPATH=src GIVING_ENVIRONMENT=production
 export GIVING_ADMIN_DATABASE_URL='postgresql://postgres:<superuser password>@127.0.0.1:5432/postgres'
 export GIVING_OWNER_DATABASE_URL='postgresql://giving_owner:<owner password>@127.0.0.1:5432/giving'
 export GIVING_DATABASE_URL='postgresql://giving_app:<app password>@127.0.0.1:5432/giving'
+export GIVING_BACKUP_DATABASE_URL='postgresql://giving_backup:<backup password>@127.0.0.1:5432/giving'
+export GIVING_MASTER_KEYS='1:<the key you made: configure.md, "Making a master key">'
+export GIVING_PUBLIC_BASE_URL='https://giving.example.test'
+export GIVING_MAIL_FILE=/var/lib/giving/mail.txt
+```
+
+`setup-database` needs every one of them except the mail file; it reports a missing one by name.
+
+## 3. Make the database (once)
+
+```sh
 .venv/bin/python -m giving setup-database
 ```
 
-`setup-database` makes (or resets) the two roles with the passwords in the two URLs,
-creates the database named in them, hardens it and applies every migration. Unset
-`GIVING_ADMIN_DATABASE_URL` afterwards: nothing else needs a superuser.
+It does, in order:
 
-Step 3 on its own (every upgrade does this):
+1. **Roles.** `giving_owner` (owns the tables; used only to apply migrations), `giving_app`
+   (the running program) and, with `GIVING_BACKUP_DATABASE_URL` set, `giving_backup` (reads
+   everything, writes nothing; used only by `backup`). It makes them, or **resets their
+   passwords** to the ones in the URLs: run it only against the server it is meant for.
+2. **The database** named in the URLs, owned by `giving_owner`, then **hardened** (large
+   objects switched off for everyone; row security cannot cover them).
+3. **The migrations**, applied as `giving_owner`, then the backup login's read rights.
+
+It prints the migrations applied and whether the backup login was made. Then:
 
 ```sh
-.venv/bin/python -m giving migrate
+unset GIVING_ADMIN_DATABASE_URL GIVING_OWNER_DATABASE_URL GIVING_BACKUP_DATABASE_URL
 ```
 
-## 3. Configure
+Nothing else needs a superuser. The owner login is needed again only by `migrate` (every
+upgrade), and the backup login only by the backup timer: keep both out of the environment of the
+web process and the job runner. The first command that opens the database records a check value
+for each master key (`keys.md`): from then on a wrong master key is refused before anything is
+done.
 
-Set the variables in `configure.md`. Then check:
+Then check:
 
 ```sh
 .venv/bin/python -m giving health
 ```
 
-It must say `ready: yes`. Every job is `overdue` until the jobs have run once.
+It must say `database: ok` and `migrations: current`. It says `ready: NO` (and exits 1) until
+the jobs have run once, because every job is overdue: that is expected now.
 
 ## 4. The first church
 
@@ -70,19 +100,35 @@ It must say `ready: yes`. Every job is `overdue` until the jobs have run once.
 .venv/bin/python -m giving invite-officer test-church --name 'First Officer' --email 'officer@example.test'
 ```
 
-The first command prints the church's id; the church is `pending`. The second invites its
-first officer (their name and address are sealed at once; the command prints only an id).
-The officer then asks for a sign-in link on the church's page, enrols an authenticator app,
-fills in the church's profile, connects the processor account (three steps on the settings
-screen), opens the church for giving there, and checks the switches on the "Off switches"
-screen. The web process must be running for that (`run.md`, "The web process").
+The first command prints the church's id; the church is `pending`. The second invites its first
+officer (their name and address are sealed at once; the command prints only an id).
 
-**Words for the shell history.** The officer's name and address passed on the command line
-stay in your shell's history. Clear that line afterwards (`history -d`) or start the
-command with a space where your shell is set to skip those.
+**Words for the shell history.** The officer's name and address passed on the command line stay
+in your shell's history. Clear that line afterwards (`history -d`) or start the command with a
+space where your shell is set to skip those.
+
+With the web process running (section 5), tell the officer, by a channel you trust, the address
+where church users sign in:
+
+    https://<your public address>/c/<church address>/church/sign-in
+
+for example `https://giving.example.test/c/test-church/church/sign-in`. (The address without
+`/church` is the givers' sign-in, which is a different page.) The officer:
+
+1. asks for a sign-in link there and opens it from their email (the link works for 15 minutes);
+2. sets up an authenticator app with the key the page shows, and enters a code;
+3. fills in the church's profile on the settings screen, including a contact address (it is
+   where alerts go when no officer can be reached, and it is told of any operator reset);
+4. adds a fund;
+5. connects the processor account in three steps on the settings screen (`processor-key.md`
+   says which key to make: a restricted **test** key in this version);
+6. invites a **second officer** on the People screen (`runbooks/officer-changing.md`): a
+   church must never be left with one, and every privacy change needs a second officer;
+7. opens the church for giving on the settings screen, and checks the "Off switches" screen.
 
 ## 5. Start the web process and the jobs
 
-See `run.md`. In short: run the web process (`python -m giving serve`, never
-`uvicorn` directly: `run.md` says why, behind your HTTPS proxy), and run `python -m giving run-due` every minute from a timer
-(systemd or cron); it runs each job only when it is due.
+See `run.md`. In short: run the web process (`python -m giving serve`, never `uvicorn`
+directly: `run.md` says why) behind your HTTPS proxy, and run `python -m giving run-due` every
+minute from a timer (systemd or cron); it runs each job only when it is due. After the first
+round `health` says `ready: yes`.

@@ -1,0 +1,11 @@
+{% extends "base.html" %}
+{% block content %}
+<p>This page stands in for the payment processor's page. Nothing typed here is real, and no money moves.</p>
+<p>{{ description }}{% if amount %}: {{ amount|money }}{% endif %}</p>
+<form method="post" action="{{ action }}">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+{% if bank %}<button type="submit" name="choice" value="bank">Pay with a pretend bank account</button>{% endif %}
+{% if card %}<button type="submit" name="choice" value="card">Pay with a pretend card</button>{% endif %}
+<button type="submit" name="choice" value="leave">Leave without paying</button>
+</form>
+{% endblock %}

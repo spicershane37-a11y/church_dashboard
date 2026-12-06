@@ -1,15 +1,22 @@
 # A Giver Wants To Stop Or Change
 
-**DRAFT.** Not yet walked through by a volunteer (PLAN 7.2). Screens named here are the web layer's, being built alongside; where one is not there yet, the operator can do the step from the command line (`../self-host/run.md`).
+**DRAFT.** Not yet walked through by a volunteer (PLAN 7.2). Screen names are the ones on the
+church's pages (the church home page lists them all after you sign in at
+`/c/<church address>/church/sign-in`).
+
+> **Not ready for real money.** This software has been built and tested only against a
+> pretend payment processor. An outside human review (Gate A) must come before any real
+> money, and the program refuses live processor keys until then. Practise these steps in
+> practice mode (`../self-host/trial.md`).
 
 **When:** Any time. Do it the same day.
 
-**Who:** The giver themselves, or a steward helping them.
+**Who:** The giver themselves.
 
 ## Steps
 
-1. Best: the giver signs in to **Manage My Giving** with an emailed link and pauses, changes or cancels the gift there. Nothing else is needed.
-2. If they cannot: a steward looks the giver up (pick a reason; it is logged) and cancels or pauses the repeating gift on their behalf.
+1. The giver signs in to **Manage My Giving** with an emailed link (they need only their email address) and pauses, changes or cancels the gift there. Nothing else is needed.
+2. If they cannot sign in: help them do it (the link goes to the email address they gave). This build has no screen for the steward to pause or cancel a gift on a giver's behalf (not built yet; listed for the maintainer in `../build-notes/hardening/fix-B.md`). If it cannot wait, the church can pause **every** repeating gift on **Off switches** for a day while you help them.
 3. A change of amount or card needs the giver's own agreement to the new wording, so it is done by the giver, not for them.
 4. Check the giver got the confirmation email.
 

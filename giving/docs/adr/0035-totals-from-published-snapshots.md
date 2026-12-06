@@ -1,6 +1,9 @@
 # 0035. Totals only from published snapshots of one standard breakdown
 
-Status: Accepted, 2026-12-06 (D41; `build-notes/DECISIONS-AFTER-REVIEW.md`).
+Status: Accepted, 2026-12-06 (D41; `build-notes/DECISIONS-AFTER-REVIEW.md`). **Amended by
+0042**: totals now count only money paid out in deposits, by the deposit's date, published
+monthly by default; the "recorded" date and the "k givers changed" trigger below no longer
+describe the program.
 
 ## Context
 

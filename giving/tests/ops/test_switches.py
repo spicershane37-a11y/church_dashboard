@@ -15,6 +15,7 @@ from giving.core.errors import SwitchedOff
 from giving.core.ids import TenantId
 from giving.db import service_tx, tenant_tx
 from giving.ops import switches
+from giving.ops.jobs import JobRunner
 from giving.ops.switches import SwitchName
 from tests.fixtures.factories import make_church
 from tests.fixtures.real_stack import ReadyChurch, ready_church
@@ -132,3 +133,24 @@ def test_a_church_switch_is_audited_with_the_change_and_its_officers_told(
     assert getattr(state[other.slug], field) is not off_value
     back = switches.set_church(ops.services, church.tenant_id, name, off=False, at=ops.clock.now())
     assert getattr(back, field) is not off_value
+
+
+@pytest.mark.parametrize(
+    ("name", "off", "words"),
+    [
+        (SwitchName.MAIL, True, "The service operator turned the church's mail off."),
+        (SwitchName.MAIL, False, "The service operator turned the church's mail back on."),
+        (SwitchName.GIVING, True, "The service operator turned giving off"),
+        (SwitchName.RECURRING, False, "The service operator started repeating gifts again."),
+    ],
+)
+def test_the_switch_email_says_which_switch_which_way_and_who(
+    ops: Ops, name: SwitchName, off: bool, words: str
+) -> None:
+    """R4 finding 19: the email said "turned giving on or off ... About: mail"."""
+    church = ready_church(ops.services)  # type: ignore[arg-type]
+    switches.set_church(ops.services, church.tenant_id, name, off=off, at=ops.clock.now())
+    JobRunner(ops.services).run("outbox", only=church.tenant_id)
+    sent = ops.sent.getvalue()
+    assert words in sent
+    assert "turned giving on or off" not in sent

@@ -132,7 +132,7 @@
 <form method="post" action="{{ base }}/church/processor/{{ account.id }}/secret">
 <input type="hidden" name="csrf" value="{{ csrf }}">
 <label for="secret-{{ account.id }}">The signing secret the processor showed</label>
-<input id="secret-{{ account.id }}" name="secret" autocomplete="off">
+<input id="secret-{{ account.id }}" name="secret" autocomplete="off"{% if practice %} value="{{ practice_secret }}"{% endif %}>
 <button type="submit">Save the secret</button>
 </form>
 {% else %}
@@ -145,10 +145,17 @@
 {% endfor %}
 <form method="post" action="{{ base }}/church/processor">
 <input type="hidden" name="csrf" value="{{ csrf }}">
-<label for="key">A restricted key (it starts rk_)</label>
+{% if practice %}
+<p><strong>Practice mode.</strong> The pretend processor stands in for a real one. Its key and signing secret are filled in for you; they open nothing real.</p>
+<label for="key">The pretend processor's key</label>
+<input id="key" name="key" autocomplete="off" value="{{ practice_key }}">
+<input type="hidden" name="processor" value="fake">
+{% else %}
+<p><strong>Test mode only.</strong> This version is not ready for real money. Live keys are refused until an outside human review (Gate A) is done.</p>
+<label for="key">A restricted test key (it starts rk_test_)</label>
 <input id="key" name="key" autocomplete="off">
-<label for="mode">Mode</label>
-<select id="mode" name="mode"><option value="test">Test</option><option value="live">Live</option></select>
+{% endif %}
+<input type="hidden" name="mode" value="test">
 <button type="submit">Add the key</button>
 </form>
 

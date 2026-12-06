@@ -62,7 +62,7 @@ def test_a_new_church_gets_one_key_of_each_family_once(app_pool: Pool, clock: Fa
         (DataKeyKind.INDEX, 1, None),
         (DataKeyKind.SEAL, 1, None),
     ]
-    assert all(k.created_at == clock.now() and k.kek_id == "local" for k in keys)
+    assert all(k.created_at == clock.now() and k.kek_id == "local-v2" for k in keys)
     # Stored only wrapped: the raw key is not in the row.
     with tenant_tx(app_pool, tenant) as conn:
         raw = load_key(conn, tenant, DataKeyKind.SEAL, 1, vault=VAULT)

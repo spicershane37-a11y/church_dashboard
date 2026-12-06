@@ -64,6 +64,13 @@ ROUTES: dict[tuple[str, str], RouteSpec] = {
     ("GET", "/ready"): RouteSpec(public=True),
     ("GET", "/static/site.css"): RouteSpec(public=True),
     ("POST", "/hooks/{tenant_id}/{account_id}"): RouteSpec(public=True),
+    # Practice mode's pretend payment page (ops.trial): "not found" outside practice mode.
+    ("GET", "/practice/pay/{tenant_id}/{account_id}/{checkout_ref}"): RouteSpec(
+        public=True, words={"checkout_ref": ("cs_none",)}
+    ),
+    ("POST", "/practice/pay/{tenant_id}/{account_id}/{checkout_ref}"): RouteSpec(
+        public=True, words={"checkout_ref": ("cs_none",)}, form={"choice": "card"}
+    ),
     ("GET", "/c/{slug}/give"): RouteSpec(public=True),
     ("POST", "/c/{slug}/give/review"): RouteSpec(public=True, form=GIFT_FORM),
     ("POST", "/c/{slug}/give/edit"): RouteSpec(public=True, form=GIFT_FORM),

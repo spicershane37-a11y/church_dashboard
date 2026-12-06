@@ -57,8 +57,9 @@ def test_the_bank_wording_says_exactly_what_was_agreed() -> None:
         "I, Test Giver 001, give Test Church 001 permission to take $100.81 from the bank"
         " account I choose on the next page, every week on Sunday, starting December 6, 2026,"
         " until I stop it.\n"
-        "Each time, $100.00 is my gift to the General Fund fund and $0.81 is the amount I chose"
-        " to add to help with processing costs. All of it goes to the church.\n"
+        "Each time, $100.00 is my gift to the General Fund and $0.81 is the amount I chose"
+        " to add to pay the payment processor's fee, so the church receives about my full"
+        " gift.\n"
         "If a date falls on a weekend or holiday, the gift may be taken the next business"
         " day.\n"
         "If a gift does not go through because there is not enough money in the account, the"
@@ -70,8 +71,8 @@ def test_the_bank_wording_says_exactly_what_was_agreed() -> None:
         " church, or call 555-0100. Please do this at least 3 business days before the next"
         " gift. I can also ask my bank to stop a payment.\n"
         "I own this account or am allowed to use it.\n"
-        "Today is December 1, 2026. By ticking the box and pressing Start My Gift, I am signing"
-        " this. A copy will be emailed to me. I can ask for a paper copy.\n"
+        'Today is December 1, 2026. By pressing the button "I agree. Continue to the payment'
+        ' page", I am signing this. A copy will be emailed to me. I can ask for a paper copy.\n'
     )
 
 
@@ -108,13 +109,13 @@ def test_the_card_wording_says_exactly_what_was_agreed() -> None:
         " choose on the next page, or the card that replaces it, $100.00 every month on the"
         " 31st (or the last day of a shorter month), starting January 31, 2027, until I stop"
         " it.\n"
-        "Each gift goes to the General Fund fund.\n"
+        "Each gift goes to the General Fund.\n"
         "To stop: use the Manage My Giving link in any receipt, or call 555-0100.\n"
         "If a charge does not go through, the church will email me. For some reasons, such as"
         " a temporary decline, it may try the charge up to three more times, within 10 days of"
         " the date it was due. Then it will stop trying.\n"
-        "Today is December 1, 2026. By ticking the box and pressing Start My Gift, I agree. I"
-        " will get a receipt after each gift.\n"
+        'Today is December 1, 2026. By pressing the button "I agree. Continue to the payment'
+        ' page", I agree. I will get a receipt after each gift.\n'
     )
 
 
@@ -315,3 +316,8 @@ def test_return_addresses_are_https_on_our_own_site() -> None:
 def test_bad_public_addresses_are_refused(base: str) -> None:
     with pytest.raises(InvalidInput):
         HttpsReturnUrls(base)
+
+
+def test_a_fund_not_named_fund_gets_the_word_once() -> None:
+    terms = replace(TERMS, fund_name="Building", fee_cover_cents=Cents(0))
+    assert "Each gift goes to the Building fund.\n" in render_authorization(terms)

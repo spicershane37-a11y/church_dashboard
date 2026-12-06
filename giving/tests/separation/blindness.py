@@ -44,6 +44,7 @@ READ_POSTS: frozenset[str] = frozenset(
 CHANGE_POSTS: frozenset[str] = frozenset(
     {
         "/hooks/{tenant_id}/{account_id}",
+        "/practice/pay/{tenant_id}/{account_id}/{checkout_ref}",  # practice mode only
         "/c/{slug}/give/review",
         "/c/{slug}/give/edit",
         "/c/{slug}/give/start",
@@ -141,7 +142,7 @@ class Walk:
     def run(self) -> Walk:
         reason = {"reason": "board_review", "note": "the walk"}
         for method, path in route_table(self.site.app):
-            if path.startswith("/hooks/"):
+            if path.startswith(("/hooks/", "/practice/")):
                 continue
             if method == "GET":
                 for url in self._urls(path):

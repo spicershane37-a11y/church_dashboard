@@ -4,6 +4,7 @@ giver back to, on the real stack (R6) with ``FakeProvider``."""
 
 from __future__ import annotations
 
+import html
 import re
 from datetime import date
 
@@ -14,6 +15,8 @@ from giving.contracts.fake_provider import Fault
 from giving.contracts.provider import MethodKind
 from giving.contracts.ratelimit import RATE_LIMITS, LimitPurpose
 from giving.contracts.settings import Features
+from giving.contracts.vault import Sealed, SealPurpose
+from giving.vault import open_sealed
 from giving.web import wording
 from tests.web.support import Site, browser
 
@@ -208,3 +211,38 @@ def test_what_a_giver_types_is_shown_as_text_never_as_markup(site: Site) -> None
     page = site.post(f"{site.base}/give/edit", site.gift_form(name="<b>Test Giver</b>"))
     assert "&lt;b&gt;Test Giver&lt;/b&gt;" in page.text
     assert "<b>Test Giver</b>" not in page.text
+
+
+@pytest.mark.parametrize("method", ["card", "bank"])
+def test_the_stored_permission_is_the_text_the_page_showed_and_names_its_button(
+    site: Site, method: str
+) -> None:
+    """Fix B item 6 (R4 finding 23): the permission recorded as the giver's agreement is the
+    text shown on the review page, byte for byte, and it names the one button the giver
+    pressed, with no box. Removal proof (fix-B.md): with the old "By ticking the box and
+    pressing Start My Gift" wording this fails on the button and the box."""
+    review = site.post(
+        f"{site.base}/give/review",
+        site.gift_form(frequency="monthly", method=method, start="2026-12-01", cover_fee="yes"),
+    )
+    assert review.status_code == 200
+    button = re.search(r'<button type="submit">([^<]+)</button>', review.text)
+    assert button is not None
+    label = html.unescape(button.group(1))
+    shown = re.search(r"<pre>(.*?)</pre>", review.text, re.S)
+    assert shown is not None
+    assert 'type="checkbox"' not in review.text
+    answer = site.give(frequency="monthly", method=method, start="2026-12-01", cover_fee="yes")
+    assert answer.status_code == 303
+    with site.tx() as conn:
+        ((sealed,),) = conn.execute("select text_sealed from authorizations").fetchall()
+        stored = open_sealed(
+            Sealed.decode(bytes(sealed)), tenant_id=site.church.tenant_id,
+            purpose=SealPurpose.AUTHORIZATION_TEXT, vault=site.stack.vault, conn=conn,
+        ).decode()  # fmt: skip
+    assert stored == html.unescape(shown.group(1))
+    assert f'pressing the button "{label}"' in stored
+    assert "box" not in stored
+    assert "Start My Gift" not in stored
+    assert "All of it goes to the church" not in stored + review.text
+    assert "the church receives about" in review.text

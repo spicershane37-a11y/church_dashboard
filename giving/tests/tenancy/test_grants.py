@@ -113,12 +113,15 @@ EXPECTED: dict[str, tuple[set[str], str | set[str]]] = {
     # migration 0009 (hardening fix A)
     "audit_macs": ({S, INS}, set()),
     "church_changes": ({S}, set()),  # written only by the church_change_* functions
+    # migration 0010 (fix B; service scope only, written once)
+    "master_key_checks": ({S, INS}, set()),
+    "installation": ({S, INS}, set()),
 }
 
 APPEND_ONLY = {
     "gift_events", "adjustments", "audit_log", "month_signoffs", "authorizations",
     "rate_check_payments", "totals_snapshots", "totals_snapshot_cells", "payout_pulls",
-    "deposit_splits", "totals_payouts", "audit_macs",
+    "deposit_splits", "totals_payouts", "audit_macs", "master_key_checks", "installation",
 }  # fmt: skip
 
 

@@ -439,3 +439,15 @@ def test_the_statement_email_is_the_statement_byte_for_byte() -> None:
     copy = t.statement_email(PROFILE, 2026, content, corrected=True, copy=True)
     assert copy.text == content
     assert copy.subject == "[DRAFT] A copy of your 2026 giving statement from Test Church 001"
+
+
+def test_a_switch_subject_in_words_or_none() -> None:
+    """Fix B item 6: ``ops.switches`` writes ``switch.way.who``; anything else is left to the
+    generic sentence."""
+    from giving.notify.templates import switch_sentence
+
+    assert switch_sentence("giving.off.officer") == (
+        "An officer turned giving off: the church takes no new gifts."
+    )
+    for odd in ("mail", "mail.off", "mail.sideways.operator", "mail.off.someone", "a.b.c.d"):
+        assert switch_sentence(odd) is None

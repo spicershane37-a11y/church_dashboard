@@ -19,11 +19,12 @@ from giving.core.ids import TenantId
 from giving.db import service_tx, tenant_tx
 from giving.db.stuck import stuck_items
 from giving.notify.statements import YearReport
+from giving.notify.summary import queue_weekly_digest
 from giving.ops import jobs, repository, switches
 from giving.ops.jobs import JOBS, Churches, Job, JobRunner, StepFailed
 from giving.ops.switches import SwitchName
 from giving.scheduler.runner import Outcome, RunReport
-from tests.fixtures.factories import make_church
+from tests.fixtures.factories import fake_sealed, make_church
 from tests.fixtures.real_stack import ReadyChurch, ready_church
 from tests.ops.conftest import Ops
 
@@ -190,16 +191,36 @@ def test_jobs_that_could_touch_money_skip_a_church_never_active_and_mail_does_no
     assert {n for n, c in names.items() if c is Churches.CHARGING} == {"daily_run", "reprobe"}
 
 
+def _queue_receipt_like(ops: Ops, tid: TenantId) -> None:
+    """A message a church's mail switch holds back: the weekly digest to its officers."""
+    with tenant_tx(ops.services.pool, tid) as conn:
+        queue_weekly_digest(ops.services.outbox, conn, "2026-W49", audit=ops.services.audit,
+                            vault=ops.services.vault, at=ops.clock.now())  # fmt: skip
+
+
+def _queued_kinds(ops: Ops, tid: TenantId) -> list[str]:
+    with tenant_tx(ops.services.pool, tid) as conn:
+        rows = conn.execute(
+            "select kind from outbox_emails where status = 'queued' order by kind"
+        ).fetchall()
+    return [str(r[0]) for r in rows]
+
+
 def test_the_mail_jobs_honour_both_mail_switches(ops: Ops) -> None:
+    """A church's own mail switch holds back everything but sign-in links, officer alerts
+    and operator notices (fix B item 6; R4 finding 19); the service-wide one holds back
+    everything. Removal proof (fix-B.md): with the church switch skipping the whole outbox
+    again, the alert about the switch itself stays queued here."""
     quiet, loud = _church(ops), _church(ops)
     now = ops.clock.now()
     switches.set_church(ops.services, quiet.tenant_id, SwitchName.MAIL, off=True, at=now)
     switches.set_church(ops.services, loud.tenant_id, SwitchName.GIVING, off=False, at=now)
+    _queue_receipt_like(ops, quiet.tenant_id)
     runner = JobRunner(ops.services)
     report = runner.run("outbox")
     assert report.ok
-    assert (quiet.tenant_id, "mail_switched_off") in report.skipped
-    assert _queued(ops, quiet.tenant_id) > 0
+    assert report.skipped == []
+    assert _queued_kinds(ops, quiet.tenant_id) == ["audit_digest"]  # the alert went out
     assert _queued(ops, loud.tenant_id) == 0
     switches.set_church(ops.services, loud.tenant_id, SwitchName.MAIL, off=False, at=now)
     switches.set_global(ops.services, SwitchName.MAIL, off=True, reason=SwitchReason.TEST, at=now)
@@ -324,3 +345,55 @@ def test_the_reprobe_job_probes_every_active_account(ops: Ops) -> None:
     before = fake._calls.count("probe_capabilities")
     assert JobRunner(ops.services).run("reprobe").ok
     assert fake._calls.count("probe_capabilities") == before + 1
+
+
+def _broken_second_account(ops: Ops, church: ReadyChurch) -> None:
+    """A replaced (disabled) processor account whose key no longer opens: the events catch-up
+    visits it and fails, as R4 finding 7's account the program could not open."""
+    now = ops.clock.now()
+    with tenant_tx(ops.services.pool, church.tenant_id) as conn:
+        conn.execute(
+            "insert into provider_accounts (tenant_id, processor, mode, key_sealed,"
+            " webhook_secret_sealed, status, created_at, updated_at)"
+            " values (%s, 'stripe', 'test', %s, %s, 'disabled', %s, %s)",
+            (church.tenant_id, fake_sealed(), fake_sealed(), now, now),
+        )
+
+
+def test_the_events_catch_up_reports_an_account_that_failed(ops: Ops) -> None:
+    """Fix B item 5 (R4 finding 7): the webhooks package isolates the failing account (the
+    other accounts and churches go on) but the job no longer says ``ok``. Removal proof
+    (fix-B.md): without ``_items_failed`` this run is ``ok, 0 failed``."""
+    broken, fine = _church(ops), _church(ops)
+    _broken_second_account(ops, broken)
+    report = JobRunner(ops.services).run("events_catch_up")
+    assert report.failed == [(broken.tenant_id, "items_failed_1")]
+    assert not report.ok
+    assert report.visited == 2
+    with service_tx(ops.services.pool) as conn:
+        state = {row.job: row for row in repository.job_states(conn)}["events_catch_up"]
+    assert (state.last_outcome, state.last_ok_at) == ("failed", None)
+    with tenant_tx(ops.services.pool, broken.tenant_id) as conn:
+        kinds = conn.execute("select kind from stuck_items order by kind").fetchall()
+    assert kinds == [("events_catch_up",)]  # no second ops_job item for the same failure
+    with tenant_tx(ops.services.pool, fine.tenant_id) as conn:
+        assert conn.execute("select count(*) from stuck_items").fetchone() == (0,)
+    ops.clock.advance(timedelta(hours=1))
+    with tenant_tx(ops.services.pool, broken.tenant_id) as conn:
+        conn.execute("update provider_accounts set status = 'pending' where status = 'disabled'")
+    assert JobRunner(ops.services).run("events_catch_up").ok  # nothing failed this time
+
+
+def test_every_job_that_isolates_items_names_their_kinds() -> None:
+    """The jobs whose packages record their own items' failures, each with its kinds."""
+    named = {job.name: job.items for job in jobs.JOBS if job.items}
+    assert named == {
+        "sign_in_queue": (StuckKind.SIGN_IN_REQUEST,),
+        "outbox": (StuckKind.OUTBOX_EMAIL,),
+        "resolver": (StuckKind.UNKNOWN_ATTEMPT,),
+        "events_catch_up": (StuckKind.EVENTS_CATCH_UP, StuckKind.PROVIDER_EVENT),
+        "abandoned_pages": (StuckKind.CHECKOUT_EXPIRY,),
+        "daily_run": (StuckKind.SCHEDULED_GIFT,),
+        "payouts": (StuckKind.PAYOUT, StuckKind.PAYOUT_ACCOUNT),
+        "statements_reissue": (StuckKind.STATEMENT,),
+    }

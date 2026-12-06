@@ -2,7 +2,7 @@
 {% block content %}
 <p>You are giving <strong>{{ review.request.amount_cents | money }}</strong> to the <strong>{{ review.fund_name }}</strong>, {{ frequency | lower }}{% if review.request.start_date %}, starting {{ review.request.start_date | day }}{% endif %}, by {{ method | lower }}.</p>
 {% if review.fee_cents %}
-<p>You chose to add about {{ review.fee_cents | money }} to help with processing costs. The total is {{ total | money }}. All of it goes to the church.</p>
+<p>You chose to add about {{ review.fee_cents | money }} to pay the payment processor's fee. The total is {{ total | money }}. The fee is taken by the processor, so the church receives about your full gift of {{ review.request.amount_cents | money }}.</p>
 {% endif %}
 {% if review.text %}
 <h2>Your permission</h2>
@@ -15,7 +15,7 @@
 <input type="hidden" name="{{ name }}" value="{{ value }}">
 {% endfor %}
 <input type="hidden" name="shown" value="{{ shown }}">
-<button type="submit">{% if review.text %}I agree. Continue to the payment page{% else %}Continue to the payment page{% endif %}</button>
+<button type="submit">{% if review.text %}{{ agree_button }}{% else %}Continue to the payment page{% endif %}</button>
 </form>
 <form method="post" action="{{ base }}/give/edit">
 <input type="hidden" name="csrf" value="{{ csrf }}">
