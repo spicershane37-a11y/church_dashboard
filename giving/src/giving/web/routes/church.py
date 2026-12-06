@@ -59,6 +59,7 @@ def home(request: Request, slug: str) -> Response:
             church_name=church.tenant.display_name,
             base=church.base,
             roles=sorted(r.value for r in principal.roles),
+            notice=wording.SAVED if request.query_params.get("done") else None,
         )
 
 

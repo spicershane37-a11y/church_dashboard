@@ -137,6 +137,9 @@ ROUTES: dict[tuple[str, str], RouteSpec] = {
     ("GET", "/c/{slug}/church/deposits"): RouteSpec(),
     ("GET", "/c/{slug}/church/deposits/{payout}"): RouteSpec(),
     ("POST", "/c/{slug}/church/deposits/{payout}/lines"): RouteSpec(form=REASON),
+    ("POST", "/c/{slug}/church/deposits/{payout}/lines/{line}/explain"): RouteSpec(
+        form={**REASON, "resolution": "not_a_gift"}
+    ),
     ("GET", "/c/{slug}/church/explain"): RouteSpec(),
     ("POST", "/c/{slug}/church/explain/{what}/{item}"): RouteSpec(
         words={"what": ("line", "change")}, form={"code": "other", "note": "a note"}

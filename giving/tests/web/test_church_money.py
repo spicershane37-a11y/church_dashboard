@@ -5,11 +5,13 @@ the books cannot, month sign-off, the nonprofit rate, and items set aside."""
 
 from __future__ import annotations
 
+import re
 from datetime import UTC, datetime, timedelta
 
 import pytest
 
 from giving.contracts.authz import Role
+from giving.contracts.provider import MethodKind
 from giving.contracts.stuck import StuckKind
 from giving.db.stuck import stuck_items
 from giving.web import wording
@@ -138,6 +140,57 @@ def test_only_the_steward_opens_a_deposits_lines_with_a_reason(site: Site) -> No
     assert other.status_code == 403  # "other" needs the steward's own words
     bad = steward.post(f"{site.base}/church/deposits/nonsense/lines", form)
     assert bad.status_code == 404
+
+
+def _paid_twice(site: Site) -> tuple[str, str]:
+    """Giver 1 pays one gift in two tabs; the second payment is recorded as no gift's (as
+    the webhooks would, here naming no gift), and the deposit pulled. The payout and the
+    second payment's line."""
+    from giving.contracts.reasons import UnmatchedReason
+    from giving.core.money import Cents
+
+    answer = site.give(1)
+    found = re.search(r"(cs_[A-Za-z0-9_]+)", answer.headers["location"])
+    assert found is not None
+    site.fake().complete_checkout(found.group(1), method_kind=MethodKind.CARD, pay_twice=True)
+    ((gift_id,),) = site.rows("select id::text from gifts where checkout_ref = %s", found.group(1))
+    site.client.get(f"{site.base}/give/return/{gift_id}")
+    ((first,),) = site.rows("select payment_ref from gifts where id = %s", gift_id)
+    (second,) = [p.ref for p in site.fake()._payments.values()
+                 if p.reference == gift_id and p.ref != first]  # fmt: skip
+    with site.tx() as conn:
+        site.stack.ledger.record_unmatched_payment(
+            conn, provider_account_id=site.church.account_id, payment_ref=second,
+            amount_cents=Cents(5000), claimed_gift_id=None,
+            reason=UnmatchedReason.UNKNOWN_REFERENCE, at=site.now(),
+        )  # fmt: skip
+    payout = site.payout()
+    ((line,),) = site.rows(
+        "select id::text from payout_lines where payout_id = %s and payment_ref = %s",
+        payout,
+        second,
+    )
+    return payout, line
+
+
+def test_the_steward_explains_a_payment_no_gifts_and_the_deposit_agrees(site: Site) -> None:
+    """Fix-round-3 item 4 (the payment named no gift: nothing held to release)."""
+    payout, line = _paid_twice(site)
+    steward = site.person(6, Role.STEWARD)
+    steward.fresh_code()
+    path = f"{site.base}/church/deposits/{payout}/lines/{line}/explain"
+    form = {"reason": "board_review", "note": ""}
+    missing = steward.post(path, form)
+    assert missing.status_code == 400
+    assert "Please choose what happened to this payment." in missing.text
+    assert steward.post(f"{site.base}/church/deposits/{payout}/lines/nonsense/explain",
+                        {**form, "resolution": "not_a_gift"}).status_code == 404  # fmt: skip
+    done = steward.post(path, {**form, "resolution": "not_a_gift"})
+    assert done.status_code == 303
+    assert done.headers["location"] == f"{site.base}/church?done=1"
+    assert site.rows("select reconcile_status from payouts where id = %s", payout) == [("matched",)]
+    assert wording.SAVED in steward.client.get(done.headers["location"]).text
+    assert [e[:2] for e in site.audited("explain_unmatched_payment")] == [("done", "payout")]
 
 
 # --- Explaining what the books cannot ----------------------------------------------------------

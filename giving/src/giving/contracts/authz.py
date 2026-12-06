@@ -25,6 +25,7 @@ from giving.core.ids import FundId, GiverId, TenantId, UserId
 from giving.core.money import SignedCents
 
 if TYPE_CHECKING:
+    from giving.core.ids import PayoutId
     from giving.db.pool import Conn
 
 _LABEL = re.compile(r"^[a-z][a-z0-9_.-]{0,63}$")
@@ -75,6 +76,9 @@ class Action(StrEnum):
     ACKNOWLEDGE_DEPOSIT_LINE = "acknowledge_deposit_line"  # explain a processor line (D-2)
     # Added by the remaining screens (build-notes/screens.md).
     VIEW_ALERTS = "view_alerts"  # the list of past officer alerts: what, when, sent or not
+    # Added in fix round 3 (item 4).
+    EXPLAIN_UNMATCHED_PAYMENT = "explain_unmatched_payment"  # the steward explains one
+    #   payment no gift's in a deposit (refunded, or not a gift): steward only, with a reason
     # The program itself.
     SEND_MESSAGE = "send_message"  # open a giver's or user's address to send them an email
 
@@ -92,6 +96,7 @@ REASON_REQUIRED: Final[frozenset[Action]] = frozenset(
         Action.EXPORT_AUDIT_LOG,
         Action.EXPORT_CHURCH_DATA,
         Action.VIEW_DEPOSIT_LINES,
+        Action.EXPLAIN_UNMATCHED_PAYMENT,
     }
 )
 """The principal must give a reason: ``Principal.reason_code`` (a
@@ -112,6 +117,7 @@ STEP_UP_REQUIRED: Final[frozenset[Action]] = frozenset(
         Action.VIEW_DEPOSIT_LINES,
         Action.SETTLE_UNKNOWN,
         Action.ACKNOWLEDGE_DEPOSIT_LINE,
+        Action.EXPLAIN_UNMATCHED_PAYMENT,
     }
 )
 """The principal must have confirmed a fresh authenticator code (decision D16, S13)."""
@@ -134,7 +140,12 @@ DEFAULT_PERMISSIONS: Final[Mapping[Role, frozenset[Action]]] = {
     Role.LEADER: frozenset({Action.VIEW_TOTALS}),
     Role.BOOKKEEPER: frozenset({Action.VIEW_TOTALS, Action.VIEW_DEPOSITS}),
     Role.STEWARD: frozenset(
-        {Action.LOOK_UP_GIVER, Action.RESEND_STATEMENT, Action.VIEW_DEPOSIT_LINES}
+        {
+            Action.LOOK_UP_GIVER,
+            Action.RESEND_STATEMENT,
+            Action.VIEW_DEPOSIT_LINES,
+            Action.EXPLAIN_UNMATCHED_PAYMENT,
+        }
     ),
     Role.REVIEWER: frozenset({Action.VIEW_TOTALS, Action.VIEW_AUDIT_LOG, Action.EXPORT_AUDIT_LOG}),
     Role.OFFICER: frozenset(
@@ -161,7 +172,9 @@ DEFAULT_PERMISSIONS: Final[Mapping[Role, frozenset[Action]]] = {
 * Nobody but a giver (about themselves) and the steward (with a reason) sees a name or an
   individual amount. **Deposits (decision 13)** are shown to officers and the bookkeeper as
   totals by fund per deposit (``DepositView``), never gift by gift; the individual lines
-  (``VIEW_DEPOSIT_LINES``) are the steward's only, with a reason, logged.
+  (``VIEW_DEPOSIT_LINES``) are the steward's only, with a reason, logged. So is explaining
+  one payment in a deposit that is no gift's (``EXPLAIN_UNMATCHED_PAYMENT``, fix-round-3
+  item 4): officers and the bookkeeper see only that a deposit has something to explain.
 * ``officer`` is not a row in PLAN 5.3; this build gives officers the running of the church's
   giving (settings, switches, sign-off, the monthly log summary) and totals, no names.
 * ``reviewer`` holds nothing unless ``ChurchPolicy.reviewer_enabled`` is true.
@@ -870,4 +883,24 @@ class DepositsApi(Protocol):
         (steward, reason, fresh code) and writes its audit entry **in its own committed
         transaction before** returning anything (decision 15 applies to every read that shows
         individual amounts)."""
+        ...
+
+    def explain_payment(
+        self,
+        conn: Conn,
+        principal: Principal,
+        payout_id: str,
+        *,
+        line_id: str,
+        resolution: str,
+        policy: ChurchPolicy,
+        at: datetime,
+    ) -> PayoutId:
+        """The steward is about to explain one payment in this payout that is no gift's
+        (fix-round-3 item 4): decides ``EXPLAIN_UNMATCHED_PAYMENT`` (the steward alone, a
+        reason, a fresh code; anyone else is refused and the refusal logged) and writes its
+        audit entry (``payout_id``, ``line_id``, ``resolution``) **in its own committed
+        transaction before** the caller records anything. Returns the payout's id. The
+        caller then reads the line (``ReconcileApi.unmatched_line``), records the decision
+        (``LedgerApi.resolve_unmatched_payment``) and rechecks the payout."""
         ...

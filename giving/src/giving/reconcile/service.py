@@ -55,6 +55,7 @@ from giving.contracts.reconcile import (
     LineToExplain,
     MonthSignoff,
     PayoutListing,
+    UnmatchedLine,
 )
 from giving.contracts.scheduler import ADVISORY_TRY_LOCK, LockName, lock_text
 from giving.contracts.settings import FeeRate, RateCheck, fee_rate_for
@@ -73,6 +74,7 @@ from giving.reconcile.matching import (
     NEVER_ARRIVED,
     ExpectedRate,
     LineMatch,
+    LineProblem,
     PayoutProblem,
     PayoutVerdict,
     match_payout,
@@ -625,6 +627,34 @@ class Reconciler:
     def deposit_lines(self, conn: Conn, payout_id: PayoutId) -> list[DepositLine]:
         repository.payout_by_id(conn, payout_id)  # NotFound for another church's payout
         return repository.deposit_lines(conn, payout_id)
+
+    # --- The steward explains a payment no gift's (fix-round-3 item 4) ----------------------
+
+    def unmatched_line(
+        self, conn: Conn, payout_id: PayoutId, line_id: PayoutLineId
+    ) -> UnmatchedLine:
+        """See the contract. The line must be this payout's, and its verdict must be "an
+        unmatched payment waiting for a decision" as the stored verdict says."""
+        stored_line = repository.line_by_id(conn, line_id)
+        if stored_line.payout_id != payout_id:
+            raise NotFound("no such deposit line")
+        payout = repository.payout_by_id(conn, payout_id)
+        before = self.payout_verdict(conn, payout_id)
+        if (before.status, before.mismatch_cents) != (
+            payout.reconcile_status,
+            payout.mismatch_cents,
+        ):
+            raise Conflict("this payout must be pulled again before a line is explained")
+        mine = _match_of(before.lines, stored_line.line.line_ref)
+        payment_ref = stored_line.line.payment_ref
+        if mine.problem is not LineProblem.UNMATCHED_PAYMENT_OPEN or payment_ref is None:
+            raise NotFound("no payment to explain on this line")
+        return UnmatchedLine(payment_ref, repository.claimed_gift(conn, payment_ref))
+
+    def recheck_payout(self, conn: Conn, payout_id: PayoutId, *, at: datetime) -> None:
+        payout = repository.payout_by_id(conn, payout_id)
+        after = self.payout_verdict(conn, payout_id)
+        self._save_verdict(conn, payout_id, payout.processor_status, after, previous=payout, at=at)
 
     # --- Month sign-off ---------------------------------------------------------------------
 

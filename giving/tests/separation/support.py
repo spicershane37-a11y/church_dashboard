@@ -132,6 +132,7 @@ def two_churches(stack: RealStack) -> tuple[ChurchA, ChurchB]:
         "fund": str(a.fund_id),
         "payout": payout,
         "item": line,
+        "line": line,
         "person": str(a.church.officer),
         "giver": giver,
         "method": method,

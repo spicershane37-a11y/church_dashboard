@@ -882,10 +882,12 @@ def test_a_deposit_across_a_month_end_isolates_nothing_now() -> None:
 
 
 def test_what_remains_a_second_payment_once_its_deposit_agrees() -> None:
-    """Also stated in the note: a deposit holding a second payment is counted in no total
-    while its books disagree. Once an officer explains the line and the books agree, its
-    gifts are counted, and the bank amount less them is the second payment (in real money
-    less the fee, which the model takes as known)."""
+    """Accepted by the lead (fix-round-3 item 4) and stated in the notes: a deposit holding
+    a second payment is counted in no total while its books disagree. Once the steward
+    explains the payment (the steward alone, with a reason, logged; officers and the
+    bookkeeper see only that something is to be explained) and the books agree, its gifts
+    are counted, and the bank amount less them is the second payment (in real money less
+    the fee, which the model takes as known)."""
     seen = run_jobs(DUPLICATE)
     assert seen.totals == []  # never counted while the books disagree
     agreed = [(frozenset({0, 1, 2}), None, 3_000)]  # the window once counted

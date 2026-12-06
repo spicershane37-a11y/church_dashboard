@@ -304,6 +304,15 @@ def line_by_ref(conn: Conn, line_ref: str) -> StoredLine | None:
     return None if row is None else _line(row)
 
 
+def claimed_gift(conn: Conn, payment_ref: str) -> GiftId | None:
+    """The gift an unmatched payment's own references named, if any (read only: the
+    ledger writes ``unmatched_payments``)."""
+    row = conn.execute(
+        "select claimed_gift_id from unmatched_payments where payment_ref = %s", (payment_ref,)
+    ).fetchone()
+    return None if row is None or row[0] is None else GiftId(row[0])
+
+
 def line_by_id(conn: Conn, line_id: PayoutLineId) -> StoredLine:
     row = conn.execute(_SELECT_LINES + " where l.id = %s", (line_id,)).fetchone()
     if row is None:

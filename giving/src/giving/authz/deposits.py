@@ -616,6 +616,39 @@ class Deposits:
         )
         return self._reconcile.deposit_lines(conn, payout)
 
+    def explain_payment(
+        self,
+        conn: Conn,
+        principal: Principal,
+        payout_id: str,
+        *,
+        line_id: str,
+        resolution: str,
+        policy: ChurchPolicy,
+        at: datetime,
+    ) -> PayoutId:
+        """``contracts.authz.DepositsApi.explain_payment`` (fix-round-3 item 4): the
+        steward's alone, as the lines are; officers and the bookkeeper see only that the
+        deposit has something to explain."""
+        tenant_id = church_of(conn)
+        payout = _payout_id(payout_id)
+        action = Action.EXPLAIN_UNMATCHED_PAYMENT
+        resource = Resource(kind=ResourceKind.DEPOSIT, tenant_id=tenant_id, ref=str(payout))
+        decision = self._decide(tenant_id, principal, action, resource, policy, at)
+        if decision.redact & _LINE_FIELDS:
+            refusal = Decision(effect=Effect.DENY, deny_reason=DenyReason.NOT_PERMITTED)
+            self._log.refused(tenant_id, principal, action, resource, refusal, at=at)
+            raise_for(refusal)
+        self._log.write(
+            tenant_id,
+            actor=principal,
+            action=action,
+            subject=SubjectRef(kind="payout", id=str(payout)),
+            data={"payout_id": str(payout), "line_id": line_id, "resolution": resolution},
+            at=at,
+        )
+        return payout
+
 
 def split_view(
     payout_id: str,

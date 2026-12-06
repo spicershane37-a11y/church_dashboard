@@ -209,3 +209,70 @@ def test_money_through_a_charge_held_as_never_sent_stops_that_date(real_stack: R
     assert _alerts(world, "item_set_aside") == 0
     assert _alerts(world, "gift_skipped") == 0
     world.assert_money_agrees()
+
+
+@pytest.mark.long
+def test_only_the_steward_explains_the_held_money_and_then_the_deposit_agrees(
+    real_stack: RealStack,
+) -> None:
+    """Fix-round-3 item 4: the deposit holding the held money does not agree with the books;
+    officers and the bookkeeper see only that it has something to explain and cannot explain
+    it (refused and written down); the steward, with a reason and a fresh code, records that
+    it was refunded; the payment is decided, the gift leaves the people's list (still never
+    charged again), and the deposit agrees."""
+    from giving.contracts.authz import Role
+
+    world = world_on(real_stack, date(2027, 6, 1))
+    schedule_id = monthly(world, date(2027, 6, 1))
+    world.stack.clock.set(at(date(2027, 7, 1)))
+    world.fake().script_charges(ChargeScript(scenario=Scenario.UNAVAILABLE))
+    world.jobs("daily_run", ok=False)
+    ((gift,),) = world.rows(
+        "select id::text from gifts where schedule_id = %s and due_date = '2027-07-01'",
+        schedule_id,
+    )
+    _the_refused_charge_landed_after_all(world, gift)
+    world.deliver()
+    site = world.site
+    payout = site.payout()
+    assert world.rows("select reconcile_status from payouts where id = %s", payout) == [
+        ("mismatch",)
+    ]
+    ((line,),) = world.rows(
+        "select l.id::text from payout_lines l join unmatched_payments u"
+        " on u.payment_ref = l.payment_ref where l.payout_id = %s",
+        payout,
+    )
+    path = f"{site.base}/church/deposits/{payout}/lines/{line}/explain"
+    form = {"resolution": "refunded_by_church", "reason": "fix_failed_gift", "note": ""}
+    site.sign_in_officer()
+    site.step_up()
+    page = site.client.get(f"{site.base}/church/deposits/{payout}")
+    assert "Something in this deposit is not explained yet" in page.text
+    assert "$50.00" not in page.text.split("Deposit arriving", 1)[1].split("</p>", 1)[1]
+    assert site.post(path, form).status_code == 403  # an officer
+    bookkeeper = site.person(81, Role.BOOKKEEPER)
+    bookkeeper.fresh_code()
+    assert bookkeeper.post(path, form).status_code == 403
+    steward = site.person(82, Role.STEWARD)
+    steward.fresh_code()
+    lines = steward.post(f"{site.base}/church/deposits/{payout}/lines", form)
+    assert f"/lines/{line}/explain" in lines.text  # the one payment to explain
+    done = steward.post(path, form)
+    assert done.status_code == 303, done.text
+    assert world.rows(
+        "select status, resolution_code from unmatched_payments where claimed_gift_id = %s", gift
+    ) == [("resolved", "refunded_by_church")]
+    assert world.rows("select reconcile_status from payouts where id = %s", payout) == [
+        ("matched",)
+    ]
+    assert world.rows(
+        "select status from stuck_items where kind = 'money_held' and subject_id = %s", gift
+    ) == [("resolved",)]
+    assert [e[0] for e in site.audited("explain_unmatched_payment")] == [
+        "denied:not_permitted", "denied:not_permitted", "done"
+    ]  # fmt: skip
+    assert steward.post(path, form).status_code == 404  # decided once: nothing left to explain
+    run_days(world, 35)
+    assert _taken_for(world, gift) == 1  # still never charged again
+    assert gifts_of(world, schedule_id)[2] == ("2027-08-01", "succeeded", 1)
