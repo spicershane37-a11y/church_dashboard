@@ -290,7 +290,22 @@ late stop tokens (a test shows the same page, not the same time).
 
 ## 12. Final check
 
-CHECK
+`bash scripts/check.sh` on a fresh PostgreSQL 16 cluster (port 5671, data under
+`/tmp/integ-pg`, created empty just before the run), on commit `ac02178` (this note's text
+aside): ruff, ruff format, mypy --strict, bandit and pip-audit clean ("No known
+vulnerabilities found"); **6152 passed**, none skipped, failed or xfailed, in 25 min 31 s;
+coverage 100.00% line and branch (19463 statements, 4494 branches), and `core/` and `db/`
+100% on their own. "All checks passed."
+
+Tests changed to follow the program, never to make it pass (each says why in a comment): a
+change approved, cancelled or a role granted by calling the database function directly is no
+longer accepted, so the older tests that did that now use the screens or the packages; test
+fixtures write the MACs the program writes (`grant_role_row(vault=...)`, contact sealed at a
+church's making, `officer_principal()` carries a session id); the operator reset of the only
+officer and the X3 reset tests expect the new rule; a contact stop's alert is now
+`change_paused`; forged deliveries now raise `integrity_failed`; an officer's start is set by
+the database (asserted as "no shorter than 24 hours", where it used to be refused); the grant
+and table lists include 0013's tables, columns and functions.
 
 ## 13. What remains possible, and not done
 
