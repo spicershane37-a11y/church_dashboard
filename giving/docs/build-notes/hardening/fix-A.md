@@ -203,6 +203,13 @@ named tests failed.
 | CHECK `user_roles_no_self_granted_steward` | `test_r2_redundant_layers.py` | caught |
 | CHECK `tenant_settings_fee_rates_within_limits` (bank cap) | `test_r2_redundant_layers.py` | caught |
 
+## Check
+
+`bash scripts/check.sh` on a freshly made PostgreSQL 16 cluster (port 5621): ruff, format,
+mypy strict, bandit, pip-audit clean; **5565 passed**, coverage 100% line and branch overall
+and for `core/` and `db/`; "All checks passed." (run on commit `3718d88`; this note is the only
+change after it).
+
 ## CHANGELOG entry (for the lead to place)
 
 ```
