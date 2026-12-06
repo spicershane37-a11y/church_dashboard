@@ -93,6 +93,12 @@ _DROP: Final = "select church_change_drop(%s, %s, %s)"
 _LIVE: Final = "select mode = 'live' from provider_accounts where id = %s"
 _DB_DUE: Final = "select coalesce(church_change_due_at(%s) <= db_now(), false)"
 _NOW: Final = "select db_now()"
+_CLOSED: Final = (
+    "select 1 from audit_log where subject_kind = 'church_change' and subject_id = %s"
+    " and (action in ('change.cancelled', 'change.applied')"
+    " or (action = 'change.stopped' and coalesce(data::jsonb ->> 'held', '') <> 'yes'))"
+    " limit 1"
+)
 _REPAUSE = frozenset({"active"})
 _BLOCKABLE = frozenset({PaymentMethodStatus.ACTIVE, PaymentMethodStatus.PENDING_VERIFICATION})
 _OPEN = frozenset({"pending", "approved"})
@@ -234,6 +240,11 @@ class ChangeApplier:
         on failed its check). Announces it to whoever has not been told. A proposal or an
         approval without the program's MAC is set aside (dropped) here."""
         checked = integrity_changes.trust(conn, tenant_id, change, vault=self._vault)
+        if checked.proposed and _closed_in_record(conn, change):
+            # The row says open, the record (whose MACs and anchor verified) says it was
+            # cancelled or stopped: a row put back by someone with the database.
+            self._hostile(conn, tenant_id, integrity_changes.proposal(change), at)
+            return None
         if not checked.proposed or checked.approved is False:
             bound = (
                 integrity_changes.proposal(change)
@@ -446,6 +457,13 @@ class ChangeApplier:
             )
             if state.newly_set_aside:
                 self._alert(conn, AlertCode.ITEM_SET_ASIDE, _subject(change), at)
+
+
+def _closed_in_record(conn: Conn, change: ChangeRow) -> bool:
+    """Whether the church's record holds an entry that closed this change (item 8: the
+    change's own trail decides, not its row)."""
+    found = conn.execute(_CLOSED, (str(change.id),)).fetchone()
+    return found is not None
 
 
 def _subject(change: ChangeRow) -> str:

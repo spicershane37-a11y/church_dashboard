@@ -441,6 +441,15 @@ create or replace function church_change_announced_at(p_id uuid) returns timesta
              and split_part(split_part(o.dedupe_key, ':', 5), '.', 1) = 'contact') then
         return null;
       end if;
+      if code = 'change_overriding_stops' then
+        -- Sent every week: counted from the first week's copies, delivered.
+        select min(d.sent_at) into t from public.outbox_emails o
+          join public.outbox_deliveries d on d.tenant_id = o.tenant_id and d.outbox_id = o.id
+        where o.tenant_id = c.tenant_id and o.kind = 'officer_alert'
+          and left(o.dedupe_key, length(prefix)) = prefix;
+        latest := greatest(latest, t);
+        continue;
+      end if;
       if exists (
            select 1 from public.outbox_emails o left join public.outbox_deliveries d
              on d.tenant_id = o.tenant_id and d.outbox_id = o.id
