@@ -9,7 +9,7 @@
 } %}
 <p>The state now: <strong>{{ states[check.state.value] }}</strong>.</p>
 {% if check.entered_card_rate %}
-<p>The rate entered: {{ check.entered_card_rate.pct }} hundredths of a percent plus {{ check.entered_card_rate.fixed | money }}.</p>
+<p>The rate entered: {{ check.entered_card_rate.pct | percent }} plus {{ check.entered_card_rate.fixed | money }}.</p>
 {% endif %}
 <p>Until the rate is verified on real gifts, "cover the fee" uses the standard rate.</p>
 {% if check.state.value == "not_applied" %}

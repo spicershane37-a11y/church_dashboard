@@ -208,7 +208,7 @@ def test_a_reserve_line_is_explained_by_an_officer(site: Site) -> None:
     officer.step_up()
     page = officer.client.get(f"{officer.base}/church/explain")
     assert page.status_code == 200
-    assert "A reserve line of -$5.00" in page.text
+    assert "Money the processor held back: a line of -$5.00" in page.text
     ((line_id,),) = officer.rows("select id::text from payout_lines where category = 'reserve'")
     missing = officer.post(f"{officer.base}/church/explain/line/{line_id}", {"code": "other"})
     assert missing.status_code == 400
@@ -296,7 +296,7 @@ def test_the_rate_screen_and_stripe_said_yes(officer: Site) -> None:
     assert said_yes.status_code == 303
     page = officer.client.get(f"{officer.base}/church/rate?done=1")
     assert "The church says the processor approved it" in page.text
-    assert "220 hundredths of a percent plus $0.30" in page.text
+    assert "2.20% plus $0.30" in page.text
     states = officer.rows(
         "select data::jsonb->>'state' from audit_log where action = 'record_rate_decision'"
         " order by seq"

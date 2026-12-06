@@ -38,6 +38,7 @@ from giving.core.clock import local_date
 from giving.core.errors import NotFound
 from giving.db import service_tx, tenant_tx
 from giving.ops.trial import PRACTICE_LINE
+from giving.web import plain
 from giving.web.errors import TooMany
 from giving.web.forms import CSRF_COOKIE, csrf_for, new_csrf_cookie
 from giving.web.money import money
@@ -66,6 +67,13 @@ def _environment(*, practice: bool = False) -> Environment:
     )
     env.filters["money"] = money
     env.filters["day"] = format_date
+    # R4 finding 26: every code a person sees goes through the one plain-words table.
+    env.filters["plain"] = plain.plain
+    env.filters["action"] = plain.action
+    env.filters["subject"] = plain.subject
+    env.filters["percent"] = plain.percent
+    for name, enum in plain.CODE_FILTERS.items():
+        env.filters[name] = plain.code_filter(enum)
     env.globals["draft_line"] = DRAFT_LINE
     env.globals["agree_button"] = AGREE_BUTTON  # the permission text names it exactly
     # Practice mode (ops.trial; fix B item 3): on every page, above everything else.

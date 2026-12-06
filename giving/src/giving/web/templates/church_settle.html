@@ -1,14 +1,14 @@
 {% extends "base.html" %}
 {% block content %}
 <p>Sometimes we cannot tell whether a gift was taken. This page lists those gifts. It does not show who gave or how much.</p>
-<p>Pressing "Ask the processor now" asks the payment processor what really happened, and records exactly what it says. If the money was taken, the gift is recorded. If the processor canceled it, it is closed and nothing was taken. If the processor cannot say yet, nothing changes. Nobody is ever charged again from this page.</p>
+<p>Pressing "Ask the processor now" asks the payment processor what really happened, and records exactly what it says. If the money was taken, the gift is recorded. If the processor cancelled it, it is closed and nothing was taken. If the processor cannot say yet, nothing changes. Nobody is ever charged again from this page.</p>
 {% if items %}
 <table>
 <caption>Gifts waiting on a person</caption>
 <thead><tr><th scope="col">Item</th><th scope="col">What happened</th><th scope="col">Started</th><th scope="col">Checks so far</th><th scope="col">Ask</th></tr></thead>
 <tbody>
 {% for item in items %}
-<tr><td>{{ item.attempt_id }}</td><td>{{ item.kind }}{% if item.needs_person %} A person was asked to look.{% endif %}</td><td>{{ item.started | day }}</td><td>{{ item.checks }}</td>
+<tr><td>{{ item.attempt_id }}</td><td>{{ item.what }}{% if item.needs_person %} A person was asked to look.{% endif %}</td><td>{{ item.started | day }}</td><td>{{ item.checks }}</td>
 <td><form method="post" action="{{ base }}/church/settle/{{ item.attempt_id }}">
 <input type="hidden" name="csrf" value="{{ csrf }}">
 <button type="submit">Ask the processor now</button>

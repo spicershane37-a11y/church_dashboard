@@ -7,7 +7,7 @@
 <thead><tr><th scope="col">Kind</th><th scope="col">Item</th><th scope="col">Tries</th><th scope="col">Last problem</th><th scope="col">Set aside</th></tr></thead>
 <tbody>
 {% for item in items %}
-<tr><td>{{ item.kind.value }}</td><td>{{ item.subject_id }}</td><td>{{ item.tries }}</td><td>{{ item.last_error_code }}</td><td>{{ item.set_aside_at.date() | day if item.set_aside_at else "" }}</td></tr>
+<tr><td>{{ item.kind | plain }}</td><td>{{ item.subject_id }}</td><td>{{ item.tries }}</td><td>{{ item.last_error_code }}</td><td>{{ item.set_aside_at.date() | day if item.set_aside_at else "" }}</td></tr>
 {% endfor %}
 </tbody>
 </table>

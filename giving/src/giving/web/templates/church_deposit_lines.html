@@ -6,7 +6,7 @@
 <thead><tr><th scope="col">Kind</th><th scope="col">Amount</th><th scope="col">Fee</th><th scope="col">Giver number</th><th scope="col">Explained</th></tr></thead>
 <tbody>
 {% for line in lines %}
-<tr><td>{{ line.category.value }}</td><td>{{ line.gross_cents | money }}</td><td>{{ line.fee_cents | money }}</td><td>{{ line.giver_id or "" }}</td><td>{{ "Yes" if line.acknowledged else "" }}</td></tr>
+<tr><td>{{ line.category | plain }}</td><td>{{ line.gross_cents | money }}</td><td>{{ line.fee_cents | money }}</td><td>{{ line.giver_id or "" }}</td><td>{{ "Yes" if line.acknowledged else "" }}</td></tr>
 {% endfor %}
 </tbody>
 </table>

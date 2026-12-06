@@ -38,7 +38,7 @@ def alerts(request: Request, slug: str) -> Response:
                 "what": ALERT_WORDS[alert.code][0],
                 "day": alert.day,
                 "queued": alert.queued_at.date(),
-                "state": wording.ALERT_STATE[alert.state.value],
+                "outcome": wording.ALERT_STATE[alert.state.value],
                 "copies": alert.copies,
             }
             for alert in officer_alerts(church.conn, decision=decision, limit=SHOWN)

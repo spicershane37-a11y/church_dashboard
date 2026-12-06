@@ -15,7 +15,7 @@
 <thead><tr><th scope="col">Number</th><th scope="col">When</th><th scope="col">Who</th><th scope="col">What</th><th scope="col">About</th><th scope="col">Reason</th></tr></thead>
 <tbody>
 {% for e in entries %}
-<tr><td>{{ e.seq }}</td><td>{{ e.occurred_at.date() | day }}</td><td>{{ e.actor_kind }} {{ e.actor_id }}</td><td>{{ e.action }}</td><td>{{ e.subject_kind }} {{ e.subject_id }}</td><td>{{ e.reason_code or "" }}</td></tr>
+<tr><td>{{ e.seq }}</td><td>{{ e.occurred_at.date() | day }}</td><td>{{ e.actor_kind | actor }}{% if e.actor_kind in ("user", "giver") %} (number {{ e.actor_id }}){% endif %}</td><td>{{ e.action | action }}</td><td>{{ e.subject_kind | subject }} (number {{ e.subject_id }})</td><td>{{ e.reason_code | reason }}</td></tr>
 {% endfor %}
 </tbody>
 </table>

@@ -52,7 +52,7 @@ def _list(request: Request, church: Church, *, notice: str | None = None) -> Res
         items=[
             {
                 "attempt_id": str(item.attempt_id),
-                "kind": wording.SETTLE_KIND[item.kind.value],
+                "what": wording.SETTLE_KIND[item.kind.value],
                 "started": item.started_at.date(),
                 "checks": item.check_count,
                 "needs_person": item.needs_person,

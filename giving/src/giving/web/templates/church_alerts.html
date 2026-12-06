@@ -7,7 +7,7 @@
 <thead><tr><th scope="col">What happened</th><th scope="col">About the day</th><th scope="col">Sent on</th><th scope="col">Emails</th><th scope="col">Where it stands</th></tr></thead>
 <tbody>
 {% for alert in alerts %}
-<tr><td>{{ alert.what }}</td><td>{{ alert.day | day }}</td><td>{{ alert.queued | day }}</td><td>{{ alert.copies }}</td><td>{{ alert.state }}</td></tr>
+<tr><td>{{ alert.what }}</td><td>{{ alert.day | day }}</td><td>{{ alert.queued | day }}</td><td>{{ alert.copies }}</td><td>{{ alert.outcome }}</td></tr>
 {% endfor %}
 </tbody>
 </table>

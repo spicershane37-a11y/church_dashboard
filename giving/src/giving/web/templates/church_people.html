@@ -8,7 +8,7 @@
 {% for p in people %}
 <tr>
 <td>{{ p.name }}{% if p.id == me %} (you){% endif %}<br><span class="quiet">{{ p.id }}</span></td>
-<td>{{ p.status }}</td>
+<td>{{ p.status | user_status }}</td>
 <td>{{ p.roles | join(", ") }}</td>
 <td>{% for role, when in p.pending %}{{ role }} from {{ when.date() | day }}
 <form class="inline" method="post" action="{{ base }}/church/people/{{ p.id }}/remove">

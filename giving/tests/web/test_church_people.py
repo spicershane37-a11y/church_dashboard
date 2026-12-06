@@ -184,7 +184,7 @@ def test_an_officer_is_not_the_steward(officer: Site) -> None:
 def test_the_record_is_shown_a_page_at_a_time_and_the_look_is_in_it(officer: Site) -> None:
     page = officer.client.get(f"{officer.base}/church/audit")
     assert page.status_code == 200
-    assert "view_audit_log" in page.text  # the look itself, written first
+    assert "Looked at the record" in page.text  # the look itself, written first
     assert "Next page" in page.text
     later = officer.client.get(f"{officer.base}/church/audit?after=10000")
     assert later.status_code == 200

@@ -5,7 +5,7 @@
 {% if payments %}
 <ul>
 {% for seen, reason, payout in payments %}
-<li>Seen on {{ seen.date() | day }} ({{ reason.replace("_", " ") }}).
+<li>Seen on {{ seen.date() | day }} ({{ reason | unmatched }}).
 {% if payout %}<a href="{{ base }}/church/deposits/{{ payout }}">The deposit that holds it</a>{% else %}Not in a deposit yet.{% endif %}</li>
 {% endfor %}
 </ul>

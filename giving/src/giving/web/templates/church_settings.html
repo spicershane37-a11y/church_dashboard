@@ -30,7 +30,7 @@
 </ul>
 
 <h2>Open for giving</h2>
-<p>The church is {{ "open for giving" if status == "active" else "not open for giving (" ~ status ~ ")" }}.</p>
+<p>The church is now: {{ status | church_status }}.</p>
 <form method="post" action="{{ base }}/church/status">
 <input type="hidden" name="csrf" value="{{ csrf }}">
 <input type="hidden" name="status" value="{{ 'pending' if status == 'active' else 'active' }}">
@@ -126,7 +126,7 @@
 <p>Changing the account that receives the church's gifts is the most sensitive change there is. The church's first account is used at once. A new key for the same account is used at once. A different account needs a second officer (an officer for at least 7 days, not brought in by you within 30 days) and then waits 72 hours; if the church has no such officer, it waits 7 days. Every officer and the church's contact address are told at each step, and any officer can cancel it. Until it takes effect, gifts still go to the account you have now.</p>
 <p>The church's contact address is told about these changes. Changing that address is itself a change of this kind, and the old address is told.</p>
 {% for account in accounts %}
-<p>Account {{ account.id }}: {{ account.processor }}, {{ account.mode }} mode, {{ account.status }}.</p>
+<p>Account {{ account.id }}: {{ account.processor | processor }}, {{ account.mode | account_mode }} mode. {{ account.status | account_status }}.</p>
 {% if account.status == "pending" and account.id not in changing %}
 {% if not account.has_webhook_secret %}
 <form method="post" action="{{ base }}/church/processor/{{ account.id }}/secret">
@@ -162,7 +162,7 @@
 <h2>Funds</h2>
 <ul>
 {% for fund in funds %}
-<li>{{ fund.name }} ({{ fund.status.value }})
+<li>{{ fund.name }} ({{ fund.status | plain }})
 {% if fund.status.value == "active" %}
 <form class="inline" method="post" action="{{ base }}/church/funds/{{ fund.id }}/archive">
 <input type="hidden" name="csrf" value="{{ csrf }}">

@@ -5,7 +5,7 @@
 {% for line in lines %}
 <form method="post" action="{{ base }}/church/explain/line/{{ line.id }}">
 <input type="hidden" name="csrf" value="{{ csrf }}">
-<p>A {{ line.category }} line of {{ line.net_cents | money }} in deposit {{ line.payout_id }}.</p>
+<p>{{ line.category | plain }}: a line of {{ line.net_cents | money }} in deposit {{ line.payout_id }}.</p>
 {% include "ack_code.html" %}
 <button type="submit">Save this explanation</button>
 </form>
