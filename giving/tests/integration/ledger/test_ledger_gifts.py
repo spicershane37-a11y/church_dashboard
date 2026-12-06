@@ -29,6 +29,7 @@ from giving.core.ids import FundId, GiftId, PaymentMethodId, ProviderAccountId, 
 from giving.core.money import Cents
 from giving.db.pool import Conn, Pool
 from giving.ledger import repository
+from tests.conftest import TestDatabase, admin_connect
 from tests.fixtures.factories import (
     START_DATE,
     insert_giver,
@@ -134,14 +135,20 @@ def test_a_gift_of_an_unknown_giver_or_account_is_not_found(world: World) -> Non
         assert world.new_gift(conn).status is S.CREATED  # the transaction is still usable
 
 
-def test_a_schedule_takes_one_gift_per_date_even_on_an_archived_fund(world: World) -> None:
+def test_a_schedule_takes_one_gift_per_date_even_on_an_archived_fund(
+    world: World, test_db: TestDatabase
+) -> None:
     with world.tx() as conn:
         schedule = insert_schedule(
             conn, world.tenant_id, world.giver_id, world.fund_id, world.clock
         )
-        # A fund archived with a live schedule (before decision 34, or by hand): the ledger
-        # itself now refuses that (test_ledger_funds_and_totals), so it is set directly here.
-        conn.execute("update funds set status = 'archived' where id = %s", (world.fund_id,))
+    # A fund archived with a live schedule (before decision 34, or by hand): the ledger
+    # itself now refuses that (test_ledger_funds_and_totals) and so does the database
+    # (migration 0006), so a database administrator sets it here with its triggers off.
+    with admin_connect(test_db.admin_url) as admin, admin.transaction():
+        admin.execute("set local session_replication_role = replica")
+        admin.execute("update funds set status = 'archived' where id = %s", (world.fund_id,))
+    with world.tx() as conn:
         first = world.new_gift(conn, schedule_id=schedule, due_date=START_DATE)
         assert (first.schedule_id, first.due_date) == (schedule, START_DATE)
         with pytest.raises(Conflict):

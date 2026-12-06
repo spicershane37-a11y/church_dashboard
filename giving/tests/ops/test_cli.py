@@ -21,6 +21,7 @@ from giving.contracts.stuck import StuckKind
 from giving.core.clock import Clock
 from giving.db import service_tx, tenant_tx
 from giving.db.bootstrap import drop_database
+from giving.db.migrate import MIGRATIONS_DIR
 from giving.db.stuck import stuck_items
 from giving.ops import cli, commands
 from giving.ops.cli import EXIT_OK, EXIT_PROBLEMS, EXIT_REFUSED, EXIT_USAGE, main
@@ -325,7 +326,9 @@ def test_setup_database_makes_a_ready_database_once(
     try:
         out = io.StringIO()
         assert main(["setup-database"], env=env, out=out, clock=ops.clock) == EXIT_OK
-        assert out.getvalue() == "applied: 0001, 0002, 0003, 0004, 0005\n"
+        files = sorted(path.name[:4] for path in MIGRATIONS_DIR.glob("*.sql"))
+        assert files[:6] == ["0001", "0002", "0003", "0004", "0005", "0006"]
+        assert out.getvalue() == f"applied: {', '.join(files)}\n"
         out = io.StringIO()
         assert main(["setup-database"], env=env, out=out, clock=ops.clock) == EXIT_OK
         assert out.getvalue() == "applied: none\n"
