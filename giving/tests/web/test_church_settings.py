@@ -13,6 +13,7 @@ import pytest
 
 from giving.contracts.authz import Role
 from giving.core.ids import ProviderAccountId
+from giving.providers.keys import NOT_FOR_REAL_MONEY
 from giving.tenancy import SWITCH_OFF_WORDING
 from giving.web import wording
 from tests.fixtures.factories import SAFE_CAPABILITIES, restricted_key
@@ -259,8 +260,7 @@ def test_a_live_key_is_refused_with_the_gate_a_reason(officer: Site, form: dict[
     generic refusal."""
     page = officer.post(f"{officer.base}/church/processor", form)
     assert page.status_code == 400
-    assert "not ready for real money" in page.text
-    assert "Gate A" in page.text
+    assert NOT_FOR_REAL_MONEY in page.text  # the refusal itself, not the screen's own note
     assert "FAKE90" not in page.text  # the key is never shown back
     assert officer.rows("select count(*) from provider_accounts where mode = 'live'") == [(0,)]
     settings = settings_of(officer)

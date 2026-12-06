@@ -44,7 +44,10 @@ PLACEHOLDERS = {
 _ANGLE = re.compile(r"<[^>]*>")
 _COMMAND = re.compile(r"python -m giving ([^`\n]*)")
 _SPAN = re.compile(r"`([a-z][a-z-]+)(?: [^`]*)?`")
-_ADDRESS = re.compile(r"(?<![\w.])(/(?:c|hooks|practice)/[^\s`)'\",;]*|/health\b|/ready\b)")
+_ADDRESS = re.compile(
+    r"(?:https://[A-Za-z0-9.:-]+|(?<![\w.]))"
+    r"(/(?:c|hooks|practice)/[^\s`)'\",;]*|/health\b|/ready\b)"
+)
 
 
 def _text(path: Path) -> str:
