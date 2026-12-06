@@ -151,6 +151,10 @@ def test_a_backup_restored_into_a_second_database_holds_everything_and_opens(
         len(counts), sum(counts.values()), 1
     )  # fmt: skip
     assert report.audit_entries == counts["public.audit_log"]
+    # Fix A's tables travel too, and the restored record's keyed MACs check (join A and B).
+    assert counts["public.audit_macs"] > 0
+    assert counts["public.church_changes"] >= 1  # the first account's change
+    assert 0 < report.audit_macs_through <= report.audit_entries
     with psycopg.Connection.connect(seeded.db.admin_url) as conn:
         sealed = sum(
             conn.execute(f"select count({c}) from {t}").fetchone()[0]  # type: ignore[index]  # noqa: S608
@@ -189,8 +193,8 @@ def test_the_restore_check_reports_a_broken_chain_values_that_do_not_open_and_ol
     monkeypatch.setattr(backup, "migrations_match", lambda applied: False)
     monkeypatch.setattr(
         backup, "verify_chain",
-        lambda conn, tenant_id: Verification(checked=3, head=None, problem=Problem.HASH,
-                                             bad_seq=4),
+        lambda conn, tenant_id, vault: Verification(checked=3, head=None,
+                                                    problem=Problem.HASH, bad_seq=4),
     )  # fmt: skip
 
     def refuse(*args: object, **kwargs: object) -> bytes:
@@ -201,9 +205,33 @@ def test_the_restore_check_reports_a_broken_chain_values_that_do_not_open_and_ol
         seeded.server_admin, dump, TOOLS, vault=seeded.stack.vault, clock=seeded.stack.clock
     )
     assert report.problems[0] == "migrations: not the program's (run migrate on the copy)"
-    assert "audit chain broken at 4" in report.problems[1]
+    assert report.problems[1].endswith("audit chain broken at 4 (hash)")
     assert "sealed values did not open" in report.problems[2]
     assert report.sealed_opened == 0
+
+
+def test_the_restore_check_checks_the_keyed_macs_of_the_record(
+    seeded: Seeded, tmp_path: Path
+) -> None:
+    """Join of fixes A and B: ``restore-check`` checks each entry's keyed MAC, not only the
+    hash chain. A backup whose MAC table was altered (here by the superuser, past the
+    table's append-only trigger) is reported. Removal proof (join-A-B.md): without the
+    vault passed to ``verify_chain`` in ``_check_copy`` this test fails."""
+    with admin_connect(seeded.db.admin_url) as admin:
+        admin.execute("set session_replication_role = replica")
+        changed = admin.execute(
+            "update audit_macs set mac = sha256(mac)"
+            " where seq = (select max(seq) from audit_macs)"
+        )
+        assert changed.rowcount == 1
+    dump = tmp_path / "giving.dump"
+    backup.backup(seeded.backup_url, dump, TOOLS)
+    report = restore_check(
+        seeded.server_admin, dump, TOOLS, vault=seeded.stack.vault, clock=seeded.stack.clock
+    )
+    assert len(report.problems) == 1
+    assert report.problems[0].endswith("(mac)")
+    assert "audit chain broken at" in report.problems[0]
 
 
 def test_a_login_bound_by_row_security_is_refused_and_writes_nothing(

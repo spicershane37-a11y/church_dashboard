@@ -266,7 +266,8 @@ def _restore_check(
         return EXIT_PROBLEMS
     _say(
         f"restored: {report.tables} tables, {report.rows} rows",
-        f"churches: {report.churches}, audit entries checked: {report.audit_entries}",
+        f"churches: {report.churches}, audit entries checked: {report.audit_entries}"
+        f" (keyed MACs vouch for {report.audit_macs_through} of them)",
         f"sealed values opened: {report.sealed_opened}",
         f"scratch copy: {report.database} ({'kept' if args.keep else 'removed'})",
         file=out,

@@ -290,6 +290,7 @@ class CheckReport:
     rows: int = 0
     churches: int = 0
     audit_entries: int = 0
+    audit_macs_through: int = 0
     sealed_opened: int = 0
     problems: list[str] = field(default_factory=list)
 
@@ -377,10 +378,16 @@ def _check_copy(pool: Pool, vault: LocalKeyVault, clock: Clock, report: CheckRep
         return
     for tenant_id in churches:
         with tenant_tx(pool, tenant_id) as conn:
-            result = verify_chain(conn, tenant_id=tenant_id)
+            # With the vault: every keyed MAC as well (fix A item 7), so a restored copy whose
+            # record was rebuilt, cut or given wrong MACs is reported (join of fixes A and B).
+            result = verify_chain(conn, tenant_id=tenant_id, vault=vault)
         report.audit_entries += result.checked
+        report.audit_macs_through += result.sealed_through or 0
         if not result.ok:
-            report.problems.append(f"church {tenant_id}: audit chain broken at {result.bad_seq}")
+            problem = "" if result.problem is None else f" ({result.problem.value})"
+            report.problems.append(
+                f"church {tenant_id}: audit chain broken at {result.bad_seq}{problem}"
+            )
         opened, failed = _open_all(pool, tenant_id, vault)
         report.sealed_opened += opened
         if failed:
