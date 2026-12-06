@@ -15,6 +15,7 @@ these tests failed."""
 from __future__ import annotations
 
 import re
+from datetime import timedelta
 
 import psycopg
 import pytest
@@ -267,3 +268,45 @@ def test_the_claim_is_written_with_the_gift(site: Site) -> None:
     assert site.rows("select count(*) from gift_claims where gift_id = %s", first) == [(0,)]
     assert _claim(site, schedule)[1] == "unconfirmed"
     assert giver_email(ALICE) not in str(site.rows("select * from gift_claims"))
+
+
+def test_a_one_time_gift_that_was_not_theirs_stops_nothing_else(site: Site) -> None:
+    """'This was not me' for a one-time gift: nothing repeats, so nothing is stopped; the
+    officers are still told; the giver's own confirmed gifts are untouched."""
+    own = site.confirmed_gift(ALICE)
+    other = site.paid_gift(ALICE, name=OUTSIDER_NAME)
+    ((claim,),) = site.rows("select id::text from gift_claims where gift_id = %s", other)
+    site.sign_in_giver(ALICE)
+    assert site.post(f"{site.base}/manage/claims/{claim}/not-mine").status_code == 303
+    assert site.audited("gift.claim_not_mine")[0][:3] == ("done", "gift_claim", str(claim))
+    ((stopped,),) = site.rows(
+        "select data::jsonb ->> 'stopped' from audit_log where action = 'gift.claim_not_mine'"
+    )
+    assert stopped == "false"
+    assert _statement_gifts(site, _giver_of(site, own)) == [own]
+
+
+def test_a_repeating_gift_whose_set_up_was_never_finished_is_not_asked_about(
+    site: Site,
+) -> None:
+    site.paid_gift(ALICE)  # so Alice can sign in
+    start = (site.now() + timedelta(days=10)).date().isoformat()
+    answer = site.give(ALICE, frequency="monthly", start=start, name=OUTSIDER_NAME)
+    assert answer.status_code == 303  # sent to the processor's set-up page, never finished
+    assert site.rows("select count(*) from gift_claims where schedule_id is not null") == [(1,)]
+    site.sign_in_giver(ALICE)
+    page = site.client.get(f"{site.base}/manage").text
+    assert page.count("/manage/claims/") == 2  # only the one-time gift's two answers
+
+
+def test_two_gifts_that_were_not_theirs_each_stop_and_block_once(site: Site) -> None:
+    """Two repeating gifts set up under Alice's address by someone else, both disowned: each
+    stops, each card is blocked once (a card already blocked is left as it is)."""
+    first, _ = _monthly(site, ALICE, name=OUTSIDER_NAME)
+    second, _ = _monthly(site, ALICE, name=OUTSIDER_NAME, fund=str(site.fund_id), amount="7.00")
+    site.sign_in_giver(ALICE)
+    for schedule in (first, second):
+        claim, _ = _claim(site, schedule)
+        assert site.post(f"{site.base}/manage/claims/{claim}/not-mine").status_code == 303
+    assert site.rows("select distinct status from schedules") == [("cancelled",)]
+    assert site.rows("select distinct status from payment_methods") == [("blocked",)]

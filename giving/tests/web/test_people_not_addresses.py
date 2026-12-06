@@ -20,7 +20,7 @@ import pytest
 
 from giving.contracts.fake_provider import ChargeScript
 from giving.contracts.provider import MethodKind
-from tests.fixtures.factories import giver_email, giver_name, user_email
+from tests.fixtures.factories import giver_email, giver_name, owner_tx, user_email
 from tests.web.support import Site
 
 pytestmark = pytest.mark.db
@@ -119,3 +119,20 @@ def test_only_a_keyed_hash_of_the_fingerprint_is_kept(site: Site) -> None:
     assert "fp_FAKEkept" not in everything
     # Every church user's address is indexed as a giver's would be (migration 0011).
     assert site.rows("select count(*) from users where giver_email_bidx is null") == [(0,)]
+
+
+def test_a_church_user_made_before_the_index_is_indexed_by_the_job(site: Site) -> None:
+    """Users invited before migration 0011 have no giver index; the totals job fills it
+    before it counts, so their own gifts count as the church's own too."""
+    with owner_tx(site.church.tenant_id) as owner:  # as a user made before 0011 would be
+        owner.execute("update users set giver_email_bidx = null,"
+                      " giver_email_bidx_key_version = null")  # fmt: skip
+    _give(site, _officers_address(site), "fp_FAKEown2")
+    for n in (1, 2):
+        _give(site, giver_email(n), f"fp_FAKEgiver2{n}")
+    site.payout()
+    site.publish_totals()
+    assert site.rows("select count(*) from users where giver_email_bidx is null") == [(0,)]
+    assert _snapshots(site) == 0  # the officer, filled in, is the church's own
+    with site.tx() as conn:
+        assert site.stack.auth.fill_giver_indexes(conn, vault=site.stack.vault) == 0
