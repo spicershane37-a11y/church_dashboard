@@ -86,12 +86,19 @@ def test_deposits_are_listed_and_shown_by_fund(site: Site) -> None:
     listing = officer.client.get(f"{officer.base}/church/deposits")
     assert f"/church/deposits/{payout}" in listing.text
     assert "Matches to the cent" in listing.text
+    # Until the totals of its gifts' window are published, a deposit shows its total only
+    # (follow-ups note item 1).
+    page = officer.client.get(f"{officer.base}/church/deposits/{payout}")
+    assert "only its total is shown" in page.text
+    assert "General Fund" not in page.text
+    site.publish_totals()
     page = officer.client.get(f"{officer.base}/church/deposits/{payout}")
     assert page.status_code == 200
     assert "General Fund" in page.text
     assert "$150.00" in page.text
     assert "$50.00" not in page.text  # never one gift
-    assert logged(officer, "view_deposits") == 3  # the list twice, the deposit once
+    assert "Included in the funds above" in page.text  # no correction shown on its own
+    assert logged(officer, "view_deposits") == 4  # the list twice, the deposit twice
 
 
 def test_a_deposit_that_is_not_one_is_not_found(officer: Site) -> None:

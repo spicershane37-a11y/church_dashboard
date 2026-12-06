@@ -1,0 +1,653 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""No sum or difference of everything an officer sees isolates a small group through the
+deposits screen (decisions 12 and 13; follow-ups note items 1 and 2).
+
+**The world.** A few givers give to a few funds in one or two months. Each gift is recorded
+before one of several runs of the daily jobs; some are refunded later. The processor pays the
+gifts and refunds out in payouts, which may straddle the runs or arrive after a later one,
+and some are never paid out. Each run, the totals job publishes a snapshot if the rule allows
+(``authz.totals.plan_snapshot``) and then decides the deposits now ready
+(``authz.deposits.plan_splits``), exactly as ``ops.jobs`` does.
+
+**What an officer sees** (every figure, from every run): every shown cell of every
+published snapshot; every deposit's bank amount (shown always, and on the bank statement);
+and for each deposit whose split was decided shown, its figures as ``split_view`` makes them:
+each fund row, "other funds", and the corrections apart (fees and what the books cannot
+explain are no giver's money here: the fee is the published formula of the gross, so it is
+taken as known, which only helps the viewer).
+
+**The oracle, written independently of ``authz.deposits``.** It reads only the *shape* of
+what is shown (which funds a row names, whether corrections are apart) and builds, by its
+own reading, which entries each figure covers; then it checks each figure's amount is that
+sum. Every gift and every refund is its own unknown. Two ways of knowing are checked:
+
+* *known structure*: the viewer knows which fund each gift went to (and who gave it);
+  a combination isolates a group when it involves only that group's entries;
+* *fund-blind*: the viewer does not know the funds; each entry is one unknown per fund
+  (zero but in its own), so a combination that isolates "giver A's money in fund X" is
+  caught even when A's whole amount is known from a bank amount (the lone-gift fund
+  inference of the join note).
+
+A group of fewer than ``k`` givers is *isolated beyond* a set of figures B when the span of
+everything shown holds more vectors carried only by the group's unknowns than the span of B
+does (exact integer rank; a group of ``k-1`` stands for its subsets). The properties:
+
+1. for every world: nothing is isolated beyond **the published totals and the bank amounts
+   together** (the deposits screen adds nothing), in both models;
+2. for every world where every gift and refund is paid out and each deposit lies in one cell
+   (one published window and one month): nothing is isolated that **the totals alone or the
+   bank amounts alone** do not isolate, fund-blind (the totals' own guarantee is the totals
+   oracle's; a bank amount's is inherent).
+
+What it does not prove is in the follow-ups note (what remains inferable).
+"""
+
+from __future__ import annotations
+
+import itertools
+import uuid
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
+from datetime import date
+from fractions import Fraction
+from math import gcd
+
+import pytest
+from hypothesis import HealthCheck, example, given, settings
+from hypothesis import strategies as st
+
+from giving.authz.deposits import Entry, Payout, Split, plan_splits, split_view
+from giving.authz.totals import plan_snapshot
+from giving.contracts.authz import BreakdownCell, DepositView
+from giving.contracts.provider import PayoutLineCategory
+from giving.contracts.reconcile import DepositLine
+from giving.core.ids import FundId, GiverId, PayoutId, PayoutLineId
+from giving.core.money import SignedCents
+
+EXAMPLES = 1500
+YEAR = 2026
+GIVERS = [GiverId(uuid.UUID(int=0x200 + n)) for n in range(8)]
+FUNDS = [FundId(uuid.UUID(int=0x100 + n)) for n in range(3)]
+PAYOUTS = [PayoutId(uuid.UUID(int=0x300 + n)) for n in range(6)]
+
+
+@dataclass(frozen=True)
+class Gift:
+    """One gift or refund: who, which fund, which month, recorded before which run, its
+    amount (a refund is negative), and the payout it went out in (``None``: not yet)."""
+
+    giver: int
+    fund: int
+    month: int
+    run: int
+    cents: int
+    payout: int | None
+    refund: bool = False
+
+
+@dataclass(frozen=True)
+class World:
+    gifts: tuple[Gift, ...]
+    arrivals: tuple[int, ...]  # payout p arrives (paid) after run arrivals[p]
+    runs: int
+    k: int = 3
+    funds: int = 3
+
+
+@dataclass
+class Seen:
+    """Everything shown, each figure as (entries, funds, amount): the sum over ``entries``
+    of their money in ``funds`` (``None``: every fund). With known structure an entry's money
+    is all in its own fund; fund-blind, it is one unknown per fund."""
+
+    totals: list[tuple[frozenset[int], frozenset[int] | None, int]] = field(default_factory=list)
+    banks: list[tuple[frozenset[int], int]] = field(default_factory=list)
+    rows: list[tuple[frozenset[int], frozenset[int] | None, int]] = field(default_factory=list)
+    decided: dict[int, Split] = field(default_factory=dict)
+    cells: dict[int, tuple[int, int] | None] = field(default_factory=dict)  # entry: (seq, month)
+
+
+# --- Running the jobs over the world --------------------------------------------------------
+
+
+def breakdown(gifts: Iterable[Gift]) -> list[BreakdownCell]:
+    cells: dict[tuple[int, int], tuple[int, set[GiverId]]] = {}
+    for g in gifts:
+        net, who = cells.get((g.fund, g.month), (0, set()))
+        cells[(g.fund, g.month)] = (net + g.cents, who | {GIVERS[g.giver]})
+    return [
+        BreakdownCell(FUNDS[f], m, SignedCents(net), frozenset(who))
+        for (f, m), (net, who) in sorted(cells.items())
+    ]
+
+
+def months_of(quarter: int | None, month: int | None) -> frozenset[int]:
+    if month is not None:
+        return frozenset({month})
+    if quarter is not None:
+        return frozenset(range(quarter * 3 - 2, quarter * 3 + 1))
+    return frozenset(range(1, 13))
+
+
+def lines_of(world: World, payout: int) -> list[DepositLine]:
+    return [
+        DepositLine(
+            line_id=PayoutLineId(uuid.UUID(int=0x1000 + i)),
+            category=PayoutLineCategory.REFUND if g.refund else PayoutLineCategory.CHARGE,
+            gross_cents=SignedCents(g.cents),
+            fee_cents=SignedCents(0),
+            net_cents=SignedCents(g.cents),
+            fund_id=FUNDS[g.fund],
+            giver_id=GIVERS[g.giver],
+            acknowledged=False,
+        )
+        for i, g in enumerate(world.gifts)
+        if g.payout == payout
+    ]
+
+
+Planner = Callable[
+    [Sequence[Payout], Sequence[Entry], Mapping[PayoutId, Split], int], dict[PayoutId, Split]
+]
+
+
+def run_jobs(world: World, planner: Planner = plan_splits) -> Seen:
+    """The totals job and the deposit decisions, run after run, as ``ops.jobs`` runs them."""
+    seen = Seen()
+    previous: dict[tuple[FundId | None, int | None, int | None], bool] | None = None
+    since, seq = -1, 0
+    window_of: dict[int, int] = {}  # entry index: snapshot seq that first covered it
+    for run in range(world.runs):
+        recorded = [(i, g) for i, g in enumerate(world.gifts) if g.run <= run]
+        planned = plan_snapshot(
+            previous=previous,
+            cumulative=breakdown(g for _, g in recorded),
+            window=breakdown(g for _, g in recorded if g.run > since),
+            k=world.k,
+        )
+        if planned is not None:
+            seq += 1
+            for i, _g in recorded:
+                window_of.setdefault(i, seq)
+            for (fund, quarter, month), cents in planned.items():
+                if cents is not None:
+                    covered = frozenset(
+                        i for i, g in recorded if g.month in months_of(quarter, month)
+                    )
+                    funds = None if fund is None else frozenset({FUNDS.index(fund)})
+                    seen.totals.append((covered, funds, cents))
+            previous = {key: cents is None for key, cents in planned.items()}
+            since = run
+        entries = [
+            Entry(
+                key=str(i),
+                giver=GIVERS[g.giver],
+                fund=FUNDS[g.fund],
+                cell=None if i not in window_of else (YEAR, window_of[i], g.month),
+                correction=g.refund,
+            )
+            for i, g in recorded
+        ]
+        by_key = {e.key: e for e in entries}
+        payouts = [
+            Payout(
+                PAYOUTS[p],
+                tuple(by_key[str(i)] for i, g in recorded if g.payout == p),
+                ready=True,
+            )
+            for p, arrival in enumerate(world.arrivals)
+            if arrival <= run
+        ]
+        decided = {PAYOUTS[p]: s for p, s in seen.decided.items()}
+        for payout_id, split in planner(payouts, entries, decided, world.k).items():
+            seen.decided[PAYOUTS.index(payout_id)] = split
+    seen.cells = {
+        i: None if i not in window_of else (window_of[i], g.month)
+        for i, g in enumerate(world.gifts)
+    }
+    for p, _ in enumerate(world.arrivals):
+        members = frozenset(i for i, g in enumerate(world.gifts) if g.payout == p)
+        amount = sum(world.gifts[i].cents for i in members)
+        seen.banks.append((members, amount))
+        split = seen.decided.get(p, Split.HIDDEN)
+        if split is not Split.HIDDEN:
+            view = split_view(str(PAYOUTS[p]), date(YEAR, 1, 1), amount, lines_of(world, p),
+                              split, k=world.k)  # fmt: skip
+            seen.rows += figures_of(world, p, view)
+    return seen
+
+
+def figures_of(
+    world: World, p: int, view: DepositView
+) -> list[tuple[frozenset[int], frozenset[int] | None, int]]:
+    """The oracle's own reading of a shown deposit: which entries and funds each figure
+    covers, from the view's shape only; each amount is checked against that sum."""
+    members = [i for i, g in enumerate(world.gifts) if g.payout == p]
+    apart = view.corrections_cents is not None
+    in_rows = [i for i in members if not (apart and world.gifts[i].refund)]
+    alone = {FUNDS.index(r.fund_id) for r in view.funds if r.fund_id is not None}
+    figures: list[tuple[frozenset[int], frozenset[int] | None, int]] = []
+    for row in view.funds:
+        funds = (
+            frozenset({FUNDS.index(row.fund_id)})
+            if row.fund_id is not None
+            else frozenset(range(world.funds)) - alone
+        )
+        covered = [i for i in in_rows if world.gifts[i].fund in funds]
+        assert row.gross_cents == sum(world.gifts[i].cents for i in covered)
+        figures.append((frozenset(in_rows), funds, row.gross_cents))
+    if apart:
+        refunds = frozenset(i for i in members if world.gifts[i].refund)
+        assert view.corrections_cents == sum(world.gifts[i].cents for i in refunds)
+        figures.append((refunds, None, view.corrections_cents or 0))
+    return figures
+
+
+# --- The oracle -----------------------------------------------------------------------------
+
+
+def rank(rows: Sequence[Sequence[int]]) -> int:
+    """Exact rank of an integer matrix (fraction-free elimination)."""
+    matrix = [list(r) for r in rows if any(r)]
+    rank_, col = 0, 0
+    width = len(matrix[0]) if matrix else 0
+    while rank_ < len(matrix) and col < width:
+        pivot = next((r for r in range(rank_, len(matrix)) if matrix[r][col]), None)
+        if pivot is None:
+            col += 1
+            continue
+        matrix[rank_], matrix[pivot] = matrix[pivot], matrix[rank_]
+        top = matrix[rank_]
+        for r in range(rank_ + 1, len(matrix)):
+            if matrix[r][col]:
+                factor, lead = matrix[r][col], top[col]
+                matrix[r] = [lead * x - factor * y for x, y in zip(matrix[r], top, strict=True)]
+        rank_ += 1
+        col += 1
+    return rank_
+
+
+def _isolated(matrix: list[list[int]], keep: list[int]) -> int:
+    """How many independent vectors of ``matrix``'s span are carried by the dropped
+    columns only: rank minus the rank without them."""
+    return rank(matrix) - rank([[row[c] for c in keep] for row in matrix])
+
+
+@dataclass(frozen=True)
+class Model:
+    """Columns of one way of knowing: ``(entry, fund)``; known structure has one per entry
+    (its own fund), fund-blind one per entry and fund."""
+
+    columns: tuple[tuple[int, int], ...]
+
+    def vector(
+        self, covered: frozenset[int], funds: frozenset[int] | None, world: World
+    ) -> list[int]:
+        return [1 if i in covered and (funds is None or f in funds) else 0 for i, f in self.columns]
+
+
+def known(world: World) -> Model:
+    return Model(tuple((i, g.fund) for i, g in enumerate(world.gifts)))
+
+
+def blind(world: World) -> Model:
+    return Model(tuple((i, f) for i in range(len(world.gifts)) for f in range(world.funds)))
+
+
+def leak(
+    world: World,
+    model: Model,
+    shown: Sequence[tuple[frozenset[int], frozenset[int] | None, int]],
+    allowed: Sequence[tuple[frozenset[int], frozenset[int] | None, int]],
+) -> frozenset[int] | None:
+    """A group of fewer than ``k`` givers isolated by ``shown`` beyond ``allowed``, or None."""
+    full = [model.vector(c, f, world) for c, f, _ in [*allowed, *shown]]
+    base = [model.vector(c, f, world) for c, f, _ in allowed]
+    givers = sorted({g.giver for g in world.gifts})
+    for group in itertools.combinations(givers, min(world.k - 1, len(givers))):
+        keep = [n for n, (i, _) in enumerate(model.columns) if world.gifts[i].giver not in group]
+        if _isolated(full, keep) > _isolated(base, keep):
+            return frozenset(group)
+    return None
+
+
+def carried_only_by(matrix: list[list[int]], inside: list[int]) -> list[list[Fraction]]:
+    """A basis of the vectors of ``matrix``'s span that are zero outside the columns
+    ``inside``, restricted to those columns: the combinations ``c`` with ``c`` times the
+    other columns zero (a null space, exact rational arithmetic), times ``inside``."""
+    outside = [n for n in range(len(matrix[0]) if matrix else 0) if n not in inside]
+    # Null space of the transpose of the outside columns: c with sum_r c_r * M[r][o] = 0.
+    rows = [[Fraction(matrix[r][o]) for r in range(len(matrix))] for o in outside]
+    pivots: list[int] = []
+    reduced: list[list[Fraction]] = []
+    for row in rows:
+        for pivot, ref in zip(pivots, reduced, strict=True):
+            if row[pivot]:
+                row = [x - row[pivot] * y for x, y in zip(row, ref, strict=True)]
+        lead = next((i for i, x in enumerate(row) if x), None)
+        if lead is None:
+            continue
+        row = [x / row[lead] for x in row]
+        for n, ref in enumerate(reduced):
+            if ref[lead]:
+                reduced[n] = [x - ref[lead] * y for x, y in zip(ref, row, strict=True)]
+        pivots.append(lead)
+        reduced.append(row)
+    free = [r for r in range(len(matrix)) if r not in pivots]
+    basis = []
+    for f in free:
+        c = [Fraction(0)] * len(matrix)
+        c[f] = Fraction(1)
+        for pivot, ref in zip(pivots, reduced, strict=True):
+            c[pivot] = -ref[f]
+        basis.append([sum(c[r] * matrix[r][i] for r in range(len(matrix))) for i in inside])
+    return basis
+
+
+def frank(rows: Sequence[Sequence[Fraction]]) -> int:
+    """Exact rank of a rational matrix."""
+    return rank([[int(x * d) for x in r] for r in rows for d in [_denominator(r)]])
+
+
+def _denominator(row: Sequence[Fraction]) -> int:
+    d = 1
+    for x in row:
+        d = d * x.denominator // gcd(d, x.denominator)
+    return d
+
+
+def combined_leak(
+    world: World,
+    model: Model,
+    totals: Sequence[tuple[frozenset[int], frozenset[int] | None, int]],
+    banks: Sequence[tuple[frozenset[int], frozenset[int] | None, int]],
+    rows: Sequence[tuple[frozenset[int], frozenset[int] | None, int]],
+) -> frozenset[int] | None:
+    """A group of fewer than ``k`` givers isolated by everything shown together beyond what
+    the totals alone and the bank amounts alone isolate, or None."""
+    full = [model.vector(c, f, world) for c, f, _ in [*totals, *banks, *rows]]
+    alone_t = [model.vector(c, f, world) for c, f, _ in totals]
+    alone_b = [model.vector(c, f, world) for c, f, _ in banks]
+    givers = sorted({g.giver for g in world.gifts})
+    for group in itertools.combinations(givers, min(world.k - 1, len(givers))):
+        inside = [n for n, (i, _) in enumerate(model.columns) if world.gifts[i].giver in group]
+        keep = [n for n in range(len(model.columns)) if n not in inside]
+        either = [*carried_only_by(alone_t, inside), *carried_only_by(alone_b, inside)]
+        if _isolated(full, keep) > frank(either):
+            return frozenset(group)
+    return None
+
+
+def banks_of(seen: Seen) -> list[tuple[frozenset[int], frozenset[int] | None, int]]:
+    return [(members, None, amount) for members, amount in seen.banks]
+
+
+def checks(world: World, planner: Planner = plan_splits) -> list[str]:
+    """Every property the world breaks (empty: none)."""
+    seen = run_jobs(world, planner)
+    problems: list[str] = []
+    for name, model in (("known", known(world)), ("blind", blind(world))):
+        found = leak(world, model, seen.rows, [*seen.totals, *banks_of(seen)])
+        if found is not None:
+            problems.append(f"{name}: deposits isolate {sorted(found)} beyond totals and banks")
+    if aligned(world, seen):
+        found = combined_leak(world, blind(world), seen.totals, banks_of(seen), seen.rows)
+        if found is not None:
+            problems.append(f"aligned: {sorted(found)} isolated beyond totals or banks alone")
+    return problems
+
+
+def aligned(world: World, seen: Seen) -> bool:
+    """Every entry is paid out, and every payout's entries lie in one published window and
+    one month. (An entry published but not paid out is the remainder of its window's total
+    less the bank amounts: given by the totals and the banks alone.)"""
+    if any(g.payout is None for g in world.gifts):
+        return False
+    for p, _ in enumerate(world.arrivals):
+        cells = {seen.cells[i] for i, g in enumerate(world.gifts) if g.payout == p}
+        if None in cells or len(cells) > 1:
+            return False
+    return True
+
+
+# --- Worlds ---------------------------------------------------------------------------------
+
+
+def G(  # noqa: N802 - a short name for the worked examples
+    giver: int,
+    fund: int = 0,
+    payout: int | None = 0,
+    *,
+    run: int = 0,
+    month: int = 1,
+    cents: int = 1_000,
+    refund: bool = False,
+) -> Gift:
+    return Gift(giver, fund, month, run, -abs(cents) if refund else cents, payout, refund)
+
+
+# The join note's case (section 7 item 1): a deposit from one giver, total only, and the
+# others shown by fund; the month's fund total minus their rows names the lone gift's fund.
+LONE = World(
+    (G(0, 0, 1), G(1, 0), G(2, 0), G(3, 0), G(4, 1), G(5, 1), G(6, 1)),
+    arrivals=(0, 0), runs=1, funds=2,
+)  # fmt: skip
+# Item 2: a deposit from enough givers whose corrections are one giver's refund.
+REFUND = World(
+    (G(0), G(1), G(2), G(0, refund=True, cents=400, payout=1, run=1),
+     G(3, payout=1, run=1), G(4, payout=1, run=1), G(5, payout=1, run=1)),
+    arrivals=(0, 1), runs=2, funds=1,
+)  # fmt: skip
+# A deposit straddling two windows: its part in the second is one gift (which the bank
+# amount less the first window's total gives anyway: inherent, follow-ups note).
+STRADDLE = World(
+    (G(0), G(1), G(2), G(3, run=1), G(4, payout=1, run=1), G(5, payout=1, run=1)),
+    arrivals=(1, 1), runs=2, funds=1,
+)  # fmt: skip
+# Rule 3: the hidden deposits of a cell come from three givers, but only one of them is in
+# fund 1, and its deposit holds money of fund 0 too.
+PER_FUND = World(
+    (G(0, 0, 1), G(0, 1, 1), G(1, 0, 2), G(2, 0, 3),
+     G(3, 0), G(4, 0), G(5, 0), G(3, 1), G(4, 1), G(5, 1), G(6, 1)),
+    arrivals=(0, 0, 0, 0), runs=1, funds=2,
+)  # fmt: skip
+
+
+@st.composite
+def worlds(draw: st.DrawFn) -> World:
+    """Up to 7 givers, 3 funds, 3 runs, 3 payouts; gifts and refunds paid out in payouts that
+    may straddle runs; now and then one never paid out. Drawn so that many deposits are big
+    enough to be shown (the rule's interesting side)."""
+    givers = draw(st.sampled_from([1, 2, 3, 4, 5, 6, 7, 5, 6, 7]))
+    funds = draw(st.sampled_from([1, 1, 2, 2, 3]))
+    runs = draw(st.integers(1, 3))
+    months = draw(st.sampled_from([(1,), (1,), (1, 2)]))
+    arrivals = tuple(sorted(draw(st.lists(st.integers(0, runs - 1), min_size=1, max_size=3))))
+    gifts: list[Gift] = []
+    for run in range(runs):
+        for _ in range(draw(st.integers(1, 7))):
+            payouts = [p for p, a in enumerate(arrivals) if a >= run]
+            options = [*payouts] * 6 + [None] if payouts else [None]
+            gift = Gift(
+                giver=draw(st.integers(0, givers - 1)),
+                fund=draw(st.integers(0, funds - 1)),
+                month=draw(st.sampled_from(months)),
+                run=run,
+                cents=draw(st.sampled_from([1_000, 2_500, 700])),
+                payout=draw(st.sampled_from(options)),
+            )
+            gifts.append(gift)
+            if draw(st.integers(0, 3)) == 0:
+                later = draw(st.integers(run, runs - 1))
+                payouts = [p for p, a in enumerate(arrivals) if a >= later]
+                gifts.append(
+                    replace(
+                        gift,
+                        run=later,
+                        cents=-300,
+                        refund=True,
+                        payout=draw(st.sampled_from([*payouts, *payouts, None]))
+                        if payouts
+                        else None,
+                    )
+                )
+    k = draw(st.sampled_from([3, 3, 3, 4]))
+    return World(tuple(gifts), arrivals, runs, k, funds)
+
+
+@st.composite
+def busy_worlds(draw: st.DrawFn) -> World:
+    """Busier: 5 to 8 givers, one or two funds, every gift paid out, refunds often recorded
+    in the same window as gifts; most deposits are big enough to be shown."""
+    givers = draw(st.integers(5, 8))
+    funds = draw(st.integers(1, 2))
+    runs = draw(st.integers(1, 3))
+    arrivals = tuple(sorted(draw(st.lists(st.integers(0, runs - 1), min_size=1, max_size=3))))
+    gifts: list[Gift] = []
+    for run in range(runs):
+        payouts = [p for p, a in enumerate(arrivals) if a >= run]
+        if not payouts:
+            continue
+        for _ in range(draw(st.integers(3, 8))):
+            gift = Gift(
+                giver=draw(st.integers(0, givers - 1)),
+                fund=draw(st.integers(0, funds - 1)),
+                month=1,
+                run=run,
+                cents=1_000,
+                payout=draw(st.sampled_from(payouts)),
+            )
+            gifts.append(gift)
+            if draw(st.integers(0, 2)) == 0:
+                gifts.append(
+                    replace(gift, cents=-300, refund=True, payout=draw(st.sampled_from(payouts)))
+                )
+    return World(tuple(gifts), arrivals, runs, 3, funds)
+
+
+@settings(
+    max_examples=EXAMPLES,
+    derandomize=True,
+    deadline=None,
+    suppress_health_check=[HealthCheck.too_slow, HealthCheck.data_too_large],
+)
+@given(st.one_of(worlds(), busy_worlds()))
+@example(LONE)
+@example(REFUND)
+@example(STRADDLE)
+@example(PER_FUND)
+def test_nothing_an_officer_sees_isolates_a_small_group_through_the_deposits(
+    world: World,
+) -> None:
+    assert checks(world) == []
+
+
+def small_worlds(givers: int) -> Iterable[World]:
+    """Every world of this family for ``givers`` givers: one gift each, in one or two funds,
+    split between up to three payouts in every way, with and without one refund of the first
+    giver's gift (paid out in the first or the third payout); then the same over two runs,
+    the last giver's gift recorded in the second (so payouts straddle the runs)."""
+    for funds in itertools.product(range(2), repeat=givers):
+        if funds[0] != 0:
+            continue  # fund names are interchangeable
+        for payouts in itertools.product(range(3), repeat=givers):
+            if givers > 3 and payouts != tuple(sorted(payouts)):
+                continue  # keep the larger worlds few
+            for runs in (1, 2):
+                gifts = [
+                    G(g, funds[g], payouts[g], run=1 if runs == 2 and g == givers - 1 else 0)
+                    for g in range(givers)
+                ]
+                for refund_in in (None, 0, 2):
+                    extra = (
+                        []
+                        if refund_in is None
+                        else [G(0, funds[0], refund_in, run=runs - 1, cents=300, refund=True)]
+                    )
+                    yield World(
+                        tuple(gifts + extra),
+                        arrivals=(runs - 1,) * 3,
+                        runs=runs,
+                        funds=max(funds) + 1,
+                    )
+
+
+@pytest.mark.parametrize("givers", [1, 2, 3, 4, 5])
+def test_every_small_world_of_the_family_is_safe(givers: int) -> None:
+    """1, 2, 3, 4 and 5 givers: k-2 to k+2 for the default threshold of 3."""
+    problems = {}
+    for world in small_worlds(givers):
+        found = checks(world)
+        if found:
+            problems[repr(world)] = found
+    assert problems == {}
+
+
+# --- The oracle is right --------------------------------------------------------------------
+
+
+def show_everything_big(
+    payouts: Sequence[Payout],
+    entries: Sequence[Entry],
+    decided: Mapping[PayoutId, Split],
+    k: int,
+) -> dict[PayoutId, Split]:
+    """The join's design: every deposit from ``k`` givers or more shown by fund, its
+    corrections apart; the rest total only."""
+    del entries
+    return {
+        p.payout_id: Split.SHOWN_CORRECTIONS_APART
+        if len({e.giver for e in p.entries if not e.correction}) >= k
+        else Split.HIDDEN
+        for p in payouts
+        if p.payout_id not in decided
+    }
+
+
+def test_the_oracle_catches_the_join_designs_leaks() -> None:
+    """The lone gift's fund (fund-blind), the lone refund and the per-fund remainder (known
+    structure) are each caught under the join's design, and none under ours."""
+    assert any(p.startswith("blind") for p in checks(LONE, show_everything_big))
+    assert any(p.startswith("known") for p in checks(REFUND, show_everything_big))
+    assert any(p.startswith("known") for p in checks(PER_FUND, show_everything_big))
+    for world in (LONE, REFUND, STRADDLE, PER_FUND):
+        assert checks(world) == []
+
+
+def test_what_our_rule_shows_in_the_worked_examples() -> None:
+    """Not everything is hidden: the rule shows what is safe to show."""
+    assert run_jobs(LONE).decided == {0: Split.HIDDEN, 1: Split.HIDDEN}
+    assert run_jobs(REFUND).decided == {0: Split.SHOWN, 1: Split.SHOWN}  # refund folded in
+    alone = World((G(0), G(1), G(2)), arrivals=(0,), runs=1, funds=1)
+    assert run_jobs(alone).decided == {0: Split.SHOWN}
+    apart = World(
+        (G(0), G(1), G(2), G(0, refund=True), G(1, refund=True), G(2, refund=True)),
+        arrivals=(0,), runs=1, funds=1,
+    )  # fmt: skip
+    assert run_jobs(apart).decided == {0: Split.SHOWN_CORRECTIONS_APART}
+    assert run_jobs(PER_FUND).decided[0] is Split.HIDDEN
+
+
+def test_the_rank_test_agrees_with_enumerating_every_sum_and_difference() -> None:
+    """On the worked examples under the join's design, brute force over every sum and
+    difference (coefficients -1, 0, 1) of the distinct figure vectors finds one carried only
+    by fewer than ``k`` givers' unknowns that the totals and banks alone do not give: the rank
+    test's leak is a real sum or difference."""
+    for world in (LONE, REFUND, PER_FUND):
+        seen = run_jobs(world, show_everything_big)
+        model = blind(world) if world is LONE else known(world)
+        base = [*seen.totals, *banks_of(seen)]
+        assert leak(world, model, seen.rows, base) is not None
+        vectors = sorted({tuple(model.vector(c, f, world)) for c, f, _ in [*base, *seen.rows]})
+        known_ = [model.vector(c, f, world) for c, f, _ in base]
+        assert len(vectors) <= 12
+        found = set()
+        for coefficients in itertools.product((-1, 0, 1), repeat=len(vectors)):
+            total = [
+                sum(c * v[n] for c, v in zip(coefficients, vectors, strict=True))
+                for n in range(len(model.columns))
+            ]
+            who = {world.gifts[model.columns[n][0]].giver for n, x in enumerate(total) if x}
+            if who and len(who) < world.k and rank([*known_, total]) > rank(known_):
+                found.add(frozenset(who))  # not already given by the totals and banks
+        assert found

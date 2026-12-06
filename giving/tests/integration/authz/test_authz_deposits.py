@@ -18,6 +18,7 @@ import pytest
 
 from giving.audit import AuditRow, AuditWriter, read_rows
 from giving.authz import Deposits
+from giving.authz.deposits import Split
 from giving.contracts.authz import ChurchPolicy, DepositFundRow, Role
 from giving.contracts.provider import PayoutLineCategory
 from giving.contracts.reasons import AccessReason
@@ -99,6 +100,19 @@ def payout(app_pool: Pool, clock: FakeClock) -> tuple[TenantId, PayoutId, LinesR
     return tid, pid, LinesReconcile({pid: lines})
 
 
+def decided(
+    app_pool: Pool, tid: TenantId, pid: PayoutId, split: Split, clock: FakeClock, k: int = 3
+) -> None:
+    """The split as ``Deposits.decide_splits`` stores it (its rule is tested on its own:
+    ``test_authz_deposit_splits.py`` and the oracle); these tests are about the view."""
+    with tenant_tx(app_pool, tid) as conn:
+        conn.execute(
+            "insert into deposit_splits (tenant_id, payout_id, split, threshold, decided_at)"
+            " values (%s, %s, %s, %s, %s)",
+            (tid, pid, split.value, k, clock.now()),
+        )
+
+
 def entries(app_pool: Pool, tid: TenantId) -> list[tuple[str, str, str]]:
     with tenant_tx(app_pool, tid) as conn:
         return [(r.action, r.subject_kind, r.subject_id) for r in read_rows(conn)]
@@ -112,6 +126,7 @@ def refusals(rows: list[AuditRow]) -> list[tuple[str, str]]:
 
 def test_a_deposit_is_shown_by_fund_never_gift_by_gift(app_pool: Pool, clock: FakeClock) -> None:
     tid, pid, reconcile = payout(app_pool, clock)
+    decided(app_pool, tid, pid, Split.SHOWN_CORRECTIONS_APART, clock)
     for who in (church_user(tid, Role.OFFICER), church_user(tid, Role.BOOKKEEPER)):
         with tenant_tx(app_pool, tid) as conn:
             view = deposits(app_pool, reconcile).view_deposit(
@@ -133,6 +148,41 @@ def test_a_deposit_is_shown_by_fund_never_gift_by_gift(app_pool: Pool, clock: Fa
         assert total == view.amount_cents
         assert "giver" not in repr(view)
     assert entries(app_pool, tid) == [("view_deposits", "payout", str(pid))] * 2
+
+
+def test_corrections_from_few_givers_are_folded_into_their_funds(
+    app_pool: Pool, clock: FakeClock
+) -> None:
+    """Follow-ups item 2: shown folded, each refund is in its fund's row (net) and no
+    corrections figure is shown; the figures still add up to the amount."""
+    tid = make_church(app_pool, clock).tenant_id
+    with tenant_tx(app_pool, tid) as conn:
+        pid = PayoutId(
+            insert_payout(conn, tid, clock, arrival=date(2026, 11, 30), amount_cents=2_510)
+        )  # type: ignore[arg-type]
+    g = [GiverId(uuid.uuid4()) for _ in range(3)]
+    lines = [
+        *(line(C.CHARGE, 1_000, 30, fund=0, giver=x) for x in g),
+        line(C.REFUND, -400, fund=0, giver=g[0]),
+        line(C.PAYOUT, -2_510),
+    ]
+    reconcile = LinesReconcile({pid: lines})
+    decided(app_pool, tid, pid, Split.SHOWN, clock)
+    with tenant_tx(app_pool, tid) as conn:
+        view = deposits(app_pool, reconcile).view_deposit(
+            conn, church_user(tid, Role.OFFICER), str(pid), policy=POLICY, at=clock.now()
+        )
+    assert view.funds == (DepositFundRow(FUNDS[0], SignedCents(2_600)),)
+    assert view.corrections_cents is None
+    assert (view.fees_cents, view.unexplained_cents) == (90, 0)
+    assert view.funds[0].gross_cents - view.fees_cents == view.amount_cents
+    # An acknowledged line (no giver's money) is still shown with the corrections.
+    reconcile.lines[pid].append(line(C.ADJUSTMENT, 100, acknowledged=True))
+    with tenant_tx(app_pool, tid) as conn:
+        view = deposits(app_pool, reconcile).view_deposit(
+            conn, church_user(tid, Role.OFFICER), str(pid), policy=POLICY, at=clock.now()
+        )
+    assert view.corrections_cents == 100
 
 
 @pytest.mark.parametrize(
@@ -167,22 +217,27 @@ def test_a_deposit_from_fewer_givers_than_the_threshold_shows_its_total_only(
         assert view.total_only
         assert (view.arrival_date, view.amount_cents, view.funds) == (date(2026, 11, 30), 1, ())
         assert (view.fees_cents, view.corrections_cents, view.unexplained_cents) == (None,) * 3
-    # Three givers make a deposit that is shown by fund again.
-    lines.append(line(C.CHARGE, 1_000, 30, fund=0, giver=GiverId(uuid.uuid4())))
-    if len(set(givers)) == 2:
-        with tenant_tx(app_pool, tid) as conn:
-            view = deposits(app_pool, reconcile).view_deposit(
-                conn, church_user(tid, Role.OFFICER), str(pid), policy=POLICY, at=clock.now()
-            )
-        assert not view.total_only
-        assert view.funds  # all merged into "other funds", from three givers
-    # A church with a higher threshold sees more deposits as total only.
+    # Decided hidden for good: still total only.
+    decided(app_pool, tid, pid, Split.HIDDEN, clock)
     with tenant_tx(app_pool, tid) as conn:
         view = deposits(app_pool, reconcile).view_deposit(
-            conn, church_user(tid, Role.OFFICER), str(pid),
-            policy=ChurchPolicy(small_group_threshold=5), at=clock.now(),
-        )  # fmt: skip
+            conn, church_user(tid, Role.OFFICER), str(pid), policy=POLICY, at=clock.now()
+        )
     assert view.total_only
+
+
+def test_a_shown_split_merges_funds_by_the_threshold_it_was_decided_with(
+    app_pool: Pool, clock: FakeClock
+) -> None:
+    """The rows are those the decision checked: a later change of the church's threshold
+    never reshapes a split already shown."""
+    tid, pid, reconcile = payout(app_pool, clock)
+    decided(app_pool, tid, pid, Split.SHOWN_CORRECTIONS_APART, clock, k=5)
+    with tenant_tx(app_pool, tid) as conn:
+        view = deposits(app_pool, reconcile).view_deposit(
+            conn, church_user(tid, Role.OFFICER), str(pid), policy=POLICY, at=clock.now()
+        )
+    assert view.funds == (DepositFundRow(None, SignedCents(6_500)),)
 
 
 def test_the_viewing_is_logged_first_and_others_are_refused_with_a_trace(

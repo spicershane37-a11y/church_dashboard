@@ -778,11 +778,12 @@ class DepositView:
     that row would itself come from fewer, the smallest shown fund is merged into it until it
     does not (or only it is left). ``unexplained_cents`` is what the books cannot explain.
 
-    ``total_only`` (join note item 5): the whole payout holds gifts from fewer than
-    ``small_group_threshold`` givers (none at all included). Then only what the bank statement
-    shows anyway is given, the arrival date and ``amount_cents``: ``funds`` is empty and the
-    fees, corrections and unexplained amounts are ``None`` (any of them, with the amount,
-    would give the one gift's gross or a single refund)."""
+    ``total_only``: the payout's split is not shown (follow-ups note item 1: not decided yet,
+    or decided hidden for good by ``authz.deposits.plan_splits``). Then only what the bank
+    statement shows anyway is given, the arrival date and ``amount_cents``: ``funds`` is
+    empty and the fees, corrections and unexplained amounts are ``None``. In a shown split,
+    ``corrections_cents`` is ``None`` when the corrections come from fewer than the
+    threshold of givers: they are then folded into their funds' rows (follow-ups item 2)."""
 
     payout_id: str
     arrival_date: date
@@ -807,6 +808,13 @@ class DepositsApi(Protocol):
         at: datetime,
     ) -> DepositView:
         """Decides ``VIEW_DEPOSITS`` (audited). Never shows a line."""
+        ...
+
+    def decide_splits(self, conn: Conn, *, policy: ChurchPolicy, zone: str, at: datetime) -> int:
+        """Decide, once and for good, how each payout now ready is shown: by fund or total
+        only (``authz.deposits.plan_splits``; follow-ups note item 1). Runs in the church's
+        ``tenant_tx`` after the payouts are pulled and after a totals snapshot is published.
+        Returns how many were decided."""
         ...
 
     def deposit_lines(

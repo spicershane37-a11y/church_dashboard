@@ -40,11 +40,7 @@ def test_no_church_screen_shows_what_one_person_gave(
     for n, amount in enumerate(AMOUNTS[:givers_in_deposit], start=1):
         site.paid_gift(n, amount=amount)
     payout = site.payout()
-    with site.tx() as conn:
-        site.stack.totals.publish_snapshot(
-            conn, year=2026, policy=site.stack.tenancy.get_policy(conn),
-            zone="America/New_York", at=site.now(),
-        )  # fmt: skip
+    site.publish_totals()  # the totals job: a snapshot, then each ready deposit decided
     givers = [str(g) for (g,) in site.rows("select id from givers")]
     viewer = site.person(40 + len(role.value), role)
     viewer.fresh_code()

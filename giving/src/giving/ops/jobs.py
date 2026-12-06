@@ -169,6 +169,16 @@ def expire_abandoned(s: Services, tenant_id: TenantId, now: datetime) -> None:
 def pull_payouts(s: Services, tenant_id: TenantId, now: datetime) -> None:
     today = local_date(now, _zone(s, tenant_id))
     s.reconciler.pull_payouts(tenant_id, since=today - PAYOUT_LOOKBACK)
+    decide_deposit_splits(s, tenant_id, now)
+
+
+def decide_deposit_splits(s: Services, tenant_id: TenantId, now: datetime) -> None:
+    """Decide, once, how each deposit now ready is shown (by fund or total only; follow-ups
+    note item 1): after the payouts are pulled and after a totals snapshot is published,
+    either of which can make a deposit ready."""
+    with tenant_tx(s.pool, tenant_id) as conn:
+        settings = s.tenancy.get_settings(conn)
+        s.deposits.decide_splits(conn, policy=settings.policy, zone=settings.time_zone, at=now)
 
 
 def self_check(s: Services, tenant_id: TenantId, now: datetime) -> None:
@@ -217,6 +227,7 @@ def publish_totals(s: Services, tenant_id: TenantId, now: datetime) -> None:
         s.totals.publish_snapshot(
             conn, year=year, policy=settings.policy, zone=settings.time_zone, at=now
         )
+    decide_deposit_splits(s, tenant_id, now)
 
 
 def verify_audit_chain(s: Services, tenant_id: TenantId, now: datetime) -> None:

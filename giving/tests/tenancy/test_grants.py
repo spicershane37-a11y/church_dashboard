@@ -105,11 +105,14 @@ EXPECTED: dict[str, tuple[set[str], str | set[str]]] = {
     "payout_pulls": ({S, INS}, set()),
     # migration 0004 (service scope only)
     "job_state": ({S, INS, U}, ALL_COLUMNS),
+    # migration 0006
+    "deposit_splits": ({S, INS}, set()),
 }
 
 APPEND_ONLY = {
     "gift_events", "adjustments", "audit_log", "month_signoffs", "authorizations",
     "rate_check_payments", "totals_snapshots", "totals_snapshot_cells", "payout_pulls",
+    "deposit_splits",
 }  # fmt: skip
 
 

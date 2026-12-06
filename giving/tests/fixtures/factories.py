@@ -746,6 +746,11 @@ def populate_church(pool: Pool, clock: FakeClock) -> PopulatedChurch:
             " finished_at) values (%s, %s, %s, %s)",
             (tid, account, now.date(), now),
         )
+        conn.execute(  # migration 0006
+            "insert into deposit_splits (tenant_id, payout_id, split, threshold, decided_at)"
+            " values (%s, %s, 'hidden', 3, %s)",
+            (tid, payout_id, now),
+        )
     return PopulatedChurch(
         church=church, giver_id=giver_id, fund_id=fund_id, gift_id=gift_id, user_id=user_id
     )

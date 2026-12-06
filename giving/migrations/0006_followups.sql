@@ -78,6 +78,43 @@ create function funds_archive_guard() returns trigger
 create trigger funds_archive_guard before update of status on funds
   for each row execute function funds_archive_guard();
 
+-- =======================================================================================
+-- 2. A deposit's split, decided once (decision 13; follow-ups note items 1 and 2)
+-- =======================================================================================
+
+-- Whether a payout is shown to officers and the bookkeeper by fund (and its corrections
+-- apart or folded into the fund rows) or total only. Decided once by authz.deposits
+-- .plan_splits when the payout is ready, with the threshold then in force, and never
+-- changed: a split once hidden stays hidden and one once shown stays shown, so what was
+-- shown is always taken into account (contracts.authz.DepositsApi). No giver ids, counts or
+-- amounts are stored.
+create table deposit_splits (
+  tenant_id uuid not null references tenants (id),
+  payout_id uuid not null,
+  split text not null check (split in ('hidden', 'shown', 'shown_corrections_apart')),
+  threshold integer not null check (threshold between 3 and 100),
+  decided_at timestamptz not null,
+  unique (tenant_id, payout_id),
+  foreign key (tenant_id, payout_id) references payouts (tenant_id, id)
+);
+create index deposit_splits_tenant_id on deposit_splits (tenant_id);
+create index deposit_splits_payout on deposit_splits (tenant_id, payout_id);
+comment on table deposit_splits is
+  'How each payout is shown to church screens, decided once (authz.deposits; migration 0006).';
+
+create trigger deposit_splits_append_only before update or delete on deposit_splits
+  for each row execute function refuse_change();
+create trigger deposit_splits_no_truncate before truncate on deposit_splits
+  for each statement execute function refuse_change();
+
+alter table deposit_splits enable row level security;
+alter table deposit_splits force row level security;
+create policy tenant_isolation on deposit_splits
+  using (tenant_id = app_tenant_id()) with check (tenant_id = app_tenant_id());
+
+revoke all on deposit_splits from public;
+grant select, insert on deposit_splits to giving_app;
+
 revoke all on function schedule_is_live(text) from public;
 revoke all on function schedules_fund_guard() from public;
 revoke all on function funds_archive_guard() from public;
