@@ -35,6 +35,7 @@ from giving.contracts.settings import ChurchProfile, Limits
 from giving.contracts.states import ProcessorName, ProviderMode, TenantStatus
 from giving.core.errors import Conflict, InvalidInput, NotFound, PermissionDenied
 from giving.core.ids import FundId, ProviderAccountId, parse_id
+from giving.ops.trial import PRACTICE_KEY, PRACTICE_SECRET
 from giving.providers.keys import KeyRefused, refuse_live
 from giving.tenancy import SWITCH_OFF_WORDING
 from giving.tenancy.admin import PROPOSER_CANNOT_APPROVE, PolicyProposal
@@ -103,6 +104,9 @@ def _settings_page(
         accounts=services.accounts.account_statuses(church.conn),
         funds=services.ledger.list_funds(church.conn, include_archived=True),
         switch_wording=SWITCH_OFF_WORDING,
+        practice=web_of(request).settings.trial,
+        practice_key=PRACTICE_KEY,
+        practice_secret=PRACTICE_SECRET,
         problem=problem,
         notice=notice or (wording.SAVED if request.query_params.get("done") else None),
         status_code=200 if problem is None else 400,
@@ -316,6 +320,12 @@ def status(request: Request, slug: str, form: CheckedForm) -> Response:
         return _saved(church)
 
 
+_PROCESSOR_REFUSED = (
+    "That processor cannot be used here. In practice mode only the pretend processor works;"
+    " otherwise only a real processor's test key."
+)
+
+
 @router.post("/c/{slug}/church/processor")
 def add_processor(request: Request, slug: str, form: CheckedForm) -> Response:
     """Step 1: the restricted key, sealed by the providers package; the address to register."""
@@ -326,6 +336,9 @@ def add_processor(request: Request, slug: str, form: CheckedForm) -> Response:
             mode = ProviderMode(form.get("mode") or "test")
             # Before anything else, so even a full-power live key gets the plain reason.
             refuse_live(live=key_is_live(form.get("key")) or mode is ProviderMode.LIVE)
+            # The pretend processor in practice mode only, and only it (ops.trial).
+            if processor not in web_of(request).settings.processors_allowed:
+                return _settings_page(request, church, problem=_PROCESSOR_REFUSED)
             added = admin.add_processor(
                 church.conn, user(church), processor=processor, mode=mode,
                 api_key=form.get("key"), at=church.at,

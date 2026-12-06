@@ -28,6 +28,7 @@ class Environment(StrEnum):
     DEVELOPMENT = "development"
     TEST = "test"
     PRODUCTION = "production"
+    TRIAL = "trial"  # practice mode: the pretend processor only (ops.trial; fix B item 3)
 
 
 KNOWN_VARIABLES: frozenset[str] = frozenset(

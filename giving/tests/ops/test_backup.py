@@ -155,6 +155,7 @@ def test_a_backup_restored_into_a_second_database_holds_everything_and_opens(
         sealed = sum(
             conn.execute(f"select count({c}) from {t}").fetchone()[0]  # type: ignore[index]  # noqa: S608
             for t, c in SEALED_COLUMNS
+            if SEAL_PURPOSES[(t, c)] is not None  # processor keys stay with providers/ (S7)
         )
     assert report.sealed_opened == sealed > 0
     with admin_connect(seeded.server_admin) as admin:

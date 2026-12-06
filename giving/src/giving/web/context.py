@@ -31,12 +31,13 @@ from fastapi import Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from jinja2 import Environment, FileSystemLoader, StrictUndefined, select_autoescape
 
-from giving.checkout.wording import DRAFT_LINE, format_date
+from giving.checkout.wording import AGREE_BUTTON, DRAFT_LINE, format_date
 from giving.contracts.auth import SESSION_COOKIE, SESSION_COOKIE_PATH
 from giving.contracts.ratelimit import RATE_LIMITS, LimitPurpose, LimitScope, address_key
 from giving.core.clock import local_date
 from giving.core.errors import NotFound
 from giving.db import service_tx, tenant_tx
+from giving.ops.trial import PRACTICE_LINE
 from giving.web.errors import TooMany
 from giving.web.forms import CSRF_COOKIE, csrf_for, new_csrf_cookie
 from giving.web.money import money
@@ -55,7 +56,7 @@ UNKNOWN_ADDRESS: Final = "unknown-address"
 share it, which limits them more, never less)."""
 
 
-def _environment() -> Environment:
+def _environment(*, practice: bool = False) -> Environment:
     env = Environment(
         loader=FileSystemLoader(TEMPLATES),
         autoescape=select_autoescape(["html"], default=True),
@@ -66,6 +67,9 @@ def _environment() -> Environment:
     env.filters["money"] = money
     env.filters["day"] = format_date
     env.globals["draft_line"] = DRAFT_LINE
+    env.globals["agree_button"] = AGREE_BUTTON  # the permission text names it exactly
+    # Practice mode (ops.trial; fix B item 3): on every page, above everything else.
+    env.globals["practice_line"] = PRACTICE_LINE if practice else ""
     return env
 
 
@@ -79,7 +83,11 @@ class Web:
 
     @classmethod
     def build(cls, services: Services, settings: Settings) -> Web:
-        return cls(services=services, settings=settings, templates=_environment())
+        return cls(
+            services=services,
+            settings=settings,
+            templates=_environment(practice=settings.trial),
+        )
 
     def now(self) -> datetime:
         return self.services.clock.now()

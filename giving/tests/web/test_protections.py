@@ -36,6 +36,11 @@ PUBLIC: frozenset[tuple[str, str]] = frozenset(
         ("GET", "/ready"),
         ("GET", "/static/site.css"),
         ("POST", "/hooks/{tenant_id}/{account_id}"),
+        (
+            "GET",
+            "/practice/pay/{tenant_id}/{account_id}/{checkout_ref}",
+        ),  # practice mode only (ops.trial)
+        ("POST", "/practice/pay/{tenant_id}/{account_id}/{checkout_ref}"),
         ("GET", "/c/{slug}/give"),
         ("POST", "/c/{slug}/give/review"),
         ("POST", "/c/{slug}/give/edit"),

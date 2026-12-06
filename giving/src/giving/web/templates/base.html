@@ -8,6 +8,7 @@
 </head>
 <body>
 <a class="skip" href="#main">Skip to the main part of the page</a>
+{% if practice_line %}<p class="practice" role="note"><strong>{{ practice_line }}</strong></p>{% endif %}
 <header>
 <p class="draft">{{ draft_line }}</p>
 {% if church_name is defined %}<p>{{ church_name }}</p>{% endif %}

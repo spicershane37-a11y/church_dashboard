@@ -45,6 +45,7 @@ from giving.core.errors import (
 )
 from giving.ops.compose import open_services
 from giving.ops.settings import load_settings
+from giving.ops.trial import PracticeJobs
 from giving.web import wording
 from giving.web.context import TEMPLATES, Web, see_other
 from giving.web.errors import FormRefused, TooMany
@@ -58,6 +59,7 @@ from giving.web.routes import (
     manage,
     money,
     people,
+    practice,
     settle,
     signin,
     site,
@@ -149,11 +151,20 @@ def _handlers() -> dict[int | type[Exception], Handler]:
 @asynccontextmanager
 async def _start_up(app: FastAPI) -> AsyncIterator[None]:
     """Before the first connection: uvicorn's access log off, and refuse to run if any
-    access logger would still write a request's address (``web.serve``, I2-D4)."""
-    del app
+    access logger would still write a request's address (``web.serve``, I2-D4). In practice
+    mode the job runner and the pretend processor run in this process (``ops.trial``)."""
     silence_access_log()
     require_no_access_log()
-    yield
+    web: Web = app.state.web
+    jobs = None
+    if web.services.practice is not None:
+        jobs = PracticeJobs(web.services, web.services.practice)
+        jobs.start()
+    try:
+        yield
+    finally:
+        if jobs is not None:
+            jobs.stop()
 
 
 def create_app(services: Services, settings: Settings) -> FastAPI:
@@ -168,7 +179,7 @@ def create_app(services: Services, settings: Settings) -> FastAPI:
     app.state.web = Web.build(services, settings)
     for router in (site.router, hooks.router, giving.router, manage.router, signin.router,
                    church.router, money.router, people.router, alerts.router,
-                   settle.router, export.router):  # fmt: skip
+                   settle.router, export.router, practice.router):  # fmt: skip
         app.include_router(router)
     app.add_middleware(SafeEdges, fallback=plain_page)
     return app

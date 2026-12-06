@@ -37,6 +37,8 @@ from giving.givers import GIVER_REINDEXERS, GIVER_RESEALERS, Givers
 from giving.ledger import Ledger
 from giving.notify import BaseUrlLinks, ConsoleSender, Delivery, NotifyDeps, Outbox, Statements
 from giving.notify.rotation import outbox_resealers
+from giving.ops.installation import check_installation
+from giving.ops.trial import PracticeRegistry, PracticeSender, refuse_real_processor
 from giving.providers.accounts import ProviderAccounts
 from giving.providers.factory import DefaultProviderFactory, FakeProviderRegistry
 from giving.providers.rotation import provider_resealers
@@ -50,6 +52,7 @@ from giving.vault.keycheck import check_master_keys
 from giving.webhooks import WebhookService
 
 if TYPE_CHECKING:
+    from giving.contracts.email import EmailSender
     from giving.contracts.vault import KeyVault
     from giving.core.clock import Clock
     from giving.core.ids import TenantId
@@ -104,6 +107,7 @@ class Services:
     deposits: Deposits
     resealers: tuple[Resealer, ...]
     reindexers: tuple[Reindexer, ...]
+    practice: PracticeRegistry | None = None  # practice mode only (ops.trial)
 
 
 def quiet_processor_library() -> None:
@@ -133,17 +137,27 @@ def build_services(
     public_base_url: str,
     mail_stream: TextIO,
     fakes: FakeProviderRegistry | None = None,
+    practice: bool = False,
 ) -> Services:
     """Wire every package exactly as the wiring map does. ``fakes`` is for tests (the
-    processor is ``FakeProvider``); the program passes none, so only real accounts work."""
+    processor is ``FakeProvider``). The program passes none, so only real accounts work,
+    except in practice mode (``practice``, ``ops.trial``): then the pretend processor is the
+    only one, no real processor can be opened, and every email says it is practice."""
     quiet_processor_library()
     audit = AuditWriter(seal=seal)
     tenancy = Tenancy(first_keys=first_church_keys(vault))
     givers = Givers()
     ledger = Ledger(seal=seal, open_sealed=open_sealed)
-    factory = DefaultProviderFactory(
-        vault=vault, open_sealed=open_sealed, audit=audit, clock=clock, fakes=fakes
-    )
+    registry = PracticeRegistry(clock, base_url=public_base_url) if practice else None
+    if registry is not None:
+        factory = DefaultProviderFactory(
+            vault=vault, open_sealed=open_sealed, audit=audit, clock=clock, fakes=registry,
+            stripe_api_for=refuse_real_processor,
+        )  # fmt: skip
+    else:
+        factory = DefaultProviderFactory(
+            vault=vault, open_sealed=open_sealed, audit=audit, clock=clock, fakes=fakes
+        )
     links = BaseUrlLinks(public_base_url, slugs=TenancySlugs(pool, tenancy))
     notify_deps = NotifyDeps(
         givers=givers,
@@ -155,7 +169,10 @@ def build_services(
         links=links,
     )
     outbox = Outbox(notify_deps)
-    delivery = Delivery(notify_deps, ConsoleSender(mail_stream), clock=clock, vault=vault)
+    sender: EmailSender = ConsoleSender(mail_stream)
+    if registry is not None:
+        sender = PracticeSender(sender)
+    delivery = Delivery(notify_deps, sender, clock=clock, vault=vault)
     statements = Statements(notify_deps, outbox)
     roles = Roles(audit=audit, vault=vault, enqueue_email=outbox)
     accounts = ProviderAccounts(
@@ -254,6 +271,7 @@ def build_services(
         deposits=Deposits(pool=pool, reconcile=reconciler, audit=audit, vault=vault),
         resealers=resealers,
         reindexers=reindexers,
+        practice=registry,
     )
 
 
@@ -279,7 +297,9 @@ def open_services(
             vault=vault,
             public_base_url=settings.public_base_url,
             mail_stream=mail_stream,
+            practice=settings.trial,
         )
+        check_installation(pool, trial=settings.trial, at=clock.now())
         with service_tx(pool) as conn:
             churches = services.tenancy.churches_for_mail(conn)
         check_master_keys(pool, vault, churches, at=clock.now())

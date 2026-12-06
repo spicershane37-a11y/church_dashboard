@@ -23,6 +23,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
+from unittest import mock
 
 import pytest
 
@@ -38,7 +39,14 @@ from giving.db.pool import Conn, Pool
 from giving.db.tx import service_tx, tenant_tx
 from giving.givers import GIVER_REINDEXERS, Givers
 from giving.givers.identity import check_last4, check_ref, clean_email, clean_name, parse_identity
-from giving.vault import LocalKeyVault, ensure_church_keys, open_sealed, rotate_index_key, seal
+from giving.vault import (
+    LocalKeyVault,
+    ensure_church_keys,
+    keycheck,
+    open_sealed,
+    rotate_index_key,
+    seal,
+)
 from giving.vault.crypto import open_with_key, seal_with_key
 from giving.vault.keys import current_key, first_church_keys, load_key
 from tests.fixtures.factories import fake_ref, insert_user, make_church, restricted_key
@@ -261,6 +269,29 @@ def _wrapped(w: World) -> WrappedKey:
 
 
 A, ID, C, K = "givers/api.py", "givers/identity.py", "vault/crypto.py", "vault/keys.py"
+KC = "vault/keycheck.py"
+_NOT_SET_UP = (
+    "is not the key this database was set up with; nothing was done (check GIVING_MASTER_KEYS"
+    " against the password manager)"
+)
+_NOT_HELD = (
+    "are wrapped by master key version {info.kek_version}, which GIVING_MASTER_KEYS does not"
+    " hold; nothing was done"
+)
+_NOT_OPEN = "does not open this database's keys; nothing was done (check GIVING_MASTER_KEYS)"
+_RACE = "was just recorded with another key; nothing was done"
+
+
+def _check(
+    w: World, vault: LocalKeyVault, *, stored: list[dict[int, bytes]], churches: bool = False
+) -> object:
+    """``check_master_keys`` with the stored check values given (no row of the shared
+    database is relied on; the last case records version 777777, which nothing uses)."""
+    answers = iter(stored)
+    with mock.patch.object(keycheck, "_stored", side_effect=lambda pool: next(answers)):
+        return keycheck.check_master_keys(w.pool, vault, [w.tenant] if churches else [], at=w.now())
+
+
 L, R, S = "vault/local.py", "vault/rotation.py", "vault/sealing.py"
 NO_GIVER, NO_METHOD = "no such giver", "no such payment method"
 CANNOT_COPY, CANNOT_OPEN_KEY = (
@@ -456,6 +487,29 @@ TRIGGERS: dict[str, tuple[Site, Trigger]] = {
     "pickle-the-vault": ((L, "__reduce__", CANNOT_COPY), lambda w: pickle.dumps(w.vault)),
     "copy-the-vault": ((L, "__copy__", CANNOT_COPY), lambda w: copy.copy(w.vault)),
     "deep-copy-the-vault": ((L, "__deepcopy__", CANNOT_COPY), lambda w: copy.deepcopy(w.vault)),
+    "key-check-unknown-version": (
+        (L, "key_check", "this vault holds no master key of that version"),
+        lambda w: w.vault.key_check(99),
+    ),
+    # vault/keycheck.py (fix B item 4): each refusal names a version, never a key
+    "key-check-differs": (
+        (KC, "check_master_keys", f"f'master key version {{version}} {_NOT_SET_UP}'"),
+        lambda w: _check(w, w.vault, stored=[{1: bytes(32)}]),
+    ),
+    "key-check-version-not-held": (
+        (KC, "check_master_keys", f'f"a church\'s keys {_NOT_HELD}"'),
+        lambda w: _check(w, LocalKeyVault({2: MASTER}), stored=[{}], churches=True),
+    ),
+    "key-check-does-not-open": (
+        (KC, "check_master_keys", f'f"master key version {{info.kek_version}} {_NOT_OPEN}"'),
+        lambda w: _check(
+            w, LocalKeyVault({1: secrets.token_bytes(32)}), stored=[{}], churches=True
+        ),
+    ),
+    "key-check-recorded-by-another": (
+        (KC, "check_master_keys", f"f'master key version {{version}} {_RACE}'"),
+        lambda w: _check(w, LocalKeyVault({777777: MASTER}), stored=[{}, {777777: bytes(32)}]),
+    ),
 }
 
 

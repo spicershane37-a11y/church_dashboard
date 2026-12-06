@@ -29,7 +29,9 @@ never trusts an exit code alone:
     ``restore`` into a scratch database, then, acting as ``giving_app`` under the same
     row-level security as the program (``db.bootstrap.acting_as_app``): the migrations match
     the program's, the master keys are this database's (``vault.keycheck``), every church's
-    audit chain verifies, and every sealed value of every church opens with the master keys.
+    audit chain verifies, and every sealed value of every church opens with the master keys,
+    except the processor keys: only the processor package opens those, each opening audited
+    (S7), so here they are proved only by their church's data keys opening.
     Then the scratch database is dropped (unless ``keep``). This is the weekly restore test
     of ``docs/self-host/backup-restore.md``, as one command for a timer.
 
@@ -79,8 +81,8 @@ if TYPE_CHECKING:
 
 type TableCounts = dict[str, int]
 
-SEAL_PURPOSES: Final[dict[tuple[str, str], SealPurpose]] = {
-    ("provider_accounts", "key_sealed"): SealPurpose.PROVIDER_API_KEY,
+SEAL_PURPOSES: Final[dict[tuple[str, str], SealPurpose | None]] = {
+    ("provider_accounts", "key_sealed"): None,  # never opened outside providers/ (S7)
     ("provider_accounts", "webhook_secret_sealed"): SealPurpose.PROVIDER_WEBHOOK_SIGNING_KEY,
     ("givers", "identity_sealed"): SealPurpose.GIVER_IDENTITY,
     ("payment_methods", "bank_name_sealed"): SealPurpose.BANK_NAME,
@@ -94,8 +96,8 @@ SEAL_PURPOSES: Final[dict[tuple[str, str], SealPurpose]] = {
     ("payout_lines", "ack_note_sealed"): SealPurpose.AUDIT_REASON_NOTE,
     ("payout_status_changes", "ack_note_sealed"): SealPurpose.AUDIT_REASON_NOTE,
 }
-"""What each sealed column holds (its seal purpose); a test keeps it equal to
-``vault.rotation.SEALED_COLUMNS``."""
+"""What each sealed column holds (its seal purpose; ``None``: not opened here); a test keeps
+it equal to ``vault.rotation.SEALED_COLUMNS``."""
 
 _COPY = re.compile(rb"^COPY ([^ (]+)")
 
@@ -317,6 +319,8 @@ def _open_all(pool: Pool, tenant_id: TenantId, vault: LocalKeyVault) -> tuple[in
     with tenant_tx(pool, tenant_id) as conn:
         for table, column in SEALED_COLUMNS:
             purpose = SEAL_PURPOSES[(table, column)]
+            if purpose is None:
+                continue
             rows = conn.execute(
                 sql.SQL("select {c} from {t} where {c} is not null").format(
                     c=sql.Identifier(column), t=sql.Identifier(table)

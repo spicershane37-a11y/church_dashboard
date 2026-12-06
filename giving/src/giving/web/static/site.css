@@ -16,6 +16,14 @@ a:focus, button:focus, input:focus, select:focus, textarea:focus {
 }
 .skip { position: absolute; left: -10000px; }
 .skip:focus { position: static; }
+.practice {
+  margin: 0;
+  padding: 0.75rem 1rem;
+  background: #1d3f73;
+  color: #ffffff;
+  font-size: 1.25rem;
+  text-align: center;
+}
 .draft {
   border: 3px solid #8a0000;
   color: #8a0000;

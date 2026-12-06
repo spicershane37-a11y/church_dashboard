@@ -174,6 +174,13 @@ def main(
         _say(f"error: {exc}", file=out)
         return EXIT_USAGE
     clock = clock or SystemClock()
+    if settings.trial and args.command in _IN_SERVE_WHEN_PRACTISING:
+        _say(
+            "error: in practice mode the jobs run inside the serve process, beside the pretend"
+            " processor (docs/self-host/trial.md); this command is not used",
+            file=out,
+        )
+        return EXIT_USAGE
     if args.command == "serve":
         given = os.environ if env is None else env
         server(serve_config(given, host=args.host, port=args.port,
@@ -485,6 +492,9 @@ def _switch(s: Services, args: argparse.Namespace, out: TextIO) -> int:
     _say(f"{args.slug}: {name.value} {'OFF' if off else 'on'}; officers told", file=out)
     return EXIT_OK
 
+
+_IN_SERVE_WHEN_PRACTISING: Final = frozenset({"run-due", "run-job", "run-scheduler", "checks"})
+"""Commands that ask the processor: in practice mode it lives in the web process (ops.trial)."""
 
 _NO_SERVICES: Final[
     Mapping[

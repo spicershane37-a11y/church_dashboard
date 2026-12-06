@@ -37,7 +37,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from urllib.parse import unquote, urlsplit
 
-from giving.core.config import Config, load_config
+from giving.contracts.states import ProcessorName
+from giving.core.config import Config, Environment, load_config
 from giving.core.errors import ConfigError, InvalidInput
 from giving.vault import LocalKeyVault
 
@@ -66,6 +67,23 @@ class Settings:
     job_workers: int = 0
     backup_database_url: str | None = field(default=None, repr=False)
     pg_bin: str | None = None
+
+    @property
+    def trial(self) -> bool:
+        """Practice mode (``GIVING_ENVIRONMENT=trial``): the pretend processor, pretend money
+        (``ops.trial``). Never true in production: they are two values of one setting."""
+        return self.config.environment is Environment.TRIAL
+
+    @property
+    def processors_allowed(self) -> frozenset[ProcessorName]:
+        """Which processor an officer may connect: the pretend one alone in practice mode,
+        a real one alone in development and production, either in the test suite (whose
+        processor is always ``FakeProvider``)."""
+        if self.trial:
+            return frozenset({ProcessorName.FAKE})
+        if self.config.environment is Environment.TEST:
+            return frozenset({ProcessorName.FAKE, ProcessorName.STRIPE})
+        return frozenset({ProcessorName.STRIPE})
 
     @property
     def origin(self) -> str:
