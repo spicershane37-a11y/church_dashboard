@@ -273,6 +273,9 @@ AUDIT_ACTIONS: Final[Mapping[str, AuditActionSpec]] = {
     "change.approved": _spec("db", "change_id", "kind"),
     "change.cancelled": _spec("db", "change_id", "kind", "reason"),
     "change.applied": _spec("db", "change_id", "kind", "mode"),
+    # Migration 0012 (CONFIRM N1, N2): a change stopped with the link in its alert, by the
+    # contact address or an (also former) officer, without signing in.
+    "change.stopped": _spec("db", "change_id", "kind", "by"),
     # Written by ``tenancy`` for an officer, and by ``ops`` for the operator's command.
     "switch.church": _spec("tenancy", "giving_enabled", "recurring_paused", "mail_paused"),
     "church.status": _spec("tenancy", "from_status", "to_status"),

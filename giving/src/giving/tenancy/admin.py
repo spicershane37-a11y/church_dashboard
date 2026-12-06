@@ -40,6 +40,7 @@ from uuid import UUID
 from psycopg import errors as pg
 from psycopg.types.json import Jsonb
 
+from giving.auth.tokens import is_token_shaped, token_mac
 from giving.authz import check_policy_change, describe_policy_change
 from giving.contracts.audit import AuditFunction, JsonValue, SubjectRef, canonical_json
 from giving.contracts.authz import (
@@ -110,12 +111,15 @@ _HAS_ELIGIBLE: Final = "select has_eligible_officer(%s, %s)"
 _ELIGIBLE: Final = "select officer_eligible(%s, %s, %s)"
 _CHANGE_PROPOSE: Final = "select church_change_propose(%s, %s, %s, %s, %s, %s, %s, %s)"
 _CHANGE_DECIDE: Final = "select church_change_decide(%s, %s, %s, %s, %s, %s)"
-_CHANGE_APPLY: Final = "select church_change_apply(%s, %s)"
+_REMOVAL_PROPOSE: Final = "select church_change_propose_removal(%s, %s, %s, %s, %s, %s)"
+_SELF_REMOVAL: Final = "select officer_self_removal(%s, %s, %s, %s, %s)"
+_STOP: Final = "select church_change_stop(%s, %s)"
 _CHANGE_ROWS: Final = (
     "select id, seq, kind, mode, proposed_by, proposed_at, account_id,"
-    " case when status = 'pending' and mode = 'two_officer' and expires_at <= %s"
-    " then 'lapsed' else status end,"
-    " approved_by, effective_at, expires_at, payload ->> 'contact_email', account_ref"
+    " case when status in ('pending', 'approved') and mode in ('two_officer', 'wait')"
+    " and expires_at <= greatest(%s, db_now()) then 'lapsed' else status end,"
+    " approved_by, effective_at, expires_at, payload ->> 'contact_email', account_ref,"
+    " subject_user, removal"
     " from church_changes order by proposed_at, seq"
 )
 _ACCOUNT_STATUS: Final = "select status, mode = 'live' from provider_accounts where id = %s"
@@ -205,6 +209,8 @@ class ChurchChange:
     expires_at: datetime
     contact_email: str | None
     account_ref: str | None = None
+    subject_user: UserId | None = None
+    removal: str | None = None
 
     @property
     def open(self) -> bool:
@@ -515,9 +521,12 @@ class ChurchAdmin:
                 expires_at=expires_at,
                 contact_email=contact,
                 account_ref=ref,
+                subject_user=None if subject is None else UserId(subject),
+                removal=removal,
             )
             for (cid, seq, kind, mode, by, proposed_at, account, status, approved,
-                 effective_at, expires_at, contact, ref) in conn.execute(_CHANGE_ROWS, (at,))
+                 effective_at, expires_at, contact, ref, subject, removal)
+            in conn.execute(_CHANGE_ROWS, (at,))
         ]  # fmt: skip
 
     def open_changes(self, conn: Conn, *, at: datetime) -> list[ChurchChange]:
@@ -541,10 +550,11 @@ class ChurchAdmin:
         self, conn: Conn, approver: Principal, change_id: UUID, *, at: datetime
     ) -> ChurchChange:
         """An eligible second officer, with a fresh code, approves a change (the database
-        checks eligibility again). A processor account then waits 72 hours
-        (``ACCOUNT_CHANGE_APPROVED``); a contact address changes at once
-        (``CONTACT_CHANGED``). Refused: the proposer, or an officer who is not eligible
-        (``PermissionDenied``); a change no longer open (``Conflict``)."""
+        checks eligibility again). A processor account then waits at least 72 hours after the
+        approval is delivered (``ACCOUNT_CHANGE_APPROVED``), a contact address at least 7
+        days (``CONTACT_CHANGE_APPROVED``): migration 0012. Refused: the proposer, or an
+        officer who is not eligible (``PermissionDenied``); a change no longer open
+        (``Conflict``)."""
         change = self._change(conn, change_id, at)
         action = (
             Action.MANAGE_PROCESSOR
@@ -557,7 +567,11 @@ class ChurchAdmin:
             else ResourceKind.SETTINGS
         )
         self._allow(conn, approver, action, kind)
-        if change.status != "pending" or change.mode != "two_officer":
+        if (
+            change.status != "pending"
+            or change.mode != "two_officer"
+            or change.kind == "officer_removal"
+        ):
             raise Conflict(f"this change is {change.status}, decided by {change.mode}")
         if _user(approver) == change.proposed_by:
             raise PermissionDenied(PROPOSER_CANNOT_APPROVE)
@@ -567,8 +581,9 @@ class ChurchAdmin:
         if change.kind == "processor_account":
             self._alert(conn, AlertCode.ACCOUNT_CHANGE_APPROVED, str(change_id), at)
         else:
-            conn.execute(_CHANGE_APPLY, (change_id, at))
-            self._alert(conn, AlertCode.CONTACT_CHANGED, str(change_id), at)
+            # CONFIRM N1: a contact address never changes at once; it waits 7 days after
+            # this approval is delivered to everyone, the old address included.
+            self._alert(conn, AlertCode.CONTACT_CHANGE_APPROVED, str(change_id), at)
         return self._change(conn, change_id, at)
 
     def cancel_change(
@@ -583,6 +598,69 @@ class ChurchAdmin:
         self._decide_change(conn, actor, change_id, "cancelled", at)
         self._alert(conn, AlertCode.CHANGE_CANCELLED, str(change_id), at)
         return self._change(conn, change_id, at)
+
+    # --- Removing an officer, and the stop link (CONFIRM N2, N1) ---------------------------
+
+    def remove_officer(
+        self, conn: Conn, actor: Principal, user_id: UserId, removal: str, *, at: datetime
+    ) -> ChurchChange:
+        """Disable another officer (``disable``) or take their officer role away
+        (``remove_role``). Proposed, never at once: it takes effect 24 hours after every
+        officer (the one affected too) and the contact address were emailed, with a stop
+        link, and any officer may cancel it meanwhile (``OFFICER_REMOVAL_PROPOSED``). An
+        officer removing themselves is ``leave``. Refused: ``PermissionDenied`` for the actor
+        themselves or one who may not manage users; ``NotFound`` for someone who is not an
+        officer; ``Conflict`` while their removal is already waiting."""
+        tenant_id = self._allow(conn, actor, Action.MANAGE_USERS, ResourceKind.USER)
+        if user_id == _user(actor):
+            raise PermissionDenied("an officer removes themselves with leave")
+        try:
+            with conn.transaction():
+                ((change_id,),) = conn.execute(
+                    _REMOVAL_PROPOSE,
+                    (user_id, removal, _user(actor), actor.kind.value, actor.actor_id, at),
+                ).fetchall()
+        except pg.UniqueViolation as exc:
+            raise Conflict("this officer's removal is already waiting") from exc
+        except pg.NoDataFound as exc:
+            raise NotFound("not an officer") from exc
+        except pg.InsufficientPrivilege as exc:
+            raise PermissionDenied("only another active officer proposes this") from exc
+        del tenant_id
+        self._alert(conn, AlertCode.OFFICER_REMOVAL_PROPOSED, str(change_id), at)
+        return self._change(conn, UUID(str(change_id)), at)
+
+    def leave(self, conn: Conn, actor: Principal, removal: str, *, at: datetime) -> UUID:
+        """An officer disables themselves or gives up the officer role: at once, and every
+        officer and the contact address are told (``OFFICER_REMOVED``). Recorded as a
+        change, so the 30-day rules see it. ``Conflict`` if they are the last active
+        officer."""
+        self._allow(conn, actor, Action.MANAGE_USERS, ResourceKind.USER)
+        me = _user(actor)
+        try:
+            with conn.transaction():
+                ((change_id,),) = conn.execute(
+                    _SELF_REMOVAL, (me, removal, actor.kind.value, actor.actor_id, at)
+                ).fetchall()
+        except pg.NoDataFound as exc:
+            raise NotFound("not an officer") from exc
+        except pg.RaiseException as exc:
+            raise Conflict("a church always keeps at least one active officer") from exc
+        self._alert(conn, AlertCode.OFFICER_REMOVED, str(change_id), at)
+        return UUID(str(change_id))
+
+    def stop_by_link(self, conn: Conn, token: str, *, at: datetime) -> bool:
+        """Someone used a "Stop this change" link (no sign-in): if the token is one of this
+        church's, unused, and its change is still open, the change is cancelled and every
+        officer, recent former officer and the contact address are told
+        (``CHANGE_STOPPED``). False for anything else; the caller answers the same way."""
+        if not is_token_shaped(token):
+            return False
+        ((change_id,),) = conn.execute(_STOP, (token_mac(self._vault, token), at)).fetchall()
+        if change_id is None:
+            return False
+        self._alert(conn, AlertCode.CHANGE_STOPPED, str(change_id), at)
+        return True
 
     def _change(self, conn: Conn, change_id: UUID, at: datetime) -> ChurchChange:
         for change in self.changes(conn, at=at):

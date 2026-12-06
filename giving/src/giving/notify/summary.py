@@ -68,11 +68,13 @@ def queue_weekly_digest(
     record that it was sent (``audit.head_sent`` with ``head_seq``). ``week`` is
     ``YYYY-Www``. ``None`` (and nothing recorded) if this week's digest was queued already."""
     seq, head = repo.audit_head(conn) or (0, ZERO_HASH)
+    sealed = repo.audit_sealed_count(conn)
     made = outbox(
         conn,
         kind=TemplateKind.AUDIT_DIGEST,
-        recipient=Recipient(RecipientKind.OFFICERS),
-        params={"week": week, "head_seq": seq, "head_hash": head.hex()},
+        # CONFIRM N4: the contact address keeps a copy too, outside the officers.
+        recipient=Recipient(RecipientKind.OFFICERS_AND_CONTACT),
+        params={"week": week, "head_seq": seq, "head_hash": head.hex(), "sealed_count": sealed},
         vault=vault,
         at=at,
     )

@@ -69,7 +69,7 @@ def test_the_harness_lets_the_contender_through_when_nothing_is_held(world: Worl
 def test_two_officers_proposing_at_once_leave_one_proposal(site: Site) -> None:
     # tenancy/admin.py:253 the proposal lock (4730): two privacy changes proposed at once each
     # saw none pending and both were written; a second officer then had two to approve.
-    second = site.person(63, Role.OFFICER, settle=timedelta(days=31)).user_id
+    second = site.person(63, Role.OFFICER, settle=timedelta(days=91)).user_id
     other = Principal(kind=PrincipalKind.USER, tenant_id=site.church.tenant_id,
                       user_id=second, roles=frozenset({Role.OFFICER}), stepped_up=True)  # fmt: skip
     admin = site.stack.church_admin

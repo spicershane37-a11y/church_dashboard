@@ -21,7 +21,7 @@ from tests.conftest import TestDatabase
 from tests.fixtures.factories import restricted_key
 from tests.fixtures.real_stack import RealStack
 from tests.ops.conftest import ops
-from tests.web.support import Site, make_site
+from tests.web.support import Site, browser, csrf_of, make_site
 
 __all__ = ["ops"]
 
@@ -82,3 +82,33 @@ def alerts(site: Site, code: str) -> list[str]:
             f"officer_alert:{code}:%",
         )
     ]
+
+
+_EMAIL = re.compile(
+    r"----- outbox email (\S+) \(officer_alert[^)]*\) -----\n(.*?)----- end of email -----",
+    re.DOTALL,
+)
+_STOP = re.compile(r"(/c/[a-z0-9-]+/stop/[A-Za-z0-9_-]{43})")
+
+
+def stop_links(site: Site) -> dict[str, list[str]]:
+    """Every "Stop this change" link sent so far, by recipient (``contact`` or a user id),
+    read from the mail the sender wrote and the outbox row each email was."""
+    found: dict[str, list[str]] = {}
+    for outbox_id, body in _EMAIL.findall(site.stack.sent.getvalue()):
+        link = _STOP.search(body)
+        if link is None:
+            continue
+        ((key,),) = site.rows("select dedupe_key from outbox_emails where id = %s", outbox_id)
+        found.setdefault(str(key).rsplit(":", 1)[1], []).append(link.group(1))
+    return found
+
+
+def use_stop_link(site: Site, link: str, address: tuple[str, int] = ("198.51.100.7", 1)) -> str:
+    """Press the button on a stop link's page, in a browser with no session."""
+    reader = browser(site.app, address)
+    page = reader.get(link)
+    assert page.status_code == 200, page.text
+    answer = reader.post(link, data={"csrf": csrf_of(page)})
+    assert answer.status_code == 200, answer.text
+    return answer.text

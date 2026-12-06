@@ -14,18 +14,19 @@ import pytest
 
 from giving.contracts.authz import Action, ChurchPolicy, Principal, PrincipalKind, Role
 from giving.core.errors import Conflict, InvalidInput, NotFound, PermissionDenied
+from giving.ops.jobs import apply_changes
 from giving.tenancy.admin import PROPOSAL_LIFETIME, PROPOSER_CANNOT_APPROVE
 from giving.web import wording
 from tests.conftest import TestDatabase
 from tests.fixtures.factories import user_email
-from tests.web.support import Site
+from tests.web.support import Site, services_of
 
 pytestmark = pytest.mark.db
 
 LOWER = {"threshold": "3", "signoffs": "1", "reviewer": ""}
 
 
-ELIGIBLE = timedelta(days=31)
+ELIGIBLE = timedelta(days=91)  # CONFIRM N1: not linked to the proposer within 90 days
 """Hardening fix A item 2: a second officer may approve once an officer for 7 days and, if
 the proposer brought them in, 30 days after that."""
 
@@ -372,6 +373,15 @@ def test_an_approval_needs_the_proposer_still_an_active_officer(first: Site) -> 
         f"{first.base}/church/people/{first.church.officer}/remove", {"role": "officer"}
     )
     assert removed.status_code in {200, 303}, removed.text
+    # Removing an officer waits 24 hours after everyone is told (migration 0012).
+    first.run_mail()
+    first.later(timedelta(hours=25))
+    apply_changes(services_of(first.stack), first.church.tenant_id, first.now())
+    with first.tx() as conn:
+        ((still,),) = conn.execute(
+            "select is_active_officer(%s, %s)", (first.church.officer, first.now())
+        ).fetchall()
+    assert still is False
     third = _second(first, 64, by=second)
     answer = third.post(f"{first.base}/church/settings/proposals/{seq}/approve")
     assert wording.PROPOSAL_REFUSED in _text(answer)

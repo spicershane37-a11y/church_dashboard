@@ -12,6 +12,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 
+import psycopg
 import pytest
 from psycopg.errors import InsufficientPrivilege
 
@@ -35,7 +36,14 @@ from giving.core.ids import OutboxEmailId, TenantId, UserId
 from giving.db import tenant_tx
 from giving.db.pool import Conn, Pool
 from giving.vault import seal
-from tests.fixtures.factories import fake_sealed, insert_user, make_church, user_email, user_name
+from tests.fixtures.factories import (
+    fake_sealed,
+    insert_user,
+    make_church,
+    owner_tx,
+    user_email,
+    user_name,
+)
 from tests.fixtures.real_stack import RealStack, ready_church
 from tests.integration.audit.fakes import FakeSeal, FakeVault, church_user
 
@@ -105,6 +113,7 @@ def test_a_grant_and_a_removal_take_effect_and_are_logged(app_pool: Pool, clock:
     with tenant_tx(app_pool, tid) as conn:
         roles.grant_role(conn, alice, Role.OFFICER, by=operator(tid), at=start)
         roles.grant_role(conn, bob, Role.BOOKKEEPER, by=officer(tid, alice), at=start)
+        clock.set(now)  # the database's clock as well (migration 0012, CONFIRM N11)
         roles.grant_role(conn, bob, Role.STEWARD, by=officer(tid, alice), at=now)
         # decision 16: the steward role counts only a day later
         assert roles.roles_of(conn, bob, at=now) == {Role.BOOKKEEPER}
@@ -189,8 +198,11 @@ def test_the_operator_adds_an_officer_only_where_there_is_none_and_then_waits(
         roles.grant_role(conn, alice, Role.OFFICER, by=operator(tid), at=now)
     with pytest.raises(PermissionDenied), tenant_tx(app_pool, tid) as conn:
         roles.grant_role(conn, bob, Role.OFFICER, by=operator(tid), at=now)
+    # Alice leaves for good; only the owner can now do that alone (migration 0012: the
+    # program's login disables an officer only through a change everyone is told of).
+    with owner_tx(tid) as owner:
+        owner.execute("update users set status = 'disabled' where id = %s", (alice,))
     with tenant_tx(app_pool, tid) as conn:
-        conn.execute("update users set status = 'disabled' where id = %s", (alice,))
         roles.grant_role(conn, bob, Role.OFFICER, by=operator(tid), at=now)
         assert roles.roles_of(conn, bob, at=now + timedelta(hours=71)) == frozenset()
         assert roles.roles_of(conn, bob, at=now + OPERATOR_OFFICER_DELAY) == {Role.OFFICER}
@@ -219,11 +231,13 @@ def test_a_steward_is_made_only_by_an_officer_of_a_week_who_did_not_bring_them_i
     with pytest.raises(PermissionDenied), tenant_tx(app_pool, tid) as conn:
         ROLES.grant_role(conn, carol, Role.STEWARD, by=officer(tid, alice), at=now)
     week = now + timedelta(days=7)
+    clock.set(week)
     with tenant_tx(app_pool, tid) as conn:  # a week on, a person she did not bring in: fine
         ROLES.grant_role(conn, carol, Role.STEWARD, by=officer(tid, alice), at=week)
     # Bob, whom she made leader a week ago, not before 30 days have passed.
     with pytest.raises(PermissionDenied), tenant_tx(app_pool, tid) as conn:
         ROLES.grant_role(conn, bob, Role.STEWARD, by=officer(tid, alice), at=week)
+    clock.set(now + MONTH)
     with tenant_tx(app_pool, tid) as conn:
         ROLES.grant_role(conn, bob, Role.STEWARD, by=officer(tid, alice), at=now + MONTH)
         assert {g.user_id for g in ROLES.pending_grants(conn, at=now + MONTH)} == {bob}
@@ -241,11 +255,15 @@ def test_a_steward_is_not_made_by_someone_the_grantee_brought_in(
     with tenant_tx(app_pool, tid) as conn:
         ROLES.grant_role(conn, alice, Role.OFFICER, by=operator(tid), at=now)
         ROLES.grant_role(conn, carol, Role.OFFICER, by=officer(tid, alice), at=now)
+    clock.set(day)
+    with tenant_tx(app_pool, tid) as conn:
         ROLES.grant_role(conn, frank, Role.LEADER, by=officer(tid, carol), at=day)
         ROLES.grant_role(conn, frank, Role.OFFICER, by=officer(tid, alice), at=day)
     week = day + OFFICER_GRANT_DELAY + timedelta(days=7)
+    clock.set(week)
     with pytest.raises(PermissionDenied), tenant_tx(app_pool, tid) as conn:
         ROLES.grant_role(conn, carol, Role.STEWARD, by=officer(tid, frank), at=week)
+    clock.set(day + MONTH)
     with tenant_tx(app_pool, tid) as conn:
         ROLES.grant_role(conn, carol, Role.STEWARD, by=officer(tid, frank), at=day + MONTH)
         assert [g.user_id for g in ROLES.pending_grants(conn, at=day + MONTH)] == [carol]
@@ -260,6 +278,7 @@ def test_a_pending_steward_grant_is_listed_and_any_officer_can_cancel_it(
     with tenant_tx(app_pool, tid) as conn:
         ROLES.grant_role(conn, alice, Role.OFFICER, by=operator(tid), at=start)
         ROLES.grant_role(conn, carol, Role.OFFICER, by=officer(tid, alice), at=start)
+        clock.set(now)
         ROLES.grant_role(conn, bob, Role.STEWARD, by=officer(tid, alice), at=now)
         assert ROLES.pending_grants(conn, at=now) == [
             PendingGrant(
@@ -308,8 +327,8 @@ def test_only_an_active_officer_makes_a_steward(app_pool: Pool, clock: FakeClock
     # A leader whose principal claims to be an officer is still not one.
     with pytest.raises(PermissionDenied), tenant_tx(app_pool, tid) as conn:
         ROLES.grant_role(conn, bob, Role.STEWARD, by=officer(tid, carol), at=now)
-    with tenant_tx(app_pool, tid) as conn:
-        conn.execute("update users set status = 'disabled' where id = %s", (alice,))
+    with owner_tx(tid) as owner:  # alice gone (migration 0012: only by a change, or the owner)
+        owner.execute("update users set status = 'disabled' where id = %s", (alice,))
     with pytest.raises(PermissionDenied), tenant_tx(app_pool, tid) as conn:
         ROLES.grant_role(conn, bob, Role.STEWARD, by=officer(tid, alice), at=now)
     with tenant_tx(app_pool, tid) as conn:
@@ -329,8 +348,10 @@ def test_an_officer_cannot_be_made_steward_by_an_officer_they_made(
         ROLES.grant_role(conn, alice, Role.OFFICER, by=operator(tid), at=start)
         ROLES.grant_role(conn, puppet, Role.OFFICER, by=officer(tid, alice), at=start)
         day = start + OFFICER_GRANT_DELAY
+        clock.set(day)
         ROLES.grant_role(conn, puppet2, Role.OFFICER, by=officer(tid, puppet), at=day)
     now = start + 2 * MONTH
+    clock.set(now)
     for made_by_alice in (puppet, puppet2):
         with pytest.raises(PermissionDenied), tenant_tx(app_pool, tid) as conn:
             ROLES.grant_role(conn, alice, Role.STEWARD, by=officer(tid, made_by_alice), at=now)
@@ -353,9 +374,16 @@ def test_the_sock_puppet_check_follows_only_current_officer_grants(
     with tenant_tx(app_pool, tid) as conn:
         ROLES.grant_role(conn, alice, Role.OFFICER, by=operator(tid), at=now)
         ROLES.grant_role(conn, puppet, Role.OFFICER, by=officer(tid, alice), at=now)
+        clock.set(day)
         ROLES.grant_role(conn, puppet2, Role.OFFICER, by=officer(tid, puppet), at=day)
-        ROLES.remove_role(conn, puppet, Role.OFFICER, by=officer(tid, alice), at=day)
+        # The middle account gives up its officer role (migration 0012: only by its own
+        # leaving, or by a change everyone is told of).
+        conn.execute(
+            "select officer_self_removal(%s, 'remove_role', 'user', %s, %s)",
+            (puppet, str(puppet), day),
+        )
         later = day + OFFICER_GRANT_DELAY + timedelta(days=7)
+        clock.set(later)
         ROLES.grant_role(conn, alice, Role.STEWARD, by=officer(tid, puppet2), at=later)
         assert [g.user_id for g in ROLES.pending_grants(conn, at=later)] == [alice]
 
@@ -431,29 +459,36 @@ def test_a_user_of_another_church_is_not_found(app_pool: Pool, clock: FakeClock)
 
 
 def test_a_church_always_keeps_an_active_officer(app_pool: Pool, clock: FakeClock) -> None:
-    """Review F16: a disabled officer does not count."""
+    """Review F16: a disabled officer does not count. Since migration 0012 an officer in
+    effect leaves only by a change (``officer_removal_do``): its own leaving is refused while
+    it is the last active officer, and a disabled officer does not count as another."""
     tid, (alice, bob, carol) = people(app_pool, clock, 3)
     start = clock.now()
-    now = start + OFFICER_GRANT_DELAY  # the officers granted at start are in effect
+
+    def leave(conn: Conn, who: UserId) -> None:
+        conn.execute(
+            "select officer_self_removal(%s, 'remove_role', 'user', %s, %s)",
+            (who, str(who), clock.now()),
+        )
+
     with tenant_tx(app_pool, tid) as conn:
         ROLES.grant_role(conn, alice, Role.OFFICER, by=operator(tid), at=start)
-        with pytest.raises(Conflict):
-            ROLES.remove_role(conn, alice, Role.OFFICER, by=officer(tid, alice), at=start)
         ROLES.grant_role(conn, carol, Role.OFFICER, by=officer(tid, alice), at=start)
         ROLES.grant_role(conn, bob, Role.OFFICER, by=officer(tid, alice), at=start)
-        conn.execute("update users set status = 'disabled' where id = %s", (carol,))
-    with pytest.raises(Conflict), tenant_tx(app_pool, tid) as conn:  # bob: not yet
-        ROLES.remove_role(conn, alice, Role.OFFICER, by=officer(tid, alice), at=start)
+    with pytest.raises(psycopg.errors.RaiseException), tenant_tx(app_pool, tid) as conn:
+        leave(conn, alice)  # bob and carol are not yet in effect
+    clock.set(start + OFFICER_GRANT_DELAY)
+    with owner_tx(tid) as owner:
+        owner.execute("update users set status = 'disabled' where id = %s", (carol,))
     with tenant_tx(app_pool, tid) as conn:
-        ROLES.remove_role(conn, alice, Role.OFFICER, by=officer(tid, bob), at=now)
-        # The disabled officer's own role can go: it was never the one that counted.
-        ROLES.remove_role(conn, carol, Role.OFFICER, by=officer(tid, bob), at=now)
-        assert ROLES.roles_of(conn, bob, at=now) == {Role.OFFICER}
+        leave(conn, alice)
+    with pytest.raises(psycopg.errors.RaiseException), tenant_tx(app_pool, tid) as conn:
+        leave(conn, bob)  # carol is disabled: she does not count
+    with tenant_tx(app_pool, tid) as conn:
+        assert ROLES.roles_of(conn, bob, at=clock.now()) == {Role.OFFICER}
 
 
-def test_two_officers_removing_each_other_at_once_leave_one(
-    app_pool: Pool, clock: FakeClock
-) -> None:
+def test_two_officers_leaving_at_once_leave_one(app_pool: Pool, clock: FakeClock) -> None:
     tid, (alice, bob) = people(app_pool, clock, 2)
     with tenant_tx(app_pool, tid) as conn:
         ROLES.grant_role(conn, alice, Role.OFFICER, by=operator(tid), at=clock.now())
@@ -462,20 +497,20 @@ def test_two_officers_removing_each_other_at_once_leave_one(
     both_inside = threading.Barrier(2, timeout=10)
     outcomes: dict[UserId, str] = {}
 
-    def remove(target: UserId, by: UserId) -> None:
+    def leave(who: UserId) -> None:
         try:
             with tenant_tx(app_pool, tid) as conn:
                 conn.execute("select 1")
                 both_inside.wait()
-                ROLES.remove_role(conn, target, Role.OFFICER, by=officer(tid, by), at=clock.now())
-            outcomes[target] = "removed"
-        except Conflict:
-            outcomes[target] = "refused"
+                conn.execute(
+                    "select officer_self_removal(%s, 'remove_role', 'user', %s, %s)",
+                    (who, str(who), clock.now()),
+                )
+            outcomes[who] = "removed"
+        except psycopg.errors.RaiseException:
+            outcomes[who] = "refused"
 
-    threads = [
-        threading.Thread(target=remove, args=(alice, bob)),
-        threading.Thread(target=remove, args=(bob, alice)),
-    ]
+    threads = [threading.Thread(target=leave, args=(who,)) for who in (alice, bob)]
     for t in threads:
         t.start()
     for t in threads:
@@ -525,6 +560,7 @@ def test_a_steward_grant_alerts_every_active_officer_through_the_real_outbox(
         alice, bob, carol = (real_user(real_stack, conn, tid, n) for n in (901, 902, 903))
         roles.grant_role(conn, alice, Role.OFFICER, by=officer(tid, first), at=start)
         roles.grant_role(conn, carol, Role.OFFICER, by=officer(tid, first), at=start)
+        real_stack.clock.set(now)
         roles.grant_role(conn, bob, Role.STEWARD, by=officer(tid, alice), at=now)
         keys = [
             r[0]

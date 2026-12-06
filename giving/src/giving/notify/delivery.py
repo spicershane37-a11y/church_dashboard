@@ -49,9 +49,11 @@ from datetime import date, datetime, timedelta
 from typing import Final, TextIO, cast
 from uuid import UUID
 
+from giving.auth.tokens import new_token, token_mac
 from giving.contracts.audit import ZERO_HASH
 from giving.contracts.auth import LOGIN_LINK_LIFETIME
 from giving.contracts.email import (
+    STOP_LINK_ALERTS,
     AlertCode,
     ClaimLink,
     EmailSender,
@@ -96,6 +98,7 @@ from giving.notify.outbox import (
     STATEMENT_KINDS,
     Outbox,
 )
+from giving.vault.church_mac import MacPurpose, church_mac
 
 T = TemplateKind
 
@@ -225,9 +228,27 @@ class Delivery:
             self._failure(conn, tenant_id, row, error_code_of(exc), now, report)
         else:
             self._finish(conn, tenant_id, row, OutboxStatus.SENT, row.tries + 1, None, now)
+            self._record_delivery(conn, tenant_id, row, now)
             stuck_items.resolve(conn, kind=StuckKind.OUTBOX_EMAIL, subject_id=str(row.id), at=now)
             report.sent += 1
         return True
+
+    def _record_delivery(
+        self, conn: Conn, tenant_id: TenantId, row: repo.OutboxRow, now: datetime
+    ) -> None:
+        """The evidence the waits count from (CONFIRM N12, N3 c; migration 0012): the
+        database's own time of the hand-over, under a MAC of the church's key that only the
+        key vault can make. In the same transaction as the row is marked sent."""
+        ((sent_at,),) = conn.execute("select db_now()").fetchall()
+        version, mac = church_mac(
+            conn, tenant_id, MacPurpose.DELIVERY, row.id, row.dedupe_key, sent_at,
+            vault=self._vault, at=now,
+        )  # fmt: skip
+        conn.execute(
+            "insert into outbox_deliveries (tenant_id, outbox_id, sent_at, key_version, mac)"
+            " values (%s, %s, %s, %s, %s)",
+            (tenant_id, row.id, sent_at, version, mac),
+        )
 
     # --- Settling a row -----------------------------------------------------------------
 
@@ -518,7 +539,7 @@ class Delivery:
             render = t.giver_sign_in_link if kind is T.GIVER_SIGN_IN_LINK else t.user_sign_in_link
             out = render(profile, link)
             return _Ready(out.subject, out.text)
-        return self._to_officers(conn, profile, kind, params, tenant_id)
+        return self._to_officers(conn, profile, kind, params, tenant_id, row)
 
     def _to_officers(
         self,
@@ -527,16 +548,19 @@ class Delivery:
         kind: TemplateKind,
         params: Mapping[str, object],
         tenant_id: TenantId,
+        row: repo.OutboxRow,
     ) -> _Ready:
         church_url = self._deps.links.church_pages(tenant_id)
         head = self._head(conn)
         if kind is T.OFFICER_ALERT:
             alert = AlertCode(str(params["alert"]))
             subject_id = str(params["subject_id"])
-            cancel = None
+            cancel = stop = None
             if alert is AlertCode.OFFICER_ADDED_BY_OPERATOR:
                 mac = invite_cancel_mac(self._vault, tenant_id, subject_id)
                 cancel = f"{church_url}/invite/{subject_id}/{mac}"
+            if alert in STOP_LINK_ALERTS:
+                stop = self._stop_link(conn, tenant_id, row, subject_id, church_url)
             out = t.officer_alert(
                 profile,
                 alert,
@@ -545,23 +569,40 @@ class Delivery:
                 church_url,
                 head,
                 cancel_url=cancel,
+                stop_url=stop,
             )
         elif kind in {T.AUDIT_MONTHLY_SUMMARY, T.AUDIT_DIGEST}:
-            render = t.audit_digest if kind is T.AUDIT_DIGEST else t.audit_monthly_summary
-            period = str(params["week" if kind is T.AUDIT_DIGEST else "month"])
-            out = render(
-                profile,
-                period,
-                cast(int, params["head_seq"]),
-                str(params["head_hash"]),
-                church_url,
-                head,
-            )
+            if kind is T.AUDIT_DIGEST:
+                out = t.audit_digest(
+                    profile, str(params["week"]), cast(int, params["head_seq"]),
+                    str(params["head_hash"]), church_url, head,
+                    sealed_count=cast(int, params["sealed_count"]),
+                )  # fmt: skip
+            else:
+                out = t.audit_monthly_summary(
+                    profile, str(params["month"]), cast(int, params["head_seq"]),
+                    str(params["head_hash"]), church_url, head,
+                )  # fmt: skip
         else:
             out = t.operator_access_notice(
                 profile, cast(int, params["audit_seq"]), church_url, head
             )
         return _Ready(out.subject, out.text)
+
+    def _stop_link(
+        self, conn: Conn, tenant_id: TenantId, row: repo.OutboxRow, change_id: str, church_url: str
+    ) -> str:
+        """A fresh "Stop this change" token for this copy's recipient (the key's last part:
+        ``contact`` or a user id), stored only as its keyed MAC, in this row's savepoint: a
+        failed sending leaves no token (CONFIRM N1, N2; ``web.routes.stop``)."""
+        token = new_token()
+        conn.execute(
+            "insert into stop_tokens (tenant_id, token_mac, change_id, recipient, created_at)"
+            " values (%s, %s, %s, %s, db_now())",
+            (tenant_id, token_mac(self._vault, token), parse_id(change_id),
+             row.dedupe_key.rsplit(":", 1)[1]),
+        )  # fmt: skip
+        return f"{church_url.removesuffix('/church')}/stop/{token}"
 
     def _gift(
         self,

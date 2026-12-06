@@ -300,6 +300,36 @@ def active_officers(conn: Conn) -> list[UserRow]:
     return [UserRow(UserId(r[0]), bytes(r[1]), str(r[2])) for r in rows]
 
 
+def audit_sealed_count(conn: Conn) -> int:
+    """How many of the church's entries carry a MAC, as its anchor counts them (migration
+    0012; 0 before the first)."""
+    row = conn.execute("select mac_count from audit_anchors").fetchone()
+    return 0 if row is None else int(row[0])
+
+
+def unconfirmed_gifts_in_year(conn: Conn, giver_id: GiverId, year: int) -> int:
+    """How many succeeded gifts dated in ``year`` were given under this giver's address and
+    are still waiting for its owner to confirm them (migration 0011 ``gift_claim_status``):
+    they are not on the statement, which says so (CONFIRM N5)."""
+    ((count,),) = conn.execute(
+        "select count(*) from gifts g where g.giver_id = %s and g.status = 'succeeded'"
+        " and extract(year from g.effective_date) = %s"
+        " and gift_claim_status(g.id) = 'unconfirmed'",
+        (giver_id, year),
+    ).fetchall()
+    return int(count)
+
+
+def recently_removed_officers(conn: Conn) -> list[UserRow]:
+    """Every user an officer removal (or an officer's own leaving) took the officer role or
+    the account from in the last 30 days, by the database's clock (migration 0012)."""
+    rows = conn.execute(
+        "select u.id, u.identity_sealed, u.status from users u"
+        " where u.id in (select recently_removed_officers()) order by u.id"
+    ).fetchall()
+    return [UserRow(UserId(r[0]), bytes(r[1]), str(r[2])) for r in rows]
+
+
 def login_token_owner(conn: Conn, login_token_id: UUID) -> tuple[GiverId | None, UserId | None]:
     row = conn.execute(
         "select giver_id, user_id from login_tokens where id = %s", (login_token_id,)

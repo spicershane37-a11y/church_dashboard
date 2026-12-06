@@ -157,9 +157,13 @@ def change_person(
         allow(request, church, Action.MANAGE_USERS, ResourceKind.USER, ref=person)
         user_id = _person(person)
         actor = user(church)
+        notice = None
         try:
             with church.conn.transaction():
-                if what == "grant":
+                removal = _officer_removal(request, church, user_id, what, form)
+                if removal is not None:
+                    notice = _remove_officer(request, church, user_id, removal)
+                elif what == "grant":
                     services.roles.grant_role(
                         church.conn, user_id, _role(form.get("role")), by=actor, at=church.at
                     )
@@ -176,7 +180,39 @@ def change_person(
             return _people_page(request, church, problem=wording.WRONG_PERSON)
         except (InvalidInput, Conflict, PermissionDenied):
             return _people_page(request, church, problem=wording.REFUSED_CHANGE)
+        if notice is not None:
+            return _people_page(request, church, notice=notice)
         return see_other(church.base + "/church/people?done=1")
+
+
+def _officer_removal(
+    request: Request, church: Church, user_id: UserId, what: str, form: CheckedForm
+) -> str | None:
+    """Whether this asks to disable an officer in effect (``disable``) or to take the
+    officer role from one (``remove_role``): those go through the change rules (CONFIRM
+    N2). ``None`` for anything else."""
+    if what not in {"remove", "disable"}:
+        return None
+    if what == "remove" and form.get("role") != Role.OFFICER.value:
+        return None
+    roles = web_of(request).services.roles.roles_of(church.conn, user_id, at=church.at)
+    if Role.OFFICER not in roles:
+        return None
+    return "disable" if what == "disable" else "remove_role"
+
+
+def _remove_officer(request: Request, church: Church, user_id: UserId, removal: str) -> str:
+    """Another officer: proposed, 24 hours after everyone is told, cancellable by any officer
+    and by the stop link. The officer themselves: at once, and everyone is told."""
+    admin = web_of(request).services.church_admin
+    actor = user(church)
+    if actor.user_id == user_id:
+        admin.leave(church.conn, actor, removal, at=church.at)
+        if removal == "disable":
+            _record(request, church, user_id, "disabled")
+        return wording.LEFT
+    admin.remove_officer(church.conn, actor, user_id, removal, at=church.at)
+    return wording.REMOVAL_PROPOSED
 
 
 # --- The steward's look-up -------------------------------------------------------------------

@@ -43,6 +43,9 @@ CHURCH_TABLES = {
     "audit_macs", "church_changes",
     # migration 0011 (join of fixes A and B)
     "gift_claims",
+    # migration 0012 (the confirming review's fixes)
+    "outbox_deliveries", "stop_tokens", "account_activations", "accounts_before_0012",
+    "audit_anchors", "audit_rules_from",
 }  # fmt: skip
 
 

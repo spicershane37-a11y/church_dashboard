@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import re
 
+import psycopg
 import pytest
 
 from giving.contracts.authz import OPERATOR_OFFICER_DELAY, Role
@@ -55,11 +56,14 @@ def test_recovery_waits_72_hours_and_the_contact_address_is_told_and_can_cancel(
     ops: Ops,
 ) -> None:
     church = ready_church(ops.services)  # type: ignore[arg-type]
-    with tenant_tx(ops.services.pool, church.tenant_id) as conn:  # the last officer left
-        conn.execute("update users set status = 'disabled'")
+    # The last officer left (migration 0012: an officer is disabled only by a change, or by
+    # the database's owner, as here for the set-up).
+    with psycopg.Connection.connect(ops.db.owner_url) as owner, owner.transaction():
+        owner.execute("select set_config('app.tenant_id', %s, true)", (str(church.tenant_id),))
+        owner.execute("update users set status = 'disabled'")
     user_id = commands.invite_officer(
         ops.services, church.tenant_id, name=user_name(78), email=user_email(78)
-    )
+    ).user_id
     now = ops.clock.now()
     with tenant_tx(ops.services.pool, church.tenant_id) as conn:
         roles = ops.services.roles

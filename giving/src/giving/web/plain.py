@@ -117,6 +117,7 @@ ACTIONS: Final[Mapping[str, str]] = {
     "change.approved": "Approved a change",
     "change.cancelled": "Cancelled a change",
     "change.proposed": "Asked for a change",
+    "change.stopped": "Stopped a change with the link in its email",
     "church.status": "Changed whether the church is open",
     "explain_unmatched_payment": "Explained a payment",
     "export_audit_log": "Downloaded the record",

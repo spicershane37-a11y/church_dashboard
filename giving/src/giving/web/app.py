@@ -64,6 +64,7 @@ from giving.web.routes import (
     settle,
     signin,
     site,
+    stop,
 )
 from giving.web.serve import require_no_access_log, silence_access_log
 
@@ -180,7 +181,8 @@ def create_app(services: Services, settings: Settings) -> FastAPI:
     app.state.web = Web.build(services, settings)
     for router in (site.router, hooks.router, giving.router, manage.router, signin.router,
                    church.router, money.router, people.router, alerts.router,
-                   settle.router, export.router, practice.router, claims.router):  # fmt: skip
+                   settle.router, export.router, practice.router, claims.router,
+                   stop.router):  # fmt: skip
         app.include_router(router)
     app.add_middleware(SafeEdges, fallback=plain_page)
     return app

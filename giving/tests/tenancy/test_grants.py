@@ -118,12 +118,20 @@ EXPECTED: dict[str, tuple[set[str], str | set[str]]] = {
     "installation": ({S, INS}, set()),
     # migration 0011 (join of fixes A and B; R3 F6)
     "gift_claims": ({S, INS}, {"status", "decided_at", "decided_by"}),
+    # migration 0012 (the confirming review's fixes)
+    "outbox_deliveries": ({S, INS}, set()),  # the sender's MACed delivery records
+    "stop_tokens": ({S, INS}, set()),  # used up only by church_change_stop
+    "account_activations": ({S, INS}, set()),  # the activation MACs
+    "accounts_before_0012": ({S}, set()),  # written by the migration only
+    "audit_anchors": ({S, INS, U}, ALL_COLUMNS),  # moved forward only (a trigger)
+    "audit_rules_from": ({S}, set()),  # written by the migration only
 }
 
 APPEND_ONLY = {
     "gift_events", "adjustments", "audit_log", "month_signoffs", "authorizations",
     "rate_check_payments", "totals_snapshots", "totals_snapshot_cells", "payout_pulls",
     "deposit_splits", "totals_payouts", "audit_macs", "master_key_checks", "installation",
+    "outbox_deliveries", "account_activations",  # migration 0012
 }  # fmt: skip
 
 
@@ -217,6 +225,8 @@ SECURITY_DEFINER = {
     # migration 0009 (hardening fix A)
     "policy_set", "policy_apply", "church_change_propose", "church_change_decide",
     "church_change_drop", "church_change_apply",
+    # migration 0012 (the confirming review's fixes)
+    "church_change_propose_removal", "officer_self_removal", "church_change_stop",
 }  # fmt: skip
 
 

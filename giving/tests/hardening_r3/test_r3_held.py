@@ -24,6 +24,9 @@ pytestmark = pytest.mark.db
 
 PUBLIC = re.compile(
     r"^/(health|ready|static/|hooks/)|/(give|sign-in|sign-out|manage)(/|$)|/church/(sign-in|code|step-up)$"
+    # The stop link (migration 0012) needs no session and answers the same page for any
+    # token, of any church: nothing of the church is shown (tests/hardening_confirm).
+    r"|/stop/"
 )
 
 

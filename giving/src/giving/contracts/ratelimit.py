@@ -52,6 +52,10 @@ class LimitPurpose(StrEnum):
     STATEMENT_RESEND_PER_USER = "statement_resend_per_user"  # copies one steward asks for
     CHURCH_EXPORT_PER_USER = "church_export_per_user"  # downloads of the church's data
     SETTLE_CHECK_PER_USER = "settle_check_per_user"  # asking the processor about a stuck gift
+    # Added after the confirming review (CONFIRM N1, N2, N5).
+    STOP_LINK_PER_ADDRESS = "stop_link_per_address"  # "Stop this change" posts, one address
+    STOP_LINK_PER_CHURCH = "stop_link_per_church"  # "Stop this change" posts, one church
+    UNCONFIRMED_GIFT_PER_EMAIL = "unconfirmed_gift_per_email"  # gifts nobody signed in for
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,6 +100,13 @@ RATE_LIMITS: Final[dict[LimitPurpose, RateLimit]] = {
         ),
         RateLimit(LimitPurpose.CHURCH_EXPORT_PER_USER, LimitScope.CHURCH, 5, timedelta(hours=1)),
         RateLimit(LimitPurpose.SETTLE_CHECK_PER_USER, LimitScope.CHURCH, 30, timedelta(hours=1)),
+        RateLimit(LimitPurpose.STOP_LINK_PER_ADDRESS, LimitScope.CHURCH, 10, timedelta(hours=1)),
+        RateLimit(LimitPurpose.STOP_LINK_PER_CHURCH, LimitScope.CHURCH, 100, timedelta(hours=1)),
+        # A receipt goes to the address a gift was given under: this keeps one person from
+        # flooding someone's inbox with receipts of small gifts in their name (CONFIRM N5).
+        RateLimit(
+            LimitPurpose.UNCONFIRMED_GIFT_PER_EMAIL, LimitScope.CHURCH, 10, timedelta(days=1)
+        ),
     )
 }
 """Phase 0's starting numbers; P09 and I1 may tighten them, never loosen them, without a

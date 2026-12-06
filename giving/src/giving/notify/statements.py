@@ -111,8 +111,10 @@ class Statements:
             return None
         versions = repo.statement_versions(conn, giver_id, year)
         lines = self._deps.ledger.statement_lines(conn, giver_id, year)
-        if not lines and not versions:
+        waiting = repo.unconfirmed_gifts_in_year(conn, giver_id, year)
+        if not lines and not versions and not waiting:
             return None
+        manage = self._deps.links.manage_giving(tenant_id)
         profile = self._deps.tenancy.get_profile(conn)
         if not profile.is_complete():
             raise Conflict("the church's details must be complete before statements are made")
@@ -123,8 +125,9 @@ class Statements:
             latest = versions[-1]
             latest_corrected = any(v.sent_at is not None for v in versions[:-1])
             as_latest = t.statement_content(
-                profile, year=year, giver_name=name, rows=rows, corrected=latest_corrected
-            )
+                profile, year=year, giver_name=name, rows=rows, corrected=latest_corrected,
+                waiting=waiting, manage_url=manage,
+            )  # fmt: skip
             if _sha(as_latest) == latest.content_sha256:
                 return PreparedStatement(
                     latest.id,
@@ -135,8 +138,9 @@ class Statements:
                     sent=latest.sent_at is not None,
                 )
         content = t.statement_content(
-            profile, year=year, giver_name=name, rows=rows, corrected=sent_before
-        )
+            profile, year=year, giver_name=name, rows=rows, corrected=sent_before,
+            waiting=waiting, manage_url=manage,
+        )  # fmt: skip
         version = versions[-1].version + 1 if versions else 1
         total = sum(row.amount_cents for row in rows)
         sealed = self._deps.seal(

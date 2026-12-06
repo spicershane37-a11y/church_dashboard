@@ -60,6 +60,11 @@ PUBLIC: frozenset[tuple[str, str]] = frozenset(
         ("GET", "/c/{slug}/church/step-up"),
         ("POST", "/c/{slug}/church/step-up"),
         ("POST", "/c/{slug}/sign-out"),
+        # The "Stop this change" link (migration 0012; CONFIRM N1, N2): no session by design,
+        # the same page and the same answer whatever the token, rate limited
+        # (tests/hardening_confirm/test_fixed_second_person.py).
+        ("GET", "/c/{slug}/stop/{token}"),
+        ("POST", "/c/{slug}/stop/{token}"),
     }
 )
 """Routes anyone may use. Every other route is private: a test below proves each one is "not

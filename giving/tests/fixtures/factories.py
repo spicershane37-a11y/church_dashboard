@@ -832,6 +832,46 @@ def populate_church(pool: Pool, clock: FakeClock) -> PopulatedChurch:
             "insert into audit_macs (tenant_id, seq, key_version, mac) values (%s, 1, 1, %s)",
             (tid, b"\x01" * 32),
         )
+        # Migration 0012: a delivery record, a stop token, an activation MAC, the anchor.
+        ((sent,),) = conn.execute(
+            "insert into outbox_emails (tenant_id, kind, template_version, recipient_sealed,"
+            " params_sealed, dedupe_key, status, created_at, send_after, sent_at)"
+            " values (%s, 'officer_alert', 'draft-2', %s, %s, %s, 'sent', %s, %s, %s)"
+            " returning id",
+            (tid, fake_sealed(), fake_sealed(), f"officer_alert:x:{tid}:2026-11-01:contact",
+             now, now, now),
+        ).fetchall()  # fmt: skip
+        conn.execute(
+            "insert into outbox_deliveries (tenant_id, outbox_id, sent_at, key_version, mac)"
+            " values (%s, %s, db_now(), 1, %s)",
+            (tid, sent, b"\x02" * 32),
+        )
+        ((change,),) = conn.execute(
+            "select id from church_changes where kind = 'contact_email'"
+        ).fetchall()
+        conn.execute(
+            "insert into stop_tokens (tenant_id, token_mac, change_id, recipient, created_at)"
+            " values (%s, %s, %s, 'contact', %s)",
+            (tid, b"\x03" * 32, change, now),
+        )
+        conn.execute(
+            "insert into account_activations (tenant_id, account_id, change_id, account_ref,"
+            " activated_at, key_version, mac, created_at) values (%s, %s, %s, null, %s, 1, %s,"
+            " %s)",
+            (tid, account, change, now, b"\x04" * 32, now),
+        )
+        conn.execute(
+            "insert into audit_anchors (tenant_id, seq, entry_hash, mac_count, key_version, mac,"
+            " updated_at) values (%s, 1, %s, 1, 1, %s, %s)",
+            (tid, b"\x05" * 32, b"\x06" * 32, now),
+        )
+    with owner_tx(tid) as owner:  # migration 0012: written by the migration only
+        owner.execute(
+            "insert into accounts_before_0012 (tenant_id, account_id, account_ref)"
+            " values (%s, %s, null)",
+            (tid, account),
+        )
+        owner.execute("insert into audit_rules_from (tenant_id, from_seq) values (%s, 1)", (tid,))
     return PopulatedChurch(
         church=church, giver_id=giver_id, fund_id=fund_id, gift_id=gift_id, user_id=user_id
     )

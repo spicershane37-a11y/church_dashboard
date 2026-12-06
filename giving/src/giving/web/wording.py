@@ -103,12 +103,45 @@ ACCOUNT_CHANGE_WHAT: Final = (
 )
 CONTACT_CHANGE_WHAT: Final = "An officer asked to change the church's contact address to {address}."
 CHANGE_APPROVED_WHEN: Final = (
-    "A second officer approved it. It takes effect on {day}. Any officer can cancel it before then."
+    "A second officer approved it. It takes effect no sooner than {day}: the wait counts from"
+    " when every officer and the church's contact address have been emailed, so it can be"
+    " later. Any officer can cancel it before then, and so can anyone with the stop link in"
+    " those emails."
 )
 CHANGE_WAITS_WHEN: Final = (
-    "The church has no other officer who can approve it, so it waits 7 days and takes effect"
-    " on {day}. Every officer and the church's contact address were told. Any officer can"
-    " cancel it before then."
+    "The church has no other officer who can approve it, so it waits and takes effect no"
+    " sooner than {day}: the wait counts from when every officer and the church's contact"
+    " address have been emailed, so it can be later. Any officer can cancel it before then,"
+    " and so can anyone with the stop link in those emails."
+)
+REMOVAL_TITLE: Final = "An officer is about to be removed"
+REMOVAL_WHAT: Final = (
+    "An officer asked to {what} officer {user}. Everyone, that officer too, was emailed with"
+    " a link that stops it."
+)
+REMOVAL_WHEN: Final = (
+    "It takes effect no sooner than {day}, 24 hours after everyone has been emailed. Any"
+    " officer can cancel it before then, the officer being removed too."
+)
+REMOVAL_PROPOSED: Final = (
+    "Proposed. Removing an officer takes effect 24 hours after every officer (that officer"
+    " too) and the church's contact address have been emailed, and any of them can stop it."
+    ' See "Changes waiting" on the settings page.'
+)
+LEFT: Final = (
+    "Done. You are no longer an officer. Every officer and the church's contact address were"
+    " emailed."
+)
+STOP_TITLE: Final = "Stop a change"
+STOP_ASK: Final = (
+    "This link stops a change to where your church's gifts go, to its contact address, or to"
+    " its officers, while that change is waiting. It works once. You do not need to sign in."
+)
+STOP_DONE: Final = (
+    "If this link was still good and its change was still waiting, the change is stopped and"
+    " every officer and the church's contact address have been emailed. If the change had"
+    " already been stopped, cancelled or made, nothing was changed. Call your church's other"
+    " officers if you are not sure."
 )
 CHANGE_YOURS_WHEN: Final = (
     "You proposed it, so a different officer must approve it by {day}, or it lapses."
@@ -131,9 +164,10 @@ CHANGE_REFUSED: Final = (
     " already settled. Nothing changed."
 )
 CONTACT_PROPOSED: Final = (
-    "The other details were saved. A new contact address needs a second officer, or a 7-day"
-    " wait if the church has no other officer who can approve it. It is proposed, and every"
-    " officer and the current contact address were emailed."
+    "The other details were saved. A new contact address never takes effect at once: it needs"
+    " a second officer if the church has one who can approve, and then waits at least 7 days"
+    " after everyone has been emailed. It is proposed, and every officer and the current"
+    " contact address were emailed, with a link that stops it."
 )
 INVITE_CANCEL_TITLE: Final = "Cancel the new officer"
 INVITE_CANCEL: Final = (

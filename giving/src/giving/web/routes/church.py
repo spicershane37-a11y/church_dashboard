@@ -224,7 +224,8 @@ def _proposal_view(
 
 
 def _change_view(church: Church, change: ChurchChange) -> dict[str, object]:
-    """One open change to where the money goes or to the contact address, in plain words."""
+    """One open change to where the money goes, to the contact address or to the officers,
+    in plain words."""
     principal = church.principal
     mine = principal is not None and principal.user_id == change.proposed_by
     account = change.kind == "processor_account"
@@ -234,7 +235,12 @@ def _change_view(church: Church, change: ChurchChange) -> dict[str, object]:
         if account
         else wording.CONTACT_CHANGE_WHAT.format(address=change.contact_email)
     )
-    if change.status == "approved":
+    if change.kind == "officer_removal":
+        title = wording.REMOVAL_TITLE
+        verb = "disable" if change.removal == "disable" else "take the officer role from"
+        what = wording.REMOVAL_WHAT.format(what=verb, user=change.subject_user)
+        when = wording.REMOVAL_WHEN.format(day=_day(change.effective_at))
+    elif change.status == "approved":
         when = wording.CHANGE_APPROVED_WHEN.format(day=_day(change.effective_at))
     elif change.mode == "wait":
         when = wording.CHANGE_WAITS_WHEN.format(day=_day(change.effective_at))

@@ -53,12 +53,12 @@ def _profile_form(site: Site, contact: str) -> dict[str, str]:
 
 
 def _operator_officer(site: Site) -> tuple[UUID, str]:
-    with site.tx() as conn:
-        conn.execute("update users set status = 'disabled'")  # the last officer left
+    with owner_tx(site.church.tenant_id) as owner:  # the last officer left (set-up)
+        owner.execute("update users set status = 'disabled'")
     services = services_of(site.stack)
     user_id = commands.invite_officer(
         services, site.church.tenant_id, name=user_name(91), email=user_email(91)
-    )
+    ).user_id
     proof = invite_cancel_mac(site.stack.vault, site.church.tenant_id, str(user_id))
     return user_id, f"{site.base}/church/invite/{user_id}/{proof}"
 
@@ -114,6 +114,10 @@ def test_a_contact_address_waits_7_days_then_the_job_changes_it(site: Site) -> N
     assert _contact(site) == old  # not yet
     site.later(WEEK)
     apply_changes(services_of(site.stack), site.church.tenant_id, site.now())
+    assert _contact(site) == old  # nor a week on: the alerts were never delivered (0012)
+    site.run_mail()
+    site.later(WEEK)
+    apply_changes(services_of(site.stack), site.church.tenant_id, site.now())
     assert _contact(site) == "office@example.test"
     assert site.rows(
         "select count(*) from outbox_emails"
@@ -121,20 +125,31 @@ def test_a_contact_address_waits_7_days_then_the_job_changes_it(site: Site) -> N
     ) != [(0,)]
 
 
-def test_a_second_officer_changes_the_contact_address_at_once(site: Site) -> None:
+def test_an_approved_contact_address_still_waits_7_days_and_the_old_one_can_stop_it(
+    site: Site,
+) -> None:
+    """CONFIRM N1: a second officer's approval no longer changes the contact address at
+    once; it waits 7 days after the approval reached everyone, the old address included,
+    with a stop link."""
     second = site.person(63, Role.OFFICER, settle=ELIGIBLE)
     site.sign_in_officer()
     site.step_up()
+    old = _contact(site)
     site.post(f"{site.base}/church/settings/profile", _profile_form(site, "office@example.test"))
     change = _change_id(site)
     second.fresh_code()
     approved = second.post(f"{site.base}/church/changes/{change}/approve")
     assert wording.CHANGE_APPROVED in html.unescape(approved.text)
+    assert _contact(site) == old
+    again = second.post(f"{site.base}/church/changes/{change}/approve")  # decided already
+    assert wording.CHANGE_REFUSED in html.unescape(again.text)
+    site.run_mail()
+    site.later(WEEK - timedelta(minutes=5))
+    apply_changes(services_of(site.stack), site.church.tenant_id, site.now())
+    assert _contact(site) == old
+    site.later(timedelta(minutes=10))
+    apply_changes(services_of(site.stack), site.church.tenant_id, site.now())
     assert _contact(site) == "office@example.test"
-    # Decided already: approving or cancelling again is refused in words.
-    for what in ("approve", "cancel"):
-        again = second.post(f"{site.base}/church/changes/{change}/{what}")
-        assert wording.CHANGE_REFUSED in html.unescape(again.text)
 
 
 def test_the_database_has_the_last_word_on_a_decision(
@@ -183,6 +198,7 @@ def test_the_job_drops_a_change_whose_account_is_no_longer_pending(site: Site) -
     new, _ = _new_key(site, 669)
     with owner_tx(site.church.tenant_id) as owner:
         owner.execute("update provider_accounts set status = 'disabled' where id = %s", (new,))
+    site.run_mail()
     site.later(WEEK)
     applied = apply_changes(services_of(site.stack), site.church.tenant_id, site.now())
     del applied
@@ -197,6 +213,7 @@ def test_a_change_the_job_cannot_apply_is_set_aside_and_the_officers_told(
     site.sign_in_officer()
     site.step_up()
     _new_key(site, 670)
+    site.run_mail()
     site.later(WEEK)
 
     def broken(*args: object, **kwargs: object) -> None:
@@ -228,13 +245,17 @@ def test_paused_gifts_skip_ended_ones_and_blocked_cards(site: Site) -> None:
     _new_key(site, 671)
     second.fresh_code()
     second.post(f"{site.base}/church/changes/{_change_id(site)}/approve")
+    site.run_mail()
     site.later(timedelta(hours=73))
     apply_changes(services_of(site.stack), site.church.tenant_id, site.now())
     assert site.rows("select status from schedules where id = %s", live) == [("paused",)]
     assert site.rows("select status from schedules where id = %s", ended) == [("cancelled",)]
-    # The giver is told in words they can act on.
+    # The giver is told in words they can act on, 7 days later (CONFIRM N14).
+    assert "Your repeating gift is paused" not in site.run_mail()
+    site.later(timedelta(days=7))
     sent = site.run_mail()
     assert "Your repeating gift is paused" in sent
+    assert "The change of payment account is complete" in sent
 
 
 # --- A privacy change left to wait ----------------------------------------------------------
@@ -270,8 +291,8 @@ def test_a_waiting_privacy_change_of_a_departed_officer_is_not_applied(site: Sit
               {"threshold": "3", "signoffs": "1", "reviewer": "yes"})  # fmt: skip
     ((seq,),) = site.rows("select seq from policy_proposals where status = 'pending'")
     site.later(WEEK)
-    with site.tx() as conn:  # the officer who proposed it has gone
-        conn.execute("update users set status = 'disabled'")
+    with owner_tx(site.church.tenant_id) as owner:  # the officer who proposed it has gone
+        owner.execute("update users set status = 'disabled'")
     with pytest.raises(psycopg.Error), site.tx() as conn:  # the database checks it too
         conn.execute("select policy_apply(%s, %s)", (seq, site.now()))
     apply_changes(services_of(site.stack), site.church.tenant_id, site.now())
@@ -316,8 +337,8 @@ def _told(site: Site) -> list[str]:
 
 
 def test_with_no_officer_the_contact_address_is_told_once(site: Site) -> None:
-    with site.tx() as conn:
-        conn.execute("update users set status = 'disabled'")
+    with owner_tx(site.church.tenant_id) as owner:
+        owner.execute("update users set status = 'disabled'")
     _alert(site)
     keys = _told(site)
     assert len(keys) == 1

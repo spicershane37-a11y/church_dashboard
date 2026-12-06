@@ -24,6 +24,7 @@ from giving.core.ids import AttemptId, FundId, GiftId, GiverId, TenantId, UserId
 from giving.db.pool import Conn, Pool
 from giving.db.tx import tenant_tx
 from giving.notify import Delivery, NotifyDeps, Outbox, Statements
+from giving.vault import audit_key
 from tests.fixtures import factories as f
 from tests.integration.notify.fakes import (
     VAULT,
@@ -182,6 +183,10 @@ class Env:
 
 def build_env(pool: Pool, clock: FakeClock) -> Env:
     church = f.make_church(pool, clock)
+    # Every church has its audit key from its first audit entry; the sender's delivery MACs
+    # use it (migration 0012). Made here, as the church's first entry would.
+    with tenant_tx(pool, church.tenant_id) as conn:
+        audit_key(conn, church.tenant_id, vault=VAULT, at=clock.now())
     sealer = FakeSealer()
     givers = FakeGivers()
     ledger = FakeLedger()

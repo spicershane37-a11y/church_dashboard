@@ -107,7 +107,7 @@ def test_a_test_key_whose_account_is_live_is_never_proposed(site: Site) -> None:
 def test_a_key_that_turns_live_during_the_wait_is_dropped_before_it_takes_effect(
     site: Site,
 ) -> None:
-    eligible = site.person(63, Role.OFFICER, settle=timedelta(days=31)).user_id
+    eligible = site.person(63, Role.OFFICER, settle=timedelta(days=91)).user_id
     _signed_in(site)
     old = str(site.church.account_id)
     account = _new_account(site)
@@ -120,6 +120,8 @@ def test_a_key_that_turns_live_during_the_wait_is_dropped_before_it_takes_effect
         )
     fake = site.stack.fakes.get(site.church.tenant_id, ProviderAccountId(UUID(account)))
     fake.set_capabilities(replace(SAFE_CAPABILITIES, livemode=True))
+    apply_changes(services_of(site.stack), site.church.tenant_id, site.now())  # queues alerts
+    site.run_mail()
     site.later(WAIT_72 + timedelta(minutes=1))
     apply_changes(services_of(site.stack), site.church.tenant_id, site.now())
     assert site.rows("select status from church_changes where id = %s", change) == [("cancelled",)]

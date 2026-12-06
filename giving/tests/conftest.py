@@ -17,7 +17,7 @@ import secrets
 import subprocess
 from collections.abc import Iterator
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import psycopg
@@ -135,6 +135,7 @@ def empty_database(admin_url: str, role_passwords: tuple[str, str]) -> Iterator[
     try:
         yield db
     finally:
+        stop_test_clock(db.admin_url)
         with admin_connect(admin_url) as admin:
             drop_database(admin, name)
 
@@ -151,9 +152,91 @@ setting). ``strict_audit_clock`` puts the real one back for the tests of that ru
 
 
 def relax_audit_clock(admin_url: str) -> None:
-    """Widen the future allowance of one migrated test database (see above)."""
+    """Widen the future allowance of one migrated test database (see above), and make its
+    ``db_now()`` follow the tests' fake clocks (``use_test_clock``)."""
     with admin_connect(admin_url) as admin:
         set_audit_allowance(admin, FAKE_CLOCK_ALLOWANCE)
+    use_test_clock(admin_url)
+
+
+# --- The database's clock in tests (migration 0012, CONFIRM N11) ----------------------------
+#
+# Migration 0012 counts every wait on a sensitive change with the database's own clock,
+# ``db_now()``, not with a time the program passes in. The tests' clocks are fake: a test
+# database replaces ``db_now()`` (as its owner may, as for the allowance above) with one that
+# reads ``test_support.clock``, and every ``FakeClock`` writes its time there whenever it is made or
+# moved. With no fake time written (a test using the system clock), ``db_now()`` is the
+# server's own clock, as in production.
+
+_SYNCED: dict[str, Conn] = {}
+"""Admin connections to every test database whose ``db_now()`` follows the fake clocks."""
+_LAST_FAKE_TIME: list[datetime] = []
+
+
+def use_test_clock(admin_url: str) -> None:
+    """Make ``db_now()`` of one migrated test database follow the fake clocks."""
+    if admin_url in _SYNCED:
+        return
+    conn = admin_connect(admin_url)
+    conn.execute("create schema if not exists test_support")
+    conn.execute("create table if not exists test_support.clock (at timestamptz)")
+    conn.execute("delete from test_support.clock")
+    conn.execute("insert into test_support.clock (at) values (null)")
+    conn.execute("grant usage on schema test_support to public")
+    conn.execute("grant select on test_support.clock to public")
+    conn.execute(
+        "create or replace function public.db_now() returns timestamptz"
+        " language sql volatile as"
+        " $$ select coalesce((select at from test_support.clock limit 1), clock_timestamp()) $$"
+    )
+    _SYNCED[admin_url] = conn
+    if _LAST_FAKE_TIME:
+        conn.execute("update test_support.clock set at = %s", (_LAST_FAKE_TIME[-1],))
+
+
+def stop_test_clock(admin_url: str) -> None:
+    """Close the clock connection to a test database that is about to be dropped."""
+    conn = _SYNCED.pop(admin_url, None)
+    if conn is not None:
+        conn.close()
+
+
+def push_fake_time(instant: datetime | None) -> None:
+    """Write ``instant`` as every synced test database's ``db_now()`` (``None``: the server's
+    own clock again)."""
+    _LAST_FAKE_TIME[:] = [] if instant is None else [instant]
+    for conn in _SYNCED.values():
+        conn.execute("update test_support.clock set at = %s", (instant,))
+
+
+_fake_init, _fake_advance, _fake_set = FakeClock.__init__, FakeClock.advance, FakeClock.set
+
+
+def _synced_init(self: FakeClock, start: datetime) -> None:
+    _fake_init(self, start)
+    push_fake_time(self.now())
+
+
+def _synced_advance(self: FakeClock, delta: timedelta) -> datetime:
+    moved = _fake_advance(self, delta)
+    push_fake_time(moved)
+    return moved
+
+
+def _synced_set(self: FakeClock, instant: datetime) -> None:
+    _fake_set(self, instant)
+    push_fake_time(self.now())
+
+
+FakeClock.__init__ = _synced_init  # type: ignore[method-assign]
+FakeClock.advance = _synced_advance  # type: ignore[method-assign]
+FakeClock.set = _synced_set  # type: ignore[method-assign]
+
+
+@pytest.fixture(autouse=True)
+def _server_clock_first() -> None:
+    """Each test starts on the server's clock until it makes a fake one."""
+    push_fake_time(None)
 
 
 def set_audit_allowance(conn: Conn, allowance: str) -> None:
@@ -189,6 +272,7 @@ def test_db(admin_url: str, role_passwords: tuple[str, str]) -> Iterator[TestDat
         SESSION_DB["owner_url"] = db.owner_url
         yield db
     finally:
+        stop_test_clock(db.admin_url)
         with admin_connect(admin_url) as admin:
             drop_database(admin, name)
 

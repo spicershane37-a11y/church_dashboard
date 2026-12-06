@@ -40,6 +40,7 @@ from uuid import UUID
 from giving.contracts.audit import JsonValue
 from giving.contracts.authz import Resource, ResourceKind
 from giving.contracts.email import (
+    FORMER_OFFICERS_TOLD,
     AlertCode,
     Recipient,
     RecipientKind,
@@ -187,7 +188,7 @@ def _check_one(name: str, value: JsonValue) -> None:
     elif name == "month":
         if not _MONTH.match(_text(value, name)):
             raise InvalidInput("month must be YYYY-MM")
-    elif name == "head_seq":
+    elif name in {"head_seq", "sealed_count"}:
         _whole(value, name, 0)
     elif name == "head_hash":
         if not _HASH.match(_text(value, name)):
@@ -272,7 +273,7 @@ class Outbox:
         if tag is not None:
             key = f"{key}:{tag}"
         params_json = json.dumps(canon, sort_keys=True, separators=(",", ":"))
-        targets = self._targets(conn, tenant_id, recipient, key, vault, at)
+        targets = self._targets(conn, tenant_id, recipient, key, vault, at, canon)
         first: OutboxEmailId | None = None
         for row_key, address in targets:
             made = repo.insert_outbox(
@@ -348,13 +349,17 @@ class Outbox:
         key: str,
         vault: KeyVault,
         at: datetime,
+        params: Mapping[str, JsonValue],
     ) -> list[tuple[str, str]]:
         """``(dedupe key, address)`` for each email to queue, leaving out any already
         queued. An erased giver, or a user who is not active or invited, gets nothing."""
         if recipient.kind is RecipientKind.OFFICERS:
             return self._officer_targets(conn, tenant_id, key, vault, at)
         if recipient.kind is RecipientKind.OFFICERS_AND_CONTACT:
-            return self._officers_and_contact(conn, tenant_id, key, vault, at)
+            targets = self._officers_and_contact(conn, tenant_id, key, vault, at)
+            if params.get("alert") in FORMER_OFFICERS_TOLD:
+                targets += self._former_officers(conn, tenant_id, key, vault, at, targets)
+            return targets
         if repo.outbox_key_exists(conn, key):
             return []
         if recipient.kind is RecipientKind.USER:
@@ -430,6 +435,38 @@ class Outbox:
             )
             return targets
         return [*targets, (contact_key, contact)]
+
+    def _former_officers(
+        self,
+        conn: Conn,
+        tenant_id: TenantId,
+        key: str,
+        vault: KeyVault,
+        at: datetime,
+        already: list[tuple[str, str]],
+    ) -> list[tuple[str, str]]:
+        """Officers removed, disabled or gone in the last 30 days (CONFIRM N2): they are still
+        told of every step of a change to where the money goes or to the contact address,
+        with its stop link. One whose address will not open is recorded, as for officers."""
+        taken = {row_key for row_key, _ in already}
+        targets: list[tuple[str, str]] = []
+        for former in repo.recently_removed_officers(conn):
+            row_key = f"{key}:{former.id}"
+            if row_key in taken or repo.outbox_key_exists(conn, row_key):
+                continue
+            try:
+                targets.append((row_key, self._user_address(conn, tenant_id, former, vault)))
+            except PermissionDenied:
+                raise
+            except (GivingError, ValueError):
+                stuck_items.record_failure(
+                    conn,
+                    kind=StuckKind.OUTBOX_EMAIL,
+                    subject_id=row_key,
+                    error_code="address_unreadable",
+                    at=at,
+                )
+        return targets
 
     def giver_address(
         self, conn: Conn, tenant_id: TenantId, giver_id: GiverId, vault: KeyVault

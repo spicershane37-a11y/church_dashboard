@@ -189,6 +189,43 @@ class AlertCode(StrEnum):
     # Added at the join of fixes A and B (R3 F6): the owner of an address said a gift given
     # under it was not theirs. No amount, no name: the claim's id only.
     GIFT_NOT_MINE = "gift_not_mine"
+    # Added after the confirming review (CONFIRM N1, N2, N3, N14; migration 0012).
+    CONTACT_CHANGE_APPROVED = "contact_change_approved"  # approved: 7 days after delivery
+    OFFICER_REMOVAL_PROPOSED = "officer_removal_proposed"  # 24 h after delivery, cancellable
+    OFFICER_REMOVED = "officer_removed"  # an officer was removed, disabled or left
+    CHANGE_STOPPED = "change_stopped"  # someone used a "Stop this change" link
+    ACCOUNT_CHANGE_COMPLETE = "account_change_complete"  # 7 days on: givers asked now
+    ACCOUNT_NOT_CONFIRMED = "account_not_confirmed"  # an active account without its MAC
+    DELIVERY_NOT_PROVEN = "delivery_not_proven"  # an alert marked sent without its MAC
+
+
+STOP_LINK_ALERTS: Final = frozenset(
+    {
+        AlertCode.ACCOUNT_CHANGE_PROPOSED,
+        AlertCode.ACCOUNT_CHANGE_APPROVED,
+        AlertCode.CONTACT_CHANGE_PROPOSED,
+        AlertCode.CONTACT_CHANGE_APPROVED,
+        AlertCode.OFFICER_REMOVAL_PROPOSED,
+    }
+)
+"""The alerts that announce a change and carry a "Stop this change" link for each recipient
+(migration 0012 ``stop_tokens``). Their ``subject_id`` is the change's id."""
+
+FORMER_OFFICERS_TOLD: Final = frozenset(
+    {
+        AlertCode.ACCOUNT_CHANGE_PROPOSED,
+        AlertCode.ACCOUNT_CHANGE_APPROVED,
+        AlertCode.ACCOUNT_CHANGED,
+        AlertCode.ACCOUNT_CHANGE_COMPLETE,
+        AlertCode.CONTACT_CHANGE_PROPOSED,
+        AlertCode.CONTACT_CHANGE_APPROVED,
+        AlertCode.CONTACT_CHANGED,
+        AlertCode.CHANGE_CANCELLED,
+        AlertCode.CHANGE_STOPPED,
+    }
+)
+"""The alerts an officer removed or disabled in the last 30 days still receives (CONFIRM
+N2): every step of a change to where the money goes or to the contact address."""
 
 
 class AlertState(StrEnum):
@@ -230,7 +267,7 @@ TEMPLATE_PARAMS: Final[Mapping[TemplateKind, frozenset[str]]] = {
     TemplateKind.GIFT_NOT_CONFIRMED: frozenset({"gift_id", "attempt_id"}),
     TemplateKind.GIFT_SKIPPED: frozenset({"schedule_id", "day"}),
     TemplateKind.STATEMENT_RESEND: frozenset({"statement_id", "audit_seq"}),
-    TemplateKind.AUDIT_DIGEST: frozenset({"week", "head_seq", "head_hash"}),
+    TemplateKind.AUDIT_DIGEST: frozenset({"week", "head_seq", "head_hash", "sealed_count"}),
     TemplateKind.SCHEDULE_PAUSED: frozenset({"schedule_id", "day"}),
 }
 """The exact parameter keys of each kind. Parameters are **ids and codes** (``day`` and

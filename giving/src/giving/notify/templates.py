@@ -49,6 +49,8 @@ TEMPLATE_VERSIONS: Final[Mapping[TemplateKind, str]] = {
     TemplateKind.OFFICER_ALERT: "draft-2",
     TemplateKind.AUDIT_MONTHLY_SUMMARY: "draft-2",
     TemplateKind.OPERATOR_ACCESS_NOTICE: "draft-2",
+    # The digest carries the count of sealed entries (CONFIRM N4).
+    TemplateKind.AUDIT_DIGEST: "draft-2",
 }
 """The current template version of each kind (``outbox_emails.template_version``)."""
 
@@ -476,26 +478,29 @@ ALERT_WORDS: Final[Mapping[AlertCode, tuple[str, str]]] = {
         "The account that receives your church's gifts is about to change",
         "An officer asked to send your church's gifts to a different payment account. Until"
         " the change takes effect, gifts still go to the account you have now. Another"
-        " officer must approve it, and then it waits 72 hours; if the church has no other"
-        " officer who can approve, it waits 7 days. Any officer can cancel it on the"
-        " settings page before then. If you did not expect this, act now.",
+        " officer must approve it, and then it waits at least 72 hours after everyone has"
+        " been emailed; if the church has no other officer who can approve, it waits at least"
+        " 7 days. If you did not expect this, use the link below to stop it. You do not need"
+        " to sign in.",
     ),
     AlertCode.ACCOUNT_CHANGE_APPROVED: (
-        "The account that receives your church's gifts will change in 72 hours",
+        "The account that receives your church's gifts will change in 72 hours or more",
         "A second officer approved sending your church's gifts to a different payment"
-        " account. It takes effect in 72 hours. Until then gifts still go to the account you"
-        " have now, and any officer can cancel it on the settings page.",
+        " account. It takes effect at least 72 hours after this email. Until then gifts still"
+        " go to the account you have now. If you did not expect this, use the link below to"
+        " stop it. You do not need to sign in.",
     ),
     AlertCode.ACCOUNT_CHANGED: (
         "The account that receives your church's gifts has changed",
         "Your church's gifts now go to a different payment account. Repeating gifts saved"
-        " with the old account are paused, and their givers were asked to set them up again."
-        " If you did not expect this, call the other officers and the processor at once.",
+        " with the old account are paused. Their givers will be asked to set them up again"
+        " in 7 days, and you will be emailed then. If you did not expect this, call the other"
+        " officers and the processor at once.",
     ),
     AlertCode.CHANGE_CANCELLED: (
         "A change was cancelled",
-        "A change to where your church's gifts go, or to its contact address, was cancelled."
-        " Nothing was changed.",
+        "A change to where your church's gifts go, to its contact address or to its officers"
+        " was cancelled. Nothing was changed.",
     ),
     AlertCode.OFFICER_GRANTED: (
         "Someone is being made an officer",
@@ -511,9 +516,10 @@ ALERT_WORDS: Final[Mapping[AlertCode, tuple[str, str]]] = {
     AlertCode.CONTACT_CHANGE_PROPOSED: (
         "Your church's contact address may change",
         "An officer asked to change the church's contact address, where notices like this one"
-        " go. Another officer must approve it; if the church has no other officer who can"
-        " approve, it waits 7 days. Any officer can cancel it on the settings page. If you"
-        " did not expect this, act now.",
+        " go. It never changes at once: another officer must approve it if one can, and it"
+        " then waits at least 7 days after everyone has been emailed. While it waits, the"
+        " account that receives your church's gifts cannot change. If you did not expect"
+        " this, use the link below to stop it. You do not need to sign in.",
     ),
     AlertCode.CONTACT_CHANGED: (
         "Your church's contact address changed",
@@ -531,6 +537,54 @@ ALERT_WORDS: Final[Mapping[AlertCode, tuple[str, str]]] = {
         "Someone gave a gift using another person's email address, and that person said it"
         " was not theirs. It is no longer linked to them, and if it repeated, it has stopped."
         " The money stays with the church. Nothing else is needed unless the payer asks.",
+    ),
+    # Added after the confirming review (CONFIRM N1, N2, N3, N14).
+    AlertCode.CONTACT_CHANGE_APPROVED: (
+        "Your church's contact address will change in 7 days or more",
+        "A second officer approved changing the church's contact address. It takes effect at"
+        " least 7 days after this email. If you did not expect this, use the link below to"
+        " stop it. You do not need to sign in.",
+    ),
+    AlertCode.OFFICER_REMOVAL_PROPOSED: (
+        "An officer is about to be removed",
+        "An officer asked to remove another officer, or to take away their officer role. It"
+        " takes effect at least 24 hours after everyone has been emailed. The officer being"
+        " removed is told too. If you did not expect this, use the link below to stop it."
+        " You do not need to sign in.",
+    ),
+    AlertCode.OFFICER_REMOVED: (
+        "An officer was removed",
+        "An officer of your church was removed, lost the officer role, or left. For 30 days"
+        " they are still told of any change to where your church's gifts go or to its contact"
+        " address, and any change to where the gifts go waits at least 14 days.",
+    ),
+    AlertCode.CHANGE_STOPPED: (
+        "A change was stopped with its link",
+        "Someone used the link in an alert email to stop a change to where your church's"
+        " gifts go, to its contact address or to its officers. Nothing was changed. If an"
+        " officer still wants the change, they must ask for it again, and everyone will be"
+        " told again.",
+    ),
+    AlertCode.ACCOUNT_CHANGE_COMPLETE: (
+        "The change of payment account is complete",
+        "Seven days ago your church's gifts started going to a different payment account."
+        " Givers whose repeating gifts were paused are now being asked to set them up again."
+        " If you did not expect this change, call the other officers and the processor at"
+        " once.",
+    ),
+    AlertCode.ACCOUNT_NOT_CONFIRMED: (
+        "A payment account was refused",
+        "The program found a payment account marked as in use that no confirmed change made"
+        " active. It will not take any gift on it. This can mean someone changed the database"
+        " behind the program. Call the other officers and the person who runs the service."
+        " Nothing is charged until it is put right.",
+    ),
+    AlertCode.DELIVERY_NOT_PROVEN: (
+        "A change is waiting because an alert could not be proven sent",
+        "An alert about a change to where your church's gifts go, to its contact address or"
+        " to its officers was marked sent, but the program cannot prove it was. The change"
+        " will not take effect. This can mean someone changed the database behind the"
+        " program. Call the other officers and the person who runs the service.",
     ),
 }
 """What each officer alert says (a test checks that none is missing)."""
@@ -893,6 +947,7 @@ def officer_alert(
     head: ChainHead,
     *,
     cancel_url: str | None = None,
+    stop_url: str | None = None,
 ) -> Rendered:
     title, sentence = ALERT_WORDS[alert]
     cancel = (
@@ -900,6 +955,12 @@ def officer_alert(
         if cancel_url is None
         else ["", "If you did not ask for this, cancel it here before then:", cancel_url]
     )
+    if stop_url is not None:
+        cancel += [
+            "",
+            "Stop this change (works once, without signing in, until the change takes effect):",
+            stop_url,
+        ]
     about = f"About: {clean(subject_id)}. "
     if alert is AlertCode.SWITCH_CHANGED and (said := switch_sentence(subject_id)):
         sentence, about = said, ""
@@ -955,9 +1016,11 @@ def audit_digest(
     head_hash: str,
     church_url: str,
     head: ChainHead,
+    sealed_count: int = 0,
 ) -> Rendered:
     """The weekly copy of the record's latest fingerprint (decision 17), so a cut or a
-    rewrite of the record is noticed within a week."""
+    rewrite of the record is noticed within a week; with the count of entries sealed by the
+    key vault (CONFIRM N4), which only an email kept outside the server can check."""
     return _email(
         f"Weekly record check for {format_week(week)}",
         [
@@ -968,10 +1031,14 @@ def audit_digest(
             f"Week: {format_week(week)}.",
             f"Latest entry number: {head_seq}.",
             f"Latest entry fingerprint: {head_hash}",
+            f"Entries sealed by the key vault: {sealed_count}.",
             "",
             "If the record you see when you sign in has a lower number, or another fingerprint",
             "for this number, please tell the other officers at once.",
             f"To check the record, sign in: {church_url}",
+            "The person who runs the service can check it against this email with:",
+            f"verify-audit <church> --expect-head {head_seq}:{head_hash}"
+            f" --expect-count {sealed_count}",
             "",
             head_line(head),
         ],
@@ -1013,10 +1080,15 @@ def statement_content(
     giver_name: str,
     rows: Sequence[StatementRow],
     corrected: bool,
+    waiting: int = 0,
+    manage_url: str = "",
 ) -> str:
     """A year-end statement (PLAN 4.5): every gift with date, amount and fund, the total and
     the required sentence. Deterministic: the same rows give the same bytes, so a statement
-    whose content has not changed is not made again."""
+    whose content has not changed is not made again. ``waiting``: gifts given under the
+    giver's address that year that nobody has yet confirmed as theirs; the statement says so
+    plainly, and how to confirm them (CONFIRM N5, N9: a giver is never silently short on a
+    tax statement)."""
     require_complete(profile)
     total = sum(row.amount_cents for row in rows)
     count = len(rows)
@@ -1041,6 +1113,15 @@ def statement_content(
     ]
     if not rows:
         lines.append("None.")
+    if waiting:
+        lines += [
+            "",
+            f"Waiting for you: {waiting} {'gift' if waiting == 1 else 'gifts'} given using your"
+            f" email address in {year} {'is' if waiting == 1 else 'are'} not on this statement,"
+            " because nobody has said yet that they are yours. If they are, sign in to Manage"
+            f' My Giving at {manage_url} and answer "Is this yours?", or use the link in each'
+            " receipt. We will then send you a corrected statement.",
+        ]
     lines += [
         "",
         f"Total: {format_cents(total)} ({count} {'gift' if count == 1 else 'gifts'}).",

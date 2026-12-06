@@ -34,7 +34,7 @@ from tests.web.support import Site, services_of
 
 pytestmark = pytest.mark.db
 
-ELIGIBLE = timedelta(days=31)
+ELIGIBLE = timedelta(days=91)  # CONFIRM N1: not linked to the proposer within 90 days
 WAIT_72 = timedelta(hours=72)
 
 
@@ -136,6 +136,11 @@ def test_a_different_account_waits_for_a_second_officer_and_72_hours(site: Site)
     assert wording.CHANGE_APPROVED in approved.text.replace("&#39;", "'")
     assert "contact" in _alerts(site, "account_change_approved")
     change = _change_id(site)
+    # CONFIRM N12: the 72 hours count from when every alert was handed to the mail sender.
+    site.later(timedelta(hours=2))
+    _run_job(site)
+    assert site.rows("select church_change_due_at(%s)", change) == [(None,)]
+    site.run_mail()
     site.later(WAIT_72 - timedelta(minutes=5))
     _run_job(site)
     assert _active(site) == [old]  # not yet
@@ -147,9 +152,18 @@ def test_a_different_account_waits_for_a_second_officer_and_72_hours(site: Site)
     assert _active(site) == [new]
     assert site.rows("select status from provider_accounts where id = %s", old) == [("disabled",)]
     assert site.rows("select status from church_changes where id = %s", change) == [("applied",)]
-    # The repeating gift is paused, never charged on the new account; its giver is told.
+    # The repeating gift is paused, never charged on the new account; its giver is told,
+    # but only 7 days later, with the officers' "complete" alert (CONFIRM N14).
     assert site.rows("select status from schedules where id = %s", schedule) == [("paused",)]
-    assert site.rows("select count(*) from outbox_emails where kind = 'schedule_paused'") == [(1,)]
+    assert site.rows(
+        "select count(*) from outbox_emails where kind = 'schedule_paused' and send_after = %s",
+        site.now() + timedelta(days=7),
+    ) == [(1,)]
+    assert "contact" in _alerts(site, "account_change_complete")
+    site.run_mail()
+    assert site.rows(
+        "select count(*) from outbox_emails where kind = 'schedule_paused' and status = 'queued'"
+    ) == [(1,)]
     assert site.rows("select distinct status from payment_methods") == [("blocked",)]
     assert site.rows("select count(*) from givers where processor_customer_ref is not null") == [
         (0,)
@@ -174,7 +188,8 @@ def test_with_no_eligible_second_officer_it_waits_7_days(site: Site) -> None:
     ((mode,),) = site.rows("select mode from church_changes where status = 'pending'")
     assert mode == "wait"
     page = site.client.get(f"{site.base}/church/settings").text.replace("&#39;", "'")
-    assert "so it waits 7 days" in page
+    assert "so it waits and takes effect no sooner than" in page
+    site.run_mail()
     site.later(timedelta(days=7) - timedelta(minutes=5))
     _run_job(site)
     assert _active(site) == [old]
@@ -244,6 +259,8 @@ def test_the_change_is_dropped_if_the_key_changed_meanwhile(site: Site, what: st
             "select church_change_decide(%s, 'approved', %s, 'user', %s, %s)",
             (change, eligible, str(eligible), site.now()),
         )
+    _run_job(site)  # the job queues the approval's alert the direct call never queued
+    site.run_mail()
     fake = site.stack.fakes.get(site.church.tenant_id, ProviderAccountId(UUID(new)))
     if what == "unsafe":
         fake._capabilities = replace(SAFE_CAPABILITIES, can_refund=True)

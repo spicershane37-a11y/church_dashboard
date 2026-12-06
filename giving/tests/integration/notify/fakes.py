@@ -71,6 +71,7 @@ from giving.core.ids import (
 )
 from giving.core.money import Cents
 from giving.db.pool import Conn
+from giving.vault import LocalKeyVault
 
 TEST_MASTER = b"FAKE-notify-test-master-key-0001"
 
@@ -127,7 +128,10 @@ class FakeSealer:
         ).decode()
 
 
-VAULT: Any = SimpleNamespace(name="fake-vault")  # notify only passes the vault through
+VAULT: Any = LocalKeyVault.from_spec(LocalKeyVault.generate_spec())
+"""A real key vault: notify seals nothing itself (the fakes above do), but since migration
+0012 its sender records each delivery under a MAC of the church's own key, and makes the
+stop links' tokens, both through the vault (CONFIRM N3, N12)."""
 
 
 def fake_decide(
