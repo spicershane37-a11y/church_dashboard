@@ -24,15 +24,17 @@ same with ``step_up=True`` and returns to the page that asked for it.
 from __future__ import annotations
 
 from typing import Annotated, Any, Final
+from urllib.parse import parse_qs, urlsplit
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import Response
+from markupsafe import Markup
 
 from giving.contracts.ratelimit import LimitPurpose
 from giving.contracts.states import SubjectKind
 from giving.core.errors import Conflict, InvalidInput, NotFound
 from giving.db import service_tx
-from giving.web import wording
+from giving.web import qr, wording
 from giving.web.context import (
     Church,
     church_by_slug,
@@ -196,7 +198,20 @@ def enrol(request: Request, slug: str, form: CheckedForm) -> Response:
             return _code_page(
                 request, church, step_up=False, notice="Your authenticator is already set up."
             )
-        return _code_page(request, church, step_up=False, enrol_uri=uri)
+        return _code_page(
+            request,
+            church,
+            step_up=False,
+            enrol_uri=uri,
+            enrol_key=_key_of(uri),
+            enrol_qr=Markup(qr.svg(uri)),  # noqa: S704 - built from numbers only (web.qr)
+        )
+
+
+def _key_of(uri: str) -> str:
+    """The key inside the ``otpauth://`` address, in groups of four, for typing by hand."""
+    secret = parse_qs(urlsplit(uri).query).get("secret", [""])[0]
+    return " ".join(secret[i : i + 4] for i in range(0, len(secret), 4))
 
 
 def _confirm(request: Request, slug: str, form: Form, *, step_up: bool) -> Response:

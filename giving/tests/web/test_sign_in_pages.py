@@ -138,6 +138,22 @@ def test_a_new_person_sets_up_their_authenticator_once(site: Site) -> None:
 
     uri = enrolled.text.split("<pre>", 1)[1].split("</pre>", 1)[0].replace("&amp;", "&")
     secret = parse_qs(urlparse(uri).query)["secret"][0]
+    # The QR code is drawn on our own page (inline SVG): it holds exactly this address, no
+    # image or script comes from anywhere, the strict policy is unchanged, and the key is
+    # still shown as text to type by hand.
+    from giving.web import qr
+    from tests.web.test_qr import read
+
+    assert qr.svg(uri) in enrolled.text
+    assert read(qr.encode(uri)) == uri
+    assert "<img" not in enrolled.text
+    assert "<script" not in enrolled.text
+    assert enrolled.headers["content-security-policy"] == (
+        "default-src 'none'; style-src 'self'; img-src 'self'; form-action 'self';"
+        " frame-ancestors 'none'; base-uri 'none'"
+    )
+    assert " ".join(secret[i : i + 4] for i in range(0, len(secret), 4)) in enrolled.text
+    assert enrolled.headers["cache-control"] == "no-store"
     site.later(timedelta(seconds=31))
     code = totp.code_for(secret, totp.step_at(site.now()))
     assert newcomer.post(f"{site.base}/church/code", {"code": code}).status_code == 303

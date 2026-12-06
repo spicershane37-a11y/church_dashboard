@@ -2,7 +2,10 @@
 {% block content %}
 {% if enrol_uri is defined %}
 <h2>Set up your authenticator app</h2>
-<p>In your authenticator app, choose to add an account by typing a key, and type the key below. Keep it private. It is shown only now.</p>
+<p>In your authenticator app, choose to add an account. You can point your phone's camera at the square picture below, or type the key by hand. Keep both private. They are shown only now.</p>
+<figure class="qr">{{ enrol_qr }}<figcaption>The picture for your authenticator app's camera</figcaption></figure>
+<p>The key to type by hand: <strong class="key">{{ enrol_key }}</strong></p>
+<p>The full address, if your app asks for it:</p>
 <pre>{{ enrol_uri }}</pre>
 {% endif %}
 <form method="post" action="{{ action }}">
