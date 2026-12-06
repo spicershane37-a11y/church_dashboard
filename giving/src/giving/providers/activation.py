@@ -17,7 +17,9 @@ wait, counted from the alerts' proven delivery, is over (``tenancy.changes``).
 an account that is not ``pending``, and refuses otherwise (``AccountNotConfirmed``); the daily
 self-check reports such an account to the officers (``AlertCode.ACCOUNT_NOT_CONFIRMED``).
 Accounts already in use when migration 0012 ran are accepted by the migration's own list
-(``accounts_before_0012``), which only a migration writes.
+(``accounts_before_0012``, which only a migration writes, filled on an upgrade by 0014), once
+``upgrade-integrity`` has given the listing its MAC (migration 0015): a listing the owner
+adds has none.
 """
 
 from __future__ import annotations
@@ -50,7 +52,7 @@ _ACTIVATIONS: Final = (
     " where tenant_id = %s and account_id = %s"
 )
 _BEFORE: Final = (
-    "select account_ref from accounts_before_0012 where tenant_id = %s and account_id = %s"
+    "select account_ref, row_mac from accounts_before_0012 where tenant_id = %s and account_id = %s"
 )
 
 
@@ -83,13 +85,24 @@ def activation_confirmed(
     conn: Conn, tenant_id: TenantId, account_id: ProviderAccountId, *, vault: KeyVault
 ) -> bool:
     """Whether the account's current processor id and first activation time carry an
-    activation MAC that checks (or the account was in use before migration 0012)."""
+    activation MAC that checks (or the account was in use before migration 0012, listed with
+    a MAC that checks)."""
     row = conn.execute(_ACCOUNT, (tenant_id, account_id)).fetchone()
     if row is None:
         return False
     account_ref, activated_at = row
     before = conn.execute(_BEFORE, (tenant_id, account_id)).fetchone()
-    if before is not None and before[0] == account_ref:
+    if (
+        before is not None
+        and before[0] == account_ref
+        and integrity_rows.checks(
+            conn,
+            tenant_id,
+            integrity_rows.listed_account(account_id, account_ref=before[0]),
+            before[1],
+            vault=vault,
+        )
+    ):
         return True
     for activation_id, change_id, ref, when, stored in conn.execute(
         _ACTIVATIONS, (tenant_id, account_id)

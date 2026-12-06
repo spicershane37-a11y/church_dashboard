@@ -38,7 +38,15 @@ from giving.contracts.vault import SealPurpose
 from giving.core.errors import GivingError
 from giving.db.tx import tenant_tx
 from giving.integrity import changes as integrity_changes
-from giving.integrity import recipients, rows
+from giving.integrity import manifest, recipients, rows
+from giving.integrity.policy import (
+    UPGRADE,
+    proposals,
+    seal_applied,
+    seal_decided,
+    seal_policy,
+    seal_proposed,
+)
 from giving.integrity.users import seal_contact, seal_user_status
 from giving.notify.outbox import Outbox
 from giving.vault.church_mac import MacPurpose, church_mac_checks
@@ -80,6 +88,12 @@ _STOPS: Final = (
     " where row_mac is null and used_at is null"
 )
 _ANCHOR: Final = "select seq, entry_hash, mac_count, key_version, mac, row_mac from audit_anchors"
+_LISTED_ACCOUNTS: Final = (
+    "select account_id, account_ref from accounts_before_0012 where row_mac is null"
+)
+_LISTED_SEALED: Final = (
+    "select tbl, col, row_ref, digest from sealed_before_0013 where row_mac is null"
+)
 _END_SESSIONS: Final = (
     "update sessions set revoked_at = %s where row_mac is null and revoked_at is null"
 )
@@ -98,11 +112,42 @@ class Upgraded:
         self.sealed[table] = self.sealed.get(table, 0) + 1
 
 
+class AlreadyUpgraded(GivingError):  # noqa: N818 - "raise AlreadyUpgraded" reads as a sentence
+    """``upgrade-integrity`` refused: the church was upgraded already, or never needed it
+    (CONFIRM-3 Y6). Nothing was written."""
+
+
+_ONCE: Final = (
+    "select exists (select 1 from church_manifests),"
+    " exists (select 1 from audit_log where action = 'operator.access'"
+    '         and data like \'%%"command":"upgrade_integrity"%%\'),'
+    " exists (select 1 from audit_all_macs_from)"
+)
+
+
+def _refuse_unless_first_time(conn: Conn) -> None:
+    """Strictly once per church (CONFIRM-3 Y6): refused when the church has a manifest (it was
+    made since, or upgraded: the manifest is the signed marker), when its record holds this
+    command's own entry, or when it did not exist when migration 0013 ran (it has no
+    ``audit_all_macs_from`` row, which only that migration writes)."""
+    ((manifested, recorded, listed),) = conn.execute(_ONCE).fetchall()
+    if manifested or recorded:
+        raise AlreadyUpgraded(
+            "this church was upgraded already, or made since: upgrade-integrity runs once, and"
+            " a row without its MAC now is damage to report, not to seal"
+        )
+    if not listed:
+        raise AlreadyUpgraded("this church was made after migration 0013: it needs no upgrade")
+
+
 def upgrade_integrity(s: Services, tenant_id: TenantId) -> Upgraded:
-    """Both parts of the step for one church (module docstring)."""
+    """Both parts of the step for one church (module docstring), once."""
     at = s.clock.now()
     done = Upgraded()
     with tenant_tx(s.pool, tenant_id) as conn:
+        _refuse_unless_first_time(conn)
+        _lists(conn, tenant_id, s.vault, at, done)
+        _policy(conn, tenant_id, s.vault, at, done)
         _people(conn, tenant_id, s.vault, at, done)
         _changes(conn, tenant_id, s.vault, at, done)
         _outbox(conn, tenant_id, s.outbox, s.vault, at, done)
@@ -112,6 +157,9 @@ def upgrade_integrity(s: Services, tenant_id: TenantId) -> Upgraded:
         # is alerted about rows that were never meant to be used again.
         conn.execute(_END_SESSIONS, (at,))
         conn.execute(_END_LINKS, (at,))
+        # The signed marker that it ran, and from now on the church's protected state as one
+        # signed set (fix-integrity-2 item 5).
+        manifest.create(conn, tenant_id, vault=s.vault, at=at)
         s.audit(
             conn,
             actor=Principal(kind=PrincipalKind.OPERATOR, tenant_id=tenant_id, label="operator"),
@@ -123,6 +171,53 @@ def upgrade_integrity(s: Services, tenant_id: TenantId) -> Upgraded:
         )
     reseal_all(s.pool, tenant_id, vault=s.vault, resealers=s.resealers)
     return done
+
+
+def _lists(conn: Conn, tenant_id: TenantId, vault: KeyVault, at: datetime, done: Upgraded) -> None:
+    """What migrations listed (0012, 0013; filled on an upgrade by 0014), as it stands: each
+    listing its MAC (migration 0015), so a listing added later is not used."""
+    for account_id, ref in conn.execute(_LISTED_ACCOUNTS).fetchall():
+        bound = rows.listed_account(account_id, account_ref=ref)
+        conn.execute(
+            "update accounts_before_0012 set row_mac = %s where account_id = %s",
+            (rows.mac(conn, tenant_id, bound, vault=vault, at=at), account_id),
+        )
+        done.count("accounts_before_0012")
+    for table, column, ref, digest in conn.execute(_LISTED_SEALED).fetchall():
+        bound = rows.listed_sealed(table, column, ref, digest=bytes(digest))
+        conn.execute(
+            "update sealed_before_0013 set row_mac = %s where tbl = %s and col = %s"
+            " and row_ref = %s",
+            (rows.mac(conn, tenant_id, bound, vault=vault, at=at), table, column, ref),
+        )
+        done.count("sealed_before_0013")
+    for table in ("audit_rules_from", "audit_all_macs_from"):
+        found = conn.execute(
+            f"select from_seq from {table} where row_mac is null"  # noqa: S608  # nosec B608 - two fixed names
+        ).fetchone()
+        if found is not None:
+            bound = rows.record_rules(tenant_id, table=table, from_seq=int(found[0]))
+            conn.execute(
+                f"update {table} set row_mac = %s",  # noqa: S608  # nosec B608 - two fixed names
+                (rows.mac(conn, tenant_id, bound, vault=vault, at=at),),
+            )
+            done.count(table)
+
+
+def _policy(conn: Conn, tenant_id: TenantId, vault: KeyVault, at: datetime, done: Upgraded) -> None:
+    """The privacy policy and every step of every proposal, as they stand (migration 0015)."""
+    ((stored,),) = conn.execute("select policy_mac from tenant_settings").fetchall()
+    if stored is None:
+        seal_policy(conn, tenant_id, set_by=UPGRADE, vault=vault, at=at)
+        done.count("tenant_settings.policy")
+    for row in proposals(conn):
+        if row.proposal_mac is None:
+            seal_proposed(conn, tenant_id, row.seq, session=None, vault=vault, at=at)
+            done.count("policy_proposals")
+        if row.decided_by is not None and row.decision_mac is None:
+            seal_decided(conn, tenant_id, row.seq, session=None, vault=vault, at=at)
+        if row.applied_at is not None and row.applied_mac is None:
+            seal_applied(conn, tenant_id, row.seq, vault=vault, at=at)
 
 
 def _people(conn: Conn, tenant_id: TenantId, vault: KeyVault, at: datetime, done: Upgraded) -> None:

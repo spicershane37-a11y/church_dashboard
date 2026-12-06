@@ -29,9 +29,10 @@ What it adds to the contract, each for a stated reason:
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from dataclasses import replace
 from datetime import datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from psycopg import errors as pg
 
@@ -49,6 +50,8 @@ from giving.core.errors import (
 )
 from giving.core.ids import TenantId
 from giving.db.pool import Conn
+from giving.integrity import manifest
+from giving.integrity.policy import LOCKED_POLICY, stored_policy
 from giving.tenancy import repository as repo
 from giving.tenancy.rules import (
     CHURCH_STATUS_MOVES,
@@ -63,6 +66,13 @@ from giving.tenancy.rules import (
     known,
     switches_from_rows,
 )
+
+if TYPE_CHECKING:
+    from giving.contracts.vault import KeyVault
+    from giving.integrity.rows import Bound
+
+Report = Callable[[Conn, TenantId, "Bound"], None]
+"""Record a row that failed its check and alert everyone (``Outbox.report_hostile``)."""
 
 _NO_CHURCH = "no church in this transaction"
 _OPERATOR_ONLY = "only the operator can make this status change"
@@ -86,8 +96,36 @@ class Tenancy:
     makes a church with no keys, which the database refuses to activate until
     ``ensure_church_keys`` has given it some (migration 0002); only tests build it so."""
 
-    def __init__(self, first_keys: FirstChurchKeys | None = None) -> None:
+    def __init__(
+        self, first_keys: FirstChurchKeys | None = None, *, vault: KeyVault | None = None
+    ) -> None:
         self._first_keys = first_keys
+        self._vault = vault
+        self._report: Report | None = None
+
+    def on_hostile(self, report: Report) -> None:
+        """Where a policy that fails its MAC is reported (``Outbox.report_hostile``: recorded
+        once, everyone alerted). Wired once the outbox exists (``ops.compose``)."""
+        self._report = report
+
+    def _checked(self, conn: Conn, policy: ChurchPolicy) -> ChurchPolicy:
+        """The stored policy when its MAC checks (``integrity.policy``); otherwise the
+        narrowest policy, and the row is reported. Built without a vault (only tests that
+        never read a policy the program wrote), the stored policy as it is."""
+        if self._vault is None:
+            return policy
+        tenant_id = _church_id(conn)
+        failed = stored_policy(conn, tenant_id, vault=self._vault)
+        if failed is None:
+            try:  # and it is the policy the church's manifest signed (an older one put back)
+                manifest.check(conn, tenant_id, ("policy",), vault=self._vault)
+            except manifest.Broken as broken:
+                failed = broken.bound
+        if failed is None:
+            return policy
+        if self._report is not None:
+            self._report(conn, tenant_id, failed)
+        return LOCKED_POLICY
 
     # --- Reading -------------------------------------------------------------------------
 
@@ -101,13 +139,23 @@ class Tenancy:
         row = repo.settings(conn)
         if row is None:
             raise NotFound(_NO_CHURCH)
-        return _settings(row)
+        settings = _settings(row)
+        return replace(settings, policy=self._checked(conn, settings.policy))
+
+    def get_switch_settings(self, conn: Conn) -> TenantSettings:
+        """The settings for showing the church's switches (``giving status``), read without
+        opening the church's keys: the policy in it is never checked, so it is the locked
+        policy, never the stored one."""
+        row = repo.settings(conn)
+        if row is None:
+            raise NotFound(_NO_CHURCH)
+        return replace(_settings(row), policy=LOCKED_POLICY)
 
     def get_policy(self, conn: Conn) -> ChurchPolicy:
         row = repo.policy(conn)
         if row is None:
             raise NotFound(_NO_CHURCH)
-        return ChurchPolicy.from_json(row[0])
+        return self._checked(conn, ChurchPolicy.from_json(row[0]))
 
     def get_profile(self, conn: Conn) -> ChurchProfile:
         row = repo.profile(conn)
@@ -123,6 +171,7 @@ class Tenancy:
         if row is None:
             raise NotFound(_NO_CHURCH)
         settings, status = _settings(row[:-1]), TenantStatus(row[-1])
+        settings = replace(settings, policy=self._checked(conn, settings.policy))
         reason = block_reason(
             self.switches(conn),
             status,
@@ -357,6 +406,13 @@ def _tenant(row: tuple[Any, ...]) -> TenantRecord:
         status=TenantStatus(status),
         created_at=created_at,
     )
+
+
+def _church_id(conn: Conn) -> TenantId:
+    row = repo.own_tenant(conn)
+    if row is None:  # pragma: no cover - the settings row was just read in this church
+        raise NotFound(_NO_CHURCH)
+    return TenantId(row[0])
 
 
 def _settings(row: tuple[Any, ...]) -> TenantSettings:

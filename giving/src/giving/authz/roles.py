@@ -52,6 +52,7 @@ from giving.contracts.email import AlertCode, Recipient, RecipientKind, Template
 from giving.contracts.scheduler import ADVISORY_XACT_LOCK, LockName, lock_text
 from giving.core.errors import ConfigError, Conflict, InvalidInput, NotFound, PermissionDenied
 from giving.core.ids import TenantId, UserId
+from giving.integrity import manifest
 from giving.integrity import rows as integrity_rows
 
 if TYPE_CHECKING:
@@ -291,5 +292,10 @@ class Roles:
             # everyone is told of (``ChurchAdmin.remove_officer``, ``leave``); the database
             # refuses this too.
             raise PermissionDenied("an officer leaves only through a change everyone is told of")
+        try:  # the rows are what the church's manifest signed (fix-integrity-2 item 5)
+            manifest.verify(conn, tenant_id, vault=self._vault)
+        except manifest.Broken as exc:
+            raise PermissionDenied("a record failed its check") from exc
         with sealing_database_entries(conn, tenant_id, vault=self._vault, at=at):
             conn.execute(_REMOVE, (user_id, role.value, by.kind.value, by.actor_id, at))
+        manifest.touch(conn, tenant_id, f"roles/{user_id}/{role.value}", vault=self._vault, at=at)

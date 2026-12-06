@@ -165,6 +165,10 @@ class KeyRing:
         self._vault = vault
         self._keys: dict[tuple[DataKeyKind, int], bytes] = {}
 
+    @property
+    def vault(self) -> KeyVault:
+        return self._vault
+
     def key(self, kind: DataKeyKind, version: int) -> bytes:
         """The unwrapped key ``version`` of ``kind`` (``NoDataKey`` if the church has none)."""
         found = self._keys.get((kind, version))

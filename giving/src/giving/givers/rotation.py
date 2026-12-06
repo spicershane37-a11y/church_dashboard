@@ -62,7 +62,7 @@ def _open(
     (``vault.sealing.check_place``). ``InvalidInput`` (including ``SealedValueDoesNotOpen``)
     or ``NoDataKey`` when it will not open."""
     sealed = Sealed.decode(stored)
-    check_place(conn, tenant_id, sealed, bind)
+    check_place(conn, tenant_id, sealed, bind, vault=ring.vault, ring=ring)
     key = ring.key(DataKeyKind.SEAL, sealed.key_version)
     return open_with_key(key, sealed, tenant_id=tenant_id, purpose=purpose, bind=bind)
 

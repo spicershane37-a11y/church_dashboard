@@ -60,7 +60,7 @@ from giving.core.errors import ConfigError, Conflict, InvalidInput, NotFound
 from giving.core.ids import ProviderAccountId, TenantId, new_uuid
 from giving.db.pool import Conn, Pool
 from giving.db.tx import tenant_tx
-from giving.integrity import recipients
+from giving.integrity import manifest, recipients
 from giving.integrity.changes import seal_applied, seal_proposal
 from giving.integrity.rows import recipients_json
 from giving.providers.activation import record_activation
@@ -347,10 +347,16 @@ class ProviderAccounts:
             (json.dumps(capabilities.to_json()), at, account_ref, at, tenant_id, account_id),
         )
 
-    @staticmethod
     def _set_status(
-        conn: Conn, tenant_id: TenantId, account_id: ProviderAccountId, status: str, at: datetime
+        self,
+        conn: Conn,
+        tenant_id: TenantId,
+        account_id: ProviderAccountId,
+        status: str,
+        at: datetime,
     ) -> None:
+        # Which account gifts go to is part of the church's manifest (CONFIRM-3 Y1).
+        manifest.touch(conn, tenant_id, "account", vault=self._vault, at=at)
         conn.execute(
             "update provider_accounts set status = %s, updated_at = %s"
             " where tenant_id = %s and id = %s",

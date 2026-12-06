@@ -67,7 +67,7 @@ from giving.core.ids import ProviderAccountId
 from giving.db.stuck import stuck_items
 from giving.db.tx import tenant_tx
 from giving.integrity import changes as integrity_changes
-from giving.integrity import recipients
+from giving.integrity import manifest, recipients
 from giving.integrity.users import seal_contact, seal_user_status
 from giving.providers.activation import record_activation
 
@@ -196,6 +196,14 @@ class ChangeApplier:
         held: list[UUID] = []
         due_now: list[ChangeRow] = []
         with tenant_tx(self._pool, tenant_id) as conn:
+            # Nothing takes effect while the church's protected state is not what its manifest
+            # signed (fix-integrity-2 item 5; CONFIRM-3 Y2 to Y4): recorded and alerted.
+            try:
+                manifest.verify(conn, tenant_id, vault=self._vault)
+            except manifest.Broken as broken:
+                self._hostile(conn, tenant_id, broken.bound, at)
+                open_now = [c.id for c in integrity_changes.all_changes(conn) if c.status in _OPEN]
+                return AppliedChanges((), unproven=tuple(open_now))
             policies = tuple(self._admin.apply_waiting_policies(conn, at=at))
             open_changes = [c for c in integrity_changes.all_changes(conn) if c.status in _OPEN]
             if open_changes and not self._record_verifies(conn, tenant_id, at):
@@ -361,6 +369,10 @@ class ChangeApplier:
             self._alert(conn, AlertCode.CONTACT_CHANGED, str(change.id), at)
             return
         subject = cast("UUID", change.subject_user)  # the database requires it for these kinds
+        # Whatever the database function just changed of the subject (their roles, their
+        # status) is part of the church's manifest (fix-integrity-2 item 5).
+        manifest.touch(conn, tenant_id, f"users/{subject}", f"roles/{subject}/",
+                       vault=self._vault, at=at)  # fmt: skip
         if change.removal in {"disable", "reset"}:
             status = "disabled" if change.removal == "disable" else "invited"
             seal_user_status(conn, tenant_id, subject, status, vault=self._vault, at=at)
@@ -377,6 +389,7 @@ class ChangeApplier:
 
     def _drop(self, conn: Conn, change: ChangeRow, reason: str, at: datetime) -> bool:
         tenant_id = self._tenancy.get_tenant(conn).id
+        manifest.touch(conn, tenant_id, f"changes/{change.id}", vault=self._vault, at=at)
         with sealing_database_entries(conn, tenant_id, vault=self._vault, at=at):
             conn.execute(_DROP, (change.id, reason, at))
         self._alert(conn, AlertCode.CHANGE_CANCELLED, str(change.id), at)

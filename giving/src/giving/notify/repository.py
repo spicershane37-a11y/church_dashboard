@@ -336,6 +336,13 @@ def get_user(conn: Conn, user_id: UserId) -> UserRow:
     return UserRow(UserId(row[0]), bytes(row[1]), str(row[2]))
 
 
+def find_user(conn: Conn, user_id: UserId) -> UserRow | None:
+    row = conn.execute(
+        "select id, identity_sealed, status from users where id = %s", (user_id,)
+    ).fetchone()
+    return None if row is None else UserRow(UserId(row[0]), bytes(row[1]), str(row[2]))
+
+
 def active_officers(conn: Conn) -> list[UserRow]:
     """Every active user holding the officer role, in a fixed order."""
     rows = conn.execute(

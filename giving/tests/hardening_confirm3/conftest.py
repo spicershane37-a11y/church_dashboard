@@ -2,8 +2,8 @@
 """Fixtures for the third confirming review (``docs/build-notes/hardening/CONFIRM-3.md``).
 
 The same fixtures as the first two confirming reviews (``tests/hardening_confirm/conftest.py``).
-Files named ``defect_*.py`` show a real defect and are **not collected** (run one by hand:
-``pytest tests/hardening_confirm3/defect_x.py``); each fails while its defect stands.
+The reviewer's ``defect_*.py`` files are collected now as ``test_c3_*.py``, fixed
+(``docs/build-notes/hardening/fix-integrity-2.md``).
 ``rerun_c2_*.py`` are CONFIRM-2's original ``defect_*`` files, byte for byte, run again by hand
 (they are not collected either: the builder's ``test_fixed_*`` copies are). ``test_*.py`` hold
 attacks of this review that were tried and held."""

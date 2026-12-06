@@ -594,6 +594,31 @@ ALERT_WORDS: Final[Mapping[AlertCode, tuple[str, str]]] = {
         " someone changed the database behind the program. Call the other officers and the"
         " person who runs the service.",
     ),
+    AlertCode.INTEGRITY_RECOVERY_REQUESTED: (
+        "The person who runs the service asked to accept your church's records as they are",
+        "DRAFT. Your church's records no longer match the list the program signed, so every"
+        " change has been on hold. The person who runs the service asked to accept the records"
+        " as they stand now. In 72 hours they can finish: every change still open will be"
+        " cancelled and must be proposed again, and the officers and contact address the"
+        " records then name will be the ones the program trusts. If you did not expect this,"
+        " or an officer or the contact address looks wrong when you sign in, call the other"
+        " officers and the person who runs the service before then.",
+    ),
+    AlertCode.INTEGRITY_RECOVERED: (
+        "Your church's records were accepted as they stand",
+        "DRAFT. The person who runs the service accepted your church's records as they stand,"
+        " 72 hours after everyone was told. Every change that was open was cancelled: propose"
+        " it again if you still want it. Please sign in and check the officers, the contact"
+        " address and the payment account.",
+    ),
+    AlertCode.STOP_LINKS_ENDED: (
+        "Links in earlier emails no longer work",
+        'DRAFT. The person who runs the service retired an old key. Every "Stop this change"'
+        " link and sign-in link in emails sent before now no longer works, and everyone signs"
+        " in again. A change that is waiting can still be stopped: an officer signs in and"
+        " cancels it on the settings page, and new alerts carry new links. If you did not"
+        " expect this, call the person who runs the service.",
+    ),
     AlertCode.OFFICER_RESET_PROPOSED: (
         "An officer's authenticator is about to be reset",
         "DRAFT. An officer asked to reset another officer's authenticator. Until they set up"
@@ -1049,10 +1074,12 @@ def audit_digest(
     church_url: str,
     head: ChainHead,
     sealed_count: int = 0,
+    manifest: str = "none",
 ) -> Rendered:
     """The weekly copy of the record's latest fingerprint (decision 17), so a cut or a
     rewrite of the record is noticed within a week; with the count of entries sealed by the
-    key vault (CONFIRM N4), which only an email kept outside the server can check."""
+    key vault (CONFIRM N4), and the version and fingerprint of the church's signed manifest
+    (fix-integrity-2 item 5): only an email kept outside the server can check these."""
     return _email(
         f"Weekly record check for {format_week(week)}",
         [
@@ -1064,14 +1091,16 @@ def audit_digest(
             f"Latest entry number: {head_seq}.",
             f"Latest entry fingerprint: {head_hash}",
             f"Entries sealed by the key vault: {sealed_count}.",
+            f"Signed list of officers, contact address and changes: {manifest}.",
             "",
             "If the record you see when you sign in has a lower number, or another fingerprint",
             "for this number, please tell the other officers at once.",
             f"To check the record, sign in: {church_url}",
             "The person who runs the service can check it against this email with one command,",
-            "verify-audit, given these two lines after the church's name:",
+            "verify-audit, given these lines after the church's name:",
             f"--expect-count {sealed_count}",
             f"--expect-head {head_seq}:{head_hash}",
+            f"--expect-manifest {manifest}",
             "",
             head_line(head),
         ],

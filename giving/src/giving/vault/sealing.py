@@ -28,25 +28,41 @@ from giving.vault.crypto import (
     open_with_key,
     seal_with_key,
 )
-from giving.vault.keys import NoDataKey, current_key, load_key, share_church_keys
+from giving.vault.integrity import RowPurpose, listed_sealed_place, row_mac_checks
+from giving.vault.keys import KeyRing, NoDataKey, current_key, load_key, share_church_keys
 
 _BEFORE_0013 = (
-    "select 1 from sealed_before_0013 where tenant_id = %s and tbl = %s and col = %s"
-    " and row_ref = %s and digest = sha256(%s)"
+    "select digest, row_mac from sealed_before_0013 where tenant_id = %s and tbl = %s"
+    " and col = %s and row_ref = %s and digest = sha256(%s)"
 )
 
 
-def check_place(conn: Conn, tenant_id: TenantId, sealed: Sealed, bind: RowBinding) -> None:
+def check_place(
+    conn: Conn,
+    tenant_id: TenantId,
+    sealed: Sealed,
+    bind: RowBinding,
+    *,
+    vault: KeyVault,
+    ring: KeyRing | None = None,
+) -> None:
     """Refuse (``SealedValueDoesNotOpen``) a format-1 value that is not exactly the value the
-    migration found in this row and column (``open_sealed``). A format-2 value carries its
-    place in its associated data, checked when it is opened."""
-    if (
-        not sealed.bound
-        and conn.execute(
-            _BEFORE_0013, (tenant_id, bind.table, bind.column, bind.row, sealed.encode())
-        ).fetchone()
-        is None
-    ):
+    migration found in this row and column (``open_sealed``), or whose listing carries no MAC
+    that checks (migration 0015: ``upgrade-integrity`` writes it; a listing the owner added
+    is none). A format-2 value carries its place in its associated data, checked when it is
+    opened."""
+    if sealed.bound:
+        return
+    found = conn.execute(
+        _BEFORE_0013, (tenant_id, bind.table, bind.column, bind.row, sealed.encode())
+    ).fetchone()
+    if found is None:
+        raise SealedValueDoesNotOpen("the sealed value does not open")
+    row_id, fields = listed_sealed_place(bind.table, bind.column, bind.row, bytes(found[0]))
+    if not row_mac_checks(
+        conn, tenant_id, RowPurpose.LISTED_SEALED, "sealed_before_0013", row_id, *fields,
+        stored=found[1], vault=vault, ring=ring,
+    ):  # fmt: skip
         raise SealedValueDoesNotOpen("the sealed value does not open")
 
 
@@ -82,7 +98,7 @@ def open_sealed(
     migration 0013 (format 1, not bound to its row) opens only if the migration found exactly
     these bytes in exactly this row and column (``sealed_before_0013``, written only by the
     migration): a copy of it anywhere else does not open."""
-    check_place(conn, tenant_id, sealed, bind)
+    check_place(conn, tenant_id, sealed, bind, vault=vault)
     try:
         key = load_key(conn, tenant_id, DataKeyKind.SEAL, sealed.key_version, vault=vault)
     except NoDataKey:

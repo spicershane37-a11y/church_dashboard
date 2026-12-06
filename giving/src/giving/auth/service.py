@@ -86,6 +86,7 @@ from giving.contracts.vault import (
 from giving.core.errors import ConfigError, Conflict, InvalidInput, NotFound, PermissionDenied
 from giving.core.ids import GiverId, LoginTokenId, SessionId, UserId
 from giving.integrity import events as integrity_events
+from giving.integrity import manifest
 from giving.integrity import rows as integrity_rows
 
 if TYPE_CHECKING:
@@ -471,6 +472,19 @@ class AuthService:
         integrity_events.hostile(conn, tenant_id, bound, vault=self._vault, at=at, alert=alert)
         return False
 
+    def _as_signed(self, conn: Conn, tenant_id: TenantId, user_id: UserId, at: datetime) -> bool:
+        """Whether the user's status and roles are what the church's manifest signed
+        (CONFIRM-3 Y2, Y3: a role row deleted or put back, an earlier status replayed, show
+        there and nowhere else). A difference is recorded and alerted; the user is refused."""
+        try:
+            manifest.check(
+                conn, tenant_id, (f"users/{user_id}", f"roles/{user_id}/"), vault=self._vault
+            )
+        except manifest.Broken as broken:
+            self._row_ok(conn, tenant_id, broken.bound, None, at)
+            return False
+        return True
+
     def _live(
         self, conn: Conn, tenant_id: TenantId, token: str, at: datetime
     ) -> repo.SessionRow | None:
@@ -805,6 +819,8 @@ class AuthService:
             return None
         user = self._user_row(conn, tenant_id, UserId(session.subject_id), at)
         if user is None or user.status is not UserStatus.ACTIVE:
+            return None
+        if not self._as_signed(conn, tenant_id, user.id, at):
             return None
         roles = self.verified_roles(conn, tenant_id, user.id, at)
         repo.touch_session(conn, tenant_id, session.id, at)

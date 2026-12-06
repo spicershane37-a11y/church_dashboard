@@ -69,6 +69,7 @@ from giving.db.bootstrap import (
 )
 from giving.db.pool import assert_safe_role
 from giving.db.tx import service_tx, tenant_tx
+from giving.integrity import manifest
 from giving.ops import repository as repo
 from giving.ops.health import migrations_match
 from giving.vault.keycheck import WrongMasterKey, check_master_keys
@@ -409,6 +410,13 @@ def _check_copy(pool: Pool, vault: LocalKeyVault, clock: Clock, report: CheckRep
             # With the vault: every keyed MAC as well (fix A item 7), so a restored copy whose
             # record was rebuilt, cut or given wrong MACs is reported (join of fixes A and B).
             result = verify_chain(conn, tenant_id=tenant_id, vault=vault)
+            # And the church's signed manifest (fix-integrity-2 item 5): the copy's protected
+            # state is what the program signed.
+            try:
+                manifest.verify(conn, tenant_id, vault=vault)
+            except manifest.Broken as broken:
+                parts = ", ".join(broken.parts[:5])
+                report.problems.append(f"church {tenant_id}: signed list does not match ({parts})")
         report.audit_entries += result.checked
         report.audit_macs_through += result.sealed_through or 0
         if not result.ok:

@@ -75,7 +75,8 @@ from giving.core.ids import ProviderAccountId, TenantId, UserId
 from giving.db.pool import Conn, Pool
 from giving.db.tx import tenant_tx
 from giving.integrity import events as integrity_events
-from giving.integrity import recipients
+from giving.integrity import manifest, recipients
+from giving.integrity import policy as integrity_policy
 from giving.integrity import rows as integrity_rows
 from giving.integrity.changes import (
     seal_applied,
@@ -129,7 +130,7 @@ _CHANGE_PROPOSE: Final = "select church_change_propose(%s, %s, %s, %s, %s, %s, %
 _CHANGE_DECIDE: Final = "select church_change_decide(%s, %s, %s, %s, %s, %s)"
 _REMOVAL_PROPOSE: Final = "select church_change_propose_removal(%s, %s, %s, %s, %s, %s)"
 _SELF_REMOVAL: Final = "select officer_self_removal(%s, %s, %s, %s, %s)"
-_STOP: Final = "select church_change_stop(%s, %s)"
+_STOP: Final = "select church_change_stop(%s, %s, %s)"
 _RESET_PROPOSE: Final = "select church_change_propose_reset(%s, %s, %s, %s, %s)"
 _NO_TOKEN: Final = bytes(32)
 _NO_STOP_ROW: Final = (
@@ -313,6 +314,8 @@ class ChurchAdmin:
         if policy is not None:
             check_policy_change(before.policy, policy, by=actor, second=second)
             changed += policy_changes(before.policy, policy)
+            if policy != before.policy:
+                _session(actor)  # a policy is changed only in a signed-in session
         if features is not None and features != before.features:
             changed.append("features")
         if fee_rates is not None:
@@ -331,6 +334,12 @@ class ChurchAdmin:
             fee_rates=fee_rates,
             limits=limits,
         )
+        if policy is not None and policy != before.policy:
+            # Its MAC, as one officer set it in this session (fix-integrity-2 item 2).
+            integrity_policy.seal_policy(
+                conn, tenant_id, set_by=integrity_policy.by_officer(_user(actor), _session(actor)),
+                vault=self._vault, at=at,
+            )  # fmt: skip
         self._record(conn, actor, "settings.update", "settings", tenant_id, at, changed=changed)
         if profile is not None and profile.contact_email != before.profile.contact_email:
             # The church's first contact address (one already set changes only by a change):
@@ -389,12 +398,16 @@ class ChurchAdmin:
                 "changed": changed,
             }
         )
+        session = _session(actor)
         with self._sealing(conn, at):
             ((seq,),) = conn.execute(
                 _PROPOSE,
                 (_user(actor), actor.kind.value, actor.actor_id, Jsonb(policy.to_json()),
                  policy_hash(before), expires, data, at, mode),
             ).fetchall()  # fmt: skip
+        integrity_policy.seal_proposed(
+            conn, tenant_id, int(seq), session=session, vault=self._vault, at=at
+        )
         if waits:
             self._policy_alert(
                 conn, AlertCode.POLICY_WAITING, int(seq), at, RecipientKind.OFFICERS_AND_CONTACT
@@ -444,6 +457,9 @@ class ChurchAdmin:
         conn.execute(_PROPOSAL_LOCK, (str(tenant_id),))
         conn.execute(_SETTINGS_LOCK, (tenant_id,))
         proposal = self._pending(conn, seq, at)
+        session = _session(approver)
+        self._signed(conn)
+        self._trusted_proposal(conn, tenant_id, seq)
         if _user(approver) == proposal.proposed_by:
             raise PermissionDenied(PROPOSER_CANNOT_APPROVE)
         before = self._tenancy.get_policy(conn)
@@ -472,6 +488,12 @@ class ChurchAdmin:
         with self._sealing(conn, at):
             conn.execute(_DECIDE, (seq, _user(approver), approver.kind.value,
                                    approver.actor_id, "approved", at))  # fmt: skip
+        integrity_policy.seal_decided(conn, tenant_id, seq, session=session, vault=self._vault,
+                                      at=at)  # fmt: skip
+        integrity_policy.seal_policy(
+            conn, tenant_id, set_by=integrity_policy.by_approval(seq, _user(approver), session),
+            vault=self._vault, at=at,
+        )  # fmt: skip
         self._policy_alert(conn, AlertCode.POLICY_APPROVED, seq, at)
         return self._tenancy.get_settings(conn)
 
@@ -488,8 +510,16 @@ class ChurchAdmin:
                 continue
             if not _active_officer(conn, proposal.proposed_by, at):
                 continue
+            tenant_id = self._church(conn)
+            if not self._proposal_checks(conn, tenant_id, proposal.seq, at):
+                continue  # recorded and alerted; never applied
             with self._sealing(conn, at):
                 conn.execute(_APPLY_POLICY, (proposal.seq, at))
+            integrity_policy.seal_applied(conn, tenant_id, proposal.seq, vault=self._vault, at=at)
+            integrity_policy.seal_policy(
+                conn, tenant_id, set_by=integrity_policy.by_wait(proposal.seq), vault=self._vault,
+                at=at,
+            )  # fmt: skip
             self._policy_alert(conn, AlertCode.POLICY_CHANGED, proposal.seq, at)
             applied.append(proposal.seq)
         return applied
@@ -499,9 +529,34 @@ class ChurchAdmin:
         tenant_id = self._allow(conn, actor, Action.MANAGE_SETTINGS, ResourceKind.SETTINGS)
         conn.execute(_PROPOSAL_LOCK, (str(tenant_id),))
         self._pending(conn, seq, at)
+        session = _session(actor)
+        self._signed(conn)
         with self._sealing(conn, at):
             conn.execute(_DECIDE, (seq, _user(actor), actor.kind.value, actor.actor_id,
                                    "withdrawn", at))  # fmt: skip
+        # A proposal whose own MAC fails can be withdrawn too: that clears it.
+        integrity_policy.seal_decided(conn, tenant_id, seq, session=session, vault=self._vault,
+                                      at=at)  # fmt: skip
+
+    def _proposal_checks(self, conn: Conn, tenant_id: TenantId, seq: int, at: datetime) -> bool:
+        """Whether the program made proposal ``seq`` (its MAC checks); a proposal it did not
+        make is recorded and everyone alerted (fix-integrity-2 item 2)."""
+        row = integrity_policy.proposal(conn, seq)
+        if row is None:  # pragma: no cover - the caller just read it
+            return False
+        if integrity_policy.proposal_trusted(conn, tenant_id, row, vault=self._vault):
+            return True
+        self._hostile(conn, tenant_id, integrity_policy.proposed(row), at)
+        return False
+
+    def _trusted_proposal(self, conn: Conn, tenant_id: TenantId, seq: int) -> None:
+        """Refuse to approve a proposal the program did not make (the refusal rolls the
+        transaction back; the daily sweep records and alerts the row)."""
+        row = integrity_policy.proposal(conn, seq)
+        if row is None or not integrity_policy.proposal_trusted(
+            conn, tenant_id, row, vault=self._vault
+        ):
+            raise PermissionDenied(INTEGRITY_REFUSED)
 
     def _pending(self, conn: Conn, seq: int, at: datetime) -> PolicyProposal:
         for proposal in self.policy_proposals(conn, at=at):
@@ -734,6 +789,9 @@ class ChurchAdmin:
                 seal_applied(conn, tenant_id, change_id, vault=self._vault, at=at)
                 if removal == "disable":
                     seal_user_status(conn, tenant_id, me, "disabled", vault=self._vault, at=at)
+                # The officer's own status and roles, as the function left them.
+                manifest.touch(conn, tenant_id, f"users/{me}", f"roles/{me}/",
+                               vault=self._vault, at=at)  # fmt: skip
         except pg.NoDataFound as exc:
             raise NotFound("not an officer") from exc
         except pg.RaiseException as exc:
@@ -761,10 +819,23 @@ class ChurchAdmin:
         right = integrity_rows.checks(conn, tenant_id, bound, mac, vault=self._vault)
         if found is not None and not right:
             self._hostile(conn, tenant_id, bound, at)
+        # The contact address's stop holds a change only when every input of that rule is
+        # what the church's manifest signed (CONFIRM-3 Y5); otherwise it cancels. A stop works
+        # whatever state the rows are in: with the manifest broken it is not signed again (the
+        # church is held and alerted until it is recovered).
+        try:
+            manifest.verify(conn, tenant_id, vault=self._vault)
+            signed = True
+        except manifest.Broken:
+            signed = False
         with self._sealing(conn, at):
-            ((change_id,),) = conn.execute(_STOP, (stored if right else _NO_TOKEN, at)).fetchall()
+            ((change_id,),) = conn.execute(
+                _STOP, (stored if right else _NO_TOKEN, at, signed)
+            ).fetchall()
         if change_id is None:
             return False
+        if signed:
+            manifest.touch(conn, tenant_id, f"changes/{change_id}", vault=self._vault, at=at)
         row = the_change(conn, change_id)  # the database just stopped or held it
         if row.status in {"pending", "approved"}:
             code = AlertCode.CHANGE_OVERRIDING_STOPS
@@ -784,6 +855,8 @@ class ChurchAdmin:
     def _decide_change(
         self, conn: Conn, actor: Principal, change_id: UUID, status: str, at: datetime
     ) -> None:
+        self._signed(conn)
+        manifest.touch(conn, self._church(conn), f"changes/{change_id}", vault=self._vault, at=at)
         try:
             with conn.transaction(), self._sealing(conn, at):
                 conn.execute(
@@ -841,6 +914,15 @@ class ChurchAdmin:
         try:
             return recipients.snapshot(conn, self._church(conn), vault=self._vault)
         except recipients.Hostile as exc:
+            raise PermissionDenied(INTEGRITY_REFUSED) from exc
+
+    def _signed(self, conn: Conn) -> None:
+        """Before the program changes a change or a proposal: the church's rows are what its
+        manifest signed (fix-integrity-2 item 5), so the change never signs what someone else
+        did to that row. Refused otherwise (``PermissionDenied``; the daily check alerts)."""
+        try:
+            manifest.verify(conn, self._church(conn), vault=self._vault)
+        except manifest.Broken as exc:
             raise PermissionDenied(INTEGRITY_REFUSED) from exc
 
     def _hostile(

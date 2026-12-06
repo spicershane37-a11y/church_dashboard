@@ -21,8 +21,9 @@ The database enforces all of this; these functions are the only code that sets t
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from typing import Any
 
 from giving.core.ids import TenantId
 from giving.db.pool import Conn, Pool
@@ -35,12 +36,42 @@ _SET_SERVICE = (
 )
 
 
+_BEFORE_COMMIT: dict[int, dict[str, Callable[[], None]]] = {}
+"""Work registered for the end of a ``tenant_tx`` (``before_commit``), by connection."""
+_STATE: dict[int, dict[str, Any]] = {}
+"""What one ``tenant_tx`` keeps for its own end (``tx_state``), by connection."""
+
+
+def tx_state(conn: Conn) -> dict[str, Any]:
+    """A dictionary that lives exactly as long as ``conn``'s current ``tenant_tx``: emptied
+    when it begins and when it ends, however it ends."""
+    return _STATE.setdefault(id(conn), {})
+
+
+def before_commit(conn: Conn, name: str, work: Callable[[], None]) -> None:
+    """Run ``work`` once at the end of ``conn``'s ``tenant_tx``, inside it, just before it
+    commits (the integrity manifest is signed there: ``giving.integrity.manifest``). Work of
+    the same ``name`` registered again in the transaction replaces the earlier. If the work
+    raises, the transaction is rolled back. Dropped if the transaction ends in an error."""
+    _BEFORE_COMMIT.setdefault(id(conn), {})[name] = work
+
+
 @contextmanager
 def tenant_tx(pool: Pool, tenant_id: TenantId) -> Iterator[Conn]:
     """A transaction that can see and change only church ``tenant_id``'s rows."""
-    with pool.connection() as conn, conn.transaction():
-        conn.execute(_SET_TENANT, (str(tenant_id),))
-        yield conn
+    with pool.connection() as conn:
+        _BEFORE_COMMIT.pop(id(conn), None)
+        _STATE.pop(id(conn), None)
+        try:
+            with conn.transaction():
+                conn.execute(_SET_TENANT, (str(tenant_id),))
+                yield conn
+                while _BEFORE_COMMIT.get(id(conn)):
+                    _, work = _BEFORE_COMMIT[id(conn)].popitem()
+                    work()
+        finally:
+            _BEFORE_COMMIT.pop(id(conn), None)
+            _STATE.pop(id(conn), None)
 
 
 @contextmanager

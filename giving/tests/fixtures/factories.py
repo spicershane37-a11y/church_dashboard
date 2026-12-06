@@ -242,13 +242,58 @@ def account_for(conn: Conn, tenant_id: TenantId, clock: FakeClock) -> ProviderAc
     return ProviderAccountId(made[0])
 
 
-def agreed_policy(tenant_id: TenantId, policy: ChurchPolicy) -> None:
+def signed_state(conn: Conn, tenant_id: TenantId, *, vault: KeyVault, at: datetime) -> None:
+    """The church's first signed manifest (fix-integrity-2 item 5), of its state at the end
+    of this transaction, as ``create-church`` makes it: for a church a test made with
+    ``make_church`` (no program) and then sets up through the real packages. Without one,
+    every change the program makes is refused (the manifest is missing)."""
+    from giving.integrity import manifest
+
+    manifest.create(conn, tenant_id, vault=vault, at=at)
+
+
+def resigned_state(conn: Conn, tenant_id: TenantId, *, vault: KeyVault, at: datetime) -> None:
+    """Sign the church's rows as they stand (``manifest.accept``, what ``recover-integrity``
+    does): after a test changed a row by hand, standing in for a step of the program or of
+    two officers, so that the program's next change is not refused for it."""
+    from giving.integrity import manifest
+
+    manifest.accept(conn, tenant_id, vault=vault, at=at)
+
+
+def every_user_left(owner: Conn, tenant_id: TenantId, *, vault: KeyVault, at: datetime) -> None:
+    """Disable every user of the church as the owner (a set-up: the last officer left), with
+    each status's MAC and the signed manifest the program would have written
+    (fix-integrity-2); without them the program refuses its next change to the church."""
+    from giving.integrity.users import seal_user_status
+
+    owner.execute("update users set status = 'disabled'")
+    for (user_id,) in owner.execute("select id from users").fetchall():
+        seal_user_status(owner, tenant_id, user_id, "disabled", vault=vault, at=at)
+    resigned_state(owner, tenant_id, vault=vault, at=at)
+
+
+def agreed_policy(
+    tenant_id: TenantId,
+    policy: ChurchPolicy,
+    *,
+    vault: KeyVault | None = None,
+    at: datetime | None = None,
+) -> None:
     """Set a church's privacy policy as if two eligible officers had agreed it (a test
     set-up). Since migration 0009 the program's login writes the policy only through
     ``policy_set`` (changes one officer may make) and ``policy_decide`` (an eligible second
     officer's approval), so this stands in for that approval as the database's owner."""
     with owner_tx(tenant_id) as owner:
         owner.execute("update tenant_settings set policy = %s", (json.dumps(policy.to_json()),))
+        if vault is not None and at is not None:
+            # With the church's key: the policy's MAC and the signed manifest follow, as the
+            # program writes them on an approval (fix-integrity-2 item 2); without them the
+            # program reads the policy as damaged and falls back to the locked policy.
+            from giving.integrity.policy import CREATED, seal_policy
+
+            seal_policy(owner, tenant_id, set_by=CREATED, vault=vault, at=at)
+            resigned_state(owner, tenant_id, vault=vault, at=at)
 
 
 @contextmanager
@@ -896,6 +941,16 @@ def populate_church(pool: Pool, clock: FakeClock) -> PopulatedChurch:
             "insert into integrity_events (tenant_id, id, ref, purpose, seen_at)"
             " values (%s, gen_random_uuid(), 'users.x', 'user', %s)",
             (tid, now),
+        )
+        conn.execute(  # migration 0016: a manifest (its content is not checked here)
+            "insert into church_manifests (tenant_id, version, content, updated_at, row_mac)"
+            " values (%s, 1, '{}', %s, %s)",
+            (tid, now, b"\x02" + b"\x07" * 36),
+        )
+        conn.execute(  # migration 0016: an open recovery request
+            "insert into integrity_recoveries (tenant_id, requested_at, row_mac)"
+            " values (%s, %s, %s)",
+            (tid, now, b"\x02" + b"\x08" * 36),
         )
     with owner_tx(tid) as owner:  # migration 0012: written by the migration only
         owner.execute(

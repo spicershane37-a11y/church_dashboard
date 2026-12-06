@@ -19,7 +19,7 @@ from datetime import timedelta
 from typing import TYPE_CHECKING, Final
 from uuid import UUID
 
-from giving.integrity import rows
+from giving.integrity import manifest, rows
 from giving.integrity.changes import ChangeRow, all_changes, trust
 
 if TYPE_CHECKING:
@@ -145,8 +145,19 @@ def contact_now(
     return None if address is None else str(address)
 
 
+def _signed(conn: Conn, tenant_id: TenantId, vault: KeyVault) -> None:
+    """The rows hold exactly what the church's manifest signed (fix-integrity-2 item 5;
+    CONFIRM-3 Y2 to Y4): no officer's role deleted, no earlier status or contact change put
+    back, no change lapsed or revived by hand. ``Hostile`` otherwise."""
+    try:
+        manifest.verify(conn, tenant_id, vault=vault)
+    except manifest.Broken as broken:
+        raise Hostile(broken.bound) from broken
+
+
 def snapshot(conn: Conn, tenant_id: TenantId, *, vault: KeyVault) -> str:
     """Who must be told of a change proposed now, as bound into its proposal."""
+    _signed(conn, tenant_id, vault)
     changes = trusted_changes(conn, tenant_id, vault=vault)
     return rows.recipients_json(
         officers_now(conn, tenant_id, vault=vault, changes=changes),
@@ -156,6 +167,7 @@ def snapshot(conn: Conn, tenant_id: TenantId, *, vault: KeyVault) -> str:
 
 def required(conn: Conn, tenant_id: TenantId, change: ChangeRow, *, vault: KeyVault) -> Told:
     """Who must be told of ``change``: as it stood when proposed and as it stands now."""
+    _signed(conn, tenant_id, vault)
     changes = trusted_changes(conn, tenant_id, vault=vault)
     then_officers, then_contact = change.told_then
     officers = then_officers | officers_now(conn, tenant_id, vault=vault, changes=changes)

@@ -69,6 +69,17 @@ class RowPurpose(StrEnum):
     ACTIVATION = "activation"
     ANCHOR = "anchor"
     SET_ASIDE = "set_aside"
+    # Migration 0015 (fix-integrity-2 item 2).
+    POLICY = "policy"
+    POLICY_PROPOSED = "policy.proposed"
+    POLICY_DECIDED = "policy.decided"
+    POLICY_APPLIED = "policy.applied"
+    LISTED_ACCOUNT = "listed.account"
+    LISTED_SEALED = "listed.sealed"
+    RECORD_RULES = "record.rules"
+    # Migration 0016 (fix-integrity-2 item 5; CONFIRM-3 Y1 to Y4).
+    MANIFEST = "manifest"
+    RECOVERY = "recovery"
 
 
 Field = str | bytes | int | bool | UUID | datetime | None
@@ -132,3 +143,14 @@ def row_mac_checks(
         return False
     right = _mac(key, purpose, _message(purpose, tenant_id, table, row_id, fields))
     return hmac.compare_digest(right, raw[5:])
+
+
+def listed_sealed_place(
+    table: str, column: str, row_ref: str, digest: bytes
+) -> tuple[str, tuple[Field, ...]]:
+    """The row id and bound fields of a ``sealed_before_0013`` listing (migration 0015): the
+        one definition ``vault.sealing`` checks and ``integrity.rows.listed_sealed`` writes. The row
+    id is a short hash of the place (an integrity event names a row in a few characters); the
+    place itself is bound in full."""
+    place = hashlib.sha256(f"{table}|{column}|{row_ref}".encode()).hexdigest()[:32]
+    return place, (table, column, row_ref, bytes(digest))

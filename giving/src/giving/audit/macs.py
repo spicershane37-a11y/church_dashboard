@@ -134,18 +134,27 @@ def read_anchor(conn: Conn, tenant_id: TenantId, *, vault: KeyVault) -> Anchor |
     return Anchor(seq, entry_hash, count, right)
 
 
-def all_from(conn: Conn) -> int:
+def _from(conn: Conn, tenant_id: TenantId, table: str, *, vault: KeyVault) -> int:
+    """A church's row of ``table`` when its MAC checks (migration 0015: ``upgrade-integrity``
+    writes it); otherwise 1, the strictest: a row the owner added or moved does not exempt
+    any entry."""
+    row = conn.execute(f"select from_seq, row_mac from {table}").fetchone()  # noqa: S608  # nosec B608 - two fixed names
+    if row is None:
+        return 1
+    bound = integrity_rows.record_rules(tenant_id, table=table, from_seq=int(row[0]))
+    return int(row[0]) if integrity_rows.checks(conn, tenant_id, bound, row[1], vault=vault) else 1
+
+
+def all_from(conn: Conn, tenant_id: TenantId, *, vault: KeyVault) -> int:
     """The first entry of the church that must carry a MAC whoever wrote it (migration 0013
     ``audit_all_macs_from``; 1 for a church made since)."""
-    row = conn.execute("select from_seq from audit_all_macs_from").fetchone()
-    return 1 if row is None else int(row[0])
+    return _from(conn, tenant_id, "audit_all_macs_from", vault=vault)
 
 
-def rules_from(conn: Conn) -> int:
+def rules_from(conn: Conn, tenant_id: TenantId, *, vault: KeyVault) -> int:
     """The first entry of the church that must carry a MAC when the program wrote it
     (migration 0012 ``audit_rules_from``; 1 for a church made since)."""
-    row = conn.execute("select from_seq from audit_rules_from").fetchone()
-    return 1 if row is None else int(row[0])
+    return _from(conn, tenant_id, "audit_rules_from", vault=vault)
 
 
 class MacChecker:

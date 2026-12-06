@@ -18,7 +18,13 @@ from datetime import datetime
 from typing import TYPE_CHECKING
 from uuid import UUID
 
-from giving.vault.integrity import Field, RowPurpose, row_mac, row_mac_checks
+from giving.vault.integrity import (
+    Field,
+    RowPurpose,
+    listed_sealed_place,
+    row_mac,
+    row_mac_checks,
+)
 
 if TYPE_CHECKING:
     from giving.contracts.vault import KeyVault
@@ -43,7 +49,14 @@ class Bound:
 
 
 def mac(conn: Conn, tenant_id: TenantId, bound: Bound, *, vault: KeyVault, at: datetime) -> bytes:
-    """The stored MAC (37 bytes) of ``bound``."""
+    """The stored MAC (37 bytes) of ``bound``. A MAC of protected state also names its part
+    of the church's manifest, checked and signed again before the transaction commits
+    (``integrity.manifest``)."""
+    from giving.integrity import manifest
+
+    part = manifest.key_of(bound)
+    if part is not None:
+        manifest.touch(conn, tenant_id, part, vault=vault, at=at)
     return row_mac(
         conn, tenant_id, bound.purpose, bound.table, bound.row_id, *bound.fields,
         vault=vault, at=at,
@@ -262,3 +275,71 @@ def set_aside(event_id: UUID, *, ref: str, purpose: str, seen_at: datetime) -> B
     """An integrity event the program recorded (so a row put there by someone else is not
     one)."""
     return Bound(RowPurpose.SET_ASIDE, "integrity_events", event_id, (ref, purpose, seen_at))
+
+
+# --- The privacy policy and its proposals (fix-integrity-2 item 2; migration 0015) --------
+
+
+def policy(tenant_id: UUID, *, policy_json: str, set_by: str) -> Bound:
+    """The church's privacy policy as stored (``integrity.policy.policy_json``) and where it
+    came from (``integrity.policy``: the church's making, one officer's narrowing in a
+    session, an approval, the job after a wait, the upgrade)."""
+    return Bound(RowPurpose.POLICY, "tenant_settings", tenant_id, (policy_json, set_by))
+
+
+def policy_proposed(
+    seq: int,
+    *,
+    proposed_by: UUID,
+    proposed_session: UUID | None,
+    proposed_at: datetime,
+    expires_at: datetime,
+    policy_json: str,
+    base_hash: str,
+    mode: str,
+    effective_at: datetime | None,
+) -> Bound:
+    """A proposed policy change: who, in which session, when, until when, the whole new
+    policy, the policy it changes (its hash), how it is decided and, left to wait, from when
+    it may take effect (the database's own time, read back after it set it)."""
+    return Bound(
+        RowPurpose.POLICY_PROPOSED, "policy_proposals", seq,
+        (proposed_by, proposed_session, proposed_at, expires_at, policy_json, base_hash, mode,
+         effective_at),
+    )  # fmt: skip
+
+
+def policy_decided(
+    seq: int, *, status: str, decided_by: UUID, decided_session: UUID | None, decided_at: datetime
+) -> Bound:
+    """An approval or a withdrawal: which, by whom, in which session, when."""
+    return Bound(
+        RowPurpose.POLICY_DECIDED, "policy_proposals", seq,
+        (status, decided_by, decided_session, decided_at),
+    )  # fmt: skip
+
+
+def policy_applied(seq: int, *, applied_at: datetime) -> Bound:
+    """A proposal left to wait that the job applied, and when."""
+    return Bound(RowPurpose.POLICY_APPLIED, "policy_proposals", seq, (applied_at,))
+
+
+# --- What migrations listed (fix-integrity-2 item 2; migration 0015) ----------------------
+
+
+def listed_account(account_id: UUID, *, account_ref: str | None) -> Bound:
+    """An account in use before migration 0012 (``accounts_before_0012``), with the processor
+    account it was then."""
+    return Bound(RowPurpose.LISTED_ACCOUNT, "accounts_before_0012", account_id, (account_ref,))
+
+
+def listed_sealed(table: str, column: str, row_ref: str, *, digest: bytes) -> Bound:
+    """A value sealed before migration 0013 and where it was (``sealed_before_0013``)."""
+    row_id, fields = listed_sealed_place(table, column, row_ref, digest)
+    return Bound(RowPurpose.LISTED_SEALED, "sealed_before_0013", row_id, fields)
+
+
+def record_rules(tenant_id: UUID, *, table: str, from_seq: int) -> Bound:
+    """Where a church's record starts to need MACs (``audit_rules_from``, migration 0012) or a
+    MAC on every entry (``audit_all_macs_from``, migration 0013)."""
+    return Bound(RowPurpose.RECORD_RULES, table, tenant_id, (from_seq,))

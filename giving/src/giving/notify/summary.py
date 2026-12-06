@@ -26,6 +26,7 @@ from giving.contracts.email import Recipient, RecipientKind, TemplateKind
 from giving.contracts.vault import KeyVault
 from giving.core.ids import OutboxEmailId
 from giving.db.pool import Conn
+from giving.integrity import manifest
 from giving.notify import repository as repo
 from giving.notify.deps import system_principal
 from giving.notify.outbox import Outbox
@@ -69,12 +70,22 @@ def queue_weekly_digest(
     ``YYYY-Www``. ``None`` (and nothing recorded) if this week's digest was queued already."""
     seq, head = repo.audit_head(conn) or (0, ZERO_HASH)
     sealed = repo.audit_sealed_count(conn)
+    # The church's manifest as signed now (fix-integrity-2 item 5): kept off the server, the
+    # one check of the whole protected state put back to an older consistent point.
+    signed = manifest.last_known(conn, repo.current_church(conn), vault=vault)
+    fingerprint = "none" if signed is None else signed.fingerprint
     made = outbox(
         conn,
         kind=TemplateKind.AUDIT_DIGEST,
         # CONFIRM N4: the contact address keeps a copy too, outside the officers.
         recipient=Recipient(RecipientKind.OFFICERS_AND_CONTACT),
-        params={"week": week, "head_seq": seq, "head_hash": head.hex(), "sealed_count": sealed},
+        params={
+            "week": week,
+            "head_seq": seq,
+            "head_hash": head.hex(),
+            "sealed_count": sealed,
+            "manifest": fingerprint,
+        },
         vault=vault,
         at=at,
     )

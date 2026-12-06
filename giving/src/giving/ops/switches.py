@@ -174,8 +174,8 @@ def status(s: Services) -> SwitchStatus:
     for record in records:
         if record is None:  # pragma: no cover - a church is never deleted
             continue
-        with tenant_tx(s.pool, record.id) as conn:
-            settings = s.tenancy.get_settings(conn)
+        with tenant_tx(s.pool, record.id) as conn:  # the switches only: no key is opened
+            settings = s.tenancy.get_switch_settings(conn)
         churches.append(
             ChurchSwitches(
                 slug=record.slug,

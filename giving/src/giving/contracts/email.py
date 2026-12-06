@@ -202,6 +202,10 @@ class AlertCode(StrEnum):
     OFFICER_RESET_PROPOSED = "officer_reset_proposed"  # another officer's reset: 24 h, stop
     CHANGE_PAUSED = "change_paused"  # the contact address stopped it: it can be proposed again
     CHANGE_OVERRIDING_STOPS = "change_overriding_stops"  # stopped 3 times: 30 days, weekly
+    # Added in the integrity leftovers (CONFIRM-3 Y9; migration 0016).
+    INTEGRITY_RECOVERY_REQUESTED = "integrity_recovery_requested"  # 72 h, then rows accepted
+    INTEGRITY_RECOVERED = "integrity_recovered"  # rows accepted; open changes cancelled
+    STOP_LINKS_ENDED = "stop_links_ended"  # a master key retired: earlier links no longer work
 
 
 STOP_LINK_ALERTS: Final = frozenset(
@@ -294,7 +298,9 @@ TEMPLATE_PARAMS: Final[Mapping[TemplateKind, frozenset[str]]] = {
     TemplateKind.GIFT_NOT_CONFIRMED: frozenset({"gift_id", "attempt_id"}),
     TemplateKind.GIFT_SKIPPED: frozenset({"schedule_id", "day"}),
     TemplateKind.STATEMENT_RESEND: frozenset({"statement_id", "audit_seq"}),
-    TemplateKind.AUDIT_DIGEST: frozenset({"week", "head_seq", "head_hash", "sealed_count"}),
+    TemplateKind.AUDIT_DIGEST: frozenset(
+        {"week", "head_seq", "head_hash", "sealed_count", "manifest"}
+    ),
     TemplateKind.SCHEDULE_PAUSED: frozenset({"schedule_id", "day"}),
 }
 """The exact parameter keys of each kind. Parameters are **ids and codes** (``day`` and

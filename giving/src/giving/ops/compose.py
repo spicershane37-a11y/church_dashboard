@@ -146,7 +146,7 @@ def build_services(
     only one, no real processor can be opened, and every email says it is practice."""
     quiet_processor_library()
     audit = AuditWriter(seal=seal, mac=seal_entry)
-    tenancy = Tenancy(first_keys=first_church_keys(vault))
+    tenancy = Tenancy(first_keys=first_church_keys(vault), vault=vault)
     givers = Givers()
     ledger = Ledger(
         seal=seal, open_sealed=open_sealed, payer_key=partial(payer_key_for, vault=vault)
@@ -172,6 +172,12 @@ def build_services(
         links=links,
     )
     outbox = Outbox(notify_deps)
+    # A policy that fails its MAC is recorded and alerted (fix-integrity-2 item 2).
+    tenancy.on_hostile(
+        lambda conn, tid, bound: outbox.report_hostile(
+            conn, tid, bound, vault=vault, at=clock.now()
+        )
+    )
     sender: EmailSender = ConsoleSender(mail_stream)
     if registry is not None:
         sender = PracticeSender(sender)

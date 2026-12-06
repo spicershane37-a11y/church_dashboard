@@ -43,6 +43,7 @@ from giving.core.clock import Clock
 from giving.core.errors import ConfigError, InvalidInput, NotFound, SwitchedOff
 from giving.core.ids import ProviderAccountId, TenantId
 from giving.db.pool import Conn
+from giving.integrity import manifest
 from giving.providers import signature
 from giving.providers.accounts import church_of
 from giving.providers.activation import AccountNotConfirmed, activation_confirmed
@@ -192,6 +193,13 @@ class DefaultProviderFactory:
             conn, tenant_id, account_id, vault=self._vault
         ):
             raise AccountNotConfirmed("no confirmed change made this account active")
+        # CONFIRM-3 Y1: and the account gifts go to is the one the church's manifest signed (an
+        # account the church left, or one listed by the owner, made active again is not).
+        if status != ProviderAccountStatus.PENDING.value:
+            try:
+                manifest.check(conn, tenant_id, ("account",), vault=self._vault)
+            except manifest.Broken as exc:
+                raise AccountNotConfirmed("the account in use is not the one signed") from exc
         processor = ProcessorName(raw_processor)
         mode = ProviderMode(raw_mode)
         key_version = self._key_version(key_sealed)

@@ -51,6 +51,8 @@ from giving.db.bootstrap import (
     harden_database,
 )
 from giving.db.migrate import MIGRATIONS_DIR, migrate
+from giving.integrity import manifest
+from giving.integrity.policy import CREATED, seal_policy
 from giving.integrity.users import seal_contact
 from giving.ops.repository import ChurchUser, church_users
 from giving.ops.switches import operator
@@ -62,6 +64,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from giving.contracts.tenancy import TenantRecord
+    from giving.contracts.vault import KeyVault
     from giving.core.clock import Clock
     from giving.core.ids import PayoutId, TenantId, UserId
     from giving.db.pool import Conn
@@ -188,6 +191,10 @@ def create_church(
         # Its MAC (fix-integrity item 2): every alert that must reach the contact address
         # trusts only an address the program set.
         seal_contact(conn, tenant_id, contact, set_by_change=None, vault=s.vault, at=at)
+        # And the default privacy policy's (fix-integrity-2 item 2).
+        seal_policy(conn, tenant_id, set_by=CREATED, vault=s.vault, at=at)
+        # And its first manifest: its protected state as one signed set (fix-integrity-2).
+        manifest.create(conn, tenant_id, vault=s.vault, at=at)
         _record(s, conn, tenant_id, "create_church", ["tenants", "tenant_settings", "tenant_keys"])
     return tenant_id
 
@@ -281,6 +288,7 @@ def verify_audit(
     *,
     expect_head: tuple[int, str] | None = None,
     expect_count: int | None = None,
+    expect_manifest: tuple[int, str] | None = None,
 ) -> AuditCheck:
     """The operator reads the church's whole record: that is itself written to it first
     (``operator.access``, fix A item 3), in its own committed transaction. With a head
@@ -301,7 +309,28 @@ def verify_audit(
                 digest_problem = "the digest's entry is missing"
             elif not bytes(found[0]).hex().startswith(prefix.lower()):
                 digest_problem = "the digest's entry has another fingerprint"
-    return AuditCheck(result, sealed, digest_problem)
+        signed, manifest_problem = _manifest_check(conn, tenant_id, s.vault, expect_manifest)
+    return AuditCheck(result, sealed, digest_problem, signed, manifest_problem)
+
+
+def _manifest_check(
+    conn: Conn, tenant_id: TenantId, vault: KeyVault, expected: tuple[int, str] | None
+) -> tuple[str | None, str | None]:
+    """The church's manifest (fix-integrity-2 item 5): its fingerprint, and what is wrong:
+    missing, not checking, differing from the rows, or older than (or not) the one a weekly
+    digest carried (``--expect-manifest``: a whole protected state put back, the one thing the
+    server alone cannot show)."""
+    try:
+        signed = manifest.verify(conn, tenant_id, vault=vault)
+    except manifest.Broken as broken:
+        return None, f"the signed list does not match ({', '.join(broken.parts[:5])})"
+    if expected is not None:
+        version, prefix = expected
+        if signed.version < version:
+            return signed.fingerprint, "the signed list is older than the digest's"
+        if signed.version == version and not signed.fingerprint.endswith(":" + prefix.lower()):
+            return signed.fingerprint, "the signed list differs from the digest's"
+    return signed.fingerprint, None
 
 
 @dataclass(frozen=True, slots=True)
@@ -312,10 +341,14 @@ class AuditCheck:
     verification: Verification
     sealed: int
     digest_problem: str | None = None
+    manifest: str | None = None
+    manifest_problem: str | None = None
 
     @property
     def ok(self) -> bool:
-        return self.verification.ok and self.digest_problem is None
+        return (
+            self.verification.ok and self.digest_problem is None and self.manifest_problem is None
+        )
 
 
 def record_access(s: Services, tenant_id: TenantId, command: str, tables: list[str]) -> None:

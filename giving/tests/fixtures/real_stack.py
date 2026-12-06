@@ -40,6 +40,8 @@ from giving.core.clock import FakeClock
 from giving.core.ids import ProviderAccountId, TenantId, UserId
 from giving.db import service_tx, tenant_tx
 from giving.givers import Givers
+from giving.integrity import manifest
+from giving.integrity.policy import CREATED, seal_policy
 from giving.integrity.users import seal_contact, seal_user_status
 from giving.ledger import Ledger
 from giving.notify import BaseUrlLinks, ConsoleSender, Delivery, NotifyDeps, Outbox, Statements
@@ -130,7 +132,7 @@ def build_real_stack(
     whose churches were made under that key: the upgrade tier)."""
     vault = vault or LocalKeyVault.from_spec(LocalKeyVault.generate_spec())
     audit = AuditWriter(seal=seal, mac=seal_entry)
-    tenancy, givers = Tenancy(first_keys=first_church_keys(vault)), Givers()
+    tenancy, givers = Tenancy(first_keys=first_church_keys(vault), vault=vault), Givers()
     ledger = Ledger(
         seal=seal, open_sealed=open_sealed, payer_key=partial(payer_key_for, vault=vault)
     )
@@ -144,6 +146,12 @@ def build_real_stack(
         open_sealed=open_sealed, links=links,
     )  # fmt: skip
     outbox = Outbox(notify_deps)
+    # A policy that fails its MAC is recorded and alerted (fix-integrity-2 item 2).
+    tenancy.on_hostile(
+        lambda conn, tid, bound: outbox.report_hostile(
+            conn, tid, bound, vault=vault, at=clock.now()
+        )
+    )
     sent = io.StringIO()
     delivery = Delivery(notify_deps, ConsoleSender(sent), clock=clock, vault=vault)
     statements = Statements(notify_deps, outbox)
@@ -248,6 +256,8 @@ def ready_church(
             conn, tenant_id, church_profile(n).contact_email, set_by_change=None,
             vault=stack.vault, at=past,
         )  # fmt: skip
+        seal_policy(conn, tenant_id, set_by=CREATED, vault=stack.vault, at=past)
+        manifest.create(conn, tenant_id, vault=stack.vault, at=past)
         officer = stack.auth.invite_user(
             conn, name=user_name(n), email=user_email(n), vault=stack.vault, at=past
         )

@@ -624,6 +624,7 @@ class Delivery:
                     profile, str(params["week"]), cast(int, params["head_seq"]),
                     str(params["head_hash"]), church_url, head,
                     sealed_count=cast(int, params["sealed_count"]),
+                    manifest=str(params.get("manifest", "none")),
                 )  # fmt: skip
             else:
                 out = t.audit_monthly_summary(

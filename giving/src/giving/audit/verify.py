@@ -249,7 +249,10 @@ def verify_chain(
         return verify_rows(iter_rows(conn), tenant_id=tenant_id, anchor=anchor)
     macs = MacChecker(conn, tenant_id, vault=vault)
     rules = SealRules(
-        read_anchor(conn, tenant_id, vault=vault), rules_from(conn), expect_count, all_from(conn)
+        read_anchor(conn, tenant_id, vault=vault),
+        rules_from(conn, tenant_id, vault=vault),
+        expect_count,
+        all_from(conn, tenant_id, vault=vault),
     )
     return verify_rows(iter_rows(conn), tenant_id=tenant_id, anchor=anchor, macs=macs, rules=rules)
 

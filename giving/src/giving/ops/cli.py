@@ -39,6 +39,8 @@ from giving.ops import backup, commands, switches
 from giving.ops.compose import Services, open_services
 from giving.ops.health import check_health
 from giving.ops.jobs import JOBS, Churches, JobReport, JobRunner, error_code
+from giving.ops.recover import recover_integrity
+from giving.ops.retire import retire_master_key
 from giving.ops.settings import Settings, load_settings, open_mail_file
 from giving.ops.upgrade import upgrade_integrity
 from giving.vault.keycheck import check_master_keys
@@ -128,6 +130,17 @@ def _parser() -> argparse.ArgumentParser:
         "upgrade-integrity", help="once after migration 0013, program stopped: MAC today's rows"
     )
     p.add_argument("slug")
+    p = sub.add_parser(
+        "retire-master-key",
+        help="say what dropping a master key version ends; refuse while changes are open",
+    )
+    p.add_argument("version", type=int)
+    p.add_argument("--force", action="store_true", help="tell each church with an open change")
+    p = sub.add_parser(
+        "recover-integrity",
+        help="accept a church's records as they stand: tell everyone, then 72 hours later finish",
+    )
+    p.add_argument("slug")
     p = sub.add_parser("verify-audit", help="walk a church's audit chain (all churches if none)")
     p.add_argument("slug", nargs="?")
     p.add_argument(
@@ -135,6 +148,9 @@ def _parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--expect-count", type=int, help="the sealed-entries count from that digest email"
+    )
+    p.add_argument(
+        "--expect-manifest", help="the signed list's VERSION:FINGERPRINT from that digest email"
     )
     p = sub.add_parser("list-users", help="a church's users by id, status and roles (no names)")
     p.add_argument("slug")
@@ -425,6 +441,41 @@ def _upgrade_integrity(s: Services, args: argparse.Namespace, out: TextIO) -> in
     return EXIT_PROBLEMS if done.refused else EXIT_OK
 
 
+def _retire_master_key(s: Services, args: argparse.Namespace, out: TextIO) -> int:
+    done = retire_master_key(s, args.version, force=args.force)
+    if not done.lowest:
+        _say("not the lowest version: no link or sign-in ends; remove it when ready", file=out)
+        return EXIT_OK
+    for c in done.churches:
+        _say(
+            f"{c.slug}: ends {c.sessions} sessions, {c.sign_in_links} sign-in links,"
+            f" {c.stop_links} stop links; open changes: {c.open_changes}",
+            file=out,
+        )
+    for slug in done.told:
+        _say(f"{slug}: officers and contact address told", file=out)
+    _say("now remove that version from GIVING_MASTER_KEYS and restart", file=out)
+    return EXIT_OK
+
+
+def _recover_integrity(s: Services, args: argparse.Namespace, out: TextIO) -> int:
+    tid = commands.church_by_slug(s, args.slug).id
+    done = recover_integrity(s, tid)
+    if done.step == "requested":
+        _say(
+            "requested: every officer and the contact address are told now; run this again"
+            f" from {done.ready_at.isoformat() if done.ready_at else ''} to finish",
+            file=out,
+        )
+    else:
+        _say(
+            f"finished: {done.cancelled} open changes cancelled; records accepted as they"
+            f" stand, signed list {done.fingerprint}; everyone told",
+            file=out,
+        )
+    return EXIT_OK
+
+
 def _rewrap(s: Services, args: argparse.Namespace, out: TextIO) -> int:
     tid = commands.church_by_slug(s, args.slug).id
     _say(f"keys re-wrapped: {commands.rewrap_keys(s, tid)}", file=out)
@@ -442,12 +493,15 @@ def _verify_audit(s: Services, args: argparse.Namespace, out: TextIO) -> int:
     broken = 0
     for record in records:
         check = commands.verify_audit(
-            s, record.id, expect_head=expect_head, expect_count=args.expect_count
-        )
+            s, record.id, expect_head=expect_head, expect_count=args.expect_count,
+            expect_manifest=_expected_head(args.expect_manifest, "--expect-manifest"),
+        )  # fmt: skip
         result = check.verification
         state = "ok" if result.ok else f"BROKEN at {result.bad_seq} ({result.problem})"
         if result.ok and check.digest_problem is not None:
             state = f"DIFFERS from the digest: {check.digest_problem}"
+        elif result.ok and check.manifest_problem is not None:
+            state = f"SIGNED LIST: {check.manifest_problem}"
         broken += not check.ok
         sealed = result.sealed_through or 0
         _say(
@@ -458,17 +512,18 @@ def _verify_audit(s: Services, args: argparse.Namespace, out: TextIO) -> int:
         if result.head is not None:
             _say(f"head: {result.head.seq}:{result.head.short_hash}", file=out)
         _say(f"sealed entries: {check.sealed}", file=out)
+        _say(f"signed list: {check.manifest or 'none'}", file=out)
     return EXIT_PROBLEMS if broken else EXIT_OK
 
 
-def _expected_head(text: str | None) -> tuple[int, str] | None:
+def _expected_head(text: str | None, flag: str = "--expect-head") -> tuple[int, str] | None:
     """``SEQ:HEX`` from a weekly digest (at least the 16 hex digits officer emails show)."""
     if text is None:
         return None
     seq, _, prefix = text.partition(":")
     if not seq.isdigit() or len(prefix) < 16 or any(c not in "0123456789abcdefABCDEF"
                                                     for c in prefix):  # fmt: skip
-        raise ConfigError("--expect-head is NUMBER:FINGERPRINT (16 or more hex digits)")
+        raise ConfigError(f"{flag} is NUMBER:FINGERPRINT (16 or more hex digits)")
     return int(seq), prefix
 
 
@@ -692,6 +747,8 @@ _COMMANDS: Final[Mapping[str, Callable[[Services, argparse.Namespace, TextIO], i
     "rotate-index-key": _rotate_index,
     "rewrap-keys": _rewrap,
     "upgrade-integrity": _upgrade_integrity,
+    "recover-integrity": _recover_integrity,
+    "retire-master-key": _retire_master_key,
     "verify-audit": _verify_audit,
     "list-users": _list_users,
     "reset-authenticator": _reset_authenticator,

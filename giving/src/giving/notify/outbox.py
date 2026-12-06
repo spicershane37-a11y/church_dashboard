@@ -69,7 +69,7 @@ from giving.core.ids import (
 from giving.db.pool import Conn
 from giving.db.stuck import stuck_items
 from giving.integrity import events as integrity_events
-from giving.integrity import recipients
+from giving.integrity import manifest, recipients
 from giving.integrity import rows as integrity_rows
 from giving.integrity.changes import read_change
 from giving.notify import repository as repo
@@ -78,6 +78,7 @@ from giving.notify.templates import TEMPLATE_VERSIONS
 
 T = TemplateKind
 _WEEK: Final = re.compile(r"^[0-9]{4}-W(0[1-9]|[1-4][0-9]|5[0-3])$")
+_MANIFEST: Final = re.compile(r"^(none|[0-9]{1,18}:[0-9a-f]{16})$")
 
 GIVER_KINDS: Final[frozenset[TemplateKind]] = frozenset(
     {
@@ -206,6 +207,9 @@ def _check_one(name: str, value: JsonValue) -> None:
     elif name == "week":
         if not _WEEK.match(_text(value, name)):
             raise InvalidInput("week must be YYYY-Www")
+    elif name == "manifest":
+        if not _MANIFEST.match(_text(value, name)):
+            raise InvalidInput("manifest must be VERSION:FINGERPRINT or none")
     else:  # the only other parameter of any kind is the sign-in token
         if not _TOKEN.match(_text(value, name)):
             raise InvalidInput("a sign-in token is URL-safe base64")
@@ -477,7 +481,9 @@ class Outbox:
             return recipients.contact_now(conn, tenant_id, vault=vault)
         except recipients.Hostile as found:
             self.report_hostile(conn, tenant_id, found.bound, vault=vault, at=at)
-            return None
+            # The address the church's last signed manifest names (CONFIRM-3 Y2).
+            signed = manifest.last_known(conn, tenant_id, vault=vault)
+            return None if signed is None else signed.contact()
 
     def _addresses(
         self,
@@ -624,7 +630,7 @@ class Outbox:
         passed over: that is a policy, not damage."""
         targets: list[tuple[str, str]] = []
         readable = 0
-        for officer in repo.active_officers(conn):
+        for officer in self._officers(conn, tenant_id, vault):
             row_key = f"{key}:{officer.id}"
             if repo.outbox_key_exists(conn, row_key):
                 readable += 1  # queued for this officer already
@@ -646,6 +652,19 @@ class Outbox:
             )
             return []
         return [(contact_key, contact)]
+
+    def _officers(self, conn: Conn, tenant_id: TenantId, vault: KeyVault) -> list[repo.UserRow]:
+        """Every active officer as the rows hold them, and every officer the church's last
+        signed manifest names (CONFIRM-3 Y2: deleting someone's role row does not take them
+        out of an alert; ``integrity.manifest.last_known``)."""
+        found = {o.id: o for o in repo.active_officers(conn)}
+        signed = manifest.last_known(conn, tenant_id, vault=vault)
+        for officer in sorted(signed.officers(), key=str) if signed is not None else ():
+            if officer not in found:
+                user = repo.find_user(conn, UserId(officer))
+                if user is not None and user.status != "disabled":
+                    found[user.id] = user
+        return [found[k] for k in sorted(found, key=str)]
 
     def _officers_and_contact(
         self, conn: Conn, tenant_id: TenantId, key: str, vault: KeyVault, at: datetime
