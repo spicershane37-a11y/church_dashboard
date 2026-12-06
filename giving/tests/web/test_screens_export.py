@@ -128,14 +128,22 @@ def test_a_deposit_shown_total_only_has_no_fund_rows_in_the_download(site: Site)
     """The hiding rule holds in the download: a deposit from one giver is total only on the
     screen, so it has no row in ``deposit_funds.csv`` (it is in ``deposits.csv`` with its
     bank amount, as on the bank statement)."""
-    site.paid_gift(1)
-    payout = site.payout()
+    for n in (1, 2, 3):
+        site.paid_gift(n)
+    first = site.payout()
+    site.paid_gift(4)
+    lone = site.payout()
     site.publish_totals()
+    # Decided hidden (a deposit from one giver, and the other with it: rule 2).
+    assert dict(site.rows("select payout_id::text, split from deposit_splits")) == {
+        first: "hidden", lone: "hidden"
+    }  # fmt: skip
     _allow(site, Role.OFFICER)
     site.sign_in_officer()
     site.step_up()
     files = _files(site.post(f"{site.base}/church/export", REASON))
-    assert payout in files["deposits.csv"]
+    assert first in files["deposits.csv"]
+    assert lone in files["deposits.csv"]
     assert files["deposit_funds.csv"].splitlines()[1:] == []
 
 
@@ -233,6 +241,8 @@ def test_only_the_exports_own_decision_reads_its_cells_and_names(site: Site) -> 
         )  # fmt: skip
         with pytest.raises(PermissionDenied):
             site.stack.totals.export_cells(conn, decision=other)
+        with pytest.raises(PermissionDenied):  # nor the deposit splits (fix-round-2 C5)
+            site.stack.deposits.export_rows(conn, decision=other)
     site.paid_gift(1)
     ((giver,),) = site.rows("select giver_id from gifts")
     _allow(site, Role.OFFICER)
