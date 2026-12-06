@@ -7,10 +7,12 @@ one wiring in the program; ``tests/fixtures/real_stack.py`` builds the same grap
 * ``build_services(...)`` takes what the outside world supplies (the pool, the clock, the key
   vault, the public address, where the console sender writes, and, in tests only, the
   ``FakeProviderRegistry``) and returns a ``Services`` holding every package's one instance.
-* ``open_services(settings, ...)`` is the program's entry: it checks nothing new
-  (``load_settings`` did), opens the pool sized for ``web_workers`` requests and
-  ``job_workers`` jobs at once (``db.pool.pool_size_for``), makes the vault, and calls
-  ``build_services``. The caller closes ``services.pool`` when it stops.
+* ``open_services(settings, ...)`` is the program's entry: it opens the pool sized for
+  ``web_workers`` requests and ``job_workers`` jobs at once (``db.pool.pool_size_for``),
+  makes the vault, calls ``build_services``, and then, before anything else can happen,
+  checks the master keys against the database (``vault.keycheck.check_master_keys``: a
+  wrong key is refused and nothing is done; fix B item 4). The caller closes
+  ``services.pool`` when it stops; on a refusal the pool is closed here.
 
 The processor library's logger is set to WARNING here, before anything can call it
 (decision 30), and the console sender's stream must not be the program's log (an email's body
@@ -44,6 +46,7 @@ from giving.scheduler import Scheduler
 from giving.scheduler.charging import SchedulerDeps
 from giving.tenancy import ChurchAdmin, Tenancy
 from giving.vault import blind_index, first_church_keys, open_sealed, seal
+from giving.vault.keycheck import check_master_keys
 from giving.webhooks import WebhookService
 
 if TYPE_CHECKING:
@@ -268,10 +271,19 @@ def open_services(
     config = settings.config
     size = max(config.pool_max_size, pool_size_for(web_workers, job_workers))
     pool = make_pool(config.database_url, min_size=min(config.pool_min_size, size), max_size=size)
-    return build_services(
-        pool=pool,
-        clock=clock,
-        vault=settings.vault(),
-        public_base_url=settings.public_base_url,
-        mail_stream=mail_stream,
-    )
+    vault = settings.vault()
+    try:
+        services = build_services(
+            pool=pool,
+            clock=clock,
+            vault=vault,
+            public_base_url=settings.public_base_url,
+            mail_stream=mail_stream,
+        )
+        with service_tx(pool) as conn:
+            churches = services.tenancy.churches_for_mail(conn)
+        check_master_keys(pool, vault, churches, at=clock.now())
+    except BaseException:
+        pool.close()
+        raise
+    return services

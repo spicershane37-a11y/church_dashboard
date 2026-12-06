@@ -12,7 +12,9 @@ from psycopg.conninfo import conninfo_to_dict
 from starlette.requests import Request
 
 from giving.contracts.ratelimit import RATE_LIMITS, LimitPurpose
+from giving.core.clock import FakeClock
 from giving.core.errors import ConfigError, InvalidInput, NotFound, PermissionDenied
+from giving.db.migrate import migrate
 from giving.ops.compose import Services
 from giving.ops.settings import load_settings
 from giving.vault import LocalKeyVault
@@ -21,7 +23,7 @@ from giving.web.context import UNKNOWN_ADDRESS, client_address, within_limits
 from giving.web.errors import TooMany
 from giving.web.middleware import SafeEdges
 from giving.web.money import money, parse_amount, parse_percent
-from tests.conftest import TestDatabase
+from tests.conftest import EPOCH, TestDatabase
 from tests.web.support import Site, settings_for
 
 BASE = "https://giving.example.test"
@@ -147,8 +149,11 @@ def test_settings_that_are_missing_or_wrong_stop_the_start(change: dict[str, str
 
 
 @pytest.mark.db
-def test_the_program_starts_from_its_environment(test_db: TestDatabase) -> None:
-    parts = conninfo_to_dict(test_db.app_url)
+def test_the_program_starts_from_its_environment(empty_database: TestDatabase) -> None:
+    """On a database of its own: the start-up checks the master keys against every church's
+    keys (fix B item 4), and the session database's churches were made with other keys."""
+    migrate(empty_database.owner_url, FakeClock(EPOCH))
+    parts = conninfo_to_dict(empty_database.app_url)
     url = (
         f"postgresql://{parts['user']}:{parts['password']}@{parts.get('host', '127.0.0.1')}"
         f":{parts.get('port', 5432)}/{parts['dbname']}"

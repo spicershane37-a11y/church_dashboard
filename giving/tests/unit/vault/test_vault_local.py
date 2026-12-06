@@ -14,7 +14,9 @@ import uuid
 
 import pytest
 from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from hypothesis import given
 from hypothesis import strategies as st
 
@@ -24,7 +26,7 @@ from giving.core.errors import ConfigError, InvalidInput
 from giving.core.ids import TenantId
 from giving.vault.crypto import new_data_key
 from giving.vault.keys import first_church_keys
-from giving.vault.local import LOCAL_KEK_ID, LocalKeyVault, WrappedKeyDoesNotOpen
+from giving.vault.local import LEGACY_KEK_ID, LOCAL_KEK_ID, LocalKeyVault, WrappedKeyDoesNotOpen
 
 
 def _tenant() -> TenantId:
@@ -223,18 +225,63 @@ def test_wrap_nonces_never_repeat(count: int) -> None:
     assert len(nonces) == count
 
 
+def _hkdf(master: bytes, info: bytes) -> bytes:
+    return HKDF(algorithm=hashes.SHA256(), length=32, salt=None, info=info).derive(master)
+
+
 def test_the_wrap_format_is_fixed() -> None:
     """The stored format (``vault.local`` docstring): nonce, then AES-256-GCM under the
-    master key with associated data naming the key service, the master version and the
-    church (review F9, removal M17: dropping the key service from it is noticed)."""
+    wrapping key derived from the master key (``giving-wrap-v2``; fix B item 4), with
+    associated data naming the key service, the master version and the church (review F9,
+    removal M17: dropping the key service from it is noticed). The master key itself does
+    not open it (removal: wrapping under the master key again fails here)."""
     master, tenant, key = _master(), _tenant(), new_data_key()
     wrapped = LocalKeyVault({7: master}).wrap(key, tenant)
+    assert wrapped.kek_id == LOCAL_KEK_ID == "local-v2"
     nonce, sealed = wrapped.blob[:12], wrapped.blob[12:]
     aad = f"giving-wrap-v1|{LOCAL_KEK_ID}|7|{tenant}".encode()
-    assert AESGCM(master).decrypt(nonce, sealed, aad) == key
+    wrap_key = _hkdf(master, b"giving-wrap-v2")
+    assert AESGCM(wrap_key).decrypt(nonce, sealed, aad) == key
+    with pytest.raises(InvalidTag):
+        AESGCM(master).decrypt(nonce, sealed, aad)
     for other in (f"giving-wrap-v1|7|{tenant}", f"giving-wrap-v1|other|7|{tenant}"):
         with pytest.raises(InvalidTag):
-            AESGCM(master).decrypt(nonce, sealed, other.encode())
+            AESGCM(wrap_key).decrypt(nonce, sealed, other.encode())
+
+
+def test_every_derived_key_differs_from_the_master_key_and_from_each_other() -> None:
+    """R2 F11: one key, one purpose. Wrapping, the service MAC and the key check each use
+    their own HKDF label; none is the master key."""
+    master = _master()
+    vault = LocalKeyVault({1: master})
+    wrap_key = _hkdf(master, b"giving-wrap-v2")
+    mac_key = _hkdf(master, b"giving-service-mac-v1")
+    check = vault.key_check(1)
+    assert check == _hkdf(master, b"giving-key-check-v1")
+    assert len({master, wrap_key, mac_key, check}) == 4
+    assert vault.service_mac(b"m") == hmac.new(mac_key, b"m", hashlib.sha256).digest()
+    assert vault.versions == (1,)
+    with pytest.raises(InvalidInput):
+        vault.key_check(2)
+
+
+def test_a_key_wrapped_before_fix_b_still_opens_and_is_rewrapped_in_the_new_format() -> None:
+    """The migration path for keys wrapped under the master key itself (``kek_id``
+    ``local``): they still open with the same master key, and the vault would now wrap the
+    same data key as ``local-v2`` (so ``rewrap_church_keys`` moves it)."""
+    master, tenant, key = _master(), _tenant(), new_data_key()
+    nonce = b"\x01" * 12
+    aad = f"giving-wrap-v1|{LEGACY_KEK_ID}|3|{tenant}".encode()
+    legacy = WrappedKey(LEGACY_KEK_ID, 3, nonce + AESGCM(master).encrypt(nonce, key, aad))
+    vault = LocalKeyVault({3: master})
+    assert vault.unwrap(legacy, tenant) == key
+    fresh = vault.wrap(vault.unwrap(legacy, tenant), tenant)
+    assert (fresh.kek_id, fresh.kek_version) == (LOCAL_KEK_ID, 3)
+    assert vault.unwrap(fresh, tenant) == key
+    with pytest.raises(WrappedKeyDoesNotOpen):  # another master key does not open it
+        LocalKeyVault({3: _master()}).unwrap(legacy, tenant)
+    with pytest.raises(WrappedKeyDoesNotOpen):  # nor is it taken for the new format
+        vault.unwrap(WrappedKey(LOCAL_KEK_ID, 3, legacy.blob), tenant)
 
 
 def test_the_service_mac_survives_adding_a_master_key() -> None:

@@ -21,6 +21,7 @@ from tests.fixtures.factories import insert_fund, make_church, populate_church
 GLOBAL_TABLES = {
     "tenants", "service_switches", "schema_migrations", "rate_buckets_global",
     "job_state",  # migration 0004
+    "master_key_checks", "installation",  # migration 0010 (fix B)
 }  # fmt: skip
 
 CHURCH_TABLES = {
@@ -104,7 +105,13 @@ def test_the_tenant_setting_function_fails_closed(owner_conn: psycopg.Connection
 
 def test_global_tables_are_visible_only_to_service_tx(test_db: TestDatabase) -> None:
     with psycopg.Connection.connect(test_db.owner_url) as conn:
-        for table in ("tenants", "service_switches", "job_state"):
+        for table in (
+            "tenants",
+            "service_switches",
+            "job_state",
+            "master_key_checks",
+            "installation",
+        ):
             row = conn.execute(
                 "select relrowsecurity, relforcerowsecurity from pg_class where oid = %s::regclass",
                 (f"public.{table}",),
