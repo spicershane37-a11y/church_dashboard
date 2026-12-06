@@ -102,9 +102,10 @@ def reason_of(form: Form) -> tuple[AccessReason, str | None]:
 
 
 def sealed_note(request: Request, church: Church, note: str) -> bytes:
-    """An officer's own words, sealed for the church (``SealPurpose.AUDIT_REASON_NOTE``)."""
-    if not 1 <= len(note.strip()) <= 2000:
-        raise InvalidInput("write a short note")
+    """An officer's own words, sealed for the church (``SealPurpose.AUDIT_REASON_NOTE``).
+    The caller has refused an empty note, and every form field is at most 2,000 characters
+    (``web.forms.checked_form``, fix-round-2 D7), so the length check that stood here could
+    no longer fail: removed as redundant (R7)."""
     return seal(
         note.strip().encode("utf-8"),
         tenant_id=church.tenant.id,
