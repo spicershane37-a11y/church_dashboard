@@ -65,6 +65,24 @@ def test_a_copy_not_delivered_holds_the_change(site: Site) -> None:
     assert _active(site) == old
 
 
+def test_an_officers_copy_not_delivered_holds_the_change(site: Site) -> None:
+    old = _active(site)
+    site.sign_in_officer()
+    site.step_up()
+    propose_new_account(site)
+    with owner_tx(site.church.tenant_id) as owner:  # one officer's copy fails for good
+        failed = owner.execute(
+            "update outbox_emails set status = 'failed', tries = 5"
+            " where dedupe_key like 'officer_alert:account_change_proposed:%%'"
+            " and dedupe_key not like '%%:contact'"
+        ).rowcount
+    assert failed >= 1
+    site.run_mail()  # the contact address's copy goes
+    site.later(timedelta(days=8))
+    _job(site)
+    assert _active(site) == old
+
+
 def test_without_a_contact_address_an_account_change_never_takes_effect(site: Site) -> None:
     old = _active(site)
     with owner_tx(site.church.tenant_id) as owner:
