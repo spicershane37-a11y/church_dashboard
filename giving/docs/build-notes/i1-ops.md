@@ -23,7 +23,8 @@ Not touched: `web/`, `checkout/`, `tests/fixtures/real_stack.py`, `CHANGELOG.md`
 | `97f13d9` | `AuthService(vault=)` required; `reset_authenticator` matches its contract |
 | `8b4f89a` | `giving.ops`: settings, compose, jobs, switches, health, commands, cli |
 | `201e38a` | `docs/self-host/`, `docs/runbooks/` |
-| (this note) | hand-back, package-contracts pointer |
+| `6ae2227` | hand-back note, package-contracts pointer |
+| (next) | cancel before free (section 6a): `cancel_payment`, scheduler, resolver, webhooks, tests, this note |
 
 ## 2. The command line
 
@@ -119,14 +120,10 @@ database is down.
 1. **requires_action late success / failure.** Machine and trigger as above; the ledger's
    `move_gift` moves the attempt `requires_action -> succeeded` itself, in the same savepoint
    as the gift (so every caller, webhooks, checkout or resolver, gets it); `finish_attempt`
-   refuses to move a `requires_action` attempt that carries no payment; webhooks close the
-   attempt `-> failed` when that payment finally fails (gift already failed; no emails, no
-   retry rules called again). The reconcile self-check adds
-   `gift_disagrees_with_attempt`: a succeeded gift with no succeeded attempt, or a gift not
-   succeeded with a succeeded attempt. **Money-path flag:** after `requires_action -> failed`
-   the payment is spent, so ledger M2 no longer blocks a retry of that gift; a retry happens
-   only if the scheduler's own rules still allow it (it decided them at the first failure).
-   The payment failed at the processor, so no double charge; please confirm.
+   refuses to move a `requires_action` attempt that carries no payment; webhooks close it
+   `-> failed` only when the processor reports the payment **canceled** (section 6a). The
+   reconcile self-check adds `gift_disagrees_with_attempt`: a succeeded gift with no
+   succeeded attempt, or a gift not succeeded with a succeeded attempt.
 2. `WebhookService(scheduler=)` required; `None` refused at start-up (`ConfigError`).
 3. `activated_at` replaces `updated_at <> created_at` in `churches_for_jobs`.
 4. Reconcile's set-aside account is `StuckKind.PAYOUT_ACCOUNT`, subject the account id.
@@ -134,6 +131,46 @@ database is down.
    any entry from its action's reason rule; old `denied` rows still read and redacted.
 6. `AuthService(vault=)` required (as the wiring passes it); `reset_authenticator` has no
    `vault` keyword; contract docstring says so.
+
+### 6a. Cancel before free (lead decision after the first hand-back)
+
+The first hand-back closed a `requires_action` attempt as failed on `payment_failed`; the lead
+did not confirm it: at Stripe a failed (or authentication-needing) PaymentIntent goes back
+to `requires_payment_method` and can still be confirmed; only `canceled` and `succeeded` are
+final. Rule now: **an attempt is closed as failed (freeing its gift for a retry with a new
+payment) only once its processor payment is final and took no money.**
+
+* `PaymentProvider.cancel_payment(ref) -> PaymentState` (contract; moves no money):
+  idempotent; a succeeded or processing payment is returned as it is; `ProviderError` means
+  not known. `StripeProvider`: `POST /v1/payment_intents/{id}/cancel` (added to the one
+  door's writable paths), a 400 read back with `fetch_payment`; `verify-with-stripe.md`
+  item 26 (the restricted key's PaymentIntents write permission; **unverified against real
+  Stripe**). `FakeProvider`: failed and `requires_action` payments are not final;
+  `cancel_payment` makes them `canceled` (with a `payment_intent.canceled` event);
+  `FakeProviderControl.confirm_later(ref)` succeeds one that was never canceled;
+  `Fault.CANCEL_FAILS`. The webhooks and scheduler test processors model the same.
+* **Scheduler** (`charging.read_answer` / `close_failed`): a declined saved charge is
+  canceled (no transaction open, R5) before its attempt is recorded. Canceled: `failed` as
+  before. Taken after all: the success is recorded (R4; a payment that is not exactly ours
+  goes to a person). Processing: recorded processing. Not shown canceled (no answer, or
+  still failed): the attempt is recorded `requires_action` (`Answer.held`), so ledger M2
+  blocks any new attempt, the gift is failed and the officers get `item_set_aside` (subject
+  the attempt); nothing retries (R3). The resolver does the same for a payment it finds
+  failed after the replay window.
+* **Webhooks**: a `payment_failed` that would close an open attempt asks the service to
+  cancel the payment first (fetch kind `cancel`, no transaction open; a failure becomes
+  `CancelFailed`); outcomes as above. A held attempt not yet answered becomes
+  `requires_action`; a held bank debit already `processing` stays processing with its gift
+  (its money may still arrive), and is alerted. `payment_intent.canceled` closes a waiting
+  `requires_action` attempt as failed with the code it ended with; a `payment_failed` for it
+  changes nothing now.
+* **Checked elsewhere:** a hosted page whose card fails sends `payment_intent.payment_failed`
+  for the open checkout attempt: covered by the webhooks rule above. **Open, not mine to
+  change (`checkout/`):** `CheckoutService._record_money` can still finish an attempt
+  `failed` for a completed page whose payment it reads as failed (a gift still `pending`
+  whose bank debit failed between the page and the read). One-time gifts are not retried, so
+  no second payment follows today, but the same rule should apply there: the checkout owner
+  should cancel first (or leave it to the webhook path).
 
 Also: the outgoing-mail switch (global and per church, `ChurchAdmin.set_church_switches(
 mail_paused=)` audits `switch.church`), and the fix-auth item 6 global bucket purge.
@@ -149,6 +186,11 @@ mail_paused=)` audits `switch.church`), and the fix-auth item 6 global bucket pu
 * Reconcile's test gift now succeeds through an attempt that took the money (the new
   self-check finding flags the old shortcut, which the real ledger cannot produce).
 * Strengthened: the ledger and webhooks late-success tests also assert the attempt moved.
+* The first hand-back's "a waiting payment that finally fails closes its attempt" test is
+  replaced by its opposite (a failure keeps it blocking; `canceled` closes it), per the lead.
+* `test_providers_interface`: `/v1/payment_intents/{id}/cancel` is no longer in the list of
+  paths the one door refuses (lead decision); `capture` and `confirm` take its place there.
+  The verify-with-stripe item count is 26.
 
 ## 8. Removal proofs (R7)
 
@@ -156,7 +198,29 @@ Script `/tmp/claude-0/s/782697927357/scratchpad/i1ops/mut/run.py` on a scratch c
 `giving/` (one textual change, the named tests, the file restored); results in
 `.../i1ops/mut/proofs-run*.txt`.
 
-**40 removals, all caught on the first run.**
+**40 removals, all caught on the first run.** The cancel-before-free rule has its own
+script (`.../i1ops/mut/run2.py`, results `.../i1ops/mut/proofs2-run1.txt`):
+
+**14 removals, all caught.** Among them the late-success-after-failure cases: without the cancel, the scheduler test sees the old payment confirmed and a second payment taken by the retry, and the webhooks test sees the late success refused.
+
+| Protection removed | Result |
+|---|---|
+| scheduler: a decline closed without a cancel | caught |
+| scheduler: an unanswered cancel taken as a cancel | caught |
+| scheduler: a cancel that did not end the payment taken as one | caught |
+| scheduler: money found by the cancel not recorded | caught |
+| scheduler: no alert for a held gift | caught |
+| resolver: a found failed payment not canceled | caught |
+| webhooks: a failed payment closed without a cancel | caught |
+| webhooks: an unanswered cancel taken as a cancel | caught |
+| webhooks: CancelFailed taken as canceled | caught |
+| webhooks: a failed payment closes a waiting attempt again | caught |
+| webhooks: a held attempt not alerted | caught |
+| fake: a failed payment cannot be confirmed later | caught |
+| fake: cancel does not cancel | caught |
+| stripe: the cancel path refused by the one door | caught |
+
+The first 40:
 
 | Protection removed | Result |
 |---|---|
@@ -216,6 +280,9 @@ Script `/tmp/claude-0/s/782697927357/scratchpad/i1ops/mut/run.py` on a scratch c
   env=, out=, clock=, connector=)`.
 * **Contracts touched** (shared): `ATTEMPT_TRANSITIONS`, `StuckKind`, `GlobalSwitch`,
   `Switches`, `TenantSettings`, `TenancyApi.set_church_switches`, `LockName.OPS_JOB` +
+  `PaymentProvider.cancel_payment`, `FakeProviderControl.confirm_later`,
+  `Fault.CANCEL_FAILS` (section 6a; any other implementation of `PaymentProvider`, and
+  test processors, need `cancel_payment`),
   `lock_text_for_job`, `AUDIT_ACTIONS` (`access.denied`; `switch.church` gains
   `mail_paused`), `AuthApi.reset_authenticator` docstring.
 * Postgres for this work ran at `/tmp/i1ops-pg` (port 5562), not in the scratch folder: the
@@ -230,7 +297,10 @@ runner per job, failures set aside and alerted) and turns giving, recurring char
 off for one church or all, every change written to the church's own log. A payment that
 needed the giver and later succeeds or fails now moves its attempt too, and the daily check
 flags any gift and attempt that disagree. Refusals are logged as `access.denied`. Jobs know
-when a church first became active. Self-host guide and DRAFT runbooks written."
+when a church first became active. A charge that failed is canceled at the processor
+before its gift may be tried again with a new payment; one that cannot be shown canceled
+keeps the gift from being retried and alerts the officers. Self-host guide and DRAFT runbooks
+written."
 
 ## 11. Not done, and why
 
@@ -245,7 +315,8 @@ when a church first became active. Self-host guide and DRAFT runbooks written."
 
 ## 12. Checks
 
-`bash scripts/check.sh` at commit `201e38a` plus this note, on a fresh database cluster (no
+`bash scripts/check.sh` after section 6a, on a fresh database cluster (no
 `GIVING_TEST_DATABASE_URL`): ruff, ruff format, `mypy --strict src`, bandit and pip-audit clean;
-**4583 passed**, line and branch coverage 100.00% (13000 statements, 3094 branches, none
-missed); `core/` and `db/` 100% on their own; exit 0. `xfail` in `tests/`: 0.
+**4611 passed**, line and branch coverage 100.00% (13109 statements, 3140 branches, none
+missed); `core/` and `db/` 100% on their own; exit 0. `xfail` in `tests/`: 0. (Before 6a:
+4583 passed at `6ae2227`.)
