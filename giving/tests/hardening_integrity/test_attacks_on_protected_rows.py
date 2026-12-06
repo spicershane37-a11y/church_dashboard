@@ -1,0 +1,330 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Fix-integrity item 10: for each table whose rows a security decision depends on, someone
+with the program's database login (``giving_app``) or the database's owner, but without the
+master keys, inserts a row, changes one, copies one from another row, or puts back an older
+one. The program refuses each and records it (``integrity_events``), and every officer is
+alerted (``AlertCode.INTEGRITY_FAILED``).
+
+What is **not** refused, and why, is in ``fix-integrity.md`` ("What remains"): a row put back
+exactly as it was, MAC and all, while nothing else in the record contradicts it (a session
+that was signed out, given back to whoever holds its cookie; a user's or the contact
+address's older state, by the owner)."""
+
+from __future__ import annotations
+
+import secrets
+from datetime import timedelta
+from typing import Any
+
+import pytest
+
+from giving.auth.tokens import token_mac
+from giving.contracts.authz import Role
+from giving.ops.jobs import StepFailed, check_integrity
+from tests.hardening_confirm.conftest import open_change, propose_new_account
+from tests.hardening_integrity.conftest import (
+    as_church,
+    events,
+    integrity_alerts,
+    owner,
+    run_job,
+    second_officer,
+)
+from tests.fixtures.factories import restricted_key, user_email
+from tests.web.support import Site, browser, csrf_of, services_of
+
+__all__ = ["owner"]
+
+pytestmark = pytest.mark.db
+
+
+def _refused(site: Site, purpose: str) -> None:
+    assert purpose in {p for _, p in events(site)}, events(site)
+    assert integrity_alerts(site) > 0
+
+
+def _signed_in(site: Site) -> bool:
+    return site.client.get(f"{site.base}/church/settings").status_code == 200
+
+
+# --- Sessions --------------------------------------------------------------------------------
+
+
+def test_a_session_row_inserted_with_a_copied_mac_is_no_session(site: Site) -> None:
+    site.sign_in_officer()
+    token = secrets.token_urlsafe(32)
+    now = site.now()
+    with site.tx() as conn:
+        ((mac,),) = conn.execute(
+            "select row_mac from sessions where user_id = %s and revoked_at is null",
+            (site.church.officer,),
+        ).fetchall()
+        conn.execute(
+            "insert into sessions (tenant_id, token_hash, subject_kind, user_id, created_at,"
+            " expires_at, last_seen_at, code_confirmed_at, stepped_up_at, row_mac)"
+            " values (%s, %s, 'user', %s, %s, %s, %s, %s, %s, %s)",
+            (site.church.tenant_id, token_mac(site.stack.vault, token), site.church.officer,
+             now, now + timedelta(hours=12), now, now, now, mac),
+        )  # fmt: skip
+    forged = browser(site.app, ("192.0.2.210", 1))
+    forged.cookies.set("giving_session", token, path=f"/c/{site.church.slug}")
+    assert forged.get(f"{site.base}/church/settings").status_code != 200
+    _refused(site, "session")
+
+
+@pytest.mark.parametrize("who", ["giving_app", "owner"])
+def test_a_session_changed_to_look_stepped_up_is_refused(
+    site: Site, owner: Any, who: str
+) -> None:
+    site.sign_in_officer()
+    update = (
+        "update sessions set stepped_up_at = %s where user_id = %s and revoked_at is null"
+    )
+    if who == "owner":
+        as_church(owner, site)
+        owner.execute(update, (site.now(), site.church.officer))
+    else:
+        with site.tx() as conn:
+            conn.execute(update, (site.now(), site.church.officer))
+    assert not _signed_in(site)
+    _refused(site, "session")
+
+
+# --- Sign-in links and stop links --------------------------------------------------------------
+
+
+def test_a_sign_in_link_row_with_a_copied_mac_signs_nobody_in(site: Site) -> None:
+    site.sign_in_officer()  # one real link, used
+    token = secrets.token_urlsafe(32)
+    with site.tx() as conn:
+        ((mac,),) = conn.execute(
+            "select row_mac from login_tokens order by created_at desc limit 1"
+        ).fetchall()
+        conn.execute(
+            "insert into login_tokens (tenant_id, token_hash, purpose, user_id, created_at,"
+            " expires_at, row_mac) values (%s, %s, 'user_sign_in', %s, %s, %s, %s)",
+            (site.church.tenant_id, token_mac(site.stack.vault, token), site.church.officer,
+             site.now(), site.now() + timedelta(minutes=10), mac),
+        )  # fmt: skip
+    reader = browser(site.app, ("192.0.2.211", 1))
+    page = reader.get(f"{site.base}/sign-in/user/{token}")
+    used = reader.post(f"{site.base}/sign-in/user", data={"csrf": csrf_of(page), "token": token})
+    assert used.status_code != 303
+    _refused(site, "login_token")
+
+
+@pytest.mark.parametrize("who", ["giving_app", "owner"])
+def test_a_stop_link_row_inserted_with_a_copied_mac_stops_nothing(
+    site: Site, owner: Any, who: str
+) -> None:
+    site.sign_in_officer()
+    site.step_up()
+    propose_new_account(site)
+    change, _, _ = open_change(site)
+    site.run_mail()
+    token = secrets.token_urlsafe(32)
+    insert = (
+        "insert into stop_tokens (tenant_id, token_mac, change_id, recipient, created_at,"
+        " row_mac) select tenant_id, %s, change_id, recipient, created_at, row_mac"
+        " from stop_tokens where change_id = %s limit 1"
+    )
+    args = (token_mac(site.stack.vault, token), change)
+    if who == "owner":
+        as_church(owner, site)
+        owner.execute(insert, args)
+    else:
+        with site.tx() as conn:
+            conn.execute(insert, args)
+    link = f"{site.base}/stop/{token}"
+    reader = browser(site.app, ("192.0.2.212", 1))
+    reader.post(link, data={"csrf": csrf_of(reader.get(link))})
+    assert site.rows("select status from church_changes where id = %s", change) == [("pending",)]
+    _refused(site, "stop_token")
+
+
+# --- People: roles and status ------------------------------------------------------------------
+
+
+def test_a_role_row_made_round_the_program_is_no_role(site: Site, owner: Any) -> None:
+    clerk = site.person(65, Role.BOOKKEEPER)
+    as_church(owner, site)
+    owner.execute(
+        "insert into user_roles (tenant_id, user_id, role, granted_at, granted_by, effective_at,"
+        " row_mac) select tenant_id, %s, 'officer', granted_at, granted_by, effective_at, row_mac"
+        " from user_roles where user_id = %s and role = 'officer'",
+        (clerk.user_id, site.church.officer),
+    )
+    assert clerk.client.get(f"{site.base}/church/settings").status_code in {403, 404}
+    _refused(site, "user_role")
+
+
+def test_a_role_granted_by_calling_the_database_directly_is_no_role(site: Site) -> None:
+    clerk = site.person(66, Role.BOOKKEEPER)
+    with site.tx() as conn:  # the database's own rules let an officer grant it...
+        conn.execute(
+            "select role_grant(%s, 'officer', %s, 'user', %s, null, %s)",
+            (clerk.user_id, site.church.officer, str(site.church.officer), site.now()),
+        )
+    site.later(timedelta(hours=25))  # ... and it takes effect a day later
+    clerk.sign_in_officer(email=user_email(66), user_id=clerk.user_id)
+    assert clerk.client.get(f"{site.base}/church/settings").status_code in {403, 404}
+    _refused(site, "user_role")
+
+
+def test_an_officers_status_changed_by_the_owner_is_refused(site: Site, owner: Any) -> None:
+    site.sign_in_officer()
+    as_church(owner, site)
+    owner.execute("update users set status = 'invited' where id = %s", (site.church.officer,))
+    owner.execute("update users set status = 'active' where id = %s", (site.church.officer,))
+    owner.execute(
+        "update users set row_mac = (select row_mac from users where id <> %s limit 1)"
+        " where id = %s",
+        (site.church.officer, site.church.officer),
+    )
+    assert not _signed_in(site)
+    _refused(site, "user")
+
+
+# --- The contact address -----------------------------------------------------------------------
+
+
+def test_a_contact_address_written_by_the_owner_is_never_sent_to(site: Site, owner: Any) -> None:
+    site.sign_in_officer()
+    site.step_up()
+    as_church(owner, site)
+    owner.execute(
+        "update tenant_settings set profile = jsonb_set(profile, '{contact_email}',"
+        " '\"attacker@example.test\"')"
+    )
+    # No change can be proposed while it stands (the proposal binds who is told) ...
+    site.post(f"{site.base}/church/processor",
+              {"processor": "fake", "mode": "test", "key": restricted_key(667)})  # fmt: skip
+    assert site.rows("select count(*) from church_changes where status = 'pending'") == [(0,)]
+    # ... the daily sweep finds it, and the officers are told; the address never is.
+    with pytest.raises(StepFailed, match="integrity_failed_1"):
+        check_integrity(services_of(site.stack), site.church.tenant_id, site.now())
+    site.run_mail()
+    assert "a***@example.test" not in site.stack.sent.getvalue()
+    _refused(site, "contact")
+
+
+# --- Changes and their steps -------------------------------------------------------------------
+
+
+def test_a_change_row_with_a_copied_proposal_mac_is_set_aside(site: Site, owner: Any) -> None:
+    site.sign_in_officer()
+    site.step_up()
+    first = propose_new_account(site)
+    change, _, _ = open_change(site)
+    site.post(f"{site.base}/church/changes/{change}/cancel")
+    as_church(owner, site)
+    owner.execute(
+        "insert into church_changes (tenant_id, id, seq, kind, mode, proposed_by, proposed_at,"
+        " account_id, account_ref, payload, effective_at, expires_at, proposed_session,"
+        " recipients, proposal_mac) select tenant_id, gen_random_uuid(),"
+        " (select max(a.seq) from audit_log a), kind, mode,"
+        " proposed_by, proposed_at, account_id, account_ref, payload, effective_at,"
+        " expires_at + interval '1 year', proposed_session, recipients, proposal_mac"
+        " from church_changes where id = %s",
+        (change,),
+    )
+    site.later(timedelta(days=8))
+    run_job(site)
+    assert site.rows("select status from provider_accounts where id = %s", first) == [
+        ("pending",)
+    ]
+    _refused(site, "change.proposed")
+
+
+def test_a_cancelled_change_put_back_by_the_owner_stays_closed(site: Site, owner: Any) -> None:
+    site.sign_in_officer()
+    site.step_up()
+    account = propose_new_account(site)
+    change, _, _ = open_change(site)
+    site.run_mail()
+    site.post(f"{site.base}/church/changes/{change}/cancel")
+    as_church(owner, site)
+    owner.execute(
+        "update church_changes set status = 'pending', cancelled_at = null, cancelled_by = null"
+        " where id = %s",
+        (change,),
+    )
+    site.later(timedelta(days=8))
+    run_job(site)
+    assert site.rows("select status from provider_accounts where id = %s", account) == [
+        ("pending",)
+    ]
+    _refused(site, "change.proposed")
+
+
+def test_an_approval_written_by_the_owner_is_set_aside(site: Site, owner: Any) -> None:
+    second = second_officer(site)
+    site.sign_in_officer()
+    site.step_up()
+    account = propose_new_account(site)
+    change, mode, _ = open_change(site)
+    assert mode == "two_officer"
+    as_church(owner, site)
+    owner.execute(
+        "update church_changes set status = 'approved', approved_by = %s, approved_at = now(),"
+        " effective_at = now() where id = %s",
+        (second.user_id, change),
+    )
+    site.run_mail()
+    site.later(timedelta(days=4))
+    run_job(site)
+    assert site.rows("select status from provider_accounts where id = %s", account) == [
+        ("pending",)
+    ]
+    assert site.rows("select status from church_changes where id = %s", change) == [
+        ("cancelled",)
+    ]
+    _refused(site, "change.approved")
+
+
+# --- Alerts and their delivery -----------------------------------------------------------------
+
+
+def test_an_email_row_written_round_the_program_is_never_sent(site: Site) -> None:
+    with site.tx() as conn:
+        conn.execute(
+            "insert into outbox_emails (tenant_id, kind, template_version, recipient_sealed,"
+            " params_sealed, dedupe_key, created_at, send_after)"
+            " select tenant_id, kind, template_version, recipient_sealed, params_sealed,"
+            " dedupe_key || '.copy', created_at, send_after from outbox_emails"
+            " where kind = 'officer_alert' limit 1"
+        )
+    site.run_mail()
+    assert site.rows(
+        "select status, last_error_code from outbox_emails where dedupe_key like %s", "%.copy"
+    ) == [("cancelled", "integrity_failed")]
+    _refused(site, "outbox")
+
+
+def test_a_delivery_row_the_sender_did_not_write_proves_nothing(site: Site) -> None:
+    site.sign_in_officer()
+    site.step_up()
+    account = propose_new_account(site)
+    with site.tx() as conn:
+        conn.execute(
+            "update outbox_emails set status = 'sent', sent_at = %s where status = 'queued'",
+            (site.now(),),
+        )
+        conn.execute(
+            "insert into outbox_deliveries (tenant_id, outbox_id, sent_at, row_mac)"
+            " select o.tenant_id, o.id, db_now(),"
+            " (select row_mac from outbox_emails limit 1) from outbox_emails o"
+            " where o.status = 'sent' and not exists (select 1 from outbox_deliveries d"
+            " where d.outbox_id = o.id)"
+        )
+    site.later(timedelta(days=8))
+    run_job(site)
+    assert site.rows("select status from provider_accounts where id = %s", account) == [
+        ("pending",)
+    ]
+    _refused(site, "delivery")
+    # The real alerts are queued again, to everyone, for the wait to start from.
+    assert site.rows(
+        "select count(*) from outbox_emails where status = 'queued' and dedupe_key like %s",
+        "officer_alert:account_change_proposed:%",
+    ) != [(0,)]

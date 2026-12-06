@@ -33,7 +33,8 @@ def events(site: Site) -> list[tuple[str, str]]:
 def integrity_alerts(site: Site) -> int:
     """How many integrity alerts were queued (one per recipient)."""
     ((n,),) = site.rows(
-        "select count(*) from outbox_emails where dedupe_key like 'officer_alert:integrity_failed:%'"
+        "select count(*) from outbox_emails where dedupe_key like %s",
+        "officer_alert:integrity_failed:%",
     )
     return int(n)
 

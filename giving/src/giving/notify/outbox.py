@@ -464,6 +464,18 @@ class Outbox:
 
         integrity_events.hostile(conn, tenant_id, bound, vault=vault, at=at, alert=alert)
 
+    def _contact(
+        self, conn: Conn, tenant_id: TenantId, vault: KeyVault, at: datetime
+    ) -> str | None:
+        """The church's contact address, only if its MAC checks (fix-integrity item 2): an
+        address written into the database by anyone but the program is never sent to; it is
+        recorded and alerted instead (to the officers)."""
+        try:
+            return recipients.contact_now(conn, tenant_id, vault=vault)
+        except recipients.Hostile as found:
+            self.report_hostile(conn, tenant_id, found.bound, vault=vault, at=at)
+            return None
+
     def _addresses(
         self, conn: Conn, tenant_id: TenantId, told: recipients.Told, vault: KeyVault, at: datetime
     ) -> dict[str, str]:
@@ -548,7 +560,9 @@ class Outbox:
                 Copy(
                     recipient=row.dedupe_key.split(":")[4].split(".")[0],
                     address=address,
-                    live=row.status in {"queued", "sent"},
+                    # Sent counts only with its proven delivery: one marked sent by writing
+                    # the database told nobody, and the real one is queued again.
+                    live=row.status == "queued" or sent_at is not None,
                     delivered_at=sent_at,
                 )
             )
@@ -614,7 +628,7 @@ class Outbox:
         contact_key = f"{key}:{CONTACT_SUFFIX}"
         if repo.outbox_key_exists(conn, contact_key):
             return []
-        contact = self._deps.tenancy.get_profile(conn).contact_email
+        contact = self._contact(conn, tenant_id, vault, at)
         if contact is None:
             stuck_items.record_failure(
                 conn, kind=StuckKind.OUTBOX_EMAIL, subject_id=key, error_code="no_recipient", at=at
@@ -636,7 +650,7 @@ class Outbox:
             return targets
         if repo.outbox_key_exists(conn, contact_key):
             return targets
-        contact = self._deps.tenancy.get_profile(conn).contact_email
+        contact = self._contact(conn, tenant_id, vault, at)
         if contact is None:
             stuck_items.record_failure(
                 conn, kind=StuckKind.OUTBOX_EMAIL, subject_id=key, error_code="no_contact", at=at

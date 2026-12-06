@@ -88,6 +88,7 @@ from giving.db.stuck import stuck_items
 from giving.db.tx import tenant_tx
 from giving.givers import claims
 from giving.integrity import events as integrity_events
+from giving.vault.crypto import SealedValueDoesNotOpen
 from giving.integrity import rows as integrity_rows
 from giving.notify import repository as repo
 from giving.notify import templates as t
@@ -470,13 +471,17 @@ class Delivery:
     ) -> OutgoingEmail:
         if row.template_version != t.TEMPLATE_VERSIONS[row.kind]:
             raise t.RenderProblem("unknown_template_version", final=True)
-        address = self._outbox.open_raw(
-            conn, tenant_id, row.id, row.recipient_sealed, SealPurpose.OUTBOX_RECIPIENT,
-            self._vault,
-        )  # fmt: skip
-        raw = self._outbox.open_raw(
-            conn, tenant_id, row.id, row.params_sealed, SealPurpose.OUTBOX_PARAMS, self._vault
-        )
+        try:
+            address = self._outbox.open_raw(
+                conn, tenant_id, row.id, row.recipient_sealed, SealPurpose.OUTBOX_RECIPIENT,
+                self._vault,
+            )  # fmt: skip
+            raw = self._outbox.open_raw(
+                conn, tenant_id, row.id, row.params_sealed, SealPurpose.OUTBOX_PARAMS,
+                self._vault,
+            )  # fmt: skip
+        except SealedValueDoesNotOpen:  # copied from another row: it is not this row's
+            address = raw = ""
         bound = integrity_rows.outbox(
             row.id, kind=row.kind.value, template_version=row.template_version,
             dedupe_key=row.dedupe_key, address=address, params_json=raw,

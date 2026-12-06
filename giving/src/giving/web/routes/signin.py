@@ -146,17 +146,26 @@ def use_link(request: Request, slug: str, kind: str, form: CheckedForm) -> Respo
     tenant = church_by_slug(web, slug)
     within_limits(web, tenant, (LimitPurpose.SIGN_IN_ATTEMPT_PER_ADDRESS, client_address(request)))
     with church_tx(request, slug) as church:
-        session = web.services.auth.redeem_link(
-            church.conn,
-            token=form.get("token"),
-            expect=found,
-            at=church.at,
-            previous_token=session_token(request),
-        )
-        target = "/manage" if found is SubjectKind.GIVER else "/church/code"
-        response = see_other(church.base + target)
-        set_session(response, church.tenant, session, church.at)
-        return response
+        try:
+            session = web.services.auth.redeem_link(
+                church.conn,
+                token=form.get("token"),
+                expect=found,
+                at=church.at,
+                previous_token=session_token(request),
+            )
+        except NotFound as refused:
+            # Raised after the transaction commits: a link row that failed its check is
+            # still recorded and alerted (fix-integrity item 2); nothing else was written.
+            problem: NotFound | None = refused
+        else:
+            problem = None
+            target = "/manage" if found is SubjectKind.GIVER else "/church/code"
+            response = see_other(church.base + target)
+            set_session(response, church.tenant, session, church.at)
+    if problem is not None:
+        raise problem
+    return response
 
 
 # --- Authenticator codes ---------------------------------------------------------------------

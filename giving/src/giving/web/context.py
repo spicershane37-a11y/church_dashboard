@@ -173,15 +173,19 @@ class Church:
 
 @contextmanager
 def church_tx(request: Request, slug: str) -> Iterator[Church]:
-    """The church's ``tenant_tx`` and the principal of the request's session cookie."""
+    """The church's ``tenant_tx`` and the principal of the request's session cookie. The
+    principal is found in a short transaction of its own, which commits whatever the
+    request then does: a session, user or role row that failed its check is recorded and
+    alerted even when the request is then refused (fix-integrity item 2)."""
     web = web_of(request)
     tenant = church_by_slug(web, slug)
     at = web.now()
+    token = request.cookies.get(SESSION_COOKIE)
+    principal = None
+    if token:
+        with tenant_tx(web.services.pool, tenant.id) as conn:
+            principal = web.services.auth.principal_for(conn, tenant.id, token, at=at)
     with tenant_tx(web.services.pool, tenant.id) as conn:
-        token = request.cookies.get(SESSION_COOKIE)
-        principal = (
-            None if not token else web.services.auth.principal_for(conn, tenant.id, token, at=at)
-        )
         yield Church(tenant=tenant, conn=conn, principal=principal, at=at)
 
 

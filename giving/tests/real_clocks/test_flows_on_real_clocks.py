@@ -69,8 +69,8 @@ def test_an_officer_invites_an_officer_on_the_screen(site: Site) -> None:
 
 def test_an_officer_and_a_steward_are_granted_and_sign_in(site: Site) -> None:
     second = site.person(802, Role.OFFICER)
-    steward = site.person(803, Role.STEWARD, settle=timedelta(days=8))
     assert second.client.get(f"{site.base}/church").status_code == 200
+    steward = site.person(803, Role.STEWARD, settle=timedelta(days=8))
     assert steward.client.get(f"{site.base}/church").status_code == 200
 
 
