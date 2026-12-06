@@ -51,6 +51,7 @@ WEB_THREADS: str = "GIVING_WEB_THREADS"
 JOB_WORKERS: str = "GIVING_JOB_WORKERS"
 BACKUP_DATABASE_URL: str = "GIVING_BACKUP_DATABASE_URL"
 PG_BIN: str = "GIVING_PG_BIN"
+OPERATOR_EMAIL: str = "GIVING_OPERATOR_EMAIL"
 BACKUP_ROLE: str = "giving_backup"
 
 DEFAULT_WEB_THREADS: int = 40
@@ -69,6 +70,9 @@ class Settings:
     job_workers: int = 0
     backup_database_url: str | None = field(default=None, repr=False)
     pg_bin: str | None = None
+    operator_email: str | None = field(default=None, repr=False)
+    """``GIVING_OPERATOR_EMAIL``: the operator's own address. ``create-church`` refuses it as a
+    church's contact address (CONFIRM N6) and refuses to run without it."""
 
     @property
     def trial(self) -> bool:
@@ -179,4 +183,5 @@ def load_settings(env: Mapping[str, str]) -> Settings:
         job_workers=_count(env, JOB_WORKERS, 0, 0),
         backup_database_url=_backup_url(env.get(BACKUP_DATABASE_URL)),
         pg_bin=pg_bin,
+        operator_email=env.get(OPERATOR_EMAIL) or None,
     )

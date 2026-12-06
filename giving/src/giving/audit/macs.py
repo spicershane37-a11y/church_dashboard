@@ -16,11 +16,24 @@ an entry the chain does not have (entries cut off the end), and reports how far 
 sealed. What it cannot show: entries after the last MAC (the newest, until the next write),
 and the MACs table emptied along with a rebuilt chain (the sealed-through number then falls
 back, which the head in every officer email and the weekly digest still shows).
+
+**The anchor (migration 0012; CONFIRM N4).** Cutting entries from the end *together with*
+their MACs left a shorter chain that still checked, and the next entry re-sealed it. Now every
+MAC the program writes also moves the church's anchor (``audit_anchors``): the newest MACed
+entry's number and hash and the count of MACed entries, under a MAC of the audit key. The
+verifier refuses an anchor that does not check, a chain that no longer holds the anchor's
+entry with its hash (a tail cut), fewer MACs than the anchor counts, an entry the program
+writes (any action not written by the database's own functions) with no MAC, and a church
+with MACs but no anchor. What it cannot see: someone with the database who kept an old
+anchor row (and the MACs and entries up to it) and puts them all back, cutting everything
+after: only the head and count mailed in the weekly digest show that
+(``verify-audit --expect-head --expect-count``).
 """
 
 from __future__ import annotations
 
 import hmac
+from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, Protocol
 
@@ -28,6 +41,7 @@ from giving.contracts.audit import audit_mac
 from giving.contracts.states import DataKeyKind
 from giving.core.ids import TenantId
 from giving.vault import NoDataKey, audit_key
+from giving.vault.church_mac import MacPurpose, church_mac, church_mac_checks
 from giving.vault.keys import KeyRing
 
 if TYPE_CHECKING:
@@ -70,6 +84,63 @@ def seal_entry(
             audit_mac(key, tenant_id=tenant_id, seq=seq, entry_hash=entry_hash),
         ),
     )
+    _move_anchor(conn, tenant_id, seq, entry_hash, vault=vault, at=at)
+
+
+def _move_anchor(
+    conn: Conn, tenant_id: TenantId, seq: int, entry_hash: bytes, *, vault: KeyVault, at: datetime
+) -> None:
+    """The church's anchor (migration 0012 ``audit_anchors``; CONFIRM N4): this entry, its
+    hash and how many entries now carry a MAC, under a MAC of the audit key. The caller holds
+    the church's audit lock (``append_audit``), so anchors move one at a time."""
+    row = conn.execute(
+        "select mac_count from audit_anchors where tenant_id = %s for update", (tenant_id,)
+    ).fetchone()
+    if row is None:
+        ((count,),) = conn.execute("select count(*) from audit_macs").fetchall()
+    else:
+        count = int(row[0]) + 1
+    version, mac = church_mac(
+        conn, tenant_id, MacPurpose.ANCHOR, seq, entry_hash, count, vault=vault, at=at
+    )
+    conn.execute(
+        "insert into audit_anchors (tenant_id, seq, entry_hash, mac_count, key_version, mac,"
+        " updated_at) values (%s, %s, %s, %s, %s, %s, %s) on conflict (tenant_id) do update set"
+        " seq = excluded.seq, entry_hash = excluded.entry_hash, mac_count = excluded.mac_count,"
+        " key_version = excluded.key_version, mac = excluded.mac, updated_at = excluded.updated_at",
+        (tenant_id, seq, entry_hash, count, version, mac, at),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class Anchor:
+    """The church's anchor as stored, and whether its MAC checks (``None``: no anchor)."""
+
+    seq: int
+    entry_hash: bytes
+    mac_count: int
+    right: bool
+
+
+def read_anchor(conn: Conn, tenant_id: TenantId, *, vault: KeyVault) -> Anchor | None:
+    row = conn.execute(
+        "select seq, entry_hash, mac_count, key_version, mac from audit_anchors"
+    ).fetchone()
+    if row is None:
+        return None
+    seq, entry_hash, count, version, mac = int(row[0]), bytes(row[1]), int(row[2]), row[3], row[4]
+    right = church_mac_checks(
+        conn, tenant_id, MacPurpose.ANCHOR, seq, entry_hash, count,
+        version=version, mac=bytes(mac), vault=vault,
+    )  # fmt: skip
+    return Anchor(seq, entry_hash, count, right)
+
+
+def rules_from(conn: Conn) -> int:
+    """The first entry of the church that must carry a MAC when the program wrote it
+    (migration 0012 ``audit_rules_from``; 1 for a church made since)."""
+    row = conn.execute("select from_seq from audit_rules_from").fetchone()
+    return 1 if row is None else int(row[0])
 
 
 class MacChecker:
@@ -98,3 +169,10 @@ class MacChecker:
     def highest(self) -> int | None:
         """The highest entry number with a MAC (``None``: none)."""
         return max(self._macs, default=None)
+
+    def count_through(self, seq: int) -> int:
+        """How many entries up to ``seq`` carry a MAC."""
+        return sum(1 for n in self._macs if n <= seq)
+
+    def has(self, seq: int) -> bool:
+        return seq in self._macs

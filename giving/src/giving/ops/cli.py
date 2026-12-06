@@ -98,10 +98,14 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("slug")
     p.add_argument("--name", required=True, help="the church's display name")
     p.add_argument("--time-zone", required=True, help="an IANA zone, e.g. America/New_York")
+    p.add_argument(
+        "--contact-email", required=True,
+        help="the church's contact address (told of every sensitive change; not yours)",
+    )  # fmt: skip
     p = sub.add_parser(
         "invite-officer",
-        help="invite an officer to a church with no active officer (its first, or recovery:"
-        " waits 72 hours, the church's contact address told)",
+        help="invite an officer to a church with no officer account at all (its first, or"
+        " recovery: waits 72 hours, the church's contact address told)",
     )
     p.add_argument("slug")
     p.add_argument("--name", required=True)
@@ -115,6 +119,12 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("slug")
     p = sub.add_parser("verify-audit", help="walk a church's audit chain (all churches if none)")
     p.add_argument("slug", nargs="?")
+    p.add_argument(
+        "--expect-head", help="NUMBER:FINGERPRINT from a weekly digest email (CONFIRM N4)"
+    )
+    p.add_argument(
+        "--expect-count", type=int, help="the sealed-entries count from that digest email"
+    )
     p = sub.add_parser("list-users", help="a church's users by id, status and roles (no names)")
     p.add_argument("slug")
     p = sub.add_parser("reset-authenticator", help="reset a church's only officer (decision 23)")
@@ -195,11 +205,23 @@ def main(
                 _say("backup login: giving_backup (read only)", file=out)
             return EXIT_OK
         if args.command in _NO_SERVICES:
-            return _NO_SERVICES[args.command](settings, env, args, out, clock)
+            code = _NO_SERVICES[args.command](settings, env, args, out, clock)
+            if code == EXIT_OK and args.command in _RECORDED_EVERYWHERE:
+                # CONFIRM N10: a backup and a restore check read every church's sealed
+                # values; each church's record says so (after, as the backup login itself
+                # writes nothing).
+                with ExitStack() as stack:
+                    services = connector(settings, clock, stack)
+                    told = commands.record_access_everywhere(
+                        services, args.command.replace("-", "_"), ["all"]
+                    )
+                _say(f"recorded in each church's record: {len(told)} churches", file=out)
+            return code
         if args.command == "migrate":
             applied = commands.run_migrations(settings, clock)
             _say(f"applied: {', '.join(f'{v:04d}' for v in applied) or 'none'}", file=out)
             return EXIT_OK
+        args.settings = settings
         with ExitStack() as stack:
             services = connector(settings, clock, stack)
             return _COMMANDS[args.command](services, args, out)
@@ -278,6 +300,13 @@ def _restore_check(
     return EXIT_PROBLEMS if report.problems else EXIT_OK
 
 
+def _sign_in_address(args: argparse.Namespace, slug: str) -> str:
+    """The officers' sign-in page of a church, in full (R4 finding 8)."""
+    settings: Settings | None = getattr(args, "settings", None)
+    base = "" if settings is None else settings.public_base_url
+    return f"{base}/c/{slug}/church/sign-in"
+
+
 def _say(*lines: str, file: TextIO) -> None:
     for line in lines:
         file.write(line + "\n")
@@ -285,21 +314,40 @@ def _say(*lines: str, file: TextIO) -> None:
 
 def _create_church(s: Services, args: argparse.Namespace, out: TextIO) -> int:
     tid = commands.create_church(
-        s, slug=args.slug, display_name=args.name, time_zone=args.time_zone
+        s, slug=args.slug, display_name=args.name, time_zone=args.time_zone,
+        contact_email=args.contact_email, operator_email=_operator_email(args),
+    )  # fmt: skip
+    _say(
+        f"church: {tid}\nslug: {args.slug}\nstatus: pending\ncontact address: set (every"
+        " change to where its gifts go or to its officers is emailed there)",
+        file=out,
     )
-    _say(f"church: {tid}\nslug: {args.slug}\nstatus: pending", file=out)
     return EXIT_OK
+
+
+def _operator_email(args: argparse.Namespace) -> str | None:
+    settings: Settings | None = getattr(args, "settings", None)
+    return None if settings is None else settings.operator_email
 
 
 def _invite_officer(s: Services, args: argparse.Namespace, out: TextIO) -> int:
     tid = commands.church_by_slug(s, args.slug).id
-    user_id = commands.invite_officer(s, tid, name=args.name, email=args.email)
+    done = commands.invite_officer(s, tid, name=args.name, email=args.email)
+    at_once = done.effective_at <= s.clock.now()
     _say(
-        f"officer: {user_id}\nnext: they ask for a sign-in link on the church's page"
-        "\nif the church had officers before: the role takes effect in 72 hours, and the"
-        " church's contact address was told and can cancel it",
+        f"officer: {done.user_id}",
+        "takes effect: now (the church's first officer)"
+        if at_once
+        else f"takes effect: {done.effective_at.isoformat(timespec='minutes')} (72 hours)",
+        f"next: they ask for a sign-in link at {_sign_in_address(args, args.slug)}",
         file=out,
     )
+    if done.told:
+        who = ", ".join("the church's contact address" if t == "contact" else f"officer {t}"
+                        for t in done.told)  # fmt: skip
+        _say(f"told (an email with a link that cancels it): {who}", file=out)
+    else:
+        _say("told: nobody (a new church's first officer is not announced)", file=out)
     return EXIT_OK
 
 
@@ -339,18 +387,38 @@ def _verify_audit(s: Services, args: argparse.Namespace, out: TextIO) -> int:
         with service_tx(s.pool) as conn:
             ids = s.tenancy.churches_for_mail(conn)
             records = [r for r in (s.tenancy.tenant_by_id(conn, t) for t in ids) if r is not None]
+    expect_head = _expected_head(args.expect_head)
     broken = 0
     for record in records:
-        result = commands.verify_audit(s, record.id)
+        check = commands.verify_audit(
+            s, record.id, expect_head=expect_head, expect_count=args.expect_count
+        )
+        result = check.verification
         state = "ok" if result.ok else f"BROKEN at {result.bad_seq} ({result.problem})"
-        broken += not result.ok
+        if result.ok and check.digest_problem is not None:
+            state = f"DIFFERS from the digest: {check.digest_problem}"
+        broken += not check.ok
         sealed = result.sealed_through or 0
         _say(
             f"{record.slug}: {state}, {result.checked} entries checked,"
             f" keyed MACs right through entry {sealed}",
             file=out,
         )
+        if result.head is not None:
+            _say(f"head: {result.head.seq}:{result.head.short_hash}", file=out)
+        _say(f"sealed entries: {check.sealed}", file=out)
     return EXIT_PROBLEMS if broken else EXIT_OK
+
+
+def _expected_head(text: str | None) -> tuple[int, str] | None:
+    """``SEQ:HEX`` from a weekly digest (at least the 16 hex digits officer emails show)."""
+    if text is None:
+        return None
+    seq, _, prefix = text.partition(":")
+    if not seq.isdigit() or len(prefix) < 16 or any(c not in "0123456789abcdefABCDEF"
+                                                    for c in prefix):  # fmt: skip
+        raise ConfigError("--expect-head is NUMBER:FINGERPRINT (16 or more hex digits)")
+    return int(seq), prefix
 
 
 def _list_users(s: Services, args: argparse.Namespace, out: TextIO) -> int:
@@ -406,6 +474,8 @@ def _print_report(report: JobReport, out: TextIO) -> int:
 
 def _run_job(s: Services, name: str, slug: str | None, out: TextIO) -> int:
     only = None if slug is None else commands.church_by_slug(s, slug).id
+    if only is not None:  # the operator runs a job for one church by hand (CONFIRM N10)
+        commands.record_access(s, only, f"run_job_{name}", ["all"])
     return _print_report(JobRunner(s).run(name, only=only), out)
 
 
@@ -549,6 +619,8 @@ def _switch(s: Services, args: argparse.Namespace, out: TextIO) -> int:
 
 _IN_SERVE_WHEN_PRACTISING: Final = frozenset({"run-due", "run-job", "run-scheduler", "checks"})
 """Commands that ask the processor: in practice mode it lives in the web process (ops.trial)."""
+
+_RECORDED_EVERYWHERE: Final = frozenset({"backup", "restore-check"})
 
 _NO_SERVICES: Final[
     Mapping[

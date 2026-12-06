@@ -215,6 +215,12 @@ def start(request: Request, slug: str, form: CheckedForm) -> Response:
             signed_in = church.principal
             if signed_in is not None and signed_in.kind is PrincipalKind.GIVER:
                 asked = replace(asked, signed_in_giver=signed_in.giver_id)
+        if asked.signed_in_giver is None:
+            # CONFIRM N5: a gift nobody signed in for sends its receipt to the address it was
+            # given under; a few a day per address, so receipts cannot flood someone's inbox.
+            within_limits(
+                web, tenant, (LimitPurpose.UNCONFIRMED_GIFT_PER_EMAIL, asked.email.lower())
+            )
         redirect = web.services.checkout.start(tenant.id, asked, at=web.now())
     except Conflict:
         with church_tx(request, slug) as church:

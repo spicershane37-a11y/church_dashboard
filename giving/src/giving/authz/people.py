@@ -14,9 +14,10 @@ software can:
   giver and payer). Within any group of gifts the number of people is then at most the number
   of distinct givers and at most the number of distinct payers: the smaller of the two, or
   smaller still.
-* **The church's own people are not counted.** A giver whose address is that of an officer,
-  steward or bookkeeper of the church (``users.giver_email_bidx``: the same blind index as a
-  giver's address) is the church's own, and so is everyone joined to them by a card: they
+* **The church's own people are not counted.** A giver whose address is that of any user of
+  the church, whatever their role (officer, steward, bookkeeper, leader, reviewer: CONFIRM
+  N8; ``users.giver_email_bidx``: the same blind index as a giver's address) is the church's
+  own, and so is everyone joined to them by a card: they
   count as nobody (``STAFF``). Their money is still in the totals; a cell or region that holds
   only their money is treated as small (hidden), never as "from nobody".
 
@@ -110,14 +111,15 @@ _STAFF: Final = (
     "select g.id from givers g join users u"
     " on u.tenant_id = g.tenant_id and u.giver_email_bidx = g.email_bidx"
     " and u.giver_email_bidx_key_version = g.email_bidx_key_version"
-    " where exists (select 1 from user_roles r where r.tenant_id = u.tenant_id"
-    " and r.user_id = u.id and r.role in ('officer', 'steward', 'bookkeeper'))"
 )
+"""Every church user, whatever their role (CONFIRM N8: leaders and reviewers read the totals
+too) or status: a church user's own gifts never count as a person toward the small-group
+rule. Counting too few people only hides more."""
 
 
 def church_tokens(conn: Conn) -> dict[GiverId, GiverId]:
     """``person_tokens`` for the church of ``conn`` (its ``tenant_tx``): every succeeded
-    gift's giver and payer, and the givers who are its officers, stewards or bookkeepers."""
+    gift's giver and payer, and the givers who are its own users (any role)."""
     paid = [
         (GiverId(giver), None if payer is None else bytes(payer))
         for giver, payer in conn.execute(_PAID).fetchall()

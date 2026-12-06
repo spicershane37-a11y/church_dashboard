@@ -13,11 +13,14 @@
 
 * ``confirm``: the gift (or repeating gift) is the giver's from now on: shown on their page,
   changeable there, and on their year-end statement (every year that has one is made again).
-* ``not-mine``: it is detached from the giver for good (never on their page or statement); a
-  repeating gift is stopped (``SchedulerApi.cancel_schedule``); a card or bank account saved
-  with it, and used by nothing the giver confirmed, is blocked; the officers get the
-  ``gift_not_mine`` alert, which names no amount and no person. The money already given
-  stays the church's: the payer agreed to it.
+* ``not-mine``: **that** gift or repeating gift alone is detached from the giver for good
+  (never on their page or statement); a repeating gift is stopped
+  (``SchedulerApi.cancel_schedule``); the one card or bank account it used itself is blocked,
+  and only if nothing of the giver's own ever used it (no gift or repeating gift confirmed
+  as theirs or set up signed in). Nothing the real giver set up is ever stopped, paused or
+  blocked by it, even if they too gave signed out and have not confirmed yet (CONFIRM N5);
+  the officers get the ``gift_not_mine`` alert, which names no amount and no person. The
+  money already given stays the church's: the payer agreed to it.
 
 Both are written to the church's record (``gift.claim_confirmed``, ``gift.claim_not_mine``).
 """
@@ -68,7 +71,26 @@ _ANSWERS: Final = {
     ClaimLink.NOT_MINE.value: ClaimStatus.NOT_MINE,
 }
 
-# The methods of a giver that only gifts or repeating gifts not confirmed as theirs use.
+# CONFIRM N5: the one saved method the disowned gift or repeating gift itself used, if it
+# used one, and only if nothing of the giver's own ever used it: no gift or repeating gift
+# confirmed as theirs (or set up signed in, which is confirmed at once; or made before
+# claims existed, which counts as theirs) used it.
+_DISOWNED_METHOD: Final = """
+select m.id from payment_methods m
+where m.id = coalesce(
+        (select g.payment_method_id from gifts g where g.id = %(gift)s),
+        (select s.payment_method_id from schedules s where s.id = %(schedule)s))
+  and m.giver_id = %(giver)s
+  and not exists (
+    select 1 from schedules s left join gift_claims c on c.schedule_id = s.id
+    where s.payment_method_id = m.id and coalesce(c.status, 'confirmed') = 'confirmed')
+  and not exists (
+    select 1 from gifts g
+    where g.payment_method_id = m.id and gift_claim_status(g.id) = 'confirmed')
+"""
+
+# The methods of a giver that only gifts or repeating gifts not confirmed as theirs use
+# (what their page does not offer for their own gifts).
 _UNCLAIMED_METHODS: Final = """
 select x.method from (
   select s.payment_method_id as method, coalesce(c.status, 'confirmed') as status
@@ -143,7 +165,8 @@ def answer_claim(
     if claim.schedule_id is not None:
         services.scheduler.cancel_schedule(conn, claim.schedule_id, at=at)
         stopped = True
-    for (method,) in conn.execute(_UNCLAIMED_METHODS, {"giver": claim.giver_id}).fetchall():
+    disowned = {"gift": claim.gift_id, "schedule": claim.schedule_id, "giver": claim.giver_id}
+    for (method,) in conn.execute(_DISOWNED_METHOD, disowned).fetchall():
         record = services.givers.get_payment_method(conn, PaymentMethodId(method))
         if record.status is PaymentMethodStatus.ACTIVE:
             services.givers.set_payment_method_status(

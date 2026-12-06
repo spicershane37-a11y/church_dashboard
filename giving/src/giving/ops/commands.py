@@ -26,6 +26,8 @@ touched; S15), in the same transaction as the change where there is one.
 
 from __future__ import annotations
 
+from dataclasses import dataclass, replace
+from datetime import datetime
 from typing import TYPE_CHECKING
 from urllib.parse import unquote, urlsplit
 
@@ -35,7 +37,9 @@ from psycopg.conninfo import make_conninfo
 from giving.audit.verify import Verification, verify_chain
 from giving.contracts.audit import JsonValue, SubjectRef
 from giving.contracts.authz import Role
-from giving.core.errors import ConfigError, NotFound, PermissionDenied
+from giving.contracts.settings import ChurchProfile
+from giving.contracts.vault import normalize_for_index
+from giving.core.errors import ConfigError, InvalidInput, NotFound, PermissionDenied
 from giving.db import service_tx, tenant_tx
 from giving.db.bootstrap import (
     APP_ROLE,
@@ -54,7 +58,6 @@ from giving.vault.rotation import ColumnStatus, reseal_all, rotate_index_key
 from giving.vault.rotation import rotate_seal_key as new_seal_key
 
 if TYPE_CHECKING:
-    from datetime import datetime
     from pathlib import Path
 
     from giving.contracts.tenancy import TenantRecord
@@ -146,43 +149,109 @@ def church_by_slug(s: Services, slug: str) -> TenantRecord:
     return record
 
 
-def create_church(s: Services, *, slug: str, display_name: str, time_zone: str) -> TenantId:
+def _same_address(a: str, b: str) -> bool:
+    return normalize_for_index(a) == normalize_for_index(b)
+
+
+def create_church(
+    s: Services,
+    *,
+    slug: str,
+    display_name: str,
+    time_zone: str,
+    contact_email: str,
+    operator_email: str | None,
+) -> TenantId:
+    """A new ``pending`` church with its first keys and its **contact address**, which every
+    change to where its money goes or to its officers is always told of (CONFIRM N6). The
+    address is required and may not be the operator's own (``GIVING_OPERATOR_EMAIL``, which
+    must be set): otherwise the operator would be the only one told of everything."""
+    if operator_email is None:
+        raise ConfigError(
+            "GIVING_OPERATOR_EMAIL must name your own address, so a church's contact address"
+            " can be checked not to be yours"
+        )
+    contact = ChurchProfile(contact_email=contact_email).contact_email
+    if contact is None:  # pragma: no cover - the profile refuses an empty address first
+        raise InvalidInput("a church needs a contact address")
+    if _same_address(contact, operator_email):
+        raise PermissionDenied("the church's contact address cannot be the operator's own")
     at = s.clock.now()
     with service_tx(s.pool) as conn:
         tenant_id = s.tenancy.create_church(
             conn, slug=slug, display_name=display_name, time_zone=time_zone, at=at
         )
     with tenant_tx(s.pool, tenant_id) as conn:
+        profile = replace(s.tenancy.get_profile(conn), contact_email=contact)
+        s.tenancy.update_settings(conn, at=at, profile=profile)
         _record(s, conn, tenant_id, "create_church", ["tenants", "tenant_settings", "tenant_keys"])
     return tenant_id
 
 
-def invite_officer(s: Services, tenant_id: TenantId, *, name: str, email: str) -> UserId:
-    """Only for a church with **no active officer** (hardening fix A item 3; R2 F1, R3
-    F3): officers invite officers themselves, from the people page. A new church's first
-    officer takes effect at once. For a church that has had officers (recovery: the last one
-    left or was disabled), the grant takes effect 72 hours later and the church's contact
-    address is told at once, with a link that cancels it (``Roles.grant_role``,
-    ``AlertCode.OFFICER_ADDED_BY_OPERATOR``); the database refuses anything sooner, and
-    refuses the operator for a church that has an active officer."""
+@dataclass(frozen=True, slots=True)
+class OfficerInvited:
+    """What ``invite_officer`` did, for the command to say truthfully: the new officer, when
+    the role takes effect, and who was emailed (``told``: ``contact`` and officer ids)."""
+
+    user_id: UserId
+    effective_at: datetime
+    told: tuple[str, ...]
+
+
+def invite_officer(s: Services, tenant_id: TenantId, *, name: str, email: str) -> OfficerInvited:
+    """Only while the church has **no officer account at all**, none active and none invited
+    (CONFIRM N6; hardening fix A item 3): officers invite officers themselves, from the
+    people page, and a church whose officer has not signed in yet waits for them (or for
+    the recovery path, ``reset-authenticator``). A new church's first officer takes effect at
+    once. For a church that had officers (all disabled or removed: recovery), the grant takes
+    effect 72 hours later and the church's contact address is told at once, with a link that
+    cancels it (``AlertCode.OFFICER_ADDED_BY_OPERATOR``); the database refuses anything
+    sooner, and refuses the operator while any officer account is active or invited. The new
+    officer's address may not be the church's contact address."""
     at = s.clock.now()
     with tenant_tx(s.pool, tenant_id) as conn:
-        if s.roles.active_officer_count(conn, at=at):
-            raise PermissionDenied("the church has an officer: officers invite officers")
+        if conn.execute(_OFFICER_ACCOUNTS).fetchall():
+            raise PermissionDenied(
+                "the church has an officer account (active or invited): officers invite"
+                " officers; use the recovery path"
+            )
+        contact = s.tenancy.get_profile(conn).contact_email
+        if contact is not None and _same_address(contact, email):
+            raise PermissionDenied("the officer's address cannot be the church's contact address")
         user_id = s.auth.invite_user(conn, name=name, email=email, vault=s.vault, at=at)
         s.roles.grant_role(conn, user_id, Role.OFFICER, by=operator(tenant_id), at=at)
         _record(s, conn, tenant_id, "invite_officer", ["users", "user_roles"])
-    return user_id
+        ((effective,),) = conn.execute(_EFFECTIVE, (user_id,)).fetchall()
+        told = tuple(
+            str(key).rsplit(":", 1)[1]
+            for (key,) in conn.execute(
+                _TOLD, {"p": f"officer_alert:officer_added_by_operator:{user_id}:"}
+            )
+        )
+    return OfficerInvited(user_id, effective, told)
+
+
+_OFFICER_ACCOUNTS = (
+    "select 1 from user_roles r join users u on u.tenant_id = r.tenant_id and u.id = r.user_id"
+    " where r.role = 'officer' and u.status in ('active', 'invited') limit 1"
+)
+_EFFECTIVE = "select effective_at from user_roles where user_id = %s and role = 'officer'"
+_TOLD = (
+    "select dedupe_key from outbox_emails where left(dedupe_key, length(%(p)s)) = %(p)s"
+    " order by dedupe_key"
+)
 
 
 def rotate_seal_key(
     s: Services, tenant_id: TenantId, *, resume: bool = False
 ) -> list[ColumnStatus]:
     """Stage 1 (unless ``resume``), then stage 2 to the end; returns ``rotation_status``."""
-    if not resume:
-        with tenant_tx(s.pool, tenant_id) as conn:
+    with tenant_tx(s.pool, tenant_id) as conn:
+        if not resume:
             new_seal_key(conn, tenant_id, vault=s.vault, at=s.clock.now())
-            _record(s, conn, tenant_id, "rotate_seal_key", ["tenant_keys"])
+        # CONFIRM N10: a resumed run opens and re-seals every sealed value too.
+        _record(s, conn, tenant_id, "rotate_seal_key_resume" if resume else "rotate_seal_key",
+                ["tenant_keys", "sealed_values"])  # fmt: skip
     return reseal_all(s.pool, tenant_id, vault=s.vault, resealers=s.resealers)
 
 
@@ -202,13 +271,65 @@ def rewrap_keys(s: Services, tenant_id: TenantId) -> int:
     return done
 
 
-def verify_audit(s: Services, tenant_id: TenantId) -> Verification:
+def verify_audit(
+    s: Services,
+    tenant_id: TenantId,
+    *,
+    expect_head: tuple[int, str] | None = None,
+    expect_count: int | None = None,
+) -> AuditCheck:
     """The operator reads the church's whole record: that is itself written to it first
-    (``operator.access``, fix A item 3), in its own committed transaction."""
+    (``operator.access``, fix A item 3), in its own committed transaction. With a head
+    (number and the start of its fingerprint, at least 16 hex digits) and a count from a
+    weekly digest email, the record must still hold that entry with that fingerprint and at
+    least that many MACed entries (CONFIRM N4: the one check of a rollback to an old anchor)."""
     with tenant_tx(s.pool, tenant_id) as conn:
         _record(s, conn, tenant_id, "verify_audit", ["audit_log"])
     with tenant_tx(s.pool, tenant_id) as conn:
-        return verify_chain(conn, tenant_id=tenant_id, vault=s.vault)
+        result = verify_chain(conn, tenant_id=tenant_id, vault=s.vault, expect_count=expect_count)
+        row = conn.execute("select mac_count from audit_anchors").fetchone()
+        sealed = 0 if row is None else int(row[0])
+        digest_problem: str | None = None
+        if expect_head is not None:
+            seq, prefix = expect_head
+            found = conn.execute("select hash from audit_log where seq = %s", (seq,)).fetchone()
+            if found is None:
+                digest_problem = "the digest's entry is missing"
+            elif not bytes(found[0]).hex().startswith(prefix.lower()):
+                digest_problem = "the digest's entry has another fingerprint"
+    return AuditCheck(result, sealed, digest_problem)
+
+
+@dataclass(frozen=True, slots=True)
+class AuditCheck:
+    """``verify_audit``'s answer: the chain's verification, how many entries carry a MAC (the
+    anchor's count, as the weekly digest mails it), and a difference from the digest's head."""
+
+    verification: Verification
+    sealed: int
+    digest_problem: str | None = None
+
+    @property
+    def ok(self) -> bool:
+        return self.verification.ok and self.digest_problem is None
+
+
+def record_access(s: Services, tenant_id: TenantId, command: str, tables: list[str]) -> None:
+    """Write ``operator.access`` for a command that touches the church without changing it
+    itself (CONFIRM N10: running a job for one church, a backup, a restore check), in its own
+    committed transaction, before the command's work."""
+    with tenant_tx(s.pool, tenant_id) as conn:
+        _record(s, conn, tenant_id, command, tables)
+
+
+def record_access_everywhere(s: Services, command: str, tables: list[str]) -> list[TenantId]:
+    """``record_access`` in every church (``backup``, ``restore-check``: every church's sealed
+    values are read). Returns the churches written to."""
+    with service_tx(s.pool) as conn:
+        churches = list(s.tenancy.churches_for_mail(conn))
+    for tenant_id in churches:
+        record_access(s, tenant_id, command, tables)
+    return churches
 
 
 def record_checks(s: Services, tenant_id: TenantId) -> None:

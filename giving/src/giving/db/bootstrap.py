@@ -72,9 +72,35 @@ def ensure_backup_role(admin: Conn, *, password: str) -> None:
     admin.execute(
         sql.SQL(
             "alter role {} with login nosuperuser nocreatedb nocreaterole noreplication"
-            " bypassrls noinherit password {}"
-        ).format(sql.Identifier(BACKUP_ROLE), sql.Literal(password))
+            " bypassrls noinherit connection limit {} password {}"
+        ).format(
+            sql.Identifier(BACKUP_ROLE),
+            sql.Literal(BACKUP_CONNECTIONS),
+            sql.Literal(password),
+        )
     )
+    for setting, value in BACKUP_SETTINGS:
+        admin.execute(
+            sql.SQL("alter role {} set {} = {}").format(
+                sql.Identifier(BACKUP_ROLE), sql.Identifier(setting), sql.Literal(value)
+            )
+        )
+
+
+BACKUP_CONNECTIONS = 2
+"""How many connections the backup login may hold at once (``pg_dump`` uses one)."""
+
+BACKUP_SETTINGS: tuple[tuple[str, str], ...] = (
+    ("default_transaction_read_only", "on"),
+    ("lock_timeout", "5s"),
+    ("idle_in_transaction_session_timeout", "10min"),
+    ("statement_timeout", "2h"),
+)
+"""The backup login's own settings (CONFIRM N7): read only by default, never waiting long for
+a lock, never holding a transaction open while idle. (``pg_dump`` sets its own statement
+timeout.) Its privileges already keep it to reading: it may not take the program's advisory
+locks (``harden_database``), may lock a table only in ``ACCESS SHARE`` mode (which blocks no
+read or write, only a schema change), and may not lock rows."""
 
 
 _BACKUP_READS: tuple[LiteralString, ...] = (
@@ -159,14 +185,44 @@ _HARDENING: tuple[LiteralString, ...] = (
 )
 
 
+_LOCK_FUNCTIONS: tuple[str, ...] = (
+    "pg_advisory_lock", "pg_advisory_lock_shared", "pg_try_advisory_lock",
+    "pg_try_advisory_lock_shared", "pg_advisory_unlock", "pg_advisory_unlock_shared",
+    "pg_advisory_xact_lock", "pg_advisory_xact_lock_shared", "pg_try_advisory_xact_lock",
+    "pg_try_advisory_xact_lock_shared",
+)  # fmt: skip
+_ADVISORY_LOCKS: tuple[str, ...] = (
+    *(f"{name}({args})" for name in _LOCK_FUNCTIONS for args in ("bigint", "integer, integer")),
+    "pg_advisory_unlock_all()",
+)
+"""Every advisory-lock function. The program's locks have fixed, published names
+(``contracts.scheduler``): any login that may take them can stop a job for every church or
+freeze one church's record (CONFIRM N7). Only the program's and the owner's logins may."""
+
+
 def harden_database(admin_on_database: Conn) -> None:
     """Revoke what PostgreSQL grants PUBLIC by default and this program never needs.
 
     Run once per database, after ``create_database``, on a superuser connection **to that
-    database** (the large-object functions are per database).
+    database** (the large-object and lock functions are per database); ``setup-database``
+    runs it again on every run, so an existing database gets each new rule. The two roles
+    must exist (``ensure_roles``).
+
+    The advisory-lock functions are revoked from PUBLIC and granted to ``giving_app`` and
+    ``giving_owner`` only: the backup login, or any other login, cannot take the program's
+    locks (CONFIRM N7).
     """
     for statement in _HARDENING:
         admin_on_database.execute(statement)
+    for function in _ADVISORY_LOCKS:
+        admin_on_database.execute(
+            sql.SQL("revoke execute on function {} from public").format(sql.SQL(function))
+        )
+        admin_on_database.execute(
+            sql.SQL("grant execute on function {} to {}, {}").format(
+                sql.SQL(function), sql.Identifier(APP_ROLE), sql.Identifier(OWNER_ROLE)
+            )
+        )
 
 
 def drop_database(admin: Conn, name: str) -> None:

@@ -9,16 +9,23 @@ with their own unconfirmed monthly gift, is blocked along with the outsider's. T
 gift is then blocked at its next date (``payment_method_blocked`` to the giver, ``gift_skipped``
 to the officers). The giver did exactly what the receipt asked.
 
-Not collected (``defect_*``): fails while the defect stands."""
+Fixed (fix-confirm item 6): "This was not me" stops and detaches only that gift or repeating
+gift, and blocks only the method that gift itself used, only if nothing of the giver's own
+ever used it. Gifts nobody signed in for are limited per address a day, and the year-end
+statement says plainly how many gifts wait for confirmation and how to confirm them. Was
+``defect_not_mine.py``."""
 
 from __future__ import annotations
 
 import re
+from datetime import timedelta
 
 import pytest
 
 from giving.contracts.email import ClaimLink, claim_mac
 from giving.contracts.provider import MethodKind
+from giving.contracts.vault import Sealed, SealPurpose
+from giving.vault import open_sealed
 from tests.web.support import Site, browser, csrf_of
 
 pytestmark = pytest.mark.db
@@ -55,3 +62,64 @@ def test_not_mine_on_an_outsiders_gift_leaves_the_givers_own_card_alone(site: Si
         "Vera said an outsider's $5 gift was not hers, and her own card (her own monthly gift)"
         " was blocked"
     )
+    # Her own monthly gift goes on, though she never confirmed it either.
+    assert site.rows("select status from schedules where id = %s", schedule) == [("active",)]
+
+
+def test_not_mine_blocks_the_disowned_gifts_own_card_only(site: Site) -> None:
+    """An outsider's monthly gift on their own card, under Vera's address: disowned, it stops
+    and its card is blocked. Vera's own card, confirmed, is untouched."""
+    own = _paid(site, 5, frequency="monthly")
+    site.confirm_by_link(own)
+    ((own_method,),) = site.rows(
+        "select s.payment_method_id::text from schedules s join gifts g on g.schedule_id = s.id"
+        " where g.id = %s", own
+    )  # fmt: skip
+    outsider = _paid(site, 5, frequency="monthly", name="Someone Else FAKE", amount="9.00")
+    ((schedule, method),) = site.rows(
+        "select s.id::text, s.payment_method_id::text from schedules s join gifts g"
+        " on g.schedule_id = s.id where g.id = %s", outsider
+    )  # fmt: skip
+    assert method != own_method
+    ((claim,),) = site.rows("select id::text from gift_claims where schedule_id = %s", schedule)
+    mac = claim_mac(site.stack.vault, site.church.tenant_id, claim, ClaimLink.NOT_MINE)
+    link = f"{site.base}/claim/{claim}/not-mine/{mac}"
+    reader = browser(site.app, ("203.0.113.250", 1))
+    assert reader.post(link, data={"csrf": csrf_of(reader.get(link))}).status_code == 200
+    assert site.rows("select status from schedules where id = %s", schedule) == [("cancelled",)]
+    assert site.rows("select status from payment_methods where id = %s", method) == [("blocked",)]
+    assert site.rows("select status from payment_methods where id = %s", own_method) == [
+        ("active",)
+    ]
+
+
+def test_gifts_nobody_signed_in_for_are_limited_per_address(site: Site) -> None:
+    for _ in range(10):  # an hour apart, so the limit per network address never bites
+        assert site.give(7).status_code == 303
+        site.later(timedelta(minutes=61))
+    assert site.give(7).status_code == 429  # an eleventh receipt to that inbox today: no
+    assert site.give(8).status_code == 303  # another address is not affected
+    site.later(timedelta(hours=14))
+    assert site.give(7).status_code == 303  # a day on, it may again
+
+
+def test_the_statement_says_which_gifts_wait_for_confirmation(site: Site) -> None:
+    confirmed = site.confirmed_gift(5)
+    _paid(site, 5, amount="12.00")  # given signed out, never confirmed
+    ((giver,),) = site.rows("select giver_id from gifts where id = %s", confirmed)
+    year = site.now().year
+    with site.tx() as conn:
+        prepared = site.stack.statements.prepare(
+            conn, giver, year, vault=site.stack.vault, at=site.now()
+        )
+        assert prepared is not None
+        ((sealed,),) = conn.execute(
+            "select content_sealed from statements where id = %s", (prepared.statement_id,)
+        ).fetchall()
+        text = open_sealed(
+            Sealed.decode(bytes(sealed)), tenant_id=site.church.tenant_id,
+            purpose=SealPurpose.STATEMENT_CONTENT, vault=site.stack.vault, conn=conn,
+        ).decode()  # fmt: skip
+    assert "Waiting for you: 1 gift given using your email address" in text
+    assert "/manage" in text
+    assert "Total: $50.00 (1 gift)." in text

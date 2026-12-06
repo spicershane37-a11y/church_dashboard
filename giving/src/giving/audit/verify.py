@@ -44,8 +44,8 @@ from enum import StrEnum
 from typing import TYPE_CHECKING, Final
 
 from giving.audit.log import AuditRow, iter_rows
-from giving.audit.macs import MacChecker
-from giving.contracts.audit import ZERO_HASH, audit_hash
+from giving.audit.macs import Anchor, MacChecker, read_anchor, rules_from
+from giving.contracts.audit import AUDIT_ACTIONS, ZERO_HASH, audit_hash
 from giving.core.errors import InvalidInput
 from giving.core.ids import TenantId
 
@@ -68,6 +68,28 @@ class Problem(StrEnum):
     ANCHOR_DIFFERS = "anchor_differs"
     MAC = "mac"  # an entry's keyed MAC does not check (fix A item 7)
     MAC_BEYOND_END = "mac_beyond_end"  # a MAC names an entry the chain no longer has
+    # Migration 0012 (CONFIRM N4): the anchor and the MACs the program always writes.
+    MAC_MISSING = "mac_missing"  # an entry the program writes, with no MAC
+    ANCHOR_BAD = "anchor_bad"  # the church's anchor does not check
+    ANCHOR_CUT = "anchor_cut"  # the chain no longer holds the anchor's entry (a tail cut)
+    ANCHOR_LOST = "anchor_lost"  # the church has MACs but no anchor
+    MACS_FEWER = "macs_fewer"  # fewer MACs than the anchor (or the digest) counts
+
+
+DB_ACTIONS: Final = frozenset(name for name, spec in AUDIT_ACTIONS.items() if spec.writer == "db")
+"""The actions only the database's own functions write (``contracts.audit``): their entries
+carry no MAC of their own. Every other entry is written by ``AuditWriter``, with a MAC."""
+
+
+@dataclass(frozen=True, slots=True)
+class SealRules:
+    """What migration 0012 adds to the check of a church's MACs: its anchor (``None``: none
+    stored), the first entry under the rules, and a count the caller expects (the weekly
+    digest's, ``verify-audit --expect-count``)."""
+
+    anchor: Anchor | None
+    from_seq: int
+    expect_count: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -117,12 +139,14 @@ def verify_rows(
     tenant_id: TenantId,
     anchor: ChainHead | None = None,
     macs: MacChecker | None = None,
+    rules: SealRules | None = None,
 ) -> Verification:
     """Verify a whole chain from ``seq`` 1, given its rows in ``seq`` order; with ``macs``,
-    every stored keyed MAC too (``audit.macs``)."""
+    every stored keyed MAC too (``audit.macs``); with ``rules`` (and ``macs``), the anchor
+    and the MACs the program always writes (migration 0012)."""
     expected_seq, prev = 1, ZERO_HASH
     head: ChainHead | None = None
-    anchor_seen = False
+    anchor_seen = anchored = False
     skewed: list[int] = []
     sealed: int | None = None
 
@@ -155,6 +179,12 @@ def verify_rows(
                 return fail(Problem.MAC, row.seq)
             if right:
                 sealed = row.seq
+            elif rules is not None and row.seq >= rules.from_seq and row.action not in DB_ACTIONS:
+                return fail(Problem.MAC_MISSING, row.seq)
+            if rules is not None and rules.anchor is not None and row.seq == rules.anchor.seq:
+                if row.hash != rules.anchor.entry_hash:
+                    return fail(Problem.ANCHOR_CUT, row.seq)
+                anchored = True
         if row.recorded_at is not None and abs(row.recorded_at - row.occurred_at) > (
             TIME_ALLOWANCE
         ):
@@ -166,9 +196,28 @@ def verify_rows(
     beyond = None if macs is None else macs.highest()
     if beyond is not None and beyond >= expected_seq:
         return fail(Problem.MAC_BEYOND_END, beyond)
+    if rules is not None and macs is not None:
+        problem = _anchor_problem(rules, macs, anchored)
+        if problem is not None:
+            return fail(problem, rules.anchor.seq if rules.anchor is not None else 0)
     return Verification(
         checked=expected_seq - 1, head=head, time_skewed=tuple(skewed), sealed_through=sealed
     )
+
+
+def _anchor_problem(rules: SealRules, macs: MacChecker, anchored: bool) -> Problem | None:
+    stored = rules.anchor
+    if stored is None:
+        return None if macs.highest() is None else Problem.ANCHOR_LOST
+    if not stored.right:
+        return Problem.ANCHOR_BAD
+    if not anchored:
+        return Problem.ANCHOR_CUT
+    if macs.count_through(stored.seq) < stored.mac_count:
+        return Problem.MACS_FEWER
+    if rules.expect_count is not None and macs.count_through(stored.seq) < rules.expect_count:
+        return Problem.MACS_FEWER
+    return None
 
 
 def verify_chain(
@@ -177,12 +226,18 @@ def verify_chain(
     tenant_id: TenantId,
     anchor: ChainHead | None = None,
     vault: KeyVault | None = None,
+    expect_count: int | None = None,
 ) -> Verification:
     """Verify the church's whole chain in the database (``conn`` is its ``tenant_tx``); with
     ``vault``, every keyed MAC as well (hardening fix A item 7: ``verify-audit``, the daily
-    self-check)."""
-    macs = None if vault is None else MacChecker(conn, tenant_id, vault=vault)
-    return verify_rows(iter_rows(conn), tenant_id=tenant_id, anchor=anchor, macs=macs)
+    self-check), the church's anchor and the MAC on every entry the program wrote (migration
+    0012; CONFIRM N4). ``anchor``/``expect_count``: a head and a count from a weekly digest
+    email (``verify-audit --expect-head --expect-count``)."""
+    if vault is None:
+        return verify_rows(iter_rows(conn), tenant_id=tenant_id, anchor=anchor)
+    macs = MacChecker(conn, tenant_id, vault=vault)
+    rules = SealRules(read_anchor(conn, tenant_id, vault=vault), rules_from(conn), expect_count)
+    return verify_rows(iter_rows(conn), tenant_id=tenant_id, anchor=anchor, macs=macs, rules=rules)
 
 
 def last_digest_head(conn: Conn) -> ChainHead | None:

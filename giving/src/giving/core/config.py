@@ -52,6 +52,9 @@ KNOWN_VARIABLES: frozenset[str] = frozenset(
         # Read only by ``setup-database`` (to make the role) and ``backup``: the read-only
         # backup login (giving_backup), never the running program's.
         "GIVING_BACKUP_DATABASE_URL",
+        # Read only by ``create-church``: the operator's own email address, which a church's
+        # contact address may not be (CONFIRM N6).
+        "GIVING_OPERATOR_EMAIL",
         # Read only by the test suite (tests/conftest.py), never by the program.
         "GIVING_TEST_DATABASE_URL",
         # Read by scripts/dev-postgres.sh, the test harness, and ``backup``/``restore`` (where

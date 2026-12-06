@@ -6,7 +6,8 @@ A leader who gives once under their own address counts as a person in every cell
 read: with k = 3, a leader and two real givers publish, and the leader, who knows their own
 gift, learns the sum of the other two. ``threat-model.md`` T23's residuals name officers only.
 
-Not collected (``defect_*``): fails while the defect stands."""
+Fixed (fix-confirm item 9): every church user's own gifts count as nobody. Was
+``defect_small_group.py``."""
 
 from __future__ import annotations
 
