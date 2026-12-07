@@ -154,7 +154,7 @@ giver-facing wording is marked DRAFT for the attorney.
 The full check (`giving/scripts/check.sh`) runs a style checker, a strict type checker, a security
 scanner, a check of dependencies against known vulnerabilities, and every test with coverage.
 
-**LEAD TO FILL: final check result**
+**The lead's own run, on commit `cbd6e90` (the final code), against a fresh throwaway database:** all checks passed; 6,501 tests passed, 36 skipped, none failed, in 32 minutes. This agrees with the builder's figures below. The security scanner's exclusions (11 `nosec` marks in the program code) were not individually reviewed by the lead, except the one in the upgrade command, which builds a query from two fixed table names and no user input.
 
 The last result recorded by a builder (`fix-integrity-2.md` section 13): on commit `0c3269c`, against
 a freshly made database: all checks passed; 6,501 passed, 36 skipped, in 34 minutes. The commit after it
