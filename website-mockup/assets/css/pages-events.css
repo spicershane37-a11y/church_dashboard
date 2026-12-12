@@ -62,3 +62,9 @@
   .ev-more { padding-top: 56px; }
   .ev-more__title { margin-bottom: 28px; }
 }
+
+/* Keep text on supplied event artwork intact. */
+.ev-detail .detail__media { aspect-ratio: auto; }
+.ev-detail .detail__media img { height: auto; object-fit: contain; }
+.ev-detail .detail__aside { top: 130px; }
+@media (max-width: 960px) { .ev-detail .detail__aside { position: static; } }

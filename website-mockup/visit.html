@@ -16,6 +16,8 @@
   <link rel="stylesheet" href="assets/css/pages-general.css">
 </head>
 <body class="has-solid-nav">
+<a class="skip-link" href="#main-content">Skip to content</a>
+  <aside class="demo-banner"><strong>Website preview</strong><span>Explore the proposed LFC website. Forms are demo only.</span><a href="demo.html">About this preview</a></aside>
 
   <header class="nav">
     <div class="nav__inner">
@@ -32,11 +34,11 @@
       </nav>
       <div class="nav__cta">
         <a class="btn btn--sm" href="visit.html">Plan A Visit</a>
-        <button class="nav__toggle" type="button" aria-label="Menu" aria-expanded="false"><span></span><span></span><span></span></button>
+        <button class="nav__toggle" type="button" aria-label="Open menu" aria-controls="mobile-menu" aria-expanded="false"><span></span><span></span><span></span></button>
       </div>
     </div>
   </header>
-  <div class="mobile-menu" aria-label="Mobile">
+  <div class="mobile-menu" id="mobile-menu" aria-label="Mobile navigation" inert>
     <a href="index.html">Home</a>
     <a href="about.html">About</a>
     <a href="ministries.html">Ministries</a>
@@ -45,8 +47,8 @@
     <a href="give.html">Give</a>
     <a class="btn btn--block" href="visit.html">Plan A Visit</a>
   </div>
-  <main>
-<!-- 1. HERO — template Visit pattern: photo left | accent heading + form right -->
+  <main id="main-content" tabindex="-1">
+
 <section class="visit-hero">
   <div class="container">
     <div class="split">
@@ -56,6 +58,7 @@
       <div class="split__body reveal">
         <h1>We’re so excited to meet you!</h1>
         <h2>Tell us you're coming!</h2>
+        <p class="demo-note">Try this form with sample details. This demo does not send or save your information.</p>
         <form class="form" name="visit-message" data-form="visit" style="margin-top:14px">
           <label>First Name<input type="text" name="first_name" placeholder="First Name" required autocomplete="given-name"></label>
           <label>Last Name<input type="text" name="last_name" placeholder="Last Name" autocomplete="family-name"></label>
@@ -71,7 +74,7 @@
   </div>
 </section>
 
-<!-- 2. TIME & LOCATION -->
+
 <section class="section section--soft" id="time-location">
   <div class="container">
     <div class="section-head reveal">
@@ -83,7 +86,7 @@
         <h3>Worship Services</h3>
         <ul class="info-rows">
           <li><b>Sunday</b><span>Every Sunday at 10 AM</span></li>
-          <li><b>Youth</b><span>Wednesday at 7 PM</span></li>
+          <li><b>Youth</b><span>Wednesdays — <a class="text-link" href="events-lfc-youth-mid-week.html">Youth details</a></span></li>
         </ul>
       </div>
       <div class="info-block reveal">
@@ -93,13 +96,14 @@
         </ul>
       </div>
     </div>
+    <p><a class="text-link" href="https://www.google.com/maps?q=101+West+Main+Street+Suite+150+Lakeland+FL+33815" target="_blank" rel="noopener">Get directions in Google Maps</a></p>
     <div class="map reveal">
       <iframe src="https://www.google.com/maps?q=101+West+Main+Street+Suite+150+Lakeland+FL+33815&amp;output=embed" title="Map: Lakeland Family Church, 101 West Main Street, Suite 150, Lakeland, FL 33815" referrerpolicy="no-referrer-when-downgrade"></iframe>
     </div>
   </div>
 </section>
 
-<!-- 3. CONTACT US -->
+
 <section class="section">
   <div class="container">
     <div class="split-head reveal">
@@ -111,7 +115,7 @@
     <div class="info-cols">
       <div class="contact-card reveal">
         <h3>Talk With Our Team</h3>
-        <!-- live site: phone link tel:+18636063896 exists here but has no visible text; shown here so the link is usable -->
+
         <p><a class="text-link" href="tel:+18636063896">(863) 606-3896</a></p>
         <p><a class="text-link" href="mailto:admin@lakelandfamilychurch.com?subject=New%20Website%20Inquiry">admin@lakelandfamilychurch.com</a></p>
       </div>
@@ -124,7 +128,7 @@
   </div>
 </section>
 
-<!-- 4. WAYS WE CONNECT -->
+
 
   <section class="section" id="ways-we-connect">
     <div class="container">
@@ -139,7 +143,7 @@
           <img src="images/worship-01.jpg" alt="" loading="lazy">
           <div class="tile__body">
             <div class="tile__title">Sunday Services</div>
-            <div class="tile__text">Our Sunday worship service is a great place to get started at LFC. You can expect a time of worship and a challenging sermon from God's Word. We also have ministry specifically for your kids! Join us at 10 AM this Sunday.<span class="tile__more">Visit us →</span></div>
+            <div class="tile__text">Our Sunday worship service is a great place to get started at LFC. You can expect a time of worship and a challenging sermon from God's Word. We also have ministry specifically for your kids! Join us at 10 AM this Sunday.<span class="tile__more">Visit us</span></div>
           </div>
         </a>
         <div class="tile reveal" tabindex="0">
@@ -153,7 +157,7 @@
           <img src="images/stage-band-02.jpg" alt="" loading="lazy">
           <div class="tile__body">
             <div class="tile__title">Ministries</div>
-            <div class="tile__text">There is a place for you at LFC!  From Youth, Kids, Tech, Worship and more, there is somewhere you can get plugged in.<span class="tile__more">See all ministries →</span></div>
+            <div class="tile__text">There is a place for you at LFC!  From Youth, Kids, Tech, Worship and more, there is somewhere you can get plugged in.<span class="tile__more">See all ministries</span></div>
           </div>
         </a>
       </div>

@@ -42,3 +42,9 @@ Fonts load from Fontshare/Google Fonts, so you need an internet connection for t
   backend contract in `../docs/WEBSITE-BACKEND.md`: set `apiBase` in `assets/js/config.js` to turn them on.
 - Giving / registration buttons link to LFC's real Breeze ChMS pages.
 - Videos are click-to-load YouTube embeds.
+
+## Review demo (December 2026)
+
+The demo adds preview labeling, sample-only visit/prayer forms, keyboard-accessible mobile navigation, and confirmation before opening live Breeze services. See `demo.html` for what works and what needs church approval. No form backend is configured; do not add real visitor information to the demo.
+
+Run `node src/build.js` to rebuild all 26 pages. The original desktop app and giving backend are unchanged.

@@ -16,6 +16,8 @@
   <link rel="stylesheet" href="assets/css/pages-general.css">
 </head>
 <body class="has-solid-nav">
+<a class="skip-link" href="#main-content">Skip to content</a>
+  <aside class="demo-banner"><strong>Website preview</strong><span>Explore the proposed LFC website. Forms are demo only.</span><a href="demo.html">About this preview</a></aside>
 
   <header class="nav">
     <div class="nav__inner">
@@ -32,11 +34,11 @@
       </nav>
       <div class="nav__cta">
         <a class="btn btn--sm" href="visit.html">Plan A Visit</a>
-        <button class="nav__toggle" type="button" aria-label="Menu" aria-expanded="false"><span></span><span></span><span></span></button>
+        <button class="nav__toggle" type="button" aria-label="Open menu" aria-controls="mobile-menu" aria-expanded="false"><span></span><span></span><span></span></button>
       </div>
     </div>
   </header>
-  <div class="mobile-menu" aria-label="Mobile">
+  <div class="mobile-menu" id="mobile-menu" aria-label="Mobile navigation" inert>
     <a href="index.html">Home</a>
     <a href="about.html">About</a>
     <a href="ministries.html">Ministries</a>
@@ -45,8 +47,8 @@
     <a href="give.html">Give</a>
     <a class="btn btn--block" href="visit.html">Plan A Visit</a>
   </div>
-  <main>
-<!-- 1. HERO — template About pattern: red tag, giant heading + button, wide photo -->
+  <main id="main-content" tabindex="-1">
+
 <section class="ph">
   <div class="container">
     <span class="tag tag--red reveal">About Us</span>
@@ -60,7 +62,7 @@
   </div>
 </section>
 
-<!-- 2. MISSION — big quote-mark statement -->
+
 <section class="section">
   <div class="container">
     <div class="statement-wrap reveal">
@@ -73,7 +75,7 @@
   </div>
 </section>
 
-<!-- 3. CORE VALUES — intro cell + 5 numbered cards -->
+
 <section class="section section--tight" id="section-core-values" style="padding-top:0;scroll-margin-top:96px">
   <div class="container">
     <div class="values-grid">
@@ -97,7 +99,7 @@
       <article class="card reveal">
         <span class="num">03</span>
         <h3>Intentionality</h3>
-        <p>We serve an intentional God. We reflect God’s character when we are intentional,proactive and purposeful with everything we do as a church just as He was for us.</p>
+        <p>We serve an intentional God. We reflect God’s character when we are intentional, proactive and purposeful with everything we do as a church just as He was for us.</p>
         <p class="verse"><strong>Matthew 6:33</strong> - But seek first the kingdom of God and his righteousness, and all these things will be added to you.</p>
         <p class="verse"><strong>Proverbs 16:3</strong> - Commit your work to the Lord, and your plans will be established.</p>
       </article>
@@ -117,7 +119,7 @@
   </div>
 </section>
 
-<!-- 4. OUR TEAM — template "Meet Our Leaders" portrait cards -->
+
 <section class="section" id="section-team">
   <div class="container">
     <div class="center-head reveal">
@@ -141,8 +143,8 @@
           <a class="person__mail" href="mailto:michael@lakelandfamilychurch.com?subject=New%20Website%20Inquiry">michael@<wbr>lakelandfamilychurch.com</a>
         </div>
       </div>
-      <div class="person reveal">
-        <img src="images/staff/taino-santana.jpg" alt="youth leaders" loading="lazy">
+      <div class="person person--text reveal">
+        <span class="person__initials" aria-hidden="true">TS</span>
         <div class="person__info">
           <div class="person__name">Taino Santana</div>
           <div class="person__role">Youth Pastor</div>
@@ -150,8 +152,8 @@
         </div>
       </div>
       <div class="person reveal">
-        <!-- alt text kept verbatim from the live site (stale — see content/_summary.md) -->
-        <img src="images/staff/tiffany-jason-sage.jpg" alt="caitlin-miller-worship-arts-pastor" loading="lazy">
+
+        <img src="images/staff/tiffany-jason-sage.jpg" alt="Tiffany and Jason Sage, children’s ministry leaders" loading="lazy">
         <div class="person__info">
           <div class="person__name">Tiffany and Jason Sage</div>
           <div class="person__role">Children's Leaders</div>
@@ -162,7 +164,7 @@
   </div>
 </section>
 
-<!-- 5. WHAT WE BELIEVE — template black section; beliefs are statements, so numbered static rows -->
+
 <section class="section section--dark" id="section-beliefs">
   <div class="container">
     <div class="faq faq--static">
@@ -185,7 +187,7 @@
   </div>
 </section>
 
-<!-- 6. OUR AFFILIATIONS -->
+
 <section class="section section--soft">
   <div class="container">
     <div class="two-col">
@@ -199,7 +201,7 @@
   </div>
 </section>
 
-<!-- 7. WAYS WE CONNECT -->
+
 
   <section class="section" id="ways-we-connect">
     <div class="container">
@@ -214,7 +216,7 @@
           <img src="images/worship-01.jpg" alt="" loading="lazy">
           <div class="tile__body">
             <div class="tile__title">Sunday Services</div>
-            <div class="tile__text">Our Sunday worship service is a great place to get started at LFC. You can expect a time of worship and a challenging sermon from God's Word. We also have ministry specifically for your kids! Join us at 10 AM this Sunday.<span class="tile__more">Visit us →</span></div>
+            <div class="tile__text">Our Sunday worship service is a great place to get started at LFC. You can expect a time of worship and a challenging sermon from God's Word. We also have ministry specifically for your kids! Join us at 10 AM this Sunday.<span class="tile__more">Visit us</span></div>
           </div>
         </a>
         <div class="tile reveal" tabindex="0">
@@ -228,7 +230,7 @@
           <img src="images/stage-band-02.jpg" alt="" loading="lazy">
           <div class="tile__body">
             <div class="tile__title">Ministries</div>
-            <div class="tile__text">There is a place for you at LFC!  From Youth, Kids, Tech, Worship and more, there is somewhere you can get plugged in.<span class="tile__more">See all ministries →</span></div>
+            <div class="tile__text">There is a place for you at LFC!  From Youth, Kids, Tech, Worship and more, there is somewhere you can get plugged in.<span class="tile__more">See all ministries</span></div>
           </div>
         </a>
       </div>
@@ -242,7 +244,7 @@
       <h2 class="h-section">Plan A Visit</h2>
       <ul class="visit__rows">
         <li><b>Sundays</b><span>10 AM</span></li>
-        <li><b>Youth</b><span>Wednesday at 7 PM</span></li>
+        <li><b>Youth</b><span>Wednesdays — see youth details</span></li>
         <li><b>Location</b><span>101 West Main Street, Suite 150<br>Lakeland, FL 33815</span></li>
       </ul>
       <a class="btn" href="visit.html">Plan A Visit</a>

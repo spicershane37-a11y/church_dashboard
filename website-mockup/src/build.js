@@ -56,11 +56,11 @@ function nav(meta) {
       </nav>
       <div class="nav__cta">
         <a class="btn btn--sm" href="visit.html">Plan A Visit</a>
-        <button class="nav__toggle" type="button" aria-label="Menu" aria-expanded="false"><span></span><span></span><span></span></button>
+        <button class="nav__toggle" type="button" aria-label="Open menu" aria-controls="mobile-menu" aria-expanded="false"><span></span><span></span><span></span></button>
       </div>
     </div>
   </header>
-  <div class="mobile-menu" aria-label="Mobile">
+  <div class="mobile-menu" id="mobile-menu" aria-label="Mobile navigation" inert>
     <a href="index.html">Home</a>
     ${NAV.map(([, label, href]) => `<a href="${href}">${label}</a>`).join('\n    ')}
     <a class="btn btn--block" href="visit.html">Plan A Visit</a>
@@ -82,7 +82,7 @@ const PARTIALS = {
           <img src="images/worship-01.jpg" alt="" loading="lazy">
           <div class="tile__body">
             <div class="tile__title">Sunday Services</div>
-            <div class="tile__text">Our Sunday worship service is a great place to get started at LFC. You can expect a time of worship and a challenging sermon from God's Word. We also have ministry specifically for your kids! Join us at 10 AM this Sunday.<span class="tile__more">Visit us →</span></div>
+            <div class="tile__text">Our Sunday worship service is a great place to get started at LFC. You can expect a time of worship and a challenging sermon from God's Word. We also have ministry specifically for your kids! Join us at 10 AM this Sunday.<span class="tile__more">Visit us</span></div>
           </div>
         </a>
         <div class="tile reveal" tabindex="0">
@@ -96,7 +96,7 @@ const PARTIALS = {
           <img src="images/stage-band-02.jpg" alt="" loading="lazy">
           <div class="tile__body">
             <div class="tile__title">Ministries</div>
-            <div class="tile__text">There is a place for you at LFC!  From Youth, Kids, Tech, Worship and more, there is somewhere you can get plugged in.<span class="tile__more">See all ministries →</span></div>
+            <div class="tile__text">There is a place for you at LFC!  From Youth, Kids, Tech, Worship and more, there is somewhere you can get plugged in.<span class="tile__more">See all ministries</span></div>
           </div>
         </a>
       </div>
@@ -126,7 +126,7 @@ const PARTIALS = {
       <h2 class="h-section">Plan A Visit</h2>
       <ul class="visit__rows">
         <li><b>Sundays</b><span>10 AM</span></li>
-        <li><b>Youth</b><span>Wednesday at 7 PM</span></li>
+        <li><b>Youth</b><span>Wednesdays — see youth details</span></li>
         <li><b>Location</b><span>101 West Main Street, Suite 150<br>Lakeland, FL 33815</span></li>
       </ul>
       <a class="btn" href="visit.html">Plan A Visit</a>
@@ -208,9 +208,11 @@ function layout(meta, body) {
   <link rel="stylesheet" href="assets/css/site.css">
 ${(meta.css || []).map(c => `  <link rel="stylesheet" href="assets/css/${c}">\n`).join('')}</head>
 <body class="${meta.heroOverlay ? 'has-overlay-nav' : 'has-solid-nav'}${meta.bodyClass ? ' ' + meta.bodyClass : ''}">
+<a class="skip-link" href="#main-content">Skip to content</a>
+  <aside class="demo-banner"><strong>Website preview</strong><span>Explore the proposed LFC website. Forms are demo only.</span><a href="demo.html">About this preview</a></aside>
 ${nav(meta)}
-  <main>
-${body.trim()}
+  <main id="main-content" tabindex="-1">
+${body.trim().replace(/<!--[\s\S]*?-->/g, '').replace(/[ \t]+$/gm, '')}
 ${visit}
   </main>
 ${footer()}

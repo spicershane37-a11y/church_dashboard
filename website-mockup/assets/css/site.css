@@ -5,7 +5,7 @@
 
 :root {
   /* Brand — swap these to restyle the whole site */
-  --accent: #e64151;          /* LFC red (template used #A71E30) */
+  --accent: #b9253c;          /* LFC red (template used #A71E30) */
   --accent-dark: #c92f40;
   --navy: #06446b;            /* LFC navy (available for later) */
   --yellow: #ffc60b;          /* LFC yellow (available for later) */
@@ -415,3 +415,37 @@ body.menu-open { overflow: hidden; }
 .form__status { margin: 4px 0 0; padding: 12px 14px; border-radius: 8px; font-size: 15px; line-height: 1.4; }
 .form__status--ok { background: #e9f6ee; color: #14532d; }
 .form__status--err { background: #fdecec; color: #8a1c1c; }
+
+/* Review demo polish */
+:root { --preview-height: 44px; }
+.demo-banner { position:fixed; top:0; left:0; right:0; height:var(--preview-height); z-index:60; display:flex; align-items:center; justify-content:center; gap:18px; padding:8px 16px; background:#06446b; color:white; font:14px/1.3 var(--font-ui); }
+.demo-banner a { text-decoration:underline; text-underline-offset:3px; white-space:nowrap; }
+.nav { top:var(--preview-height); }
+.mobile-menu { top:calc(66px + var(--preview-height)); overflow-y:auto; }
+.has-solid-nav main { padding-top:calc(66px + var(--preview-height)); }
+.hero__content { padding-top:110px; }
+:focus-visible { outline:3px solid #ffc60b; outline-offset:5px; }
+.skip-link { position:fixed; top:-100px; left:12px; z-index:100; background:white; color:#06446b; padding:12px 20px; }
+.skip-link:focus { top:8px; }
+[id] { scroll-margin-top:130px; }
+.demo-note { padding:14px 16px; border-left:3px solid #06446b; background:#edf4f8; color:#06446b; font-size:15px; margin:18px 0; }
+.demo-review h2 { font-size:26px; margin:36px 0 14px; }
+.demo-review .btn-row { margin-top:24px; }
+@media(max-width:600px) { .demo-banner { justify-content:space-between; gap:8px; } .demo-banner span { display:none; } .hero__content { padding-top:140px; } }
+@media(prefers-reduced-motion:reduce) { html { scroll-behavior:auto; } }
+
+/* Readable layouts at narrow widths and large text sizes. */
+main { overflow-wrap: break-word; }
+.container > *, .detail > *, .two-col > *, .split > *, .intro > * { min-width: 0; }
+.footer__email { overflow-wrap: anywhere; }
+.demo-review h1 { text-wrap: balance; }
+.video { background: #111; }
+@media (max-width: 420px) {
+  .h-display { font-size: clamp(38px, 12vw, 56px); }
+  .nav__inner { gap: 12px; }
+  .hero__content { padding-left: 16px; padding-right: 16px; }
+}
+
+.person--text { background:#06446b; display:grid; place-items:center; }
+.person--text::after { display:none; }
+.person__initials { font-size:clamp(48px,7vw,90px); font-weight:500; color:rgba(255,255,255,.4); padding-bottom:50px; }

@@ -16,6 +16,8 @@
   <link rel="stylesheet" href="assets/css/pages-ministries.css">
 </head>
 <body class="has-solid-nav">
+<a class="skip-link" href="#main-content">Skip to content</a>
+  <aside class="demo-banner"><strong>Website preview</strong><span>Explore the proposed LFC website. Forms are demo only.</span><a href="demo.html">About this preview</a></aside>
 
   <header class="nav">
     <div class="nav__inner">
@@ -32,11 +34,11 @@
       </nav>
       <div class="nav__cta">
         <a class="btn btn--sm" href="visit.html">Plan A Visit</a>
-        <button class="nav__toggle" type="button" aria-label="Menu" aria-expanded="false"><span></span><span></span><span></span></button>
+        <button class="nav__toggle" type="button" aria-label="Open menu" aria-controls="mobile-menu" aria-expanded="false"><span></span><span></span><span></span></button>
       </div>
     </div>
   </header>
-  <div class="mobile-menu" aria-label="Mobile">
+  <div class="mobile-menu" id="mobile-menu" aria-label="Mobile navigation" inert>
     <a href="index.html">Home</a>
     <a href="about.html">About</a>
     <a href="ministries.html">Ministries</a>
@@ -45,8 +47,8 @@
     <a href="give.html">Give</a>
     <a class="btn btn--block" href="visit.html">Plan A Visit</a>
   </div>
-  <main>
-<!-- MINISTRY DETAIL (modeled on the template's event-detail page) -->
+  <main id="main-content" tabindex="-1">
+
 <section class="section ministry-detail">
   <div class="container">
     <div class="reveal">
@@ -78,7 +80,7 @@
   </div>
 </section>
 
-<!-- OTHER MINISTRIES -->
+
 <section class="section section--soft">
   <div class="container">
     <div class="section-head section-head--row reveal">
@@ -93,35 +95,35 @@
         <img src="images/kids-01.jpg" alt="Kid's Ministry at Lakeland Family Church" loading="lazy">
         <div class="tile__body">
           <div class="tile__title">Kid’s Ministry</div>
-          <div class="tile__text">Each week our Kid’s Ministry engages children in an age-appropriate, fun lesson from the Bible. We believe strongly in family ministry and we want to partner with you to ensure your children grow in their walk with Christ.<span class="tile__more">Learn More →</span></div>
+          <div class="tile__text">Each week our Kid’s Ministry engages children in an age-appropriate, fun lesson from the Bible. We believe strongly in family ministry and we want to partner with you to ensure your children grow in their walk with Christ.<span class="tile__more">Learn more</span></div>
         </div>
       </a>
       <a class="tile reveal" href="ministries-mission-outreach.html">
         <img src="images/outreach-09.jpg" alt="Local Missions at Lakeland Family Church" loading="lazy">
         <div class="tile__body">
           <div class="tile__title">Mission &amp; Outreach</div>
-          <div class="tile__text">We believe that every follower of Christ is called to live on mission. This might be at your work, school, community or somewhere around the world.<span class="tile__more">Learn More →</span></div>
+          <div class="tile__text">We believe that every follower of Christ is called to live on mission. This might be at your work, school, community or somewhere around the world.<span class="tile__more">Learn more</span></div>
         </div>
       </a>
       <a class="tile reveal" href="ministries-youth-ministry.html">
         <img src="images/youth-02.jpg" alt="Youth Ministry at Lakeland Family Church" loading="lazy">
         <div class="tile__body">
           <div class="tile__title">Youth Ministry</div>
-          <div class="tile__text">Our youth is not just the next generation, but they are the NOW generation. We are currently developing this ministry and providing opportunities for our teens to grow together as a group.<span class="tile__more">Learn More →</span></div>
+          <div class="tile__text">Our youth is not just the next generation, but they are the NOW generation. We are currently developing this ministry and providing opportunities for our teens to grow together as a group.<span class="tile__more">Learn more</span></div>
         </div>
       </a>
       <a class="tile reveal" href="ministries-worship-arts.html">
         <img src="images/ministries/worship-team.jpg" alt="Worship at Lakeland Family Church" loading="lazy">
         <div class="tile__body">
           <div class="tile__title">Worship Arts</div>
-          <div class="tile__text">We believe that worship is more than a musical performance–it is a lifestyle that allows us to honor and praise God as one people. We believe in giving God the glory in all aspects of our lives and inviting Him to move in our lives, homes, and community.<span class="tile__more">Learn More →</span></div>
+          <div class="tile__text">We believe that worship is more than a musical performance–it is a lifestyle that allows us to honor and praise God as one people. We believe in giving God the glory in all aspects of our lives and inviting Him to move in our lives, homes, and community.<span class="tile__more">Learn more</span></div>
         </div>
       </a>
     </div>
   </div>
 </section>
 
-<!-- WAYS WE CONNECT -->
+
 
   <section class="section" id="ways-we-connect">
     <div class="container">
@@ -136,7 +138,7 @@
           <img src="images/worship-01.jpg" alt="" loading="lazy">
           <div class="tile__body">
             <div class="tile__title">Sunday Services</div>
-            <div class="tile__text">Our Sunday worship service is a great place to get started at LFC. You can expect a time of worship and a challenging sermon from God's Word. We also have ministry specifically for your kids! Join us at 10 AM this Sunday.<span class="tile__more">Visit us →</span></div>
+            <div class="tile__text">Our Sunday worship service is a great place to get started at LFC. You can expect a time of worship and a challenging sermon from God's Word. We also have ministry specifically for your kids! Join us at 10 AM this Sunday.<span class="tile__more">Visit us</span></div>
           </div>
         </a>
         <div class="tile reveal" tabindex="0">
@@ -150,7 +152,7 @@
           <img src="images/stage-band-02.jpg" alt="" loading="lazy">
           <div class="tile__body">
             <div class="tile__title">Ministries</div>
-            <div class="tile__text">There is a place for you at LFC!  From Youth, Kids, Tech, Worship and more, there is somewhere you can get plugged in.<span class="tile__more">See all ministries →</span></div>
+            <div class="tile__text">There is a place for you at LFC!  From Youth, Kids, Tech, Worship and more, there is somewhere you can get plugged in.<span class="tile__more">See all ministries</span></div>
           </div>
         </a>
       </div>
@@ -164,7 +166,7 @@
       <h2 class="h-section">Plan A Visit</h2>
       <ul class="visit__rows">
         <li><b>Sundays</b><span>10 AM</span></li>
-        <li><b>Youth</b><span>Wednesday at 7 PM</span></li>
+        <li><b>Youth</b><span>Wednesdays — see youth details</span></li>
         <li><b>Location</b><span>101 West Main Street, Suite 150<br>Lakeland, FL 33815</span></li>
       </ul>
       <a class="btn" href="visit.html">Plan A Visit</a>

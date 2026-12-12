@@ -7,6 +7,7 @@
   document.querySelectorAll('.btn').forEach(function (b) {
     if (b.querySelector('.btn__label')) return;
     const t = b.textContent.trim();
+    if (!b.hasAttribute('aria-label')) b.setAttribute('aria-label', t);
     b.innerHTML = '<span class="btn__label" data-label="' + t.replace(/"/g, '&quot;') + '">' + t + '</span>';
   });
 
@@ -22,12 +23,31 @@
       document.body.classList.toggle('menu-open', open);
       nav.classList.toggle('is-open', open);
       toggle.setAttribute('aria-expanded', String(open));
+      toggle.setAttribute('aria-label', open ? 'Close menu' : 'Open menu');
+      const menu = document.querySelector('.mobile-menu');
+      menu.inert = !open;
+      document.querySelector('main').inert = open;
+      document.querySelector('footer').inert = open;
+      if (open) menu.querySelector('a').focus(); else toggle.focus();
     });
     document.addEventListener('keydown', function (e) {
       if (e.key === 'Escape' && document.body.classList.contains('menu-open') && toggle) toggle.click();
     });
   }
 
+  const menu = document.querySelector('.mobile-menu');
+  const menuToggle = document.querySelector('.nav__toggle');
+  document.addEventListener('keydown', function (e) {
+    if (e.key !== 'Tab' || !document.body.classList.contains('menu-open')) return;
+    const links = Array.from(menu.querySelectorAll('a'));
+    const controls = [menuToggle].concat(links);
+    const at = controls.indexOf(document.activeElement);
+    e.preventDefault();
+    controls[(at + (e.shiftKey ? -1 : 1) + controls.length) % controls.length].focus();
+  });
+  window.addEventListener('resize', function () {
+    if (window.innerWidth > 960 && document.body.classList.contains('menu-open')) menuToggle.click();
+  });
   /* Hero slideshow: crossfade + slow zoom */
   document.querySelectorAll('[data-slideshow]').forEach(function (hero) {
     const slides = Array.from(hero.querySelectorAll('.hero__slides img'));
@@ -103,6 +123,7 @@
       if (!btn) return;
       const span = btn.querySelector('.btn__label');
       if (span) { span.textContent = text; span.setAttribute('data-label', text); } else btn.textContent = text;
+      btn.setAttribute('aria-label', text);
       btn.disabled = disabled;
     }
     function show(kind, text) {
@@ -123,7 +144,11 @@
       const thanks = 'Thank you! We got your message.';
       /* Honeypot: people never see this field. A bot that fills it gets a quiet "thanks". */
       if (val('website')) { done(thanks); return; }
-      if (!apiBase) { done('Thanks! (mock-up — not sent)'); return; }
+      if (!apiBase) {
+        show('ok', 'Thank you for trying the form. This was a test; your message was not sent or saved.');
+        f.reset();
+        return;
+      }
       const payload = {
         form: f.getAttribute('data-form'),
         first_name: val('first_name'), last_name: val('last_name'),
@@ -150,6 +175,12 @@
     });
   });
 
+  /* Make transitions to live giving/registration explicit. */
+  document.querySelectorAll('a[href*="breezechms.com"]').forEach(function (a) {
+    a.addEventListener('click', function (event) {
+      if (!window.confirm('You are leaving the demo for the church’s LIVE giving or registration service. Any submission there is real. Continue?')) event.preventDefault();
+    });
+  });
   /* Footer year */
   document.querySelectorAll('[data-year]').forEach(function (el) { el.textContent = new Date().getFullYear(); });
 })();
