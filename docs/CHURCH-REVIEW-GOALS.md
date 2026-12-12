@@ -8,6 +8,12 @@ A website design review and a separate giving-tool proposal. The church commissi
 
 The first meeting should establish whether the design direction fits and whether the church wants to explore the giving tool. Approval of the website does not approve a payment-system launch.
 
+## Confirmed refresh scope
+
+Shane clarified that the first demo should retain the church’s existing copy closely: this is a visual refresh, not a copywriting project. Preserve their mission, values, ministry descriptions, and voice. Limit wording changes to obvious typos, removal of visible editing residue, functional labels, and clearly separated demo/historical notices. Flag uncertain church facts for review instead of silently rewriting them.
+
+Brand direction: a versatile navy palette with white, light cool neutrals, and supporting blue tones; remove red and yellow from site branding. Present the existing logo in one tone, without redesigning its shape. Existing church photos and event artwork remain source material; request approved replacement artwork where old branding is baked in.
+
 ## Acceptance goals and audit
 
 | Goal | Done means | What exists today | Status / next action |

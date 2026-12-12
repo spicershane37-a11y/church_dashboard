@@ -10,7 +10,7 @@
 .ev-title { color: var(--accent); font-size: clamp(44px, 6.3vw, 92px); }
 .ev-line { display: block; white-space: nowrap; }
 /* LFC highlights the word "event" — echoed as a soft crimson marker stroke */
-.ev-hl { background: linear-gradient(180deg, transparent 62%, rgba(230, 65, 81, .16) 62%, rgba(230, 65, 81, .16) 90%, transparent 90%); padding: 0 .04em; }
+.ev-hl { background: linear-gradient(180deg, transparent 62%, rgba(36, 75, 112, .16) 62%, rgba(36, 75, 112, .16) 90%, transparent 90%); padding: 0 .04em; }
 .ev-hero .page-hero__row { grid-template-columns: minmax(0, 1.75fr) minmax(0, 1fr); align-items: end; }
 .ev-intro { max-width: 440px; padding-bottom: 8px; }
 
