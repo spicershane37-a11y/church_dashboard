@@ -12,7 +12,9 @@ The design follows the One-Church reference you supplied. The first demo preserv
 
 Website demo: https://lfc-website-preview.onrender.com
 
-Suggested 15-minute review: homepage and navy branding (3 minutes), visitor information and sample form (3), ministries and staff (3), events and messages (3), then feedback owner and content corrections (3). Giving is a separate discussion.
+Suggested 15-minute review: homepage and navy branding (3 minutes), visitor information and combined Sunday/group-size/contact form (3), ministries and staff (3), events and messages (3), then feedback owner and content corrections (3). Giving is a separate discussion.
+
+The mission, all five core values and their Scripture quotations, and all eight statements of belief were checked against the existing church website on December 12. They match apart from one corrected missing space. See `review/CORE-COPY-VERIFICATION.md` for the verification scope.
 
 Walk through the homepage, Plan A Visit, ministries, events and messages. Discuss:
 
