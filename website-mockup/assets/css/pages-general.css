@@ -218,3 +218,11 @@
 @media(max-width:960px) {
   .visit-hero .split__body { order:-1; }
 }
+
+.visit-form { margin-top:20px; }
+.visit-form #visit-summary { margin:0 0 8px; font-size:14px; }
+.visit-form input, .visit-form textarea { background:var(--white); border-color:var(--line); }
+.visit-form small { display:block; margin-top:6px; color:var(--text); font-weight:400; font-size:13px; }
+.visit-tools { margin-top:24px; padding-top:20px; border-top:1px solid var(--line); }
+.visit-tools .btn-row { column-gap:20px; row-gap:12px; align-items:center; }
+.visit-tool { padding:0; border:0; background:none; color:var(--accent); font:inherit; font-weight:500; cursor:pointer; text-decoration:underline; text-underline-offset:4px; }

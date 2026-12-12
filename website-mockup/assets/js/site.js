@@ -151,7 +151,10 @@
       const payload = {
         form: f.getAttribute('data-form'),
         first_name: val('first_name'), last_name: val('last_name'),
-        phone: val('phone'), email: val('email'), message: val('message'),
+        phone: val('phone'), email: val('email'),
+        message: f.getAttribute('data-form') === 'visit'
+          ? 'Visit date: ' + val('visit_date') + ' at 10 AM Eastern\nGroup size (including guest): ' + val('group_size') + '\n\n' + val('message')
+          : val('message'),
         page: location.pathname
       };
       setButton('Sending…', true);

@@ -3,7 +3,7 @@
   const planner = document.querySelector('[data-visit-planner]');
   if (!planner) return;
   const select = planner.querySelector('select');
-  const status = planner.querySelector('[role="status"]');
+  const status = planner.querySelector('.visit-share-status');
   const parts = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York', year:'numeric', month:'2-digit', day:'2-digit' }).formatToParts(new Date());
   const part = type => parts.find(p => p.type === type).value;
   const today = `${part('year')}-${part('month')}-${part('day')}`;
