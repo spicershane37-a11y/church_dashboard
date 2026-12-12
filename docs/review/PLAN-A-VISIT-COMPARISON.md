@@ -47,3 +47,7 @@ A first-time guest can find time/location and directions without scrolling past 
 Shane agreed to a simple, relaxed visitor experience and will let the pastor supply deeper copy. Implemented Sunday time/address before the optional form, a Sunday selector, share/copy-link action and start-only calendar download using America/New_York daylight-saving rules. Existing Sunday/kids copy supplies the brief introduction. No parking, duration, host or VIP promises were added. Mobile details appear before the photo. Share URLs contain only the selected date, never form entries. Invalid dates are rejected; valid past shared dates are labeled as passed. The optional contact form remains unwired and does not claim successful delivery.
 
 Validation: date/privacy/calendar checks passed, including spring/fall daylight-saving Sundays. Live browser sharing copied a link; calendar action produced the download status. Actual calendar import in Apple/Google/Outlook remains unverified.
+
+## Combined visit form
+
+Shane requested that date selection and “Tell us you’re coming” form one flow. The date selector now belongs to the contact form, followed by party size (minimum one, including the person filling it out), name, email, optional phone and optional questions. Directions/share/calendar remain secondary actions in the same card. Visit date and group size are included in the existing message payload for later delivery integration; no backend was activated. Shared URLs still carry only the date.
