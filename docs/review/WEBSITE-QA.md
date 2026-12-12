@@ -33,3 +33,7 @@ Build: `node website-mockup/src/package.js`
 Publish: `website-mockup/dist`
 
 Set `SKIP_INSTALL_DEPS=true` on Render: this static build requires only Node and no Python dashboard dependencies. Keep automatic deployment disabled for a stable meeting preview. The older Claude Render service remains separate.
+
+## Render publication
+
+Published https://lfc-website-preview.onrender.com from commit `769ce07` on December 12, 2026. Render reports the deployment live. All 26 page URLs return HTTP 200; the published stylesheet contains the navy palette. Source notes and withheld portrait URLs return 404. Automatic deployment is disabled. The navy palette passes primary text/button contrast checks; this final color change has not received another full visual browser sweep.

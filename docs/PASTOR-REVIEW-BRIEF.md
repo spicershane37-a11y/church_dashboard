@@ -8,7 +8,11 @@ Review the proposed website design and decide whether to explore an additional g
 
 ## Website: first review
 
-The design follows the One-Church reference you supplied. Current church photos and copy show how the site could feel; this is the starting layout for your feedback and replacement content.
+The design follows the One-Church reference you supplied. The first demo preserves the church’s existing copy and focuses on the requested navy brand refresh. Current photos and content provide the starting point; replacement copy is optional and led by the church.
+
+Website demo: https://lfc-website-preview.onrender.com
+
+Suggested 15-minute review: homepage and navy branding (3 minutes), visitor information and sample form (3), ministries and staff (3), events and messages (3), then feedback owner and content corrections (3). Giving is a separate discussion.
 
 Walk through the homepage, Plan A Visit, ministries, events and messages. Discuss:
 
