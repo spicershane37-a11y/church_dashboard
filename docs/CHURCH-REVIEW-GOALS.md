@@ -69,3 +69,7 @@ Brand direction: a versatile navy palette with white, light cool neutrals, and s
 The website link/asset checks and desktop visit-form result were performed in this thread. Narrow viewport QA at 400 CSS pixels covered key routes, mobile navigation, and sample forms; it was not a physical-device test. The giving audit syntax-checked 183 runtime Python files; it did not rerun functional tests because dependencies/PostgreSQL are absent. Historical test counts are not a fresh release certification. The site’s public hosting files are separate from internal source notes.
 
 Supporting reviews: `website-review-plan.md`, `giving-review-audit.md`, and `giving-coexistence-plan.md`.
+
+## Public presentation correction
+
+Shane explicitly requires a normal finished-looking website with no preview/demo banners, explanation pages, or review language. These have been removed from the public build. Keep review notes in internal documents only. Forms retain their normal design; until connected, submitting shows an honest delivery failure with the church email instead of simulated success. The giving application’s fake-money labels remain separate and unchanged.
