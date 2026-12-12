@@ -26,7 +26,7 @@ Prepared December 12, 2026. This is a rehearsal plan, not permission to accept p
 
 ## Current rehearsal state
 
-An isolated PostgreSQL practice database and separate test database are running in the Cloud environment. All 16 migrations applied. A fictional church and first officer exist; the practice app serves its sign-in page and passes `/ready`. Application dependencies were installed from the hash-locked files. The practice setup and safeguards suite passed 44 tests.
+An isolated PostgreSQL practice database and separate test database are running in the Cloud environment. All 16 migrations applied. A fictional church and first officer exist; the practice app serves its sign-in page and passes `/ready`. Application dependencies were installed from the hash-locked files. The practice setup and safeguards suite passed 44 tests; recurring and management verification passed another 26, for 70 targeted passing tests.
 
 Visual rehearsal is pending authenticated access to the private Cloud preview. The practice church has not yet been opened for giving. No real processor credentials, donor records, or existing schedules are involved.
 
