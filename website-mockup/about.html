@@ -16,13 +16,29 @@
   <link rel="stylesheet" href="assets/css/pages-general.css">
 </head>
 <body class="has-solid-nav">
+<svg width="0" height="0" aria-hidden="true" focusable="false" style="position:absolute;overflow:hidden">
+  <defs>
+    <filter id="brand-navy" color-interpolation-filters="sRGB">
+      <feColorMatrix type="matrix" values="1 0 0 0 0  1 0 0 0 0  1 0 0 0 0  0 0 0 1 0"/>
+      <feComponentTransfer>
+        <feFuncR type="discrete" tableValues="0.0784 1"/><feFuncG type="discrete" tableValues="0.1686 1"/><feFuncB type="discrete" tableValues="0.2706 1"/>
+      </feComponentTransfer>
+    </filter>
+    <filter id="brand-white" color-interpolation-filters="sRGB">
+      <feColorMatrix type="matrix" values="1 0 0 0 0  1 0 0 0 0  1 0 0 0 0  0 0 0 1 0"/>
+      <feComponentTransfer>
+        <feFuncR type="discrete" tableValues="1 0.0784"/><feFuncG type="discrete" tableValues="1 0.1686"/><feFuncB type="discrete" tableValues="1 0.2706"/>
+      </feComponentTransfer>
+    </filter>
+  </defs>
+</svg>
 <a class="skip-link" href="#main-content">Skip to content</a>
 
   <header class="nav">
     <div class="nav__inner">
       <a class="nav__logo" href="index.html" aria-label="Lakeland Family Church home">
         <img class="logo-color" src="images/brand/lfc-logo-primary.png" alt="Lakeland Family Church logo" width="2251" height="872">
-        <img class="logo-white" src="images/brand/lfc-logo-white.png" alt="" width="2251" height="872">
+        <img class="logo-white" src="images/brand/lfc-logo-primary.png" alt="" width="2251" height="872">
       </a>
       <nav class="nav__links" aria-label="Main">
         <a href="about.html" aria-current="page">About</a>
@@ -255,7 +271,7 @@
     <div class="container">
       <div class="footer__top">
         <div class="footer__brand">
-          <a href="index.html"><img src="images/brand/lfc-logo-white.png" alt="Lakeland Family Church logo" loading="lazy"></a>
+          <a href="index.html"><img src="images/brand/lfc-logo-primary.png" alt="Lakeland Family Church logo" loading="lazy"></a>
           <p>Our heartbeat is to help people find and follow Jesus.</p>
           <a class="footer__email" href="mailto:admin@lakelandfamilychurch.com?subject=New%20Website%20Inquiry">admin@lakelandfamilychurch.com</a>
           <div class="footer__social">

@@ -438,7 +438,9 @@ main { overflow-wrap: break-word; }
 .person__initials { font-size:clamp(48px,7vw,90px); font-weight:500; color:rgba(255,255,255,.4); padding-bottom:50px; }
 
 /* Existing church mark presented in a single navy tone for the brand refresh. */
-.logo-color { filter: brightness(0) saturate(100%) invert(14%) sepia(27%) saturate(1268%) hue-rotate(171deg) brightness(92%) contrast(96%); }
+.logo-color { filter: url(#brand-navy); }
 
 .nav { top:0; }
 .mobile-menu { overflow-y:auto; }
+
+.logo-white, .footer__brand img { filter: url(#brand-white); }
