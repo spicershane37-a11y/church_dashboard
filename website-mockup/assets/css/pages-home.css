@@ -1,0 +1,26 @@
+/* A quiet welcome beside the church's original baptism photograph. */
+.home-welcome { background:#f1eeea; padding:48px 0 56px; }
+.home-welcome__grid { display:grid; grid-template-columns:1fr 1.15fr; gap:clamp(32px,5vw,72px); align-items:center; }
+.home-welcome__copy { padding:20px 0; }
+.home-welcome h1 { margin:0; color:#084968; font-size:clamp(48px,5.8vw,76px); font-weight:600; line-height:1.04; letter-spacing:-.045em; }
+.home-welcome__intro { max-width:340px; margin:24px 0; font-size:20px; line-height:1.55; }
+.home-welcome__time { margin:0 0 28px; font-size:16px; color:#084968; }
+.home-welcome__time span { padding:0 6px; }
+.home-welcome__actions { display:flex; align-items:center; gap:24px; flex-wrap:wrap; }
+.home-welcome__actions .btn { background:#084968; }
+.home-welcome__actions .text-link { color:#084968; font-size:16px; }
+.home-welcome__photo { height:clamp(400px,43vw,550px); overflow:hidden; border-radius:8px; }
+.home-welcome__photo img { width:100%; height:100%; object-fit:cover; object-position:55% 50%; }
+.page-home #section-core-values { padding-top:72px; padding-bottom:72px; }
+.page-home .intro__stack { line-height:1.3; max-width:380px; }
+@media(max-width:760px) {
+  .home-welcome { padding:32px 0; }
+  .home-welcome__grid { grid-template-columns:1fr; gap:32px; }
+  .home-welcome__copy { padding:0; }
+  .home-welcome h1 { font-size:clamp(44px,10vw,64px); }
+  .home-welcome__intro { margin:20px 0; font-size:18px; max-width:360px; }
+  .home-welcome__time { font-size:15px; margin-bottom:24px; }
+  .home-welcome__photo { height:auto; aspect-ratio:4/3; }
+  .home-welcome__photo img { object-position:55% 45%; }
+  .page-home #section-core-values { padding-top:48px; padding-bottom:48px; }
+}

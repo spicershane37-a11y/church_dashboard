@@ -13,8 +13,9 @@
   <link rel="stylesheet" href="https://api.fontshare.com/v2/css?f[]=general-sans@400,500,600&display=swap">
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Caveat:wght@400;500&family=Geist:wght@400;500;600&display=swap">
   <link rel="stylesheet" href="assets/css/site.css">
+  <link rel="stylesheet" href="assets/css/pages-home.css">
 </head>
-<body class="has-overlay-nav">
+<body class="has-solid-nav page-home">
 <svg width="0" height="0" aria-hidden="true" focusable="false" style="position:absolute;overflow:hidden">
   <defs>
     <filter id="brand-navy" color-interpolation-filters="sRGB">
@@ -33,7 +34,7 @@
 </svg>
 <a class="skip-link" href="#main-content">Skip to content</a>
 
-  <header class="nav nav--overlay">
+  <header class="nav">
     <div class="nav__inner">
       <a class="nav__logo" href="index.html" aria-label="Lakeland Family Church home">
         <img class="logo-color" src="images/brand/lfc-logo-primary.png" alt="Lakeland Family Church logo" width="2251" height="872">
@@ -63,19 +64,21 @@
   </div>
   <main id="main-content" tabindex="-1">
 
-<section class="hero" data-slideshow>
-  <div class="hero__slides">
-    <img class="is-active" src="images/worship-01.jpg" alt="" fetchpriority="high">
-    <img src="images/baptism-01.jpg" alt="">
-    <img src="images/stage-band-01.jpg" alt="">
-    <img src="images/preaching-02.jpg" alt="">
+<section class="home-welcome">
+  <div class="container home-welcome__grid">
+    <div class="home-welcome__copy">
+      <h1>A family where<br>you belong.</h1>
+      <p class="home-welcome__intro">Our heartbeat is to help people find and follow Jesus.</p>
+      <p class="home-welcome__time">Sundays at 10 AM <span>·</span> Downtown Lakeland</p>
+      <div class="home-welcome__actions">
+        <a class="btn" href="visit.html">Plan a visit</a>
+        <a class="text-link" href="live.html">Watch online <span aria-hidden="true">↗</span></a>
+      </div>
+    </div>
+    <div class="home-welcome__photo">
+      <img src="images/baptism-01.jpg" alt="A baptism celebration at Lakeland Family Church" width="2400" height="1600" fetchpriority="high">
+    </div>
   </div>
-  <div class="hero__content">
-    <a class="tag tag--glass" href="live.html">Join us live online every Sunday at 10 am!</a>
-    <h1 class="h-hero">We're the family where you Belong!</h1>
-    <a class="btn" href="visit.html">Visit us this Sunday</a>
-  </div>
-  <div class="hero__dots"></div>
 </section>
 
 
