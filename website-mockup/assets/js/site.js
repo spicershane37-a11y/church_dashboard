@@ -145,8 +145,7 @@
       /* Honeypot: people never see this field. A bot that fills it gets a quiet "thanks". */
       if (val('website')) { done(thanks); return; }
       if (!apiBase) {
-        show('ok', 'Thank you for trying the form. This was a test; your message was not sent or saved.');
-        f.reset();
+        show('err', 'Your message could not be sent. Please email ' + contactEmail + '.');
         return;
       }
       const payload = {
@@ -175,12 +174,6 @@
     });
   });
 
-  /* Make transitions to live giving/registration explicit. */
-  document.querySelectorAll('a[href*="breezechms.com"]').forEach(function (a) {
-    a.addEventListener('click', function (event) {
-      if (!window.confirm('You are leaving the demo for the church’s LIVE giving or registration service. Any submission there is real. Continue?')) event.preventDefault();
-    });
-  });
   /* Footer year */
   document.querySelectorAll('[data-year]').forEach(function (el) { el.textContent = new Date().getFullYear(); });
 })();

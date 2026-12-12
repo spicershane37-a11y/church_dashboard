@@ -209,7 +209,6 @@ function layout(meta, body) {
 ${(meta.css || []).map(c => `  <link rel="stylesheet" href="assets/css/${c}">\n`).join('')}</head>
 <body class="${meta.heroOverlay ? 'has-overlay-nav' : 'has-solid-nav'}${meta.bodyClass ? ' ' + meta.bodyClass : ''}">
 <a class="skip-link" href="#main-content">Skip to content</a>
-  <aside class="demo-banner"><strong>Website preview</strong><span>Explore the proposed LFC website. Forms are demo only.</span><a href="demo.html">About this preview</a></aside>
 ${nav(meta)}
   <main id="main-content" tabindex="-1">
 ${body.trim().replace(/<!--[\s\S]*?-->/g, '').replace(/[ \t]+$/gm, '')}
