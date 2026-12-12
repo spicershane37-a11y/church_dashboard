@@ -215,3 +215,6 @@
 .visit-copy[hidden] { display:none; }
 .visit-contact > p { margin:18px 0; }
 @media(max-width:600px) { .visit-planner { padding:18px; } .visit-planner .btn { width:100%; } }
+@media(max-width:960px) {
+  .visit-hero .split__body { order:-1; }
+}
