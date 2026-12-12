@@ -204,3 +204,14 @@
   .visit-hero { padding-bottom: 72px; }
   .text-marquee { padding: 14px 0; }
 }
+
+/* Useful visit details before the optional contact form. */
+.visit-planner { margin: 8px 0; padding: 24px; background: var(--soft); border-radius: var(--radius); }
+.visit-planner label { display:block; font-weight:500; margin-bottom:8px; }
+.visit-planner select, .visit-copy input { width:100%; min-height:48px; font:inherit; padding:10px 12px; color:var(--ink); background:white; border:1px solid var(--line); border-radius:6px; }
+.visit-planner #visit-summary { margin:14px 0 20px; }
+.visit-share-status { margin:12px 0 0; font-size:14px; }
+.visit-copy { margin-top:12px; }
+.visit-copy[hidden] { display:none; }
+.visit-contact > p { margin:18px 0; }
+@media(max-width:600px) { .visit-planner { padding:18px; } .visit-planner .btn { width:100%; } }

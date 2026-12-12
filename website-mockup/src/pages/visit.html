@@ -9,19 +9,31 @@
       </div>
       <div class="split__body reveal">
         <h1>We’re so excited to meet you!</h1>
-        <h2>Tell us you're coming!</h2>
-        <form class="form" name="visit-message" data-form="visit" style="margin-top:14px">
-          <label>First Name<input type="text" name="first_name" placeholder="First Name" required autocomplete="given-name"></label>
-          <label>Last Name<input type="text" name="last_name" placeholder="Last Name" autocomplete="family-name"></label>
-          <label>Phone<input type="tel" name="phone" placeholder="Phone" autocomplete="tel"></label>
-          <label>Email<input type="email" name="email" placeholder="Email" required autocomplete="email"></label>
-          <label class="full">Message<textarea name="message" placeholder="Message - How can we help you?"></textarea></label>
-          <label class="form__hp" aria-hidden="true">Website<input type="text" name="website" tabindex="-1" autocomplete="off"></label>
-          <div class="full"><button class="btn" type="submit">Submit Message</button></div>
-          <p class="form__status full" role="status" aria-live="polite" hidden></p>
-        </form>
+        <p class="lead">Join us this Sunday at 10 AM.</p>
+        <p>101 West Main Street, Suite 150<br>Lakeland, FL 33815</p>
+        <div class="visit-planner" data-visit-planner>
+          <label for="visit-sunday">Choose a Sunday</label>
+          <select id="visit-sunday" aria-describedby="visit-summary"></select>
+          <p id="visit-summary">Sundays at 10 AM · Lakeland, Florida</p>
+          <div class="btn-row">
+            <a class="btn" href="https://www.google.com/maps?q=101+West+Main+Street+Suite+150+Lakeland+FL+33815" target="_blank" rel="noopener">Get directions</a>
+            <button class="btn btn--outline" type="button" data-share-visit>Share this visit</button>
+            <button class="btn btn--outline" type="button" data-calendar-visit>Add to calendar</button>
+          </div>
+          <p class="visit-share-status" role="status" aria-live="polite"></p>
+          <label class="visit-copy" hidden>Copy this link<input type="url" readonly></label>
+        </div>
+        <a class="text-link" href="#tell-us">Tell us you’re coming</a>
       </div>
     </div>
+  </div>
+</section>
+
+<section class="section section--soft">
+  <div class="container container--narrow">
+    <h2 class="h-section">Sunday at LFC</h2>
+    <p class="lead">Our Sunday worship service is a great place to get started at LFC. You can expect a time of worship and a challenging sermon from God's Word.</p>
+    <p>We also have ministry specifically for your kids! <a class="text-link" href="ministries-kids-ministry.html">Learn about Kid’s Ministry</a></p>
   </div>
 </section>
 
@@ -51,6 +63,23 @@
     <div class="map reveal">
       <iframe src="https://www.google.com/maps?q=101+West+Main+Street+Suite+150+Lakeland+FL+33815&amp;output=embed" title="Map: Lakeland Family Church, 101 West Main Street, Suite 150, Lakeland, FL 33815" referrerpolicy="no-referrer-when-downgrade"></iframe>
     </div>
+  </div>
+</section>
+
+<section class="section" id="tell-us">
+  <div class="container container--narrow visit-contact">
+        <h2 class="h-section">Tell us you're coming!</h2>
+        <p>Have a question before Sunday? We’d love to hear from you.</p>
+        <form class="form" name="visit-message" data-form="visit" style="margin-top:14px">
+          <label>First Name<input type="text" name="first_name" placeholder="First Name" required autocomplete="given-name"></label>
+          <label>Last Name<input type="text" name="last_name" placeholder="Last Name" autocomplete="family-name"></label>
+          <label>Phone<input type="tel" name="phone" placeholder="Phone" autocomplete="tel"></label>
+          <label>Email<input type="email" name="email" placeholder="Email" required autocomplete="email"></label>
+          <label class="full">Message<textarea name="message" placeholder="Message - How can we help you?"></textarea></label>
+          <label class="form__hp" aria-hidden="true">Website<input type="text" name="website" tabindex="-1" autocomplete="off"></label>
+          <div class="full"><button class="btn" type="submit">Submit Message</button></div>
+          <p class="form__status full" role="status" aria-live="polite" hidden></p>
+        </form>
   </div>
 </section>
 
