@@ -61,3 +61,9 @@ These are supported by the repository's own release constraints and observed omi
 For the presentation, show the desired future giving page as two clear routes: **Start a new gift** and **Manage existing recurring giving**. The latter keeps the current provider's link prominent. Tell existing recurring donors “No action needed—your current gift continues.” Confirm the actual legacy platform and management URL with the church; the repository points to Breeze, but no authenticated account configuration was inspected.
 
 Do not import old schedules, recreate payment methods, cancel legacy gifts, or turn on a second schedule for an existing donor. If a donor later voluntarily changes systems, coordinate the old cancellation and new start date with explicit authorization and checks against double charging. The treasurer needs two-system monthly reconciliation and an agreed annual-statement process until combined reporting is implemented and verified. Changing a website link is not a recurring-payment migration.
+
+## Subsequent rehearsal evidence — December 12, 2026
+
+The earlier environment limitations above have been addressed for practice testing: Python 3.13, hash-locked runtime/dev dependencies and isolated PostgreSQL 17 containers are available. All 16 migrations applied to a dedicated practice database; a fictional church and first officer were created, and the app’s `/ready` and sign-in page respond successfully. The actual giving UI is still awaiting a visual setup/rehearsal.
+
+Fresh verification: `tests/ops/test_trial_walk_through.py`, `tests/ops/test_trial.py`, and `tests/unit/providers/test_providers_keys.py`: **44 passed in 14.50 seconds** against a separate test database. These cover the practice setup-to-checkout path, fake payments and safeguards. This does not verify real Stripe behavior, real email delivery, or production readiness.
