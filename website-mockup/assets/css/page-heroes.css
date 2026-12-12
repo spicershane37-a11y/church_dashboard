@@ -1,0 +1,22 @@
+/* Overview heroes share the homepage's quieter navy-and-cream treatment. */
+.ministry-welcome, .events-welcome { background:#f1eeea; padding:48px 0; }
+.ministry-welcome__grid { display:grid; grid-template-columns:1fr 1.05fr; align-items:center; gap:clamp(32px,5vw,72px); }
+.ministry-welcome h1, .events-welcome h1 { color:#084968; font-weight:600; font-size:clamp(42px,5.2vw,64px); line-height:1.07; letter-spacing:-.04em; margin:0; }
+.ministry-welcome h1 { max-width:520px; text-wrap:balance; }
+.ministry-welcome .btn-row { margin-top:32px; align-items:center; gap:24px; }
+.ministry-welcome .btn { background:#084968; }
+.ministry-welcome .text-link { color:#084968; }
+.ministry-welcome__photo { height:440px; border-radius:8px; overflow:hidden; }
+.ministry-welcome__photo img { width:100%; height:100%; object-fit:cover; object-position:50% 45%; }
+.events-welcome { padding:56px 0; margin-bottom:40px; }
+.events-welcome__row { display:grid; grid-template-columns:1.5fr 1fr; gap:48px; align-items:center; }
+.events-welcome .lead { margin:0; max-width:360px; }
+@media(max-width:760px) {
+  .ministry-welcome, .events-welcome { padding:32px 0; }
+  .ministry-welcome__grid, .events-welcome__row { grid-template-columns:1fr; gap:28px; }
+  .ministry-welcome h1, .events-welcome h1 { font-size:clamp(38px,10vw,52px); }
+  .ministry-welcome .btn-row { margin-top:24px; }
+  .ministry-welcome__photo { height:auto; aspect-ratio:4/3; }
+  .events-welcome { margin-bottom:32px; }
+  .events-welcome .lead { font-size:18px; }
+}
