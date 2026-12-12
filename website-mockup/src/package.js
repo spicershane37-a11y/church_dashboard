@@ -18,3 +18,6 @@ fs.cpSync(path.join(root, 'images'), path.join(output, 'images'), {
   filter: source => path.relative(root, source) !== 'images/staff/taino-santana.jpg',
 });
 console.log('Packaged website-mockup/dist; withheld portrait excluded.');
+
+// Send previously shared explanation links to the church homepage.
+fs.writeFileSync(path.join(output, 'demo.html'), '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta http-equiv="refresh" content="0;url=index.html"><title>Lakeland Family Church</title></head><body><a href="index.html">Lakeland Family Church</a></body></html>');
